@@ -142,6 +142,98 @@ defmodule Pleroma.SignatureTest do
 
       assert Signature.fetch_public_key(make_fake_conn(user.ap_id)) == {:error, :error}
     end
+
+    test "validates a same-origin actor through a signed shared JSON-LD key document" do
+      {public_key, private_key} = :crypto.generate_key(:eddsa, :ed25519)
+      {:ok, request_counter} = Agent.start_link(fn -> 0 end)
+      actor_id = "https://vervis.example/decks/issues"
+      key_id = "https://vervis.example/akey1"
+      date = Signature.signed_date()
+      digest = "SHA-256=example"
+      signed_headers = ["(request-target)", "host", "date", "digest", "activitypub-actor"]
+
+      signing_headers = %{
+        "(request-target)" => "post /users/alice/inbox",
+        "activitypub-actor" => actor_id,
+        "date" => date,
+        "digest" => digest,
+        "host" => "local.example"
+      }
+
+      encoded_signature =
+        signing_headers
+        |> HTTPSignatures.build_signing_string(signed_headers)
+        |> then(&:crypto.sign(:eddsa, :none, &1, [private_key, :ed25519]))
+        |> Base.encode64()
+
+      signature =
+        ~s(keyId="#{key_id}",) <>
+          ~s(headers="#{Enum.join(signed_headers, " ")}",signature="#{encoded_signature}")
+
+      conn = %Plug.Conn{
+        method: "POST",
+        request_path: "/users/alice/inbox",
+        query_string: "",
+        req_headers: [
+          {"host", "local.example"},
+          {"date", date},
+          {"digest", digest},
+          {"activitypub-actor", actor_id},
+          {"signature", signature}
+        ]
+      }
+
+      mock(fn
+        %{method: :get, url: ^key_id} ->
+          Agent.update(request_counter, &(&1 + 1))
+
+          %Tesla.Env{
+            method: :get,
+            status: 200,
+            url: key_id,
+            headers: [{"content-type", "application/ld+json"}],
+            body:
+              Jason.encode!(%{
+                "@context" => "https://w3id.org/security/v2",
+                "@id" => key_id,
+                "isShared" => true,
+                "owner" => "https://vervis.example",
+                "publicKeyPem" => Keys.ed25519_public_key_to_pem(public_key)
+              })
+          }
+      end)
+
+      Mox.expect(HTTPSignaturesMock, :validate_conn, fn _conn ->
+        raise ArgumentError, "legacy adapter cannot verify Ed25519"
+      end)
+
+      assert Signature.get_actor_id(conn) == {:ok, actor_id}
+      assert Signature.fetch_public_key(conn) == {:ok, {:ed25519, public_key}}
+      assert Signature.validate_signature(conn)
+      assert Agent.get(request_counter, & &1) == 1
+    end
+
+    test "does not map an unsigned or cross-origin actor header to a separate key" do
+      key_id = "https://keys.example/akey1"
+
+      unsigned_conn = %Plug.Conn{
+        req_headers: [
+          {"activitypub-actor", "https://keys.example/decks/issues"},
+          {"signature", ~s(keyId="#{key_id}",headers="host",signature="invalid")}
+        ]
+      }
+
+      cross_origin_conn = %Plug.Conn{
+        req_headers: [
+          {"activitypub-actor", "https://other.example/decks/issues"},
+          {"signature",
+           ~s(keyId="#{key_id}",headers="host activitypub-actor",signature="invalid")}
+        ]
+      }
+
+      assert Signature.get_actor_id(unsigned_conn) == {:ok, key_id}
+      assert Signature.get_actor_id(cross_origin_conn) == {:ok, key_id}
+    end
   end
 
   describe "refetch_public_key/1" do

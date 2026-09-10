@@ -22,7 +22,7 @@
 # This file intentionally does NOT contain:
 #
 #   * patched Mobilizon source or images
-#   * browser automation or private production credentials
+#   * private production credentials
 #   * claims that unsupported Like, Block, or defederation signals passed
 #
 
@@ -30,9 +30,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FAMILY_HARNESS="$SCRIPT_DIR/unfathomably-gotosocial-smoke.sh"
+NATIVE_BROWSER_HELPER="$SCRIPT_DIR/unfathomably-native-workflow-browser.sh"
+EVENT_BROWSER_DRIVER="$SCRIPT_DIR/unfathomably-event-workflow-browser.cjs"
 
-if [ ! -f "$FAMILY_HARNESS" ]; then
-    printf 'Required account-federation harness not found: %s\n' "$FAMILY_HARNESS" >&2
+if [ ! -f "$FAMILY_HARNESS" ] || [ ! -f "$NATIVE_BROWSER_HELPER" ] || [ ! -f "$EVENT_BROWSER_DRIVER" ]; then
+    printf 'Required federation harness or native event browser driver is missing\n' >&2
     exit 1
 fi
 
@@ -61,6 +63,9 @@ export SMOKE_PASSWORD="${MOBILIZON_PASSWORD:-mobilizon-smoke-password-12345}"
 # shellcheck source=unfathomably-gotosocial-smoke.sh
 source "$FAMILY_HARNESS"
 
+# shellcheck source=unfathomably-native-workflow-browser.sh
+source "$NATIVE_BROWSER_HELPER"
+
 MOBILIZON_DB_CONTAINER="${SMOKE_PREFIX}-mobilizon-db"
 MOBILIZON_DB_IMAGE="${MOBILIZON_DB_IMAGE:-postgis/postgis:15-3.4-alpine}"
 MOBILIZON_DB_NAME="${MOBILIZON_DB_NAME:-mobilizon}"
@@ -70,6 +75,12 @@ MOBILIZON_GROUP_NAME="${MOBILIZON_GROUP_NAME:-mobilizon_smoke_group}"
 MOBILIZON_GROUP_ACTOR="https://$GTS_HOST/@$MOBILIZON_GROUP_NAME"
 MOBILIZON_SMTP_CONTAINER="${SMOKE_PREFIX}-smtp"
 MOBILIZON_SMTP_IMAGE="${MOBILIZON_SMTP_IMAGE:-axllent/mailpit:latest}"
+MOBILIZON_FE_ROOT="${MOBILIZON_FE_ROOT:-$SCRIPT_DIR/../../unfathomably-fe}"
+MOBILIZON_FE_CONTAINER="${SMOKE_PREFIX}-fe"
+MOBILIZON_FE_BUILD_ROOT="$WORK_DIR/unfathomably-fe-build"
+MOBILIZON_FE_DIST="$WORK_DIR/unfathomably-fe-dist"
+MOBILIZON_FE_CONFIG="$WORK_DIR/unfathomably-fe-nginx.conf"
+MOBILIZON_PLAYWRIGHT_VERSION="${MOBILIZON_PLAYWRIGHT_VERSION:-1.62.1}"
 
 cleanup_mobilizon_smoke() {
     local status="$?"
@@ -78,7 +89,7 @@ cleanup_mobilizon_smoke() {
         cleanup "$status"
     fi
 
-    docker rm -f "$MOBILIZON_SMTP_CONTAINER" "$MOBILIZON_DB_CONTAINER" >/dev/null 2>&1 || true
+    docker rm -f "$MOBILIZON_FE_CONTAINER" "$MOBILIZON_SMTP_CONTAINER" "$MOBILIZON_DB_CONTAINER" >/dev/null 2>&1 || true
     cleanup "$status"
 }
 
@@ -403,6 +414,7 @@ BE_GROUP="$(http_form POST "$BE_BASE/api/v1/groups" "$ALICE_TOKEN" 200 \
     'name=unfathomably_mobilizon_smoke' \
     'note=Open group used by the Mobilizon federation smoke.' \
     'locked=false')"
+BE_GROUP_ID="$(json_get "$BE_GROUP" id)"
 BE_GROUP_ACTOR="https://$BE_HOST/users/unfathomably_mobilizon_smoke"
 
 CREATE_GROUP_QUERY='mutation CreateGroup($preferredUsername: String!, $name: String!) { createGroup(preferredUsername: $preferredUsername, name: $name, summary: "Mobilizon federation smoke group", visibility: PUBLIC, openness: OPEN) { id url preferredUsername followersCount } }'
@@ -514,7 +526,7 @@ end = start + datetime.timedelta(hours=1)
 print(json.dumps({"begins": start.isoformat(), "ends": end.isoformat()}))
 PY
 )"
-CREATE_EVENT_QUERY='mutation CreateEvent($title: String!, $begins: DateTime!, $ends: DateTime!, $organizer: ID!, $group: ID!) { createEvent(title: $title, description: "<p>Mobilizon federation Event</p>", beginsOn: $begins, endsOn: $ends, status: CONFIRMED, visibility: PUBLIC, joinOptions: FREE, organizerActorId: $organizer, attributedToId: $group, category: MEETING, draft: false, language: "en") { id uuid url title } }'
+CREATE_EVENT_QUERY='mutation CreateEvent($title: String!, $begins: DateTime!, $ends: DateTime!, $organizer: ID!, $group: ID!) { createEvent(title: $title, description: "<p>Mobilizon federation Event</p>", beginsOn: $begins, endsOn: $ends, status: CONFIRMED, visibility: PUBLIC, joinOptions: FREE, organizerActorId: $organizer, attributedToId: $group, category: MEETING, options: { commentModeration: ALLOW_ALL }, draft: false, language: "en") { id uuid url title } }'
 CREATE_EVENT_VARS="$(python3 - "$EVENT_TITLE" "$MOBILIZON_PERSON_ID" "$MOBILIZON_GROUP_ID" "$EVENT_TIMES" <<'PY'
 import json
 import sys
@@ -542,11 +554,119 @@ BE_EVENT_ID="$(resolve_status_id \
 log "Testing Mobilizon RSVP Join, Accept, and Leave federation"
 BE_ALICE="$(http_form GET "$BE_BASE/api/v1/accounts/verify_credentials" "$ALICE_TOKEN" 200)"
 BE_ALICE_URL="$(json_get "$BE_ALICE" url)"
-BE_JOIN_EVENT="$(
-    http_form POST "$BE_BASE/api/v1/pleroma/events/$BE_EVENT_ID/join" "$ALICE_TOKEN" 200
-)"
-json_assert "$BE_JOIN_EVENT" 'data.get("id") == "'$BE_EVENT_ID'"' \
-    "Unfathomably could not join Mobilizon Event"
+
+log "Building the current Unfathomably FE for the native event workflow"
+native_workflow_prepare_frontend \
+    "$MOBILIZON_FE_ROOT" \
+    "$MOBILIZON_FE_BUILD_ROOT" \
+    "$MOBILIZON_FE_DIST"
+native_workflow_write_gateway \
+    "$MOBILIZON_FE_CONFIG" \
+    "$BE_PROXY_CONTAINER" \
+    "$BE_HOST"
+native_workflow_start_frontend \
+    "$MOBILIZON_FE_CONTAINER" \
+    "$NETWORK" \
+    "$MOBILIZON_FE_DIST" \
+    "$MOBILIZON_FE_CONFIG"
+native_workflow_wait_frontend "$MOBILIZON_FE_CONTAINER"
+
+log "Testing visible Unfathomably event authoring and local deletion"
+MOBILIZON_ORIGIN_STOCK_STATE=not_tested
+MOBILIZON_ORIGIN_LIFECYCLE=not_tested
+BE_AUTHORED_EVENT_TITLE="Unfathomably browser event $(basename "$WORK_DIR")"
+MOBILIZON_BROWSER_CREATE="$(native_workflow_run_browser \
+    "$NETWORK" \
+    "http://$MOBILIZON_FE_CONTAINER:8080" \
+    "$EVENT_BROWSER_DRIVER" \
+    "$MOBILIZON_PLAYWRIGHT_VERSION" \
+    "mcr.microsoft.com/playwright:v${MOBILIZON_PLAYWRIGHT_VERSION}-noble" \
+    -e "EVENT_TOKEN=$ALICE_TOKEN" \
+    -e 'EVENT_PLATFORM=mobilizon' \
+    -e "EVENT_TITLE=$BE_AUTHORED_EVENT_TITLE" \
+    -e "EVENT_GROUP_ID=$BE_GROUP_ID" \
+    -e 'EVENT_EXPECTED_PLACE=Location not provided' \
+    -e 'EVENT_ACTION=create')"
+json_assert "$MOBILIZON_BROWSER_CREATE" \
+    'data.get("action") == "create" and data.get("eventId") and data.get("eventUri") and data.get("organizerGroupId") == "'$BE_GROUP_ID'" and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+    "The visible Unfathomably event authoring workflow did not complete cleanly"
+BE_AUTHORED_EVENT_ID="$(json_get "$MOBILIZON_BROWSER_CREATE" eventId)"
+BE_AUTHORED_EVENT_STATUS="$(http_form GET "$BE_BASE/api/v1/statuses/$BE_AUTHORED_EVENT_ID" "$ALICE_TOKEN" 200)"
+json_assert "$BE_AUTHORED_EVENT_STATUS" \
+    "data.get('pleroma', {}).get('event', {}).get('name') == '$BE_AUTHORED_EVENT_TITLE'" \
+    "The browser-authored Unfathomably Event did not retain its calendar state"
+poll_mobilizon_database \
+    "select count(*) from events where title = '$BE_AUTHORED_EVENT_TITLE'" \
+    1 \
+    "Mobilizon did not import the browser-authored Group Event into its calendar"
+MOBILIZON_ORIGIN_STOCK_STATE=passed
+BE_AUTHORED_EVENT_EDITED_TITLE="$BE_AUTHORED_EVENT_TITLE revised"
+MOBILIZON_BROWSER_EDIT="$(native_workflow_run_browser \
+    "$NETWORK" \
+    "http://$MOBILIZON_FE_CONTAINER:8080" \
+    "$EVENT_BROWSER_DRIVER" \
+    "$MOBILIZON_PLAYWRIGHT_VERSION" \
+    "mcr.microsoft.com/playwright:v${MOBILIZON_PLAYWRIGHT_VERSION}-noble" \
+    -e "EVENT_TOKEN=$ALICE_TOKEN" \
+    -e 'EVENT_PLATFORM=mobilizon' \
+    -e "EVENT_TITLE=$BE_AUTHORED_EVENT_TITLE" \
+    -e "EVENT_EDITED_TITLE=$BE_AUTHORED_EVENT_EDITED_TITLE" \
+    -e "EVENT_STATUS_ID=$BE_AUTHORED_EVENT_ID" \
+    -e 'EVENT_EXPECTED_PLACE=Location not provided' \
+    -e 'EVENT_PROVE_ADVERSE_EDIT=1' \
+    -e 'EVENT_PROVE_CONCURRENT_EDIT=1' \
+    -e 'EVENT_ACTION=edit')"
+BE_AUTHORED_EVENT_EDITED_TITLE_JSON="$(printf '%s' "$BE_AUTHORED_EVENT_EDITED_TITLE" | python3 -c 'import json, sys; print(json.dumps(sys.stdin.read()))')"
+json_assert "$MOBILIZON_BROWSER_EDIT" \
+    "data.get('action') == 'edit' and data.get('eventId') == '$BE_AUTHORED_EVENT_ID' and data.get('editedTitle') == $BE_AUTHORED_EVENT_EDITED_TITLE_JSON and data.get('concurrentStatuses') == [200, 200] and len(data.get('expectedHttpErrors', [])) == 1 and len(data.get('expectedBrowserErrors', [])) == 1 and len(data.get('webSockets', [])) >= 2 and not data.get('browserErrors') and not data.get('httpErrors') and not data.get('serverErrors')" \
+    "The visible Unfathomably event editing workflow did not complete cleanly"
+BE_AUTHORED_EVENT_STATUS="$(http_form GET "$BE_BASE/api/v1/statuses/$BE_AUTHORED_EVENT_ID" "$ALICE_TOKEN" 200)"
+json_assert "$BE_AUTHORED_EVENT_STATUS" \
+    "data.get('pleroma', {}).get('event', {}).get('name') == $BE_AUTHORED_EVENT_EDITED_TITLE_JSON" \
+    "The browser-authored Event did not retain its revised calendar state"
+poll_mobilizon_database \
+    "select count(*) from events where title = '$BE_AUTHORED_EVENT_TITLE'" \
+    0 \
+    "Mobilizon retained the superseded browser-authored Event title"
+poll_mobilizon_database \
+    "select count(*) from events where title = '$BE_AUTHORED_EVENT_EDITED_TITLE'" \
+    1 \
+    "Mobilizon did not apply the browser-authored Event update"
+MOBILIZON_BROWSER_DELETE="$(native_workflow_run_browser \
+    "$NETWORK" \
+    "http://$MOBILIZON_FE_CONTAINER:8080" \
+    "$EVENT_BROWSER_DRIVER" \
+    "$MOBILIZON_PLAYWRIGHT_VERSION" \
+    "mcr.microsoft.com/playwright:v${MOBILIZON_PLAYWRIGHT_VERSION}-noble" \
+    -e "EVENT_TOKEN=$ALICE_TOKEN" \
+    -e 'EVENT_PLATFORM=mobilizon' \
+    -e "EVENT_TITLE=$BE_AUTHORED_EVENT_EDITED_TITLE" \
+    -e "EVENT_STATUS_ID=$BE_AUTHORED_EVENT_ID" \
+    -e 'EVENT_EXPECTED_PLACE=Location not provided' \
+    -e 'EVENT_ACTION=delete')"
+json_assert "$MOBILIZON_BROWSER_DELETE" \
+    'data.get("action") == "delete" and data.get("eventId") == "'$BE_AUTHORED_EVENT_ID'" and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+    "The visible Unfathomably event deletion workflow did not complete cleanly"
+poll_mobilizon_database \
+    "select count(*) from events where title = '$BE_AUTHORED_EVENT_EDITED_TITLE'" \
+    0 \
+    "Mobilizon retained the deleted browser-authored Group Event"
+MOBILIZON_ORIGIN_LIFECYCLE=passed
+
+MOBILIZON_BROWSER_JOIN="$(native_workflow_run_browser \
+    "$NETWORK" \
+    "http://$MOBILIZON_FE_CONTAINER:8080" \
+    "$EVENT_BROWSER_DRIVER" \
+    "$MOBILIZON_PLAYWRIGHT_VERSION" \
+    "mcr.microsoft.com/playwright:v${MOBILIZON_PLAYWRIGHT_VERSION}-noble" \
+    -e "EVENT_TOKEN=$ALICE_TOKEN" \
+    -e 'EVENT_PLATFORM=mobilizon' \
+    -e "EVENT_TITLE=$EVENT_TITLE" \
+    -e 'EVENT_EXPECTED_PLACE=Location not provided' \
+    -e 'EVENT_ACTION=join')"
+json_assert "$MOBILIZON_BROWSER_JOIN" \
+    'data.get("action") == "join" and data.get("eventId") == "'$BE_EVENT_ID'" and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+    "The visible Mobilizon event attendance workflow did not complete cleanly"
 
 EVENT_PARTICIPANTS_QUERY='query EventParticipants($uuid: UUID!) { event(uuid: $uuid) { participants(page: 1, limit: 50) { total elements { actor { id url } role } } } }'
 EVENT_PARTICIPANTS_VARS="$(python3 - "$MOBILIZON_EVENT_UUID" <<'PY'
@@ -567,11 +687,20 @@ poll_json_assert \
     "any(item.get('id') == '$BE_EVENT_ID' for item in data)" \
     "Unfathomably did not retain Mobilizon's Join Accept" >/dev/null
 
-BE_LEAVE_EVENT="$(
-    http_form POST "$BE_BASE/api/v1/pleroma/events/$BE_EVENT_ID/leave" "$ALICE_TOKEN" 200
-)"
-json_assert "$BE_LEAVE_EVENT" 'data.get("id") == "'$BE_EVENT_ID'"' \
-    "Unfathomably could not leave Mobilizon Event"
+MOBILIZON_BROWSER_LEAVE="$(native_workflow_run_browser \
+    "$NETWORK" \
+    "http://$MOBILIZON_FE_CONTAINER:8080" \
+    "$EVENT_BROWSER_DRIVER" \
+    "$MOBILIZON_PLAYWRIGHT_VERSION" \
+    "mcr.microsoft.com/playwright:v${MOBILIZON_PLAYWRIGHT_VERSION}-noble" \
+    -e "EVENT_TOKEN=$ALICE_TOKEN" \
+    -e 'EVENT_PLATFORM=mobilizon' \
+    -e "EVENT_TITLE=$EVENT_TITLE" \
+    -e 'EVENT_EXPECTED_PLACE=Location not provided' \
+    -e 'EVENT_ACTION=leave')"
+json_assert "$MOBILIZON_BROWSER_LEAVE" \
+    'data.get("action") == "leave" and data.get("eventId") == "'$BE_EVENT_ID'" and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+    "The visible Mobilizon event leave workflow did not complete cleanly"
 poll_mobilizon_graphql \
     "$MOBILIZON_TOKEN" \
     "$EVENT_PARTICIPANTS_QUERY" \
@@ -724,13 +853,20 @@ check_logs "$GTS_CONTAINER" "Mobilizon"
 
 cat <<EOF
 
+NATIVE_WORKFLOW_RESULT platform=mobilizon wire=passed remote_application_state=passed human_workflow=passed lifecycle=passed
+NATIVE_ORIGINATION_RESULT platform=mobilizon local_authoring=passed stock_application_state=$MOBILIZON_ORIGIN_STOCK_STATE lifecycle=$MOBILIZON_ORIGIN_LIFECYCLE
+NATIVE_LIFECYCLE_RESULT platform=mobilizon streaming=passed edits=passed errors=passed retries=passed deletes=passed concurrency=passed
+
 Mobilizon federation smoke passed.
 
 Covered against stock Mobilizon:
+* supported: a real browser schedules a local Unfathomably Event through the normal calendar editor and chooses a managed Group with the visible Hosted by control
+* supported: stock Mobilizon imports and updates the browser-authored Group Event in its calendar and removes it after the local author deletes it
 * supported: Group follows and Group unfollows in both directions
 * supported: Mobilizon Group Posts reach Unfathomably
 * supported: Mobilizon Events and Deletes reach Unfathomably
 * supported: Mobilizon Event RSVP Join, Accept, and Leave federation
+* supported: a real browser finds the Event by title, presents its time and place, downloads a valid calendar entry, and completes attendance and leave through visible controls
 * supported: Event comments and comment Deletes work in both directions
 * supported: federated moderation reports are received in both directions
 * supported: Unfathomably retains and reverses its local actor block

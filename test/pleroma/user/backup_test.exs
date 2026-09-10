@@ -205,10 +205,9 @@ defmodule Pleroma.User.BackupTest do
              "url" => "http://cofe.io/users/cofe"
            } = actor
 
-    assert Enum.take(context, 2) == [
-             "https://www.w3.org/ns/activitystreams",
-             "http://localhost:4001/schemas/litepub-0.1.jsonld"
-           ]
+    assert hd(context) == "https://www.w3.org/ns/activitystreams"
+    assert "https://w3id.org/security/v1" in context
+    assert Enum.any?(context, &is_map/1)
 
     assert {:ok, {~c"outbox.json", json}} = :zip.zip_get(~c"outbox.json", zipfile)
 

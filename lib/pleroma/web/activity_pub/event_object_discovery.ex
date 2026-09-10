@@ -1,9 +1,9 @@
 # Project: Unfathomably
 # File: event_object_discovery.ex
-# Purpose: Search public Event objects already received through federation.
+# Purpose: Search public Event objects already stored on this server.
 #
 # Responsibilities:
-# - search accepted Event objects through a dedicated PostgreSQL text index
+# - search local and federated Event objects through one PostgreSQL text index
 # - preserve schedule, Place, organizer, attendance, and access metadata
 # - expose source and local-resolution identities without remote index access
 #
@@ -12,7 +12,7 @@
 
 defmodule Pleroma.Web.ActivityPub.EventObjectDiscovery do
   @moduledoc """
-  Local-first discovery for received ActivityStreams Event objects.
+  Local-first discovery for stored ActivityStreams Event objects.
 
   Event validation already normalizes Mobilizon-style Place arrays and rejects
   empty venue scaffolds. Discovery can therefore present accepted event data
@@ -81,7 +81,6 @@ defmodule Pleroma.Web.ActivityPub.EventObjectDiscovery do
           activity.data
         )
     )
-    |> where([activity, _object], activity.local == false)
     |> where([activity, _object], fragment("?->>'type' = 'Create'", activity.data))
     |> where([_activity, object], fragment("?->>'type' = 'Event'", object.data))
     |> where(
@@ -156,7 +155,7 @@ defmodule Pleroma.Web.ActivityPub.EventObjectDiscovery do
       %{
         "id" => activity.id,
         "family" => "event",
-        "kind" => "received_event",
+        "kind" => if(activity.local, do: "local_event", else: "received_event"),
         "title" => title,
         "summary" =>
           data |> first_present(["summary", "content"]) |> plain_text() |> truncate(800),
@@ -221,7 +220,7 @@ defmodule Pleroma.Web.ActivityPub.EventObjectDiscovery do
         User
         |> where(
           [user],
-          user.ap_id in ^actor_urls and user.local == false and user.is_active == true
+          user.ap_id in ^actor_urls and user.is_active == true
         )
         |> Repo.all(timeout: 30_000)
         |> Map.new(&{&1.ap_id, &1})

@@ -30,6 +30,8 @@ defmodule Pleroma.BookShelfEntry do
 
   @shelves ["to-read", "reading", "read", "stopped-reading"]
   @progress_modes ["page", "percent"]
+  # The existing progress column is PostgreSQL int4; reject overflow in the API.
+  @max_progress 2_147_483_647
   @book_object_types ["Book", "Edition", "Work"]
 
   schema "book_shelf_entries" do
@@ -83,7 +85,10 @@ defmodule Pleroma.BookShelfEntry do
     |> validate_required([:user_id, :book_uri, :shelf])
     |> validate_inclusion(:shelf, @shelves)
     |> validate_inclusion(:progress_mode, @progress_modes)
-    |> validate_number(:progress, greater_than_or_equal_to: 0)
+    |> validate_number(:progress,
+      greater_than_or_equal_to: 0,
+      less_than_or_equal_to: @max_progress
+    )
     |> validate_progress_mode_required()
     |> validate_percent_progress()
     |> validate_reading_dates()
@@ -106,43 +111,95 @@ defmodule Pleroma.BookShelfEntry do
   def put(%User{} = user, attrs) when is_map(attrs) do
     attrs = stringify_keys(attrs)
     book_uri = Map.get(attrs, "book_uri")
-    previous = get(user, book_uri)
-    shelf = Map.get(attrs, "shelf")
-    {started_at, finished_at} = reading_dates(previous, shelf, DateTime.utc_now())
 
-    changes = %{
-      user_id: user.id,
-      book_uri: book_uri,
-      shelf: shelf,
-      progress: supplied_or_existing(attrs, "progress", previous),
-      progress_mode: supplied_or_existing(attrs, "progress_mode", previous),
-      presentation: merged_presentation(previous, attrs),
-      started_at: started_at,
-      finished_at: finished_at
-    }
+    Repo.transaction(fn ->
+      previous = get_for_update(user, book_uri)
 
-    (previous || %BookShelfEntry{})
-    |> changeset(changes)
-    |> Repo.insert_or_update()
+      with :ok <- validate_expected_updated_at(previous, attrs) do
+        shelf = Map.get(attrs, "shelf")
+        {started_at, finished_at} = reading_dates(previous, shelf, DateTime.utc_now())
+
+        changes = %{
+          user_id: user.id,
+          book_uri: book_uri,
+          shelf: shelf,
+          progress: supplied_or_existing(attrs, "progress", previous),
+          progress_mode: supplied_or_existing(attrs, "progress_mode", previous),
+          presentation: merged_presentation(previous, attrs),
+          started_at: started_at,
+          finished_at: finished_at
+        }
+
+        case Repo.insert_or_update(changeset(previous || %BookShelfEntry{}, changes)) do
+          {:ok, entry} -> entry
+          {:error, reason} -> Repo.rollback(reason)
+        end
+      else
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
   end
 
-  def remove(%User{} = user, book_uri) when is_binary(book_uri) do
-    case get(user, book_uri) do
-      %BookShelfEntry{} = entry ->
-        Repo.delete(entry)
+  def remove(user, book_uri, expected_updated_at \\ nil)
 
-      nil ->
-        {:ok, nil}
-    end
+  def remove(%User{} = user, book_uri, expected_updated_at) when is_binary(book_uri) do
+    Repo.transaction(fn ->
+      entry = get_for_update(user, book_uri)
+
+      with :ok <- validate_expected_updated_at(entry, expected_updated_at) do
+        case entry do
+          %BookShelfEntry{} ->
+            case Repo.delete(entry) do
+              {:ok, deleted} -> deleted
+              {:error, reason} -> Repo.rollback(reason)
+            end
+
+          nil ->
+            nil
+        end
+      else
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
   end
 
-  def remove(%User{}, _), do: {:error, :invalid_book_uri}
+  def remove(%User{}, _, _), do: {:error, :invalid_book_uri}
 
   def get(%User{id: user_id}, book_uri) when is_binary(book_uri) do
     Repo.get_by(BookShelfEntry, user_id: user_id, book_uri: String.trim(book_uri))
   end
 
   def get(%User{}, _), do: nil
+
+  defp get_for_update(%User{id: user_id}, book_uri) when is_binary(book_uri) do
+    BookShelfEntry
+    |> where(user_id: ^user_id, book_uri: ^String.trim(book_uri))
+    |> lock("FOR UPDATE")
+    |> Repo.one()
+  end
+
+  defp get_for_update(%User{}, _), do: nil
+
+  defp validate_expected_updated_at(previous, attrs) when is_map(attrs) do
+    case Map.fetch(attrs, "expected_updated_at") do
+      :error -> :ok
+      {:ok, expected_updated_at} -> validate_expected_updated_at(previous, expected_updated_at)
+    end
+  end
+
+  defp validate_expected_updated_at(_previous, nil), do: :ok
+
+  defp validate_expected_updated_at(%BookShelfEntry{updated_at: actual}, expected)
+       when is_binary(expected) do
+    with {:ok, expected} <- NaiveDateTime.from_iso8601(expected),
+         :eq <- NaiveDateTime.compare(actual, expected) do
+      :ok
+    else
+      _ -> {:error, :stale_book_shelf}
+    end
+  end
+
+  defp validate_expected_updated_at(_previous, _expected), do: {:error, :stale_book_shelf}
 
   def collection_uri(%User{ap_id: ap_id}, shelf) when shelf in @shelves,
     do: "#{ap_id}/books/#{shelf}"

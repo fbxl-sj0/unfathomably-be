@@ -32,6 +32,26 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.EmojiReactHandlingTest do
       assert reaction == valid_emoji_react["content"]
     end
 
+    test "it accepts a bounded descriptive Misskey shortcode", %{valid_emoji_react: reaction} do
+      name =
+        ":three_black_circles_with_white_outlines_are_too_simple_and_therefore_ineligible_for_copyright_protection__publicdomain:"
+
+      reaction =
+        reaction
+        |> Map.put("content", name)
+        |> Map.put("_misskey_reaction", name)
+        |> Map.put("tag", [
+          %{
+            "type" => "Emoji",
+            "name" => name,
+            "icon" => %{"type" => "Image", "url" => "https://emoji.example/circles.png"}
+          }
+        ])
+
+      assert {:ok, normalized, _} = ObjectValidator.validate(reaction, [])
+      assert normalized["content"] == name
+    end
+
     test "it decodes bounded numeric HTML emoji entities", %{
       valid_emoji_react: valid_emoji_react
     } do
@@ -65,8 +85,8 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.EmojiReactHandlingTest do
     } do
       oversized =
         valid_emoji_react
-        |> Map.put("content", ":" <> String.duplicate("a", 100) <> ":")
-        |> Map.put("_misskey_reaction", ":" <> String.duplicate("a", 100) <> ":")
+        |> Map.put("content", ":" <> String.duplicate("a", 256) <> ":")
+        |> Map.put("_misskey_reaction", ":" <> String.duplicate("a", 256) <> ":")
 
       assert {:error, changeset} = ObjectValidator.validate(oversized, [])
       assert {:content, {"is too long", []}} in changeset.errors

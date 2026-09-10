@@ -295,6 +295,14 @@ defmodule Pleroma.Workers.RemoteRepliesFetcherWorkerTest do
     ]
 
     Enum.each(terminal_responses, fn {status, reason} ->
+      # Each response is an independent probe, not a retry during the preceding
+      # 429 response's production cooldown.
+      Cachex.del(
+        :object_cache,
+        {:remote_object_rate_limit, @collection_id,
+         Pleroma.Config.get([:activitypub, :sign_object_fetches], false)}
+      )
+
       mock(fn
         %{method: :get, url: @collection_id} ->
           %Tesla.Env{status: status}

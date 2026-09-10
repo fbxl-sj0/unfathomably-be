@@ -416,7 +416,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
   @impl true
   def stream_out(%Activity{data: %{"type" => data_type}} = activity)
-      when data_type in ["Create", "Announce", "Delete", "Listen", "Update"] do
+      when data_type in ["Create", "Announce", "Delete", "Update"] do
     activity
     |> Topics.get_activity_topics()
     |> Streamer.stream(activity)
@@ -522,6 +522,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
       )
 
     with {:ok, activity} <- insert(listen_data, local),
+         activity <- Activity.get_by_id_with_object(activity.id) || activity,
          _ <- notify_and_stream(activity),
          :ok <- maybe_federate(activity) do
       {:ok, activity}
@@ -792,14 +793,33 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   @spec fetch_public_or_unlisted_activities(map(), Pagination.type()) :: [Activity.t()]
   def fetch_public_or_unlisted_activities(opts \\ %{}, pagination \\ :keyset) do
     includes_local_public = Map.get(opts, :includes_local_public, false)
+    include_addressed_native = authenticated_native_worlds_view?(opts)
+    reading_user = Map.get(opts, :user)
 
-    opts = Map.delete(opts, :user)
+    opts =
+      if include_addressed_native do
+        Map.put(opts, :native_viewer_ap_id, reading_user.ap_id)
+      else
+        opts
+      end
+      |> Map.delete(:user)
 
     intended_recipients =
       if includes_local_public do
         [Constants.as_public(), as_local_public()]
       else
         [Constants.as_public()]
+      end
+
+    intended_recipients =
+      if include_addressed_native do
+        # Worlds is a viewer-aware native-object surface. Linked-data peers may
+        # send an unlisted Project, game, or coordination record directly to a
+        # participant while also placing Public in cc. Include that participant
+        # here without changing the semantics of the ordinary public timeline.
+        [reading_user.ap_id | intended_recipients] |> Enum.uniq()
+      else
+        intended_recipients
       end
 
     intended_recipients
@@ -811,9 +831,18 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   @spec fetch_public_activities(map(), Pagination.type()) :: [Activity.t()]
   def fetch_public_activities(opts \\ %{}, pagination \\ :keyset) do
     opts
-    |> Map.put(:restrict_unlisted, true)
+    |> Map.put(:restrict_unlisted, not authenticated_native_worlds_view?(opts))
     |> fetch_public_or_unlisted_activities(pagination)
   end
+
+  defp authenticated_native_worlds_view?(%{
+         only_native: true,
+         user: %Pleroma.User{ap_id: ap_id}
+       })
+       when is_binary(ap_id) and ap_id != "",
+       do: true
+
+  defp authenticated_native_worlds_view?(_opts), do: false
 
   @valid_visibilities ~w[direct unlisted public private]
 
@@ -939,6 +968,29 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
     user
     |> fetch_activities_for_user(reading_user, params)
     |> Enum.reverse()
+  end
+
+  @doc "Fetch public Audio creates belonging to a local Funkwhale-compatible Library."
+  def fetch_audio_library_activities(
+        %User{actor_type: "Library"} = library,
+        reading_user,
+        params \\ %{}
+      ) do
+    opts =
+      params
+      |> Map.put(:audio_library, library.ap_id)
+      |> Map.put(:user, reading_user)
+
+    result =
+      [Constants.as_public()]
+      |> fetch_activities_query(opts)
+      |> fetch_paginated_optimized(opts, Map.get(opts, :pagination_type, :keyset))
+
+    if Keyword.keyword?(result) and Keyword.has_key?(result, :items) do
+      Keyword.update!(result, :items, &Enum.reverse/1)
+    else
+      Enum.reverse(result)
+    end
   end
 
   defp fetch_activities_for_user(user, reading_user, params) do
@@ -1338,6 +1390,16 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
   defp restrict_native_family(query, _opts), do: query
 
+  defp restrict_audio_library(query, %{audio_library: ap_id}) when is_binary(ap_id) do
+    from(
+      [_activity, object] in query,
+      where: fragment("?->>'type' = 'Audio'", object.data),
+      where: fragment("?->>'library' = ?", object.data, ^ap_id)
+    )
+  end
+
+  defp restrict_audio_library(query, _opts), do: query
+
   defp restrict_native_query(query, %{only_native: true, native_query: native_query})
        when is_binary(native_query) do
     native_query = String.trim(native_query)
@@ -1573,6 +1635,21 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
           activity.data,
           ^[Constants.as_public()]
         )
+    )
+  end
+
+  defp restrict_unlisted(query, %{native_viewer_ap_id: viewer_ap_id}) do
+    public_recipients = [Constants.as_public(), as_local_public()]
+
+    from(
+      activity in query,
+      where:
+        fragment(
+          "jsonb_exists_any(coalesce(?->'to', '[]'::jsonb), ?)",
+          activity.data,
+          ^public_recipients
+        ) or
+          fragment("? = ANY(?)", ^viewer_ap_id, activity.recipients)
     )
   end
 
@@ -1970,6 +2047,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
       |> restrict_events(opts)
       |> restrict_native_objects(opts)
       |> restrict_native_family(opts)
+      |> restrict_audio_library(opts)
       |> restrict_native_query(opts)
       |> restrict_visibility(opts)
       |> restrict_profile_web_visibility(opts)
@@ -2267,6 +2345,9 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
     Repository Project Team Factory TicketTracker PatchTracker ReleaseTracker
     Roadmap Workflow Organization Group Application Service Person
   ]
+  @forgefed_resource_actor_types ~w[
+    Repository Project Team Factory TicketTracker PatchTracker ReleaseTracker Roadmap Workflow
+  ]
   @maximum_actor_types 32
   @maximum_actor_type_bytes 512
   @remote_public_key_blocks [
@@ -2408,7 +2489,37 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
     end
   end
 
+  defp generated_nickname(%{"id" => ap_id, "type" => actor_types})
+       when is_binary(ap_id) do
+    if forgefed_resource_actor?(actor_types) do
+      case URI.parse(ap_id) do
+        %URI{scheme: scheme, host: host, userinfo: userinfo}
+        when scheme in ["http", "https"] and is_binary(host) and userinfo in [nil, ""] ->
+          # ForgeFed resource actors such as Vervis TicketTrackers do not
+          # necessarily advertise preferredUsername. A 64-bit digest suffix
+          # gives the internal Mastodon account model a stable, bounded handle
+          # without pretending that the remote forge published an acct URI.
+          fingerprint =
+            ap_id
+            |> then(&:crypto.hash(:sha256, &1))
+            |> Base.encode16(case: :lower)
+            |> binary_part(0, 16)
+
+          "forgefed-#{fingerprint}@#{String.downcase(host)}"
+
+        _ ->
+          nil
+      end
+    end
+  end
+
   defp generated_nickname(_), do: nil
+
+  defp forgefed_resource_actor?(actor_types) do
+    Enum.any?(List.wrap(actor_types), fn actor_type ->
+      CustomObject.short_type(actor_type) in @forgefed_resource_actor_types
+    end)
+  end
 
   defp webfinger_nickname(data) do
     with generated when is_binary(generated) <- generated_nickname(data),
@@ -2525,10 +2636,12 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
   def maybe_update_follow_information(user_data) do
     with {:enabled, true} <- {:enabled, Config.get([:instance, :external_user_synchronization])},
-         {_, true} <- {:user_type_check, user_data[:actor_type] in ["Person", "Service", "Group"]},
+         {_, true} <-
+           {:user_type_check, user_data[:actor_type] in ["Person", "Service", "Group"]},
          {_, true} <-
            {:collections_available,
-            !!(user_data[:following_address] && user_data[:follower_address])},
+            valid_follow_collection_address?(user_data[:following_address]) and
+              valid_follow_collection_address?(user_data[:follower_address])},
          {:ok, info} <-
            fetch_follow_information_for_user(user_data) do
       info = Map.merge(user_data[:info] || %{}, info)
@@ -2552,6 +2665,11 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
     end
   end
 
+  defp valid_follow_collection_address?(address) when is_binary(address),
+    do: String.trim(address) != ""
+
+  defp valid_follow_collection_address?(_address), do: false
+
   def log_follow_information_refresh_error(ap_id, {:error, reason}) do
     log_follow_information_refresh_error(ap_id, reason)
   end
@@ -2567,6 +2685,8 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   end
 
   defp expected_remote_collection_unavailable?("Object has been deleted"), do: true
+
+  defp expected_remote_collection_unavailable?(:missing_collection), do: true
 
   defp expected_remote_collection_unavailable?(reason)
        when reason in [:forbidden, :native_nostr_required, :not_found, :recv_response_timeout],
@@ -2587,6 +2707,11 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
   defp collection_private(%{"first" => %{"type" => type}})
        when type in ["CollectionPage", "OrderedCollectionPage"],
+       do: {:ok, false}
+
+  defp collection_private(%{"type" => type, "totalItems" => counter, "first" => first})
+       when type in ["Collection", "OrderedCollection"] and counter in [0, "0"] and
+              is_binary(first),
        do: {:ok, false}
 
   defp collection_private(%{"first" => first}) when is_binary(first) do

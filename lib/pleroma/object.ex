@@ -350,7 +350,7 @@ defmodule Pleroma.Object do
   end
 
   def invalid_object_cache(%Object{data: %{"id" => id}}) do
-    with {:ok, true} <- @cachex.del(:object_cache, "object:#{id}") do
+    with {:ok, _deleted?} <- @cachex.del(:object_cache, "object:#{id}") do
       @cachex.del(:web_resp_cache, URI.parse(id).path)
     end
   end

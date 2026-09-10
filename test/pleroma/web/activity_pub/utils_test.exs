@@ -219,24 +219,33 @@ defmodule Pleroma.Web.ActivityPub.UtilsTest do
 
   describe "make_json_ld_header/1" do
     test "makes jsonld header" do
-      assert Utils.make_json_ld_header() == %{
+      assert %{
                "@context" => [
                  "https://www.w3.org/ns/activitystreams",
-                 "http://localhost:4001/schemas/litepub-0.1.jsonld"
+                 "https://w3id.org/security/v1",
+                 context
                ]
-             }
+             } = Utils.make_json_ld_header()
+
+      assert context["litepub"] == "http://litepub.social/ns#"
+      assert context["sc"] == "http://schema.org#"
+
+      refute "http://localhost:4001/schemas/litepub-0.1.jsonld" in Utils.make_json_ld_header()[
+               "@context"
+             ]
     end
 
     test "includes language if specified" do
-      assert Utils.make_json_ld_header(%{"language" => "pl"}) == %{
+      assert %{
                "@context" => [
                  "https://www.w3.org/ns/activitystreams",
-                 "http://localhost:4001/schemas/litepub-0.1.jsonld",
-                 %{
-                   "@language" => "pl"
-                 }
+                 "https://w3id.org/security/v1",
+                 context,
+                 %{"@language" => "pl"}
                ]
-             }
+             } = Utils.make_json_ld_header(%{"language" => "pl"})
+
+      assert context["litepub"] == "http://litepub.social/ns#"
     end
   end
 

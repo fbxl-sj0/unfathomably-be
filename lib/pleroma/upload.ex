@@ -26,6 +26,9 @@ defmodule Pleroma.Upload do
   * `:width` - width of the media in pixels
   * `:height` - height of the media in pixels
   * `:blurhash` - string hash of the image encoded with the blurhash algorithm (https://blurha.sh/)
+  * `:size` - media size in bytes
+  * `:duration` - audio duration as an XML Schema day-time duration
+  * `:bitrate` - audio bitrate in bits per second
 
   Related behaviors:
 
@@ -61,6 +64,9 @@ defmodule Pleroma.Upload do
           width: integer(),
           height: integer(),
           blurhash: String.t(),
+          size: non_neg_integer(),
+          duration: String.t(),
+          bitrate: non_neg_integer(),
           description: String.t(),
           path: String.t()
         }
@@ -72,6 +78,9 @@ defmodule Pleroma.Upload do
     :width,
     :height,
     :blurhash,
+    :size,
+    :duration,
+    :bitrate,
     :description,
     :path
   ]
@@ -114,7 +123,10 @@ defmodule Pleroma.Upload do
          ],
          "name" => description
        }
-       |> Maps.put_if_present("blurhash", upload.blurhash)}
+       |> Maps.put_if_present("blurhash", upload.blurhash)
+       |> Maps.put_if_present("size", upload.size)
+       |> Maps.put_if_present("duration", upload.duration)
+       |> Maps.put_if_present("bitrate", upload.bitrate)}
     else
       {:description_limit, _} ->
         {:error, :description_too_long}

@@ -17,6 +17,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusControllerTest do
   alias Pleroma.Web.ActivityPub.ActivityPub
   alias Pleroma.Web.ActivityPub.Utils
   alias Pleroma.Web.CommonAPI
+  alias Pleroma.Web.Streamer
   alias Pleroma.Workers.ScheduledActivityWorker
 
   import Pleroma.Factory
@@ -1527,8 +1528,16 @@ defmodule Pleroma.Web.MastodonAPI.StatusControllerTest do
   describe "favoriting" do
     setup do: oauth_access(["write:favourites"])
 
-    test "favs a status and returns it", %{conn: conn} do
+    @tag :needs_streamer
+    test "favs a status, returns it, and updates the user's other tabs", %{
+      conn: conn,
+      user: user
+    } do
       activity = insert(:note_activity)
+      activity_id = activity.id
+      stream_token = insert(:oauth_token, user: user, scopes: ["read"])
+
+      assert {:ok, _topic} = Streamer.get_topic_and_add_socket("user", user, stream_token)
 
       conn =
         conn
@@ -1538,9 +1547,12 @@ defmodule Pleroma.Web.MastodonAPI.StatusControllerTest do
       assert %{"id" => id, "favourites_count" => 1, "favourited" => true} =
                json_response_and_validate_schema(conn, 200)
 
+      assert_receive {:render_with_user, _, "status_update.json", %Activity{id: ^activity_id}, _}
+
       assert to_string(activity.id) == id
     end
 
+    @tag :needs_streamer
     test "favoriting twice will just return 200", %{conn: conn} do
       activity = insert(:note_activity)
 
@@ -1567,10 +1579,16 @@ defmodule Pleroma.Web.MastodonAPI.StatusControllerTest do
   describe "unfavoriting" do
     setup do: oauth_access(["write:favourites"])
 
+    @tag :needs_streamer
     test "unfavorites a status and returns it", %{user: user, conn: conn} do
       activity = insert(:note_activity)
+      activity_id = activity.id
 
       {:ok, _} = CommonAPI.favorite(user, activity.id)
+
+      stream_token = insert(:oauth_token, user: user, scopes: ["read"])
+
+      assert {:ok, _topic} = Streamer.get_topic_and_add_socket("user", user, stream_token)
 
       conn =
         conn
@@ -1579,6 +1597,8 @@ defmodule Pleroma.Web.MastodonAPI.StatusControllerTest do
 
       assert %{"id" => id, "favourites_count" => 0, "favourited" => false} =
                json_response_and_validate_schema(conn, 200)
+
+      assert_receive {:render_with_user, _, "status_update.json", %Activity{id: ^activity_id}, _}
 
       assert to_string(activity.id) == id
     end
@@ -2963,7 +2983,8 @@ defmodule Pleroma.Web.MastodonAPI.StatusControllerTest do
       assert response == %{
                "content" => "!ćśezC",
                "detected_source_language" => "pl",
-               "provider" => "TranslationMock"
+               "provider" => "TranslationMock",
+               "spoiler_text" => ""
              }
     end
 

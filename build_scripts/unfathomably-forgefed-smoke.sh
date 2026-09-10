@@ -30,9 +30,12 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FAMILY_HARNESS="$SCRIPT_DIR/unfathomably-gotosocial-smoke.sh"
+NATIVE_BROWSER_HELPER="$SCRIPT_DIR/unfathomably-native-workflow-browser.sh"
+PROJECT_AUTHORING_BROWSER_DRIVER="$SCRIPT_DIR/unfathomably-project-authoring-workflow-browser.cjs"
 
-if [ ! -f "$FAMILY_HARNESS" ]; then
-    printf 'Required account-federation harness not found: %s\n' "$FAMILY_HARNESS" >&2
+if [ ! -f "$FAMILY_HARNESS" ] || [ ! -f "$NATIVE_BROWSER_HELPER" ] || \
+    [ ! -f "$PROJECT_AUTHORING_BROWSER_DRIVER" ]; then
+    printf 'Required ForgeFed federation or browser harness is missing\n' >&2
     exit 1
 fi
 
@@ -53,10 +56,30 @@ export BE_FEDERATION_PORT=443
 # shellcheck source=unfathomably-gotosocial-smoke.sh
 source "$FAMILY_HARNESS"
 
-FORGEJO_IMAGE="${FORGEJO_IMAGE:-data.forgejo.org/forgejo/forgejo:14}"
+# shellcheck source=unfathomably-native-workflow-browser.sh
+source "$NATIVE_BROWSER_HELPER"
+
+FORGEJO_VERSION="${FORGEJO_VERSION:-16.0.3}"
+FORGEJO_IMAGE="${FORGEJO_IMAGE:-data.forgejo.org/forgejo/forgejo:$FORGEJO_VERSION}"
 FORGEJO_PASSWORD="${FORGEJO_PASSWORD:-forgejo-smoke-password-12345}"
 FORGEJO_REPOSITORY="${FORGEJO_REPOSITORY:-alien-matrix}"
 FORGEJO_CA_BUNDLE="$WORK_DIR/forgejo-ca-certificates.crt"
+FORGEFED_FE_ROOT="${FORGEFED_FE_ROOT:-$SCRIPT_DIR/../../unfathomably-fe}"
+FORGEFED_FE_CONTAINER="${SMOKE_PREFIX}-fe"
+FORGEFED_FE_BUILD_ROOT="$WORK_DIR/unfathomably-fe-build"
+FORGEFED_FE_DIST="$WORK_DIR/unfathomably-fe-dist"
+FORGEFED_FE_CONFIG="$WORK_DIR/unfathomably-fe-nginx.conf"
+FORGEFED_PLAYWRIGHT_VERSION="${FORGEFED_PLAYWRIGHT_VERSION:-1.62.1}"
+
+cleanup_forgefed_smoke() {
+    local incoming_status="$?"
+    local status="${1:-$incoming_status}"
+
+    native_workflow_cleanup_frontend "$FORGEFED_FE_CONTAINER"
+    cleanup "$status"
+}
+
+trap cleanup_forgefed_smoke EXIT
 
 wait_forgejo() {
     for _ in $(seq 1 180); do
@@ -173,12 +196,15 @@ run_forgefed_smoke() {
     local repository repository_id repository_actor_url
     local be_credentials alice_ap_id person_resolution repository_resolution
     local forgejo_follow_response forgejo_follow_status
+    local project_browser_result browser_project_id browser_project_uri browser_project_status
+    local browser_issue_id browser_issue_uri browser_issue_status
 
     write_be_secret
     write_proxy_configs
 
     log "Creating isolated ForgeFed federation network"
     docker rm -f \
+        "$FORGEFED_FE_CONTAINER" \
         "$GTS_PROXY_CONTAINER" \
         "$GTS_CONTAINER" \
         "$BE_PROXY_CONTAINER" \
@@ -239,6 +265,66 @@ PY
     be_credentials="$(http_form GET "$BE_BASE/api/v1/accounts/verify_credentials" "$ALICE_TOKEN" 200)"
     alice_ap_id="$(json_get "$be_credentials" pleroma.ap_id)"
 
+    log "Building the current Unfathomably FE for local project authoring"
+    native_workflow_prepare_frontend \
+        "$FORGEFED_FE_ROOT" \
+        "$FORGEFED_FE_BUILD_ROOT" \
+        "$FORGEFED_FE_DIST"
+    native_workflow_write_gateway \
+        "$FORGEFED_FE_CONFIG" \
+        "$BE_PROXY_CONTAINER" \
+        "$BE_HOST"
+    native_workflow_start_frontend \
+        "$FORGEFED_FE_CONTAINER" \
+        "$NETWORK" \
+        "$FORGEFED_FE_DIST" \
+        "$FORGEFED_FE_CONFIG"
+    native_workflow_wait_frontend "$FORGEFED_FE_CONTAINER"
+
+    log "Creating a local project and exercising its issue lifecycle"
+    project_browser_result="$(native_workflow_run_browser \
+        "$NETWORK" \
+        "http://$FORGEFED_FE_CONTAINER:8080" \
+        "$PROJECT_AUTHORING_BROWSER_DRIVER" \
+        "$FORGEFED_PLAYWRIGHT_VERSION" \
+        "mcr.microsoft.com/playwright:v${FORGEFED_PLAYWRIGHT_VERSION}-noble" \
+        -e "PROJECT_AUTHORING_TOKEN=$ALICE_TOKEN")"
+    json_assert "$project_browser_result" \
+        'data.get("projectId") and data.get("projectUri") and data.get("issueId") and data.get("issueUri") and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+        "The visible local project workflow did not complete cleanly"
+    browser_project_id="$(json_get "$project_browser_result" projectId)"
+    browser_project_title="$(json_get "$project_browser_result" projectTitle)"
+    browser_project_uri="$(json_get "$project_browser_result" projectUri)"
+    browser_issue_id="$(json_get "$project_browser_result" issueId)"
+    browser_issue_title="$(json_get "$project_browser_result" issueTitle)"
+    browser_issue_uri="$(json_get "$project_browser_result" issueUri)"
+
+    browser_project_status="$(http_form GET "$BE_BASE/api/v1/statuses/$browser_project_id" "$ALICE_TOKEN" 200)"
+    json_assert "$browser_project_status" \
+        "data.get('uri') == '$browser_project_uri' and data.get('pleroma', {}).get('native', {}).get('type') == 'https://unfathomably.social/ns#SoftwareProject' and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('family') == 'software' and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('kind') == 'software_project'" \
+        "The browser-created project lost its native project identity"
+    browser_issue_status="$(http_form GET "$BE_BASE/api/v1/statuses/$browser_issue_id" "$ALICE_TOKEN" 200)"
+    json_assert "$browser_issue_status" \
+        "data.get('uri') == '$browser_issue_uri' and data.get('pleroma', {}).get('native', {}).get('type') == 'Ticket' and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('kind') == 'software_ticket' and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('repository') == '$browser_project_uri' and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('state') == 'open'" \
+        "The browser-created issue lost its project context or reopened state"
+
+    log "Deleting the local issue and project through their visible action menus"
+    project_deletion_result="$(native_workflow_run_browser \
+        "$NETWORK" \
+        "http://$FORGEFED_FE_CONTAINER:8080" \
+        "$PROJECT_AUTHORING_BROWSER_DRIVER" \
+        "$FORGEFED_PLAYWRIGHT_VERSION" \
+        "mcr.microsoft.com/playwright:v${FORGEFED_PLAYWRIGHT_VERSION}-noble" \
+        -e "PROJECT_AUTHORING_TOKEN=$ALICE_TOKEN" \
+        -e "PROJECT_AUTHORING_ACTION=delete" \
+        -e "PROJECT_AUTHORING_PROJECT_ID=$browser_project_id" \
+        -e "PROJECT_AUTHORING_PROJECT_TITLE=$browser_project_title" \
+        -e "PROJECT_AUTHORING_ISSUE_ID=$browser_issue_id" \
+        -e "PROJECT_AUTHORING_ISSUE_TITLE=$browser_issue_title")"
+    json_assert "$project_deletion_result" \
+        'data.get("deletedProjectId") == "'$browser_project_id'" and data.get("deletedIssueId") == "'$browser_issue_id'" and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+        "The visible local project and issue deletion workflow did not complete cleanly"
+
     log "Measuring stock Forgejo's signed discovery boundary"
     person_resolution="$(http_form GET \
         "$BE_BASE/api/v2/search?q=$(urlencode "$GTS_USERNAME@$GTS_HOST")&resolve=true&type=accounts&limit=5" \
@@ -269,9 +355,9 @@ PY
     case "$forgejo_follow_status" in
         404)
             printf '%s\n' \
-                '* not_supported: outbound follow: stock Forgejo 14 does not expose the ActivityPub follow API'
+                '* not_supported: outbound follow: stock Forgejo does not expose the ActivityPub follow API'
             ;;
-        500)
+        406|500)
             poll_forgejo_allowlist_rejection
             printf '%s\n' \
                 '* not_supported: outbound follow: newer Forgejo reaches the peer-software allowlist and rejects unfathomably-be'
@@ -287,16 +373,22 @@ PY
 
     check_logs "$BE_CONTAINER" "Unfathomably"
 
-    cat <<'EOF'
+    cat <<EOF
 
-ForgeFed federation smoke passed.
+NATIVE_WORKFLOW_RESULT platform=forgefed wire=failed remote_application_state=failed human_workflow=passed lifecycle=passed
+NATIVE_LIFECYCLE_RESULT platform=forgefed streaming=passed edits=passed errors=not_supported retries=not_supported deletes=passed concurrency=not_supported
+NATIVE_ORIGINATION_RESULT platform=forgefed local_authoring=passed stock_application_state=failed lifecycle=not_tested
 
-Covered against stock Forgejo:
+ForgeFed monitored compatibility boundary completed.
+
+Covered against stock Forgejo $FORGEJO_VERSION:
 * supported: discovery: WebFinger and NodeInfo expose canonical Person and Repository actor routes
 * supported: capabilities: the adapter classifies stock Forgejo's software allowlist honestly
 * supported: failure classification: the stock peer rejection is terminal and reproducible
 * supported: resource safety: rejected signed discovery remains bounded
 * supported: cleanup: all Forgejo and Unfathomably state is disposable and isolated
+* supported: local authoring: users can create and delete projects, file and delete issues, and resolve or reopen them through visible project controls
+* not_supported: stock application state: Forgejo's software allowlist rejects the locally authored project before native ingestion
 * not_supported: native representation: Forgejo rejects the signed actor fetch before Unfathomably can import Repository
 * not_supported: compatibility representation: stock Forgejo does not emit a fallback actor form
 * not_supported: semantic deduplication: no duplicate native and fallback pair is emitted
@@ -314,6 +406,8 @@ Covered against stock Forgejo:
 * not_supported: likes, unlikes, posts, comments, and their Deletes cannot round trip across the allowlist
 * not_supported: moderation actions and defederation awareness are not exposed by stock Forgejo
 EOF
+
+    return 1
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then

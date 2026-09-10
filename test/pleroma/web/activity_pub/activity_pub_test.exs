@@ -19,6 +19,8 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubTest do
   alias Pleroma.Webhook.Notify
 
   import ExUnit.CaptureLog
+
+  require Pleroma.Constants
   import Mock
   import Pleroma.Factory
   import Tesla.Mock
@@ -331,6 +333,43 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubTest do
       assert {:ok, user} = ActivityPub.make_user_from_ap_id(actor_id)
       assert user.actor_type == "Repository"
       assert user.actor_types == ["Repository", "TicketTracker", "PatchTracker"]
+    end
+
+    test "gives ForgeFed resource actors without preferredUsername a stable internal handle" do
+      actor_id = "https://vervis.example/decks/a9Gw9"
+
+      actor = %{
+        "@context" => [
+          "https://www.w3.org/ns/activitystreams",
+          "https://forgefed.org/ns"
+        ],
+        "id" => actor_id,
+        "type" => "TicketTracker",
+        "name" => "Unfathomably Issue Tracker",
+        "inbox" => "https://vervis.example/decks/a9Gw9/inbox",
+        "outbox" => "https://vervis.example/decks/a9Gw9/outbox",
+        "followers" => "https://vervis.example/decks/a9Gw9/followers"
+      }
+
+      Tesla.Mock.mock(fn
+        %{method: :get, url: ^actor_id} ->
+          %Tesla.Env{
+            status: 200,
+            body: Jason.encode!(actor),
+            headers: [{"content-type", "application/activity+json"}]
+          }
+      end)
+
+      assert {:ok, user} = ActivityPub.make_user_from_ap_id(actor_id)
+
+      fingerprint =
+        actor_id
+        |> then(&:crypto.hash(:sha256, &1))
+        |> Base.encode16(case: :lower)
+        |> binary_part(0, 16)
+
+      assert user.nickname == "forgefed-#{fingerprint}@vervis.example"
+      assert user.actor_type == "TicketTracker"
     end
 
     test "retains the native Manyfold type and bounded actor vocabulary" do
@@ -1320,6 +1359,37 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubTest do
 
       user = User.get_cached_by_id(user.id)
       assert user.note_count == 0
+    end
+
+    test "preloads an independently stored Track before streaming" do
+      user = insert(:user)
+      track_ap_id = "https://audio.example/federation/music/tracks/streamed"
+
+      {:ok, track} =
+        Object.create(%{
+          "actor" => "https://audio.example/federation/actors/library",
+          "attachment" => [%{"type" => "Audio"}],
+          "id" => track_ap_id,
+          "name" => "Stored Funkwhale track",
+          "tag" => [%{"name" => "music", "type" => "Hashtag"}],
+          "to" => [Pleroma.Constants.as_public()],
+          "type" => "Track"
+        })
+
+      {:ok, activity} =
+        ActivityPub.listen(%{
+          to: [Pleroma.Constants.as_public()],
+          actor: user,
+          context: track_ap_id,
+          object: %{"id" => track_ap_id, "type" => "Track"}
+        })
+
+      assert activity.object.id == track.id
+      assert "hashtag:music" in Pleroma.Activity.Ir.Topics.get_activity_topics(activity)
+    end
+
+    test "does not publish a Listen as a generic status stream update" do
+      assert :noop == ActivityPub.stream_out(%Activity{data: %{"type" => "Listen"}})
     end
 
     test "can be fetched into a timeline" do
@@ -2434,6 +2504,57 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubTest do
   end
 
   describe "fetch_follow_information_for_user" do
+    test "does not fetch a page for a declared empty public collection" do
+      parent = self()
+
+      mock(fn env ->
+        case env.url do
+          "http://localhost:4001/users/empty/following" ->
+            json(
+              %{
+                "id" => "http://localhost:4001/users/empty/following",
+                "type" => "OrderedCollection",
+                "totalItems" => 0,
+                "first" => "http://localhost:4001/users/empty/following?page=1"
+              },
+              headers: HttpRequestMock.activitypub_object_headers()
+            )
+
+          "http://localhost:4001/users/empty/followers" ->
+            json(
+              %{
+                "id" => "http://localhost:4001/users/empty/followers",
+                "type" => "OrderedCollection",
+                "totalItems" => 0,
+                "first" => "http://localhost:4001/users/empty/followers?page=1"
+              },
+              headers: HttpRequestMock.activitypub_object_headers()
+            )
+
+          url ->
+            send(parent, {:unexpected_empty_collection_page, url})
+            %Tesla.Env{status: 500, body: "page should not be fetched"}
+        end
+      end)
+
+      user =
+        insert(:user,
+          local: false,
+          follower_address: "http://localhost:4001/users/empty/followers",
+          following_address: "http://localhost:4001/users/empty/following"
+        )
+
+      assert {:ok,
+              %{
+                follower_count: 0,
+                following_count: 0,
+                hide_followers: false,
+                hide_follows: false
+              }} = ActivityPub.fetch_follow_information_for_user(user)
+
+      refute_receive {:unexpected_empty_collection_page, _url}
+    end
+
     test "synchronizes following/followers counters" do
       user =
         insert(:user,
@@ -3281,6 +3402,20 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubTest do
       refute capture_log(fn ->
                assert ^user = ActivityPub.maybe_update_follow_information(user)
              end) =~ "Follower/Following counter update for #{user.ap_id} failed"
+    end
+
+    test "it does not fetch blank following/follower addresses", %{user: user} do
+      user =
+        user
+        |> Map.put(:following_address, "")
+        |> Map.put(:follower_address, "   ")
+
+      with_mock Pleroma.Object.Fetcher,
+        fetch_and_contain_remote_collection_from_id: fn _address ->
+          raise "blank collection address was fetched"
+        end do
+        assert ^user = ActivityPub.maybe_update_follow_information(user)
+      end
     end
   end
 

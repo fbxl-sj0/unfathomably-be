@@ -39,8 +39,18 @@ defmodule Pleroma.Diaspora.Store do
     |> Record.changeset(attrs)
     |> Repo.insert(on_conflict: :nothing, conflict_target: [:guid])
     |> case do
-      {:ok, _record} -> {:ok, Repo.get(Record, attrs.guid)}
-      error -> error
+      {:ok, _record} ->
+        case Repo.get(Record, attrs.guid) do
+          %Record{author: author, type: type} = record
+          when author == attrs.author and type == attrs.type ->
+            {:ok, record}
+
+          _ ->
+            {:error, :guid_conflict}
+        end
+
+      error ->
+        error
     end
   end
 

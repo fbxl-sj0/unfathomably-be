@@ -1,0 +1,183 @@
+# Unfathomably BE
+# File: fetcher_rate_limit_test.exs
+# Purpose: Keep raw and ingestion fetches from immediately repeating HTTP 429.
+# Responsibilities: Exercise shared cooldown, fresh content, and security gates.
+# This file does not contact remote servers or change production data.
+
+defmodule Pleroma.Object.FetcherRateLimitTest do
+  use Pleroma.DataCase
+
+  alias Pleroma.Object.Fetcher
+
+  import Mock
+  import Tesla.Mock
+
+  @moduletag capture_log: true
+
+  setup do
+    clear_config([:instance, :federating], true)
+    clear_config([:activitypub, :sign_object_fetches], false)
+    id = "https://rate-limit.example/objects/#{System.unique_integer([:positive])}"
+    cache_key = {:remote_object_rate_limit, id, false}
+    {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+    on_exit(fn -> Cachex.del(:object_cache, cache_key) end)
+
+    mock(fn %{method: :get, url: ^id} ->
+      Agent.update(counter, &(&1 + 1))
+      %Tesla.Env{status: 429}
+    end)
+
+    {:ok, id: id, cache_key: cache_key, counter: counter}
+  end
+
+  test "shares a cooldown across prefetch, raw objects, and collections", context do
+    assert {:error, {:http, 429}} =
+             Fetcher.fetch_prefetched_remote_object_from_id(context.id)
+
+    assert {:error, {:http, 429}} =
+             Fetcher.fetch_and_contain_remote_object_from_id(context.id)
+
+    assert {:error, {:http, 429}} =
+             Fetcher.fetch_and_contain_remote_collection_from_id(context.id)
+
+    assert Agent.get(context.counter, & &1) == 1
+    assert {:ok, ttl} = Cachex.ttl(:object_cache, context.cache_key)
+    assert ttl > 0 and ttl <= :timer.seconds(15)
+  end
+
+  test "does not evade a peer rate limit by changing ingestion options", context do
+    assert {:error, {:http, 429}} =
+             Fetcher.fetch_and_contain_remote_object_from_id(context.id)
+
+    for options <- [[], [depth: 1], [depth: 2]] do
+      on_exit(fn ->
+        Cachex.del(:object_cache, {:remote_object_fetch, context.id, options})
+      end)
+
+      assert {:error, {:http, 429}} = Fetcher.fetch_object_from_id(context.id, options)
+    end
+
+    assert Agent.get(context.counter, & &1) == 1
+  end
+
+  test "allows a fresh request after the cooldown entry expires", context do
+    assert {:error, {:http, 429}} =
+             Fetcher.fetch_and_contain_remote_object_from_id(context.id)
+
+    # Expire the entry explicitly rather than making the test sleep for the
+    # production cooldown. Its configured TTL is covered independently above.
+    assert {:ok, true} = Cachex.expire(:object_cache, context.cache_key, -1)
+    body = object(context.id, "Available again")
+    mock(fn %{method: :get} -> response(body) end)
+
+    assert {:ok, ^body} = Fetcher.fetch_and_contain_remote_object_from_id(context.id)
+  end
+
+  test "never caches successful wire content", context do
+    counter = context.counter
+
+    mock(fn %{method: :get} ->
+      number = Agent.get_and_update(counter, fn count -> {count + 1, count + 1} end)
+      response(object(context.id, "Revision #{number}"))
+    end)
+
+    assert {:ok, %{"content" => "Revision 1"}} =
+             Fetcher.fetch_and_contain_remote_object_from_id(context.id)
+
+    assert {:ok, %{"content" => "Revision 2"}} =
+             Fetcher.fetch_and_contain_remote_object_from_id(context.id)
+
+    assert {:ok, nil} = Cachex.get(:object_cache, context.cache_key)
+  end
+
+  for status <- [401, 403] do
+    test "does not cache HTTP #{status} permission failures", context do
+      counter = context.counter
+
+      mock(fn %{method: :get} ->
+        Agent.update(counter, &(&1 + 1))
+        %Tesla.Env{status: unquote(status)}
+      end)
+
+      for _attempt <- 1..2 do
+        assert {:error, :forbidden} =
+                 Fetcher.fetch_and_contain_remote_object_from_id(context.id)
+      end
+
+      assert Agent.get(counter, & &1) == 2
+      assert {:ok, nil} = Cachex.get(:object_cache, context.cache_key)
+    end
+  end
+
+  test "does not block other resources at the same peer", context do
+    assert {:error, {:http, 429}} =
+             Fetcher.fetch_and_contain_remote_object_from_id(context.id)
+
+    other_id = context.id <> "-other"
+    body = object(other_id, "Another resource")
+    mock(fn %{method: :get, url: ^other_id} -> response(body) end)
+
+    assert {:ok, ^body} = Fetcher.fetch_and_contain_remote_object_from_id(other_id)
+  end
+
+  test "still enforces object identity after a rate-limited request", context do
+    assert {:error, {:http, 429}} =
+             Fetcher.fetch_and_contain_remote_object_from_id(context.id)
+
+    Cachex.del(:object_cache, context.cache_key)
+    mock(fn %{method: :get} -> response(object(context.id <> "-impostor", "Wrong ID")) end)
+
+    assert {:error, :object_identifier_mismatch} =
+             Fetcher.fetch_and_contain_remote_object_from_id(context.id)
+  end
+
+  test "checks federation and MRF before returning a cached failure", context do
+    assert {:error, {:http, 429}} =
+             Fetcher.fetch_and_contain_remote_object_from_id(context.id)
+
+    clear_config([:instance, :federating], false)
+
+    assert {:error, :federation_disabled} =
+             Fetcher.fetch_and_contain_remote_object_from_id(context.id)
+
+    clear_config([:instance, :federating], true)
+
+    with_mock Pleroma.Web.ActivityPub.MRF, [:passthrough], id_filter: fn _id -> false end do
+      assert {:error, {:reject, "Filtered by id"}} =
+               Fetcher.fetch_and_contain_remote_object_from_id(context.id)
+    end
+
+    assert Agent.get(context.counter, & &1) == 1
+  end
+
+  test "cache errors do not repeat or hide the network result", context do
+    with_mock Cachex, [:passthrough],
+      get: fn _cache, _key -> {:error, :cache_unavailable} end,
+      put: fn _cache, _key, _value, _options -> {:error, :cache_unavailable} end do
+      assert {:error, {:http, 429}} =
+               Fetcher.fetch_and_contain_remote_object_from_id(context.id)
+    end
+
+    assert Agent.get(context.counter, & &1) == 1
+  end
+
+  defp object(id, content) do
+    %{
+      "id" => id,
+      "type" => "Note",
+      "attributedTo" => "https://rate-limit.example/users/author",
+      "content" => content
+    }
+  end
+
+  defp response(body) do
+    %Tesla.Env{
+      status: 200,
+      headers: [{"content-type", "application/activity+json"}],
+      body: Jason.encode!(body)
+    }
+  end
+end
+
+# end of fetcher_rate_limit_test.exs

@@ -102,11 +102,24 @@ defmodule Pleroma.Workers.RemoteFetcherWorkerTest do
     end
   end
 
+  test "cancels unresolvable remote fetches instead of retrying dead DNS names" do
+    with_mock Fetcher, fetch_object_from_id: fn _, _ -> {:error, :unresolvable_address} end do
+      assert {:cancel, :unresolvable_address} =
+               RemoteFetcherWorker.perform(%Oban.Job{
+                 args: %{
+                   "op" => "fetch_remote",
+                   "id" => "https://gone.invalid/objects/1"
+                 }
+               })
+    end
+  end
+
   test "cancels terminal remote fetch HTTP failures instead of retrying forever" do
     terminal_responses = [
       {400, :bad_request},
       {405, :method_not_allowed},
       {406, :not_acceptable},
+      {421, :misdirected_request},
       {501, :not_implemented}
     ]
 
@@ -178,6 +191,25 @@ defmodule Pleroma.Workers.RemoteFetcherWorkerTest do
                    "op" => "fetch_remote",
                    "id" => "https://remote.example/objects/invalid-poll"
                  }
+               })
+    end
+  end
+
+  test "accepts a duplicate-object validation race when the requested object now exists" do
+    object = insert(:note)
+
+    changeset =
+      {%{}, %{object: :string}}
+      |> Ecto.Changeset.change()
+      |> Ecto.Changeset.add_error(:object, "The object to create already exists")
+
+    result =
+      {:error, {:transmogrifier, {:error, {:validate, {:error, changeset}}}}}
+
+    with_mock Fetcher, fetch_object_from_id: fn _, _ -> result end do
+      assert :ok =
+               RemoteFetcherWorker.perform(%Oban.Job{
+                 args: %{"op" => "fetch_remote", "id" => object.data["id"]}
                })
     end
   end

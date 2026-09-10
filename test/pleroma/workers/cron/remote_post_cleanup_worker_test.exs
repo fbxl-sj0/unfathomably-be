@@ -43,8 +43,8 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorkerTest do
 
   test "paces orphan activity continuations according to database work" do
     assert RemotePostCleanupWorker.orphan_activity_continuation_delay_seconds(100, 5) == 5
-    assert RemotePostCleanupWorker.orphan_activity_continuation_delay_seconds(5_000, 2) == 20
-    assert RemotePostCleanupWorker.orphan_activity_continuation_delay_seconds(100_000, 1) == 300
+    assert RemotePostCleanupWorker.orphan_activity_continuation_delay_seconds(5_000, 2) == 60
+    assert RemotePostCleanupWorker.orphan_activity_continuation_delay_seconds(100_000, 1) == 600
   end
 
   test "prunes old untouched remote public posts and their detached create activities" do

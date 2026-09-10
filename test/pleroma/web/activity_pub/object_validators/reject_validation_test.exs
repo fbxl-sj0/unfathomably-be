@@ -55,6 +55,24 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.RejectValidationTest do
     assert {:error, _} = ObjectValidator.validate(reject_data, [])
   end
 
+  test "the owner of a library can reject a follow addressed to the library" do
+    follower = insert(:user)
+    owner = insert(:user)
+
+    library =
+      insert(:user,
+        actor_type: "Library",
+        local: true,
+        attributed_to_address: owner.ap_id
+      )
+
+    {:ok, follow_data, _} = Builder.follow(follower, library)
+    {:ok, follow_activity, _} = Pipeline.common_pipeline(follow_data, local: true)
+    {:ok, reject_data, _} = Builder.reject(owner, follow_activity)
+
+    assert {:ok, _, _} = ObjectValidator.validate(reject_data, [])
+  end
+
   test "for a rejected join, it fails cleanly if the joined object is missing" do
     joiner = insert(:user)
     event_author = insert(:user)

@@ -121,6 +121,56 @@ defmodule Pleroma.Web.MastodonAPI.GroupPreviewControllerTest do
                |> json_response(200)
     end
 
+    test "renders a valid empty PeerTube channel outbox without a gateway error", %{conn: conn} do
+      group_url = "https://peertube.example/video-channels/new-channel"
+      outbox_url = "https://peertube.example/video-channels/new-channel/outbox"
+
+      group =
+        insert(:user,
+          actor_type: "Group",
+          local: false,
+          nickname: "new-channel@peertube.example",
+          ap_id: group_url,
+          name: "New channel"
+        )
+
+      Tesla.Mock.mock(fn
+        %{method: :get, url: ^group_url} ->
+          %Tesla.Env{
+            status: 200,
+            body:
+              Jason.encode!(%{
+                "@context" => "https://www.w3.org/ns/activitystreams",
+                "id" => group_url,
+                "type" => "Group",
+                "name" => "New channel",
+                "outbox" => outbox_url
+              })
+          }
+
+        %{method: :get, url: ^outbox_url} ->
+          %Tesla.Env{
+            status: 200,
+            body:
+              Jason.encode!(%{
+                "@context" => "https://www.w3.org/ns/activitystreams",
+                "id" => outbox_url,
+                "type" => "OrderedCollection",
+                "totalItems" => 0
+              })
+          }
+      end)
+
+      assert %{
+               "items" => [],
+               "next" => nil,
+               "total_items" => 0
+             } =
+               conn
+               |> get("/api/v1/groups/#{group.id}/preview")
+               |> json_response(200)
+    end
+
     test "deduplicates forum posts exposed through Hubzilla Add wrappers", %{conn: conn} do
       group_url = "https://hubzilla.example/channel/adminsforum"
       outbox_url = "https://hubzilla.example/outbox/adminsforum"
@@ -283,9 +333,12 @@ defmodule Pleroma.Web.MastodonAPI.GroupPreviewControllerTest do
                     },
                     %{
                       "id" => 8790,
-                      "title" => "automated accounts are overwhelming the signup application process",
-                      "fancy_title" => "automated accounts are overwhelming the signup application process",
-                      "slug" => "automated-accounts-are-overwhelming-the-signup-application-process",
+                      "title" =>
+                        "automated accounts are overwhelming the signup application process",
+                      "fancy_title" =>
+                        "automated accounts are overwhelming the signup application process",
+                      "slug" =>
+                        "automated-accounts-are-overwhelming-the-signup-application-process",
                       "excerpt" => "A real topic excerpt&hellip;",
                       "created_at" => "2026-06-25T17:56:57.101Z",
                       "last_posted_at" => "2026-06-26T08:40:26.199Z",
@@ -326,7 +379,8 @@ defmodule Pleroma.Web.MastodonAPI.GroupPreviewControllerTest do
                  %{
                    "id" => ^topic_url,
                    "type" => "Article",
-                   "title" => "automated accounts are overwhelming the signup application process",
+                   "title" =>
+                     "automated accounts are overwhelming the signup application process",
                    "summary" => "A real topic excerpt\u2026",
                    "url" => ^topic_url,
                    "thumbnail_url" => "https://socialhub.example/uploads/topic.png",

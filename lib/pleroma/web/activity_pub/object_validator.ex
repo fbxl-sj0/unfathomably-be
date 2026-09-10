@@ -140,6 +140,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidator do
          {:ok, object} <- Ecto.Changeset.apply_action(cng, :insert) do
       object = stringify_keys(object)
       object = preserve_empty_delete_summary(object, original_object)
+      object = preserve_trusted_deleted_activity_id(object, meta)
 
       meta =
         meta
@@ -254,7 +255,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidator do
       )
       when objtype in ~w[Question Answer Audio Video Event Article Document Note Page Track] do
     object = CreateGenericValidator.inherit_public_object_addressing(object, update_activity)
-    object = inherit_known_object_update_timestamp(object, update_activity, meta)
+    {object, meta} = inherit_known_object_update_timestamp(object, update_activity, meta)
     update_activity = Map.put(update_activity, "object", object)
 
     with {_, false} <- {:local, Access.get(meta, :local, false)},
@@ -399,17 +400,20 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidator do
          is_binary(object_id) and is_binary(activity_timestamp) do
       case Object.get_by_ap_id(object_id) do
         %Object{} = known_object ->
-          Map.put(
-            object,
-            "updated",
-            monotonic_known_update_timestamp(known_object.data, activity_timestamp)
-          )
+          object =
+            Map.put(
+              object,
+              "updated",
+              monotonic_known_update_timestamp(known_object.data, activity_timestamp)
+            )
+
+          {object, Keyword.put(meta, :inherited_known_update_timestamp, true)}
 
         _unknown_object ->
-          object
+          {object, meta}
       end
     else
-      object
+      {object, meta}
     end
   end
 
@@ -697,6 +701,17 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidator do
   end
 
   defp preserve_empty_delete_summary(object, _original_object), do: object
+
+  # The local database activity ID is not an ActivityPub URI and therefore
+  # must not pass through the wire-data ObjectID cast. CommonAPI supplies the
+  # already-authorized Create ID as trusted pipeline metadata so deletion side
+  # effects and authenticated stream events target the exact displayed status.
+  defp preserve_trusted_deleted_activity_id(object, meta) do
+    case Keyword.get(meta, :deleted_activity_id) do
+      id when is_binary(id) -> Map.put(object, "deleted_activity_id", id)
+      _other -> object
+    end
+  end
 
   # fun is (object -> {:ok, validated_object_with_string_keys})
   defp do_separate_with_history(object, fun) do

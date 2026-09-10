@@ -38,6 +38,20 @@ defmodule Pleroma.Object.Fetcher do
   @collection_types ~w(Collection OrderedCollection CollectionPage OrderedCollectionPage)
   @max_canonical_html_bytes 1_048_576
   @max_canonical_url_bytes 2048
+  @remote_fetch_failure_ttl :timer.seconds(15)
+  @deterministic_fetch_failure_ttl :timer.hours(1)
+  @deterministic_fetch_failures [
+    :collection_origin_mismatch,
+    :final_response_origin_mismatch,
+    :object_identifier_mismatch,
+    :object_origin_mismatch,
+    :prefetched_object_id_mismatch,
+    :invalid_address,
+    :private_network_address,
+    :unresolvable_address,
+    "Object containment failed."
+  ]
+  @cachex Pleroma.Config.get([:cachex, :provider], Cachex)
   # Existing objects arrive here without their enclosing Update activity.
   # Reconstructing that envelope lets activity-shaped MRF policies apply the
   # same media, visibility, and moderation rules used for inbox delivery.
@@ -136,10 +150,59 @@ defmodule Pleroma.Object.Fetcher do
   def fetch_object_from_id(id, options \\ []) do
     case fetch_native_bridge_object(id) do
       {:ok, %Object{} = object} -> {:ok, object}
-      result when result in [:miss, :not_applicable] -> do_fetch_object_from_id(id, options)
+      result when result in [:miss, :not_applicable] -> cached_fetch_object_from_id(id, options)
       {:error, reason} -> {:error, reason}
     end
   end
+
+  # Cachex Courier runs one fallback for concurrent misses in production. A
+  # short failure entry prevents one unavailable peer object from producing a
+  # burst of identical HTTP requests and warning lines. Successful objects are
+  # never retained here because pruning must make an object immediately
+  # fetchable again rather than briefly resurrecting the deleted database row.
+  # Prefetched objects are caller-specific and therefore bypass this cache.
+  defp cached_fetch_object_from_id(id, options) do
+    if Keyword.has_key?(options, :prefetched_object) do
+      do_fetch_object_from_id(id, options)
+    else
+      cache_options = Enum.sort_by(options, &elem(&1, 0))
+      cache_key = {:remote_object_fetch, id, cache_options}
+
+      case @cachex.fetch(:object_cache, cache_key, fn _key ->
+             id
+             |> do_fetch_object_from_id(options)
+             |> cache_fetch_result()
+           end) do
+        {status, result} when status in [:ok, :commit, :ignore] -> result
+        _ -> do_fetch_object_from_id(id, options)
+      end
+    end
+  rescue
+    _ -> do_fetch_object_from_id(id, options)
+  catch
+    _, _ -> do_fetch_object_from_id(id, options)
+  end
+
+  defp cache_fetch_result({:ok, %Object{}} = result), do: {:ignore, result}
+
+  defp cache_fetch_result({:error, {:http, code}} = result)
+       when code == 429 or code in 500..599,
+       do: {:commit, result, expire: @remote_fetch_failure_ttl}
+
+  defp cache_fetch_result({:error, {:http, 421}} = result),
+    do: {:commit, result, expire: @deterministic_fetch_failure_ttl}
+
+  defp cache_fetch_result({:error, error} = result)
+       when error in @deterministic_fetch_failures,
+       do: {:commit, result, expire: @deterministic_fetch_failure_ttl}
+
+  defp cache_fetch_result({:error, error} = result) when error in @transient_transport_errors,
+    do: {:commit, result, expire: @remote_fetch_failure_ttl}
+
+  defp cache_fetch_result({:error, {:goaway, _code, _reason}} = result),
+    do: {:commit, result, expire: @remote_fetch_failure_ttl}
+
+  defp cache_fetch_result(result), do: {:ignore, result}
 
   @doc """
   Resolves an object action target, including a bounded HTML canonical hint.
@@ -654,7 +717,9 @@ defmodule Pleroma.Object.Fetcher do
     canonical_redirect? =
       same_origin?(id, canonical_id) and same_resource_url?(final_url, canonical_id)
 
-    if advertised_alias? or canonical_redirect?,
+    canonical_path_alias? = trailing_slash_identifier_alias?(id, canonical_id)
+
+    if advertised_alias? or canonical_redirect? or canonical_path_alias?,
       do: :ok,
       else: {:error, :object_identifier_mismatch}
   end
@@ -767,6 +832,29 @@ defmodule Pleroma.Object.Fetcher do
     normalize_resource_url(left) == normalize_resource_url(right)
   end
 
+  # BookWyrm and a few other ActivityPub implementations use both the
+  # slashless and trailing-slash forms of an actor URL. Treat only that exact
+  # path spelling difference as an alias; query and fragment changes remain
+  # distinct identifiers and origin containment remains mandatory.
+  defp trailing_slash_identifier_alias?(left, right)
+       when is_binary(left) and is_binary(right) do
+    left_uri = URI.parse(left)
+    right_uri = URI.parse(right)
+
+    same_origin?(left, right) and
+      left_uri.query == right_uri.query and
+      left_uri.fragment == right_uri.fragment and
+      trailing_slash_path_alias?(left_uri.path, right_uri.path)
+  end
+
+  defp trailing_slash_identifier_alias?(_left, _right), do: false
+
+  defp trailing_slash_path_alias?(left, right) when is_binary(left) and is_binary(right) do
+    left <> "/" == right or right <> "/" == left
+  end
+
+  defp trailing_slash_path_alias?(_left, _right), do: false
+
   defp normalize_resource_url(url) when is_binary(url) do
     url
     |> URI.parse()
@@ -876,11 +964,78 @@ defmodule Pleroma.Object.Fetcher do
   end
 
   defp get_object(id) do
+    accept = Pleroma.Constants.activity_json_accept_header()
+
+    case get_object(id, accept) do
+      {:error, {:content_type, content_type}} = error when is_binary(content_type) ->
+        # Some peers serve their HTML frontend for a multi-format Accept header
+        # but expose the same URL correctly for this single ActivityPub type.
+        # Retry once, without relaxing response validation or redirect safety.
+        if accept != "application/activity+json" and
+             Pleroma.Web.MediaType.match(content_type, [
+               {"text", "html"},
+               {"application", "xhtml+xml"}
+             ]) do
+          get_object(id, "application/activity+json")
+        else
+          error
+        end
+
+      result ->
+        result
+    end
+  end
+
+  defp get_object(id, accept) do
+    # Prefetches and collection reads bypass the object-ingestion cache, whose
+    # key also varies with thread depth. A peer's rate limit must survive those
+    # caller differences. Keep only 429 failures here: successful responses and
+    # permission failures still require a fresh signed request and containment.
+    cache_key =
+      {:remote_object_rate_limit, id,
+       Pleroma.Config.get([:activitypub, :sign_object_fetches], false)}
+
+    case cached_object_rate_limit(cache_key) do
+      {:error, {:http, 429}} = result ->
+        result
+
+      _ ->
+        result = request_object(id, accept)
+        remember_object_rate_limit(cache_key, result)
+        result
+    end
+  end
+
+  defp cached_object_rate_limit(cache_key) do
+    case @cachex.get(:object_cache, cache_key) do
+      {:ok, {:error, {:http, 429}} = result} -> result
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  catch
+    _, _ -> nil
+  end
+
+  defp remember_object_rate_limit(cache_key, {:error, {:http, 429}} = result) do
+    # This is a short local burst guard, not a replacement for worker backoff.
+    # Do not wrap the network request in cache-error recovery: a cache outage
+    # must neither lose its result nor issue the same HTTP request twice.
+    @cachex.put(:object_cache, cache_key, result, expire: @remote_fetch_failure_ttl)
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  defp remember_object_rate_limit(_cache_key, _result), do: :ok
+
+  defp request_object(id, accept) do
     date = Pleroma.Signature.signed_date()
 
     headers =
       [
-        {"accept", Pleroma.Constants.activity_json_accept_header()}
+        {"accept", accept}
       ]
       |> maybe_date_fetch(date)
       |> sign_fetch(id, date)

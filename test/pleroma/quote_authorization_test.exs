@@ -135,6 +135,23 @@ defmodule Pleroma.QuoteAuthorizationTest do
     )
 
     assert 0 = QuoteAuthorization.requeue_stranded_remote_authorizations(10, 2)
+
+    # Simulate terminal-job pruning. Recovery must not forget the last attempt.
+    Repo.delete_all(Oban.Job)
+    assert 0 = QuoteAuthorization.requeue_stranded_remote_authorizations(10, 2)
+
+    record = QuoteAuthorization.get_by_quote_object(quote_object)
+
+    yesterday =
+      NaiveDateTime.utc_now()
+      |> NaiveDateTime.add(-86_401, :second)
+      |> NaiveDateTime.truncate(:second)
+
+    record
+    |> Ecto.Changeset.change(verification_attempted_at: yesterday)
+    |> Repo.update!()
+
+    assert 1 = QuoteAuthorization.requeue_stranded_remote_authorizations(10, 2)
   end
 
   test "an implicit update can enqueue verification without changing quote targets" do

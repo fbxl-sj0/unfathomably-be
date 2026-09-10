@@ -46,7 +46,7 @@ defmodule Pleroma.Web.MastodonAPI.NativeDiscoveryController do
   def index(conn, _params), do: invalid_family(conn)
 
   defp render_discovery(conn, params) do
-    result = NativeDiscovery.search(params)
+    result = NativeDiscovery.search(params, conn.assigns[:user])
 
     json(conn, NativeDiscovery.attach_local_status_ids(result, conn.assigns[:user]))
   end

@@ -119,40 +119,65 @@ defmodule Pleroma.WorldObjectState do
   def put(%User{} = user, attrs) when is_map(attrs) do
     attrs = stringify_keys(attrs)
     object_uri = attrs["object_uri"]
-    previous = get(user, object_uri)
-    family = attrs["family"] || previous_family(previous)
-    state = attrs["state"] || previous_state(previous)
-    {started_at, finished_at} = workflow_dates(previous, state, DateTime.utc_now())
 
-    changes = %{
-      user_id: user.id,
-      object_uri: object_uri,
-      family: family,
-      state: state,
-      progress: supplied_or_existing(attrs, "progress", previous),
-      progress_total: supplied_or_existing(attrs, "progress_total", previous),
-      progress_unit: supplied_or_existing(attrs, "progress_unit", previous),
-      rating: supplied_or_existing(attrs, "rating", previous),
-      note: supplied_or_existing(attrs, "note", previous),
-      public: supplied_or_existing(attrs, "public", previous, false),
-      presentation: merged_presentation(previous, attrs),
-      started_at: started_at,
-      finished_at: finished_at
-    }
+    Repo.transaction(fn ->
+      previous = get_for_update(user, object_uri)
 
-    (previous || %WorldObjectState{})
-    |> changeset(changes)
-    |> Repo.insert_or_update()
+      with :ok <- validate_expected_updated_at(previous, attrs) do
+        family = attrs["family"] || previous_family(previous)
+        state = attrs["state"] || previous_state(previous)
+        {started_at, finished_at} = workflow_dates(previous, state, DateTime.utc_now())
+
+        changes = %{
+          user_id: user.id,
+          object_uri: object_uri,
+          family: family,
+          state: state,
+          progress: supplied_or_existing(attrs, "progress", previous),
+          progress_total: supplied_or_existing(attrs, "progress_total", previous),
+          progress_unit: supplied_or_existing(attrs, "progress_unit", previous),
+          rating: supplied_or_existing(attrs, "rating", previous),
+          note: supplied_or_existing(attrs, "note", previous),
+          public: supplied_or_existing(attrs, "public", previous, false),
+          presentation: merged_presentation(previous, attrs),
+          started_at: started_at,
+          finished_at: finished_at
+        }
+
+        case Repo.insert_or_update(changeset(previous || %WorldObjectState{}, changes)) do
+          {:ok, entry} -> entry
+          {:error, reason} -> Repo.rollback(reason)
+        end
+      else
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
   end
 
-  def remove(%User{} = user, object_uri) when is_binary(object_uri) do
-    case get(user, object_uri) do
-      %WorldObjectState{} = entry -> Repo.delete(entry)
-      nil -> {:ok, nil}
-    end
+  def remove(user, object_uri, expected_updated_at \\ nil)
+
+  def remove(%User{} = user, object_uri, expected_updated_at) when is_binary(object_uri) do
+    Repo.transaction(fn ->
+      entry = get_for_update(user, object_uri)
+
+      with :ok <- validate_expected_updated_at(entry, expected_updated_at) do
+        case entry do
+          %WorldObjectState{} ->
+            case Repo.delete(entry) do
+              {:ok, deleted} -> deleted
+              {:error, reason} -> Repo.rollback(reason)
+            end
+
+          nil ->
+            nil
+        end
+      else
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
   end
 
-  def remove(%User{}, _object_uri), do: {:error, :invalid_object_uri}
+  def remove(%User{}, _object_uri, _expected_updated_at), do: {:error, :invalid_object_uri}
 
   def changeset(entry, attrs) do
     entry
@@ -185,6 +210,39 @@ defmodule Pleroma.WorldObjectState do
     |> validate_progress()
     |> unique_constraint([:user_id, :object_uri])
   end
+
+  defp get_for_update(%User{id: user_id}, object_uri) when is_binary(object_uri) do
+    object_uri = String.trim(object_uri)
+
+    WorldObjectState
+    |> where(user_id: ^user_id, object_uri: ^object_uri)
+    |> lock("FOR UPDATE")
+    |> Repo.one()
+  end
+
+  defp get_for_update(%User{}, _object_uri), do: nil
+
+  defp validate_expected_updated_at(previous, attrs) when is_map(attrs) do
+    case Map.fetch(attrs, "expected_updated_at") do
+      :error -> :ok
+      {:ok, expected_updated_at} -> validate_expected_updated_at(previous, expected_updated_at)
+    end
+  end
+
+  defp validate_expected_updated_at(_previous, nil), do: :ok
+
+  defp validate_expected_updated_at(%WorldObjectState{updated_at: actual}, expected)
+       when is_binary(expected) do
+    with {:ok, expected} <- NaiveDateTime.from_iso8601(expected),
+         :eq <- NaiveDateTime.compare(actual, expected) do
+      :ok
+    else
+      _ -> {:error, :stale_world_object_state}
+    end
+  end
+
+  defp validate_expected_updated_at(_previous, _expected),
+    do: {:error, :stale_world_object_state}
 
   defp validate_object_uri(changeset) do
     validate_change(changeset, :object_uri, fn :object_uri, value ->
@@ -258,7 +316,9 @@ defmodule Pleroma.WorldObjectState do
   defp supplied_or_existing(attrs, key, previous, default \\ nil)
 
   defp supplied_or_existing(attrs, key, %WorldObjectState{} = previous, default) do
-    if Map.has_key?(attrs, key), do: attrs[key], else: Map.get(previous, String.to_existing_atom(key), default)
+    if Map.has_key?(attrs, key),
+      do: attrs[key],
+      else: Map.get(previous, String.to_existing_atom(key), default)
   end
 
   defp supplied_or_existing(attrs, key, nil, default), do: Map.get(attrs, key, default)

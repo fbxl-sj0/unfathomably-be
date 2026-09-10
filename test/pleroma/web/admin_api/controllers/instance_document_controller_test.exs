@@ -10,7 +10,13 @@ defmodule Pleroma.Web.AdminAPI.InstanceDocumentControllerTest do
   @default_instance_panel ~s(<p>Welcome to <a href="https://pleroma.social" target="_blank">Pleroma!</a></p>)
 
   setup do
-    File.mkdir_p!(@dir)
+    File.mkdir_p!(@dir <> "/instance")
+    File.write!(@dir <> "/instance/panel.html", @default_instance_panel)
+
+    bundled_panel = Application.app_dir(:pleroma, "priv/static/instance/panel.html")
+    File.mkdir_p!(Path.dirname(bundled_panel))
+    File.write!(bundled_panel, @default_instance_panel)
+
     on_exit(fn -> File.rm_rf(@dir) end)
   end
 
@@ -81,7 +87,7 @@ defmodule Pleroma.Web.AdminAPI.InstanceDocumentControllerTest do
 
   describe "DELETE /api/pleroma/admin/instance_document/:name" do
     test "deletes the instance document", %{conn: conn} do
-      File.mkdir!(@dir <> "/instance/")
+      File.mkdir_p!(@dir <> "/instance/")
       File.write!(@dir <> "/instance/panel.html", "Custom instance panel")
 
       conn_resp =

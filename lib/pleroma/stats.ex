@@ -12,7 +12,7 @@ defmodule Pleroma.Stats do
   alias Pleroma.Repo
   alias Pleroma.User
 
-  @default_interval :timer.minutes(5)
+  @default_interval :timer.hours(1)
   # PostgreSQL does not expose a general-purpose index skip scan. Walking to
   # the next greater host lets a federation-heavy instance visit each distinct
   # host once instead of scanning every remote user whenever stats refresh.
@@ -148,7 +148,7 @@ defmodule Pleroma.Stats do
   @weekly_activity_cache_key {__MODULE__, :weekly_activity}
   @weekly_activity_cache_ttl :timer.minutes(15)
   @compatibility_site_stats_cache_key {__MODULE__, :compatibility_site_stats}
-  @compatibility_site_stats_cache_ttl :timer.minutes(15)
+  @compatibility_site_stats_cache_ttl :timer.hours(1)
   @state_key {__MODULE__, :state}
   @empty_state %{
     peers: [],

@@ -13,6 +13,13 @@ defmodule Pleroma.SafeZip do
   thus where needed both a _data and _file variant are provided.
   """
 
+  # Preflight budgets apply to declared expanded sizes, not compressed download
+  # sizes. This rejects ordinary ZIP bombs before extraction. These checks do
+  # not replace the decoder's integrity checks or a filesystem quota.
+  @default_max_entries 10_000
+  @default_max_file_bytes 64 * 1024 * 1024
+  @default_max_total_bytes 512 * 1024 * 1024
+
   @type text() :: String.t() | [char()]
 
   defp safe_path?(path) do
@@ -43,7 +50,8 @@ defmodule Pleroma.SafeZip do
   defp check_safe_archive_and_maybe_list_files(archive, opts, list) do
     acc = if list, do: [], else: nil
 
-    with {:ok, table} <- :zip.table(archive, opts) do
+    with {:ok, table} <- :zip.table(archive, opts),
+         :ok <- check_archive_budget(table) do
       Enum.reduce_while(table, {:ok, acc}, fn
         # ZIP comment
         {:zip_comment, _}, acc ->
@@ -67,6 +75,49 @@ defmodule Pleroma.SafeZip do
         _, _acc ->
           {:halt, {:error, "Unknown ZIP record type"}}
       end)
+    end
+  end
+
+  defp check_archive_budget(table) do
+    max_entries = budget(:max_entries, @default_max_entries)
+    max_file_bytes = budget(:max_file_bytes, @default_max_file_bytes)
+    max_total_bytes = budget(:max_total_bytes, @default_max_total_bytes)
+
+    Enum.reduce_while(table, {:ok, 0, 0}, fn
+      {:zip_comment, _}, acc ->
+        {:cont, acc}
+
+      {:zip_file, _path, info, _comment, _offset, _compressed}, {:ok, count, total}
+      when is_tuple(info) and tuple_size(info) >= 3 ->
+        size = elem(info, 1)
+
+        cond do
+          not is_integer(size) or size < 0 ->
+            {:halt, {:error, "Invalid expanded file size in ZIP"}}
+
+          count >= max_entries ->
+            {:halt, {:error, "Too many entries in ZIP"}}
+
+          size > max_file_bytes or total + size > max_total_bytes ->
+            {:halt, {:error, "Expanded ZIP exceeds size limit"}}
+
+          true ->
+            {:cont, {:ok, count + 1, total + size}}
+        end
+
+      _, _acc ->
+        {:halt, {:error, "Unknown ZIP record type"}}
+    end)
+    |> case do
+      {:ok, _count, _total} -> :ok
+      error -> error
+    end
+  end
+
+  defp budget(key, default) do
+    case Pleroma.Config.get([__MODULE__, key], default) do
+      value when is_integer(value) and value > 0 -> value
+      _ -> default
     end
   end
 

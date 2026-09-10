@@ -30,9 +30,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FAMILY_HARNESS="$SCRIPT_DIR/unfathomably-gotosocial-smoke.sh"
+NATIVE_BROWSER_HELPER="$SCRIPT_DIR/unfathomably-native-workflow-browser.sh"
+EVENT_BROWSER_DRIVER="$SCRIPT_DIR/unfathomably-event-workflow-browser.cjs"
 
-if [ ! -f "$FAMILY_HARNESS" ]; then
-    printf 'Required account-federation harness not found: %s\n' "$FAMILY_HARNESS" >&2
+if [ ! -f "$FAMILY_HARNESS" ] || [ ! -f "$NATIVE_BROWSER_HELPER" ] || [ ! -f "$EVENT_BROWSER_DRIVER" ]; then
+    printf 'Required federation harness or native event browser driver is missing\n' >&2
     exit 1
 fi
 
@@ -50,9 +52,42 @@ export GTS_IMAGE="${GANCIO_IMAGE:-cisti/gancio:beta}"
 # shellcheck source=unfathomably-gotosocial-smoke.sh
 source "$FAMILY_HARNESS"
 
+# shellcheck source=unfathomably-native-workflow-browser.sh
+source "$NATIVE_BROWSER_HELPER"
+
 GANCIO_ADMIN_EMAIL="${GANCIO_ADMIN_EMAIL:-admin@gancio-smoke.test}"
 GANCIO_SESSION_PASSWORD="${GANCIO_SESSION_PASSWORD:-0123456789abcdef0123456789abcdef}"
 GANCIO_ACTOR="http://$GTS_HOST/federation/u/$GTS_USERNAME"
+GANCIO_FE_ROOT="${GANCIO_FE_ROOT:-$SCRIPT_DIR/../../unfathomably-fe}"
+GANCIO_FE_CONTAINER="${SMOKE_PREFIX}-fe"
+GANCIO_FE_BUILD_ROOT="$WORK_DIR/unfathomably-fe-build"
+GANCIO_FE_DIST="$WORK_DIR/unfathomably-fe-dist"
+GANCIO_FE_CONFIG="$WORK_DIR/unfathomably-fe-nginx.conf"
+GANCIO_PLAYWRIGHT_VERSION="${GANCIO_PLAYWRIGHT_VERSION:-1.62.1}"
+
+cleanup_gancio_smoke() {
+    local status="$?"
+
+    if [ "$status" -ne 0 ]; then
+        printf '\n--- Gancio actor response ---\n' >&2
+        curl -sS -i -H 'Accept: application/activity+json' \
+            "$GTS_BASE/federation/u/$GTS_USERNAME" >&2 || true
+        printf '\n--- Unfathomably backend log ---\n' >&2
+        docker logs "$BE_CONTAINER" >&2 || true
+        printf '\n--- Unfathomably proxy log ---\n' >&2
+        docker logs "$BE_PROXY_CONTAINER" >&2 || true
+        printf '\n--- Gancio log ---\n' >&2
+        docker logs "$GTS_CONTAINER" >&2 || true
+    fi
+
+    if [ "$KEEP_CONTAINERS" != "1" ]; then
+        docker rm -f "$GANCIO_FE_CONTAINER" >/dev/null 2>&1 || true
+    fi
+
+    cleanup "$status"
+}
+
+trap cleanup_gancio_smoke EXIT
 
 gancio_json() {
     local method="$1"
@@ -275,6 +310,60 @@ poll_gancio_resources() {
         "$message" >/dev/null
 }
 
+find_gancio_event_id_by_ap_id() {
+    local ap_id="$1"
+    local title="$2"
+    local result=""
+
+    for _ in $(seq 1 90); do
+        result="$(docker exec -i "$GTS_CONTAINER" \
+            node --input-type=module - "$ap_id" "$title" <<'NODE'
+import { DatabaseSync } from "node:sqlite";
+
+const database = new DatabaseSync("/app/data/gancio.sqlite", { readOnly: true });
+const row = database.prepare(
+  "SELECT id FROM events WHERE ap_id = ? AND title = ? LIMIT 1"
+).get(process.argv[2], process.argv[3]);
+if (row) process.stdout.write(String(row.id));
+NODE
+)"
+
+        if [ -n "$result" ]; then
+            printf '%s\n' "$result"
+            return 0
+        fi
+
+        sleep 2
+    done
+
+    fail "Gancio did not store Unfathomably's Event as native event state"
+}
+
+poll_gancio_event_absent() {
+    local ap_id="$1"
+    local count=""
+
+    for _ in $(seq 1 90); do
+        count="$(docker exec -i "$GTS_CONTAINER" \
+            node --input-type=module - "$ap_id" <<'NODE'
+import { DatabaseSync } from "node:sqlite";
+
+const database = new DatabaseSync("/app/data/gancio.sqlite", { readOnly: true });
+const row = database.prepare("SELECT count(*) AS count FROM events WHERE ap_id = ?").get(process.argv[2]);
+process.stdout.write(String(row.count));
+NODE
+)"
+
+        if [ "$count" = "0" ]; then
+            return 0
+        fi
+
+        sleep 2
+    done
+
+    fail "Gancio retained Unfathomably's deleted Event"
+}
+
 poll_be_group_follow() {
     local expected="$1"
     local message="$2"
@@ -335,6 +424,7 @@ write_proxy_configs
 
 log "Creating Docker network"
 docker rm -f \
+    "$GANCIO_FE_CONTAINER" \
     "$GTS_PROXY_CONTAINER" \
     "$GTS_CONTAINER" \
     "$BE_PROXY_CONTAINER" \
@@ -355,6 +445,11 @@ wait_postgres
 prepare_database
 start_gancio
 GANCIO_TOKEN="$(create_gancio_token)"
+GANCIO_ACTOR_DOC="$(curl -fsS -H 'Accept: application/activity+json' \
+    "$GTS_BASE/federation/u/$GTS_USERNAME")"
+json_assert "$GANCIO_ACTOR_DOC" \
+    'data.get("id") == "http://gancio-ref.test/federation/u/relay" and data.get("type") == "Application" and data.get("inbox")' \
+    "Stock Gancio did not expose its canonical Application actor"
 
 log "Migrating and starting Unfathomably"
 migrate_and_create_be_user alice "alice@$BE_HOST"
@@ -380,6 +475,14 @@ poll_gancio_actor \
     "any(item.get('ap_id') == 'http://$BE_HOST/users/alice' and item.get('follower') is True for item in data)" \
     "Gancio did not register the Unfathomably follower"
 
+log "Following and trusting Unfathomably from Gancio for native Event delivery"
+TRUSTED_ALICE="$(gancio_json POST /api/ap_actors/add_trust "$GANCIO_TOKEN" 200 \
+    "{\"url\":\"http://$BE_HOST/users/alice\"}")"
+json_assert "$TRUSTED_ALICE" "data.get('ap_id') == 'http://$BE_HOST/users/alice'" "Gancio could not trust the Unfathomably Person actor"
+poll_gancio_actor \
+    "any(item.get('ap_id') == 'http://$BE_HOST/users/alice' and item.get('following') is True and item.get('trusted') is True for item in data)" \
+    "Gancio did not follow and trust the Unfathomably Person actor"
+
 log "Testing Gancio Event delivery, Like, reply, and Delete"
 EVENT_TITLE="Gancio Event to Unfathomably $(basename "$WORK_DIR")"
 EVENT_PAYLOAD="$(EVENT_TITLE="$EVENT_TITLE" python3 - <<'PY'
@@ -403,25 +506,140 @@ BE_EVENT_STATUS_ID="$(poll_home_event_by_name "$EVENT_TITLE" "Unfathomably did n
 BE_EVENT_STATUS="$(http_form GET "$BE_BASE/api/v1/statuses/$BE_EVENT_STATUS_ID" "$ALICE_TOKEN" 200)"
 GANCIO_EVENT_URI="$(json_get "$BE_EVENT_STATUS" uri)"
 
-BE_LIKE="$(http_form POST "$BE_BASE/api/v1/statuses/$BE_EVENT_STATUS_ID/favourite" "$ALICE_TOKEN" 200)"
-json_assert "$BE_LIKE" 'data.get("favourited") is True' "Unfathomably could not Like the Gancio Event"
+log "Building the current Unfathomably FE for the native event discussion workflow"
+native_workflow_prepare_frontend \
+    "$GANCIO_FE_ROOT" \
+    "$GANCIO_FE_BUILD_ROOT" \
+    "$GANCIO_FE_DIST"
+native_workflow_write_gateway \
+    "$GANCIO_FE_CONFIG" \
+    "$BE_PROXY_CONTAINER" \
+    "$BE_HOST" \
+    "$BE_FEDERATION_SCHEME"
+native_workflow_start_frontend \
+    "$GANCIO_FE_CONTAINER" \
+    "$NETWORK" \
+    "$GANCIO_FE_DIST" \
+    "$GANCIO_FE_CONFIG"
+native_workflow_wait_frontend "$GANCIO_FE_CONTAINER"
+
+BE_CREATED_EVENT_TITLE="Unfathomably Event to Gancio $(basename "$WORK_DIR")"
+GANCIO_BROWSER_CREATE="$(native_workflow_run_browser \
+    "$NETWORK" \
+    "http://$GANCIO_FE_CONTAINER:8080" \
+    "$EVENT_BROWSER_DRIVER" \
+    "$GANCIO_PLAYWRIGHT_VERSION" \
+    "mcr.microsoft.com/playwright:v${GANCIO_PLAYWRIGHT_VERSION}-noble" \
+    -e "EVENT_TOKEN=$ALICE_TOKEN" \
+    -e 'EVENT_PLATFORM=gancio' \
+    -e "EVENT_TITLE=$BE_CREATED_EVENT_TITLE" \
+    -e 'EVENT_EXPECTED_PLACE=Location not provided' \
+    -e 'EVENT_ACTION=create')"
+json_assert "$GANCIO_BROWSER_CREATE" \
+    'data.get("action") == "create" and data.get("eventId") and data.get("eventUri") and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+    "The visible Unfathomably Event creation workflow did not complete cleanly"
+BE_CREATED_EVENT_ID="$(json_get "$GANCIO_BROWSER_CREATE" eventId)"
+BE_CREATED_EVENT_URI="$(json_get "$GANCIO_BROWSER_CREATE" eventUri)"
+GANCIO_REMOTE_EVENT_ID="$(find_gancio_event_id_by_ap_id "$BE_CREATED_EVENT_URI" "$BE_CREATED_EVENT_TITLE")"
+GANCIO_REMOTE_EVENT="$(gancio_json GET "/api/event/detail/$GANCIO_REMOTE_EVENT_ID" '' 200 '{}')"
+json_assert "$GANCIO_REMOTE_EVENT" \
+    "data.get('title') == '$BE_CREATED_EVENT_TITLE' and data.get('original_url') == '$BE_CREATED_EVENT_URI'" \
+    "Gancio's public Event API did not expose the browser-created Unfathomably Event"
+
+BE_CREATED_EVENT_EDITED_TITLE="$BE_CREATED_EVENT_TITLE revised"
+GANCIO_BROWSER_EDIT="$(native_workflow_run_browser \
+    "$NETWORK" \
+    "http://$GANCIO_FE_CONTAINER:8080" \
+    "$EVENT_BROWSER_DRIVER" \
+    "$GANCIO_PLAYWRIGHT_VERSION" \
+    "mcr.microsoft.com/playwright:v${GANCIO_PLAYWRIGHT_VERSION}-noble" \
+    -e "EVENT_TOKEN=$ALICE_TOKEN" \
+    -e 'EVENT_PLATFORM=gancio' \
+    -e "EVENT_TITLE=$BE_CREATED_EVENT_TITLE" \
+    -e "EVENT_EDITED_TITLE=$BE_CREATED_EVENT_EDITED_TITLE" \
+    -e "EVENT_STATUS_ID=$BE_CREATED_EVENT_ID" \
+    -e 'EVENT_EXPECTED_PLACE=Location not provided' \
+    -e 'EVENT_PROVE_ADVERSE_EDIT=1' \
+    -e 'EVENT_PROVE_CONCURRENT_EDIT=1' \
+    -e 'EVENT_ACTION=edit')"
+json_assert "$GANCIO_BROWSER_EDIT" \
+    "data.get('action') == 'edit' and data.get('eventId') == '$BE_CREATED_EVENT_ID' and data.get('editedTitle') == '$BE_CREATED_EVENT_EDITED_TITLE' and data.get('concurrentStatuses') == [200, 200] and len(data.get('expectedHttpErrors', [])) == 1 and len(data.get('webSockets', [])) >= 2 and not data.get('browserErrors') and not data.get('httpErrors') and not data.get('serverErrors')" \
+    "The visible Gancio event editing workflow did not complete cleanly"
+poll_gancio_event "$GANCIO_REMOTE_EVENT_ID" \
+    "data.get('title') == '$BE_CREATED_EVENT_EDITED_TITLE' and data.get('original_url') == '$BE_CREATED_EVENT_URI'" \
+    "Gancio did not apply the browser-authored Event update"
+
+GANCIO_BROWSER_DELETE="$(native_workflow_run_browser \
+    "$NETWORK" \
+    "http://$GANCIO_FE_CONTAINER:8080" \
+    "$EVENT_BROWSER_DRIVER" \
+    "$GANCIO_PLAYWRIGHT_VERSION" \
+    "mcr.microsoft.com/playwright:v${GANCIO_PLAYWRIGHT_VERSION}-noble" \
+    -e "EVENT_TOKEN=$ALICE_TOKEN" \
+    -e 'EVENT_PLATFORM=gancio' \
+    -e "EVENT_TITLE=$BE_CREATED_EVENT_EDITED_TITLE" \
+    -e "EVENT_STATUS_ID=$BE_CREATED_EVENT_ID" \
+    -e 'EVENT_EXPECTED_PLACE=Location not provided' \
+    -e 'EVENT_ACTION=delete')"
+json_assert "$GANCIO_BROWSER_DELETE" \
+    'data.get("action") == "delete" and data.get("eventId") == "'$BE_CREATED_EVENT_ID'" and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+    "The visible Gancio event deletion workflow did not complete cleanly"
+poll_gancio_event_absent "$BE_CREATED_EVENT_URI"
+
+GANCIO_BROWSER_LIKE="$(native_workflow_run_browser \
+    "$NETWORK" \
+    "http://$GANCIO_FE_CONTAINER:8080" \
+    "$EVENT_BROWSER_DRIVER" \
+    "$GANCIO_PLAYWRIGHT_VERSION" \
+    "mcr.microsoft.com/playwright:v${GANCIO_PLAYWRIGHT_VERSION}-noble" \
+    -e "EVENT_TOKEN=$ALICE_TOKEN" \
+    -e 'EVENT_PLATFORM=gancio' \
+    -e "EVENT_TITLE=$EVENT_TITLE" \
+    -e 'EVENT_EXPECTED_PLACE=Federation Test Place' \
+    -e 'EVENT_ACTION=react')"
+json_assert "$GANCIO_BROWSER_LIKE" \
+    'data.get("action") == "react" and data.get("reactionPath") and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+    "The visible Gancio Event Like workflow did not complete cleanly"
 poll_gancio_event "$GANCIO_EVENT_ID" \
     "'http://$BE_HOST/users/alice' in data.get('likes', [])" \
     "Gancio did not record the Unfathomably Like"
 
-BE_UNLIKE="$(http_form POST "$BE_BASE/api/v1/statuses/$BE_EVENT_STATUS_ID/unfavourite" "$ALICE_TOKEN" 200)"
-json_assert "$BE_UNLIKE" 'data.get("favourited") is False' "Unfathomably could not Undo Like on the Gancio Event"
+GANCIO_BROWSER_UNLIKE="$(native_workflow_run_browser \
+    "$NETWORK" \
+    "http://$GANCIO_FE_CONTAINER:8080" \
+    "$EVENT_BROWSER_DRIVER" \
+    "$GANCIO_PLAYWRIGHT_VERSION" \
+    "mcr.microsoft.com/playwright:v${GANCIO_PLAYWRIGHT_VERSION}-noble" \
+    -e "EVENT_TOKEN=$ALICE_TOKEN" \
+    -e 'EVENT_PLATFORM=gancio' \
+    -e "EVENT_TITLE=$EVENT_TITLE" \
+    -e 'EVENT_EXPECTED_PLACE=Federation Test Place' \
+    -e 'EVENT_ACTION=unreact')"
+json_assert "$GANCIO_BROWSER_UNLIKE" \
+    'data.get("action") == "unreact" and data.get("reactionPath") and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+    "The visible Gancio Event Unlike workflow did not complete cleanly"
 poll_gancio_event "$GANCIO_EVENT_ID" \
     "'http://$BE_HOST/users/alice' not in data.get('likes', [])" \
     "Gancio retained the Unfathomably Like after Undo"
 
 BE_REPLY_TEXT="Unfathomably reply to Gancio Event $(basename "$WORK_DIR")"
-BE_REPLY="$(http_form POST "$BE_BASE/api/v1/statuses" "$ALICE_TOKEN" 200 \
-    "status=$BE_REPLY_TEXT" \
-    "in_reply_to_id=$BE_EVENT_STATUS_ID" \
-    "visibility=public")"
-BE_REPLY_ID="$(json_get "$BE_REPLY" id)"
-BE_REPLY_URI="$(json_get "$BE_REPLY" uri)"
+GANCIO_BROWSER_REPLY="$(native_workflow_run_browser \
+    "$NETWORK" \
+    "http://$GANCIO_FE_CONTAINER:8080" \
+    "$EVENT_BROWSER_DRIVER" \
+    "$GANCIO_PLAYWRIGHT_VERSION" \
+    "mcr.microsoft.com/playwright:v${GANCIO_PLAYWRIGHT_VERSION}-noble" \
+    -e "EVENT_TOKEN=$ALICE_TOKEN" \
+    -e 'EVENT_PLATFORM=gancio' \
+    -e "EVENT_TITLE=$EVENT_TITLE" \
+    -e 'EVENT_EXPECTED_PLACE=Federation Test Place' \
+    -e 'EVENT_ACTION=reply' \
+    -e "EVENT_REPLY_TEXT=$BE_REPLY_TEXT")"
+json_assert "$GANCIO_BROWSER_REPLY" \
+    'data.get("action") == "reply" and data.get("replyId") and data.get("replyUri") and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+    "The visible Gancio event discussion workflow did not complete cleanly"
+BE_REPLY_ID="$(json_get "$GANCIO_BROWSER_REPLY" replyId)"
+BE_REPLY_URI="$(json_get "$GANCIO_BROWSER_REPLY" replyUri)"
 poll_gancio_resources "$GANCIO_EVENT_ID" \
     "any(item.get('activitypub_id') == '$BE_REPLY_URI' and '$BE_REPLY_TEXT' in item.get('data', {}).get('content', '') for item in data)" \
     "Gancio did not store the Unfathomably Note reply"
@@ -458,13 +676,7 @@ poll_json_assert \
     "not any(item.get('activitypub_id') == '$BE_REPLY_URI' for item in data.get('data', []))" \
     "Gancio did not remove the deleted Unfathomably reply" >/dev/null
 
-log "Testing Gancio-initiated Person follow and unfollow"
-TRUSTED_ALICE="$(gancio_json POST /api/ap_actors/add_trust "$GANCIO_TOKEN" 200 \
-    "{\"url\":\"http://$BE_HOST/users/alice\"}")"
-json_assert "$TRUSTED_ALICE" "data.get('ap_id') == 'http://$BE_HOST/users/alice'" "Gancio could not trust the Unfathomably Person actor"
-poll_gancio_actor \
-    "any(item.get('ap_id') == 'http://$BE_HOST/users/alice' and item.get('following') is True for item in data)" \
-    "Gancio did not follow the Unfathomably Person actor"
+log "Testing Gancio-initiated Person unfollow"
 poll_json_assert \
     "http_form GET '$BE_BASE/api/v1/accounts/relationships?id[]=$GANCIO_ACCOUNT_ID' '$ALICE_TOKEN' 200" \
     "len(data) == 1 and data[0].get('followed_by') is True" \
@@ -506,6 +718,10 @@ check_logs "$GTS_CONTAINER" "Gancio"
 
 cat <<EOF
 
+NATIVE_WORKFLOW_RESULT platform=gancio wire=passed remote_application_state=passed human_workflow=passed lifecycle=passed
+NATIVE_LIFECYCLE_RESULT platform=gancio streaming=passed edits=passed errors=passed retries=passed deletes=passed concurrency=passed
+NATIVE_ORIGINATION_RESULT platform=gancio local_authoring=passed stock_application_state=passed lifecycle=passed
+
 Gancio federation smoke passed.
 
 Covered against stock Gancio:
@@ -513,11 +729,14 @@ Covered against stock Gancio:
 * supported: Gancio follows and unfollows an Unfathomably Person actor
 * supported: Gancio follows and unfollows an Unfathomably Group actor
 * supported: Gancio Event delivery into Unfathomably
-* supported: Gancio receives Like and Undo Like on its Event
+* supported: a real browser creates an Unfathomably Event with the normal calendar editor, stock Gancio stores it in native Event state, exposes it through its public Event API, and removes it after Delete
+* supported: the visible Unfathomably reaction control must deliver Like and Undo Like into Gancio's native Event state
 * supported: Gancio stores an Unfathomably Note reply to its Event
+* supported: a real browser finds the Event by title, presents its time and place, downloads a valid calendar entry, opens the local discussion, and publishes the reply retained by Gancio
 * supported: Gancio removes the reply after Unfathomably sends Delete
 * supported: Gancio hides a remote reply through its moderation API
 * supported: Gancio and Unfathomably retain local actor-block state
+* supported: the visible Like control is accepted only when stock Gancio records a native Like, and Undo must remove that state
 * not_supported: Gancio users cannot publish general Note posts or replies
 * not_supported: Gancio local Event deletion does not federate Delete
 * not_supported: Gancio local blocks do not send ActivityPub Block notices

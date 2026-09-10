@@ -523,6 +523,18 @@ defmodule Pleroma.Web.MastodonAPI.NotificationControllerTest do
     assert length(result) == 4
   end
 
+  test "accepts group follow types in grouped notification requests" do
+    %{conn: conn} = oauth_access(["read:notifications"])
+
+    response =
+      get(
+        conn,
+        "/api/v2/notifications?types[]=group_follow&types[]=group_follow_request&grouped_types[]=group_follow"
+      )
+
+    assert %{"notification_groups" => []} = json_response_and_validate_schema(response, 200)
+  end
+
   test "filtering falls back to include_types" do
     %{user: user, conn: conn} = oauth_access(["read:notifications"])
     other_user = insert(:user)

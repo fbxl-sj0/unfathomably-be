@@ -1,9 +1,9 @@
 # Project: Unfathomably
 # File: marketplace_object_discovery.ex
-# Purpose: Search verified public marketplace listings already received.
+# Purpose: Search verified received listings and the authenticated user's own ads.
 #
 # Responsibilities:
-# - preselect stock Flohmarkt and FEP-0837 listing-shaped Notes
+# - preselect native ads, stock Flohmarkt and FEP-0837 listing-shaped Notes
 # - reuse CustomObject's canonical listing verifier and presentation metadata
 # - expose price, currency identity, seller, location, and resolution actions
 # - hydrate locally known seller identity in one bounded query
@@ -13,7 +13,7 @@
 
 defmodule Pleroma.Web.ActivityPub.MarketplaceObjectDiscovery do
   @moduledoc """
-  Local-first discovery for verified Flohmarkt-compatible listings.
+  Local-first discovery for native and verified Flohmarkt-compatible listings.
 
   Stock Flohmarkt embeds a controlled `flohmarkt:data` record. Newer peers may
   use a FEP-0837 Proposal attachment. `CustomObject.presentation/1` already
@@ -50,24 +50,22 @@ defmodule Pleroma.Web.ActivityPub.MarketplaceObjectDiscovery do
     limit = bounded_integer(Map.get(params, "limit"), @default_limit, 1, @maximum_limit)
     offset = bounded_integer(Map.get(params, "offset"), 0, 0, @maximum_offset)
 
-    normalized =
-      if String.length(query) == 1 do
-        []
+    scope = if params["scope"] == "mine", do: "mine", else: "public"
+    owner = viewing_owner(params)
+
+    {items, next_offset} =
+      if String.length(query) == 1 or (scope == "mine" and is_nil(owner)) do
+        {[], nil}
       else
-        query
-        |> search_query(limit + 1, offset)
-        |> Repo.all(timeout: 30_000)
-        |> Enum.map(&normalize_result/1)
-        |> Enum.reject(&is_nil/1)
-        |> hydrate_sellers()
+        listing_page(query, limit, offset, scope, owner)
       end
 
-    has_more = length(normalized) > limit
-
     %{
-      "items" => Enum.take(normalized, limit),
-      "has_more" => has_more,
-      "next_offset" => if(has_more, do: offset + limit),
+      "items" => items,
+      "scope" => scope,
+      "available_scopes" => if(owner, do: ["public", "mine"], else: ["public"]),
+      "has_more" => not is_nil(next_offset),
+      "next_offset" => next_offset,
       "providers" => [
         %{
           "type" => "local_federation_cache",
@@ -78,12 +76,60 @@ defmodule Pleroma.Web.ActivityPub.MarketplaceObjectDiscovery do
     }
   end
 
-  defp search_query(query, limit, offset) do
-    public_recipient = @public
+  # Only the controller-injected atom key represents an authenticated viewer.
+  # A string-keyed reading_user or an arbitrary actor URI must never grant access.
+  defp viewing_owner(%{reading_user: %User{local: true, is_active: true} = user}), do: user
+  defp viewing_owner(_params), do: nil
+
+  defp listing_page(query, limit, offset, scope, owner) do
+    # Invalid or expired wire objects are filtered after canonical validation.
+    # Scan at most five pages, retaining raw positions so pagination advances
+    # past them without skipping a valid listing or repeatedly returning page one.
+    scan_limit = max(20, limit * 5)
+
+    candidates =
+      query
+      |> search_query(scan_limit + 1, offset, scope, owner)
+      |> Repo.all(timeout: 30_000)
+
+    visible =
+      candidates
+      |> Enum.take(scan_limit)
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {candidate, index} ->
+        case normalize_result(candidate, scope) do
+          nil -> []
+          item -> [{item, index}]
+        end
+      end)
+
+    page = Enum.take(visible, limit)
+
+    next_offset =
+      cond do
+        length(visible) > limit ->
+          {_item, index} = List.last(page)
+          offset + index + 1
+
+        length(candidates) > scan_limit ->
+          offset + scan_limit
+
+        true ->
+          nil
+      end
+
+    next_offset =
+      if is_integer(next_offset) and next_offset <= @maximum_offset, do: next_offset
+
+    {page |> Enum.map(&elem(&1, 0)) |> hydrate_sellers(), next_offset}
+  end
+
+  defp search_query(query, limit, offset, scope, owner) do
+    objects = candidate_objects(scope, owner)
 
     Activity
     |> from(as: :activity)
-    |> join(:inner, [activity: activity], object in Object,
+    |> join(:inner, [activity: activity], object in subquery(objects),
       as: :object,
       on:
         fragment(
@@ -92,39 +138,88 @@ defmodule Pleroma.Web.ActivityPub.MarketplaceObjectDiscovery do
           activity.data
         )
     )
+    |> where([activity: activity], fragment("?->>'type' = 'Create'", activity.data))
+    |> restrict_scope(scope, owner)
+    |> maybe_search(query)
+    # Ecto prepends DISTINCT ordering to ORDER BY. Keep its direction explicit
+    # or the implicit ascending key silently defeats newest-first pagination.
+    |> distinct([object: object], desc: object.id)
+    |> order_by([activity: activity, object: object], desc: object.id, asc: activity.id)
+    |> limit(^limit)
+    |> offset(^offset)
+    |> select([activity: activity, object: object], {activity, object})
+  end
+
+  defp candidate_objects("mine", %User{ap_id: actor}) do
+    # OFFSET 0 keeps this owner-filtered subquery from being flattened into
+    # the activity join. Otherwise PostgreSQL may inspect every local post
+    # before finding no ads, even with the sparse marketplace index present.
+    # No candidate limit belongs here: it would change validated pagination.
+    candidate_objects("public", nil)
     |> where(
-      [activity: activity],
-      activity.local == false and fragment("?->>'type' = 'Create'", activity.data)
+      [object],
+      fragment(
+        "coalesce(?->>'actor', ?->>'attributedTo') = ?",
+        object.data,
+        object.data,
+        ^actor
+      )
     )
-    |> where(
-      [object: object],
-      fragment("unfathomably_native_discoverable(?)", object.data) and
-        fragment("unfathomably_native_family(?) = 'marketplace'", object.data)
+    |> offset(0)
+  end
+
+  defp candidate_objects(_scope, _owner) do
+    from(object in Object,
+      where: fragment("unfathomably_native_family(?) = 'marketplace'", object.data)
     )
+  end
+
+  defp restrict_scope(query, "mine", %User{ap_id: actor}) do
+    where(
+      query,
+      [activity: activity, object: object],
+      activity.local == true and activity.actor == ^actor and
+        fragment(
+          "coalesce(?->>'actor', ?->>'attributedTo') = ?",
+          object.data,
+          object.data,
+          ^actor
+        )
+    )
+  end
+
+  defp restrict_scope(query, "public", _owner) do
+    query
+    |> where([object: object], fragment("unfathomably_native_discoverable(?)", object.data))
     |> where(
-      [object: object],
+      [activity: activity, object: object],
       fragment(
         """
-        jsonb_exists(coalesce(?->'to', '[]'::jsonb), ?) OR
-        jsonb_exists(coalesce(?->'cc', '[]'::jsonb), ?) OR
-        ?->>'to' = ? OR
-        ?->>'cc' = ?
+        (jsonb_exists(coalesce(?->'to', '[]'::jsonb), ?) OR
+         jsonb_exists(coalesce(?->'cc', '[]'::jsonb), ?) OR
+         ?->>'to' = ? OR ?->>'cc' = ?) AND
+        (jsonb_exists(coalesce(?->'to', '[]'::jsonb), ?) OR
+         jsonb_exists(coalesce(?->'cc', '[]'::jsonb), ?) OR
+         ?->>'to' = ? OR ?->>'cc' = ?)
         """,
+        activity.data,
+        ^@public,
+        activity.data,
+        ^@public,
+        activity.data,
+        ^@public,
+        activity.data,
+        ^@public,
         object.data,
-        ^public_recipient,
+        ^@public,
         object.data,
-        ^public_recipient,
+        ^@public,
         object.data,
         ^@public,
         object.data,
         ^@public
       )
     )
-    |> maybe_search(query)
-    |> order_by([object: object], desc: object.id)
-    |> limit(^limit)
-    |> offset(^offset)
-    |> select([activity: activity, object: object], {activity, object})
   end
 
   defp maybe_search(query, ""), do: query
@@ -141,60 +236,83 @@ defmodule Pleroma.Web.ActivityPub.MarketplaceObjectDiscovery do
     )
   end
 
-  defp normalize_result({activity, object}) do
+  defp normalize_result({activity, object}, scope) do
     data = object.data || %{}
     proposal = proposal_attachment(data["attachment"])
 
     with %{fields: fields} <- CustomObject.presentation(data),
-         "flohmarkt" <- fields[:platform],
-         true <- current_listing?(data, fields, proposal),
-         title when is_binary(title) <- scalar(fields[:listing_name]),
+         true <- marketplace_listing?(fields),
+         true <- scope == "mine" or current_listing?(data, fields, proposal),
+         title when is_binary(title) <-
+           scalar(fields[:listing_name] || data["listingName"] || data["name"]),
          activitypub_url when is_binary(activitypub_url) <- reference_url(data["id"]) do
-      source_url = reference_url(data["url"]) || activitypub_url
-      actor = data["attributedTo"] || data["actor"] || activity.data["actor"]
-      actor_url = reference_url(actor)
-      expiry = listing_expiry(data, proposal)
-      state = listing_state(data, fields)
-
-      currency =
-        currency_metadata(fields[:currency]) ||
-          currency_metadata(proposal_currency(proposal))
-
-      %{
-        "id" => activity.id,
-        "family" => "market",
-        "kind" => "classified",
-        "title" => title,
-        "summary" =>
-          data |> first_present(["summary", "content"]) |> plain_text() |> truncate(800),
-        "url" => source_url,
-        "activitypub_url" => activitypub_url,
-        "image_url" => data |> image_url() |> proxied_image_url(),
-        "price" => scalar_string(fields[:price]) || proposal_price(proposal),
-        "currency" => currency && currency.label,
-        "currency_url" => currency && currency.url,
-        "purpose" => listing_purpose(fields, proposal),
-        "availability" => state,
-        "published_at" => scalar_string(data["published"]),
-        "expires_at" => expiry,
-        "location" => scalar(fields[:listing_location]),
-        "latitude" => numeric_value(fields[:latitude]),
-        "longitude" => numeric_value(fields[:longitude]),
-        "condition" => scalar(fields[:condition]),
-        "delivery" => scalar(fields[:delivery]),
-        "category" => scalar(fields[:category]),
-        "tags" => hashtag_names(data["tag"]),
-        "seller_url" => actor_url,
-        "seller_label" => actor_label(actor, actor_url),
-        "source_host" => source_host(source_url),
-        "local_action" => "resolve"
-      }
+      listing_result(activity, data, fields, proposal, title, activitypub_url)
     else
       _ -> nil
     end
   end
 
-  defp normalize_result(_), do: nil
+  defp normalize_result(_candidate, _scope), do: nil
+
+  defp listing_result(activity, data, fields, proposal, title, activitypub_url) do
+    source_url = reference_url(data["url"]) || activitypub_url
+    actor = data["attributedTo"] || data["actor"] || activity.data["actor"]
+    actor_url = reference_url(actor)
+    expiry = listing_expiry(data, proposal)
+    state = listing_state(data, fields)
+
+    currency = listing_currency(data, fields, proposal)
+
+    %{
+      "id" => activity.id,
+      "family" => "market",
+      "kind" => "classified",
+      "title" => title,
+      "summary" => data |> first_present(["summary", "content"]) |> plain_text() |> truncate(800),
+      "url" => source_url,
+      "activitypub_url" => activitypub_url,
+      "image_url" => data |> image_url() |> proxied_image_url(),
+      "currency" => currency && currency.label,
+      "currency_url" => currency && currency.url,
+      "availability" => state,
+      "published_at" => scalar_string(data["published"]),
+      "expires_at" => expiry,
+      "location" => listing_location(fields, data),
+      "latitude" => numeric_value(fields[:latitude] || data["latitude"]),
+      "longitude" => numeric_value(fields[:longitude] || data["longitude"]),
+      "tags" => hashtag_names(data["tag"]),
+      "seller_url" => actor_url,
+      "seller_label" => actor_label(actor, actor_url),
+      "source_host" => source_host(source_url),
+      "local_action" => "resolve"
+    }
+    |> Map.merge(listing_details(data, fields, proposal))
+  end
+
+  defp listing_currency(data, fields, proposal) do
+    currency_metadata(fields[:currency] || data["priceCurrency"]) ||
+      currency_metadata(proposal_currency(proposal))
+  end
+
+  defp listing_details(data, fields, proposal) do
+    %{
+      "price" => scalar_string(fields[:price] || data["price"]) || proposal_price(proposal),
+      "purpose" => listing_purpose(data, fields, proposal),
+      "listing_mode" => scalar(fields[:listing_mode] || data["listingMode"]),
+      "condition" => scalar(fields[:condition] || data["condition"]),
+      "delivery" => scalar(fields[:delivery] || data["delivery"]),
+      "category" => scalar(fields[:category] || data["category"])
+    }
+  end
+
+  defp marketplace_listing?(%{platform: "flohmarkt"}), do: true
+  defp marketplace_listing?(%{family: "markets", kind: "market_listing"}), do: true
+  defp marketplace_listing?(_fields), do: false
+
+  defp listing_location(fields, data) do
+    location = fields[:listing_location] || fields[:location] || data["location"]
+    if is_map(location), do: scalar(location["name"]), else: scalar(location)
+  end
 
   defp hydrate_sellers(items) do
     seller_urls =
@@ -209,7 +327,6 @@ defmodule Pleroma.Web.ActivityPub.MarketplaceObjectDiscovery do
         %{}
       else
         from(user in User,
-          where: user.local == false,
           where: user.is_active == true,
           where: user.ap_id in ^seller_urls
         )
@@ -221,7 +338,7 @@ defmodule Pleroma.Web.ActivityPub.MarketplaceObjectDiscovery do
            %{
              id: to_string(user.id),
              label: label,
-             handle: seller_handle(user.nickname)
+             handle: seller_handle(User.full_nickname(user))
            }}
         end)
       end
@@ -250,8 +367,6 @@ defmodule Pleroma.Web.ActivityPub.MarketplaceObjectDiscovery do
       true -> nil
     end
   end
-
-  defp seller_handle(_), do: nil
 
   defp current_listing?(data, fields, proposal) do
     listing_state(data, fields) not in @terminal_states and
@@ -287,13 +402,20 @@ defmodule Pleroma.Web.ActivityPub.MarketplaceObjectDiscovery do
 
   defp expired?(value) do
     case DateTime.from_iso8601(value) do
-      {:ok, expires_at, _offset} -> DateTime.compare(expires_at, DateTime.utc_now()) == :lt
-      _value -> false
+      {:ok, expires_at, _offset} ->
+        DateTime.compare(expires_at, DateTime.utc_now()) == :lt
+
+      _value ->
+        # Native listing forms use calendar dates, not midnight timestamps.
+        case Date.from_iso8601(value) do
+          {:ok, expires_on} -> Date.compare(expires_on, Date.utc_today()) == :lt
+          _ -> false
+        end
     end
   end
 
-  defp listing_purpose(fields, proposal) do
-    scalar(fields[:listing_type]) ||
+  defp listing_purpose(data, fields, proposal) do
+    scalar(fields[:listing_type] || data["listingType"]) ||
       (proposal && scalar(proposal["purpose"])) ||
       "offer"
   end
@@ -439,12 +561,7 @@ defmodule Pleroma.Web.ActivityPub.MarketplaceObjectDiscovery do
 
   defp first_present(map, keys) do
     if is_map(map) do
-      Enum.find_value(keys, fn key ->
-        case map[key] do
-          value when is_binary(value) -> clean_text(value, 500)
-          _ -> nil
-        end
-      end)
+      Enum.find_value(keys, fn key -> clean_text(map[key], 500) end)
     end
   end
 

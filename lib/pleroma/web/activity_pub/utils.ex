@@ -25,6 +25,7 @@ defmodule Pleroma.Web.ActivityPub.Utils do
   import Ecto.Query
   import Pleroma.Web.Utils.Guards, only: [not_empty_string: 1]
 
+  require Logger
   require Pleroma.Constants
 
   @supported_object_types [
@@ -160,10 +161,7 @@ defmodule Pleroma.Web.ActivityPub.Utils do
   end
 
   def make_json_ld_header(data \\ %{}) do
-    context = [
-      "https://www.w3.org/ns/activitystreams",
-      "#{Endpoint.url()}/schemas/litepub-0.1.jsonld"
-    ]
+    context = Pleroma.Web.ActivityPub.JSONLDContext.outbound()
 
     # A default "und" language makes some JSON-LD processors compact scalar
     # content into contentMap. Only advertise a language when the object has one,
@@ -1186,6 +1184,41 @@ defmodule Pleroma.Web.ActivityPub.Utils do
 
     :ok
   end
+
+  @doc """
+  Announces a local public Update from every addressed local group.
+
+  Group-owned Creates already pass through `maybe_handle_group_posts/1`, which
+  makes the group repeat the new object to its remote followers. An Update
+  cannot reuse that repeat because stricter event and forum servers need the
+  revised Activity itself before they will replace their native object state.
+  Embedding the Update in a fresh group Announce preserves the editor as the
+  update actor while letting the group deliver the authorized revision.
+  """
+  def maybe_handle_group_updates(%Activity{data: %{"type" => "Update"}} = activity) do
+    if Visibility.is_public?(activity) do
+      poster = User.get_cached_by_ap_id(activity.actor)
+
+      activity.data
+      |> Addressing.addressed_group_ap_ids()
+      |> Enum.reject(&(&1 == activity.actor))
+      |> User.get_all_by_ap_id()
+      |> Enum.filter(fn group -> group_mention_allowed?(group, poster) end)
+      |> Enum.each(fn group ->
+        case Pleroma.Web.ActivityPub.GroupUpdateFanout.fan_out(group, activity) do
+          :ok ->
+            :ok
+
+          {:error, reason} ->
+            Logger.warning("Group Update fanout failed for #{group.ap_id}: #{inspect(reason)}")
+        end
+      end)
+    end
+
+    :ok
+  end
+
+  def maybe_handle_group_updates(%Activity{}), do: :ok
 
   @doc """
   Associates an already-cached public object with a remote group that announces it.

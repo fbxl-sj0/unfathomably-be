@@ -55,6 +55,24 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AcceptValidationTest do
     assert {:error, _} = ObjectValidator.validate(accept_data, [])
   end
 
+  test "the owner of a library can accept a follow addressed to the library" do
+    follower = insert(:user)
+    owner = insert(:user)
+
+    library =
+      insert(:user,
+        actor_type: "Library",
+        local: true,
+        attributed_to_address: owner.ap_id
+      )
+
+    {:ok, follow_data, _} = Builder.follow(follower, library)
+    {:ok, follow_activity, _} = Pipeline.common_pipeline(follow_data, local: true)
+    {:ok, accept_data, _} = Builder.accept(owner, follow_activity)
+
+    assert {:ok, _, _} = ObjectValidator.validate(accept_data, [])
+  end
+
   test "for an accepted join, it fails cleanly if the joined object is missing" do
     joiner = insert(:user)
     event_author = insert(:user)

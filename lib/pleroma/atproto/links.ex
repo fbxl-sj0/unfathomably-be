@@ -185,15 +185,18 @@ defmodule Pleroma.ATProto.Links do
         "atproto-link:#{link.id}"
       ])
 
-      current = Repo.get!(Link, link.id)
-
-      with {:ok, attrs} <- refreshed_session_attrs(current),
+      # Disconnect can remove the link while the first request is in flight.
+      # Do not refresh the old credentials or switch to a newly linked account.
+      with %Link{} = current <- Repo.get(Link, link.id),
+           {:ok, attrs} <- refreshed_session_attrs(current),
            {:ok, current} <-
              current
              |> Link.changeset(attrs)
              |> Repo.update() do
         current
       else
+        nil -> Repo.rollback(:not_linked)
+        {:error, reason} -> Repo.rollback(reason)
         error -> Repo.rollback(error)
       end
     end)
@@ -422,7 +425,7 @@ defmodule Pleroma.ATProto.Links do
     end
   end
 
-  defp provisioning_available? do
+  def provisioning_available? do
     match?({:ok, _config}, local_provisioning_config())
   end
 
@@ -479,7 +482,7 @@ defmodule Pleroma.ATProto.Links do
 
   defp read_admin_password_file(_path), do: {:error, :provisioning_unavailable}
 
-  defp local_email(%User{email: email})
+  defp local_email(%User{is_confirmed: true, email: email})
        when is_binary(email) and byte_size(email) in 3..@max_email_bytes,
        do: {:ok, email}
 

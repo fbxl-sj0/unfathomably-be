@@ -119,6 +119,30 @@ defmodule Pleroma.Workers.NostrProfileBackfillWorkerTest do
       assert Identity.get_profile(event["pubkey"]).metadata["profile_event_id"] == event["id"]
     end)
   end
+
+  test "periodic recovery stops retrying an unhydrated profile after the configured limit" do
+    clear_config([Pleroma.Nostr, :profile_backfill], max_unhydrated_attempts: 2)
+
+    pubkey = String.duplicate("a", 64)
+
+    assert {:ok, _user} =
+             Identity.resolve(%{type: :profile, pubkey: pubkey, relays: [@relay_url]})
+
+    entity = Identity.get_profile(pubkey)
+
+    entity
+    |> Ecto.Changeset.change(%{
+      metadata: %{
+        "profile_backfill_attempts" => 2,
+        "profile_backfill_attempted_at" => 0
+      }
+    })
+    |> Repo.update!()
+
+    assert {:ok, 0} = NostrProfileBackfillWorker.enqueue_unhydrated_profiles()
+
+    assert Identity.get_profile(pubkey).metadata["profile_backfill_attempts"] == 2
+  end
 end
 
 # end of workers/nostr_profile_backfill_worker_test.exs

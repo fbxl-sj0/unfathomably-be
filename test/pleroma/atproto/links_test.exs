@@ -87,6 +87,24 @@ defmodule Pleroma.ATProto.LinksTest do
     assert {:error, :managed_identity} = Links.disconnect(user)
   end
 
+  test "does not refresh an expired session after the account is disconnected" do
+    user = insert(:user, nickname: "sj_zero", email: "sj-zero@example.com")
+    assert {:ok, _state} = Links.provision_local(user)
+    link = Links.get(user)
+    link |> Ecto.Changeset.change(managed: false) |> Repo.update!()
+
+    assert {:error, :not_linked} =
+             Links.with_session(user, fn _session ->
+               assert :ok = Links.disconnect(user)
+               {:error, {:http, 401, %{"error" => "ExpiredToken"}}}
+             end)
+
+    assert {:error, :not_linked} =
+             Links.with_session(user, fn _session ->
+               flunk("a disconnected account must not publish with cached credentials")
+             end)
+  end
+
   test "advertises the deterministic handle before the user opts in" do
     user = insert(:user, nickname: "sj_zero", email: "sj-zero@example.com")
 

@@ -67,6 +67,32 @@ defmodule Pleroma.Web.MastodonAPI.FederatedGroupControllerTest do
                |> json_response(200)
     end
 
+    test "lists an active local group membership without a follow row", %{conn: conn, user: user} do
+      group =
+        insert(:user,
+          actor_type: "Group",
+          local: true,
+          nickname: "owned-workshop",
+          ap_id: "https://localhost/users/owned-workshop",
+          name: "Owned workshop"
+        )
+
+      {:ok, _membership} = GroupMembership.ensure_owner(group, user)
+      group_id = to_string(group.id)
+
+      assert [
+               %{
+                 "id" => ^group_id,
+                 "display_name" => "Owned workshop",
+                 "domain" => "",
+                 "relationship" => %{"member" => true, "role" => "owner"}
+               }
+             ] =
+               conn
+               |> get("/api/v1/groups")
+               |> json_response(200)
+    end
+
     test "does not list followed groups from consistently unreachable instances", %{
       conn: conn,
       user: user

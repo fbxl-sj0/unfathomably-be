@@ -17,6 +17,23 @@ defmodule Pleroma.FollowingRelationshipTest do
   import Ecto.Query
   import Pleroma.Factory
 
+  test "domain-block exceptions remain correct with a materialized followed-actor lookup" do
+    user = insert(:user, domain_blocks: ["blocked.example"])
+    followed = insert(:user, ap_id: "https://blocked.example/users/followed", local: false)
+    stranger = insert(:user, ap_id: "https://blocked.example/users/stranger", local: false)
+    {:ok, _, _} = FollowingRelationship.follow(user, followed)
+
+    query =
+      from(actor in User, as: :user_actor, select: actor.ap_id)
+      |> FollowingRelationship.keep_following_or_not_domain_blocked(user)
+
+    {sql, _params} = Ecto.Adapters.SQL.to_sql(:all, Repo, query)
+    assert sql =~ "ANY(ARRAY(SELECT"
+    actors = Repo.all(query)
+    assert followed.ap_id in actors
+    refute stranger.ap_id in actors
+  end
+
   describe "follower_count/1" do
     test "returns zero for a transient user without a database id" do
       assert FollowingRelationship.follower_count(%User{}) == 0

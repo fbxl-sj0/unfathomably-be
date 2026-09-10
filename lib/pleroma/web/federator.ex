@@ -108,9 +108,20 @@ defmodule Pleroma.Web.Federator do
   end
 
   # Some software legitimately reuses a Create ID for a later Delete. The
-  # activity type therefore forms part of the job identity, while idless
-  # activities receive a deterministic content identity rather than all
-  # competing for the same nil uniqueness key.
+  # activity type therefore forms part of the job identity. BookWyrm also
+  # publishes a native object and a compatibility Article under one Create ID;
+  # retain one job for each embedded type while exact retransmissions still
+  # collapse. Idless activities receive a deterministic content identity
+  # rather than all competing for the same nil uniqueness key.
+  defp incoming_activity_key(%{
+         "id" => id,
+         "type" => "Create",
+         "object" => %{"type" => object_type}
+       })
+       when is_binary(id) and id != "" and is_binary(object_type) and object_type != "" do
+    "Create:" <> id <> ":" <> object_type
+  end
+
   defp incoming_activity_key(%{"id" => id, "type" => type})
        when is_binary(id) and id != "" and is_binary(type) and type != "" do
     type <> ":" <> id
@@ -145,6 +156,28 @@ defmodule Pleroma.Web.Federator do
   end
 
   @doc """
+  Re-delivers a stored activity as one new, internally keyed delivery generation.
+
+  This is reserved for a protocol lifecycle that deliberately reuses an
+  activity URI. The caller must first prove that the new lifecycle is
+  authorized; the delivery key only bypasses the older completed delivery and
+  remains subject to the ordinary per-inbox uniqueness guard.
+  """
+  def redeliver(
+        %Pleroma.Activity{data: %{"type" => type}} = activity,
+        delivery_key
+      )
+      when is_binary(delivery_key) and byte_size(delivery_key) > 0 and
+             byte_size(delivery_key) <= 256 do
+    if Pleroma.Federation.enabled?() do
+      args = Map.put(publish_args(activity), "delivery_key", delivery_key)
+      PublisherWorker.enqueue("publish", args, priority: publish_priority(type))
+    else
+      {:ok, :federation_disabled}
+    end
+  end
+
+  @doc """
   Re-enqueues a stored activity while bounding repeated recovery requests.
 
   This is intended for explicit recovery workflows, not ordinary federation.
@@ -169,21 +202,24 @@ defmodule Pleroma.Web.Federator do
     %{"activity_id" => activity_id, "activity_data" => activity.data}
   end
 
+  defp publish_args(
+         %Activity{
+           id: activity_id,
+           data: %{"type" => "Delete", "actor" => actor, "object" => object}
+         } = activity
+       )
+       when is_binary(actor) and actor != "" and actor == object do
+    # Actor cleanup may remove the stored Delete before its Oban job starts.
+    # Keep only actor-level Deletes durable: allowing Create or ordinary object
+    # Delete snapshots here could publish stale work after intentional removal.
+    %{"activity_id" => activity_id, "activity_data" => activity.data}
+  end
+
   defp publish_args(%Activity{id: activity_id}), do: %{"activity_id" => activity_id}
 
   # Job Worker Callbacks
 
-  @spec perform(atom(), module(), any()) :: {:ok, any()} | {:error, any()}
-  def perform(:publish_one, module, params) do
-    apply(module, :publish_one, [params])
-  end
-
-  def perform(:publish, activity) do
-    Logger.debug(fn -> "Running publish for #{activity.data["id"]}" end)
-
-    %User{} = actor = User.get_cached_by_ap_id(activity.data["actor"])
-    Publisher.publish(actor, activity)
-  end
+  def perform(:publish, activity), do: perform(:publish, activity, [])
 
   def perform(:incoming_ap_doc, params) do
     Logger.debug("Handling incoming AP activity")
@@ -237,6 +273,18 @@ defmodule Pleroma.Web.Federator do
     end
   end
 
+  @spec perform(atom(), module(), any()) :: {:ok, any()} | {:error, any()}
+  def perform(:publish_one, module, params) do
+    apply(module, :publish_one, [params])
+  end
+
+  def perform(:publish, activity, options) when is_list(options) do
+    Logger.debug(fn -> "Running publish for #{activity.data["id"]}" end)
+
+    %User{} = actor = User.get_cached_by_ap_id(activity.data["actor"])
+    Publisher.publish(actor, activity, options)
+  end
+
   defp handle_incoming_or_duplicate(params) do
     BridgyCompat.handle_incoming(params, fn reconciled ->
       Pleroma.Nostr.MostrCompat.handle_incoming(reconciled, &handle_reconciled_incoming/1)
@@ -250,6 +298,21 @@ defmodule Pleroma.Web.Federator do
 
       %Activity{} = activity ->
         maybe_reprocess_colliding_activity(activity, params)
+    end
+  end
+
+  # Some worker-driven peers reuse an exact Follow URI after the old Follow
+  # has been undone. Let an identity-matched Follow reach Pipeline, where the
+  # persisted matching Undo and current relationship state are checked before
+  # any side effects can run. Other activity ID collisions remain terminal.
+  defp maybe_reprocess_colliding_activity(
+         %Activity{data: stored},
+         %{"type" => "Follow"} = params
+       ) do
+    if same_follow_identity?(stored, params) do
+      Transmogrifier.handle_incoming(params)
+    else
+      {:error, :already_present}
     end
   end
 
@@ -285,4 +348,9 @@ defmodule Pleroma.Web.Federator do
 
   defp maybe_reprocess_colliding_activity(%Activity{}, _params),
     do: {:error, :already_present}
+
+  defp same_follow_identity?(stored, incoming) do
+    Enum.all?(["id", "type", "actor"], fn key -> stored[key] == incoming[key] end) and
+      Utils.get_ap_id(stored["object"]) == Utils.get_ap_id(incoming["object"])
+  end
 end

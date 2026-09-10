@@ -57,7 +57,8 @@ defmodule Pleroma.Web.ApiSpec.CastAndValidate do
 
       {:error, reason} ->
         Logger.error(
-          "Strict ApiSpec request denied for #{conn.request_path} in #{operation_id}: #{inspect(reason)}"
+          "Strict ApiSpec request denied for #{conn.request_path} in #{operation_id}: " <>
+            inspect(validation_diagnostics(reason))
         )
 
         opts = render_error.init(reason)
@@ -152,6 +153,24 @@ defmodule Pleroma.Web.ApiSpec.CastAndValidate do
         OpenApiSpex.cast_and_validate(spec, operation, conn, content_type, cast_opts)
     end
   end
+
+  # OpenApiSpex error values and metadata can contain the entire submitted body.
+  # Keep bounded schema diagnostics, not passwords, tokens, or arbitrary map keys.
+  defp validation_diagnostics(errors) do
+    errors
+    |> List.wrap()
+    |> Enum.take(20)
+    |> Enum.map(fn
+      %{reason: reason, path: path} when is_atom(reason) and is_list(path) ->
+        %{reason: reason, path: path |> Enum.take(16) |> Enum.map(&diagnostic_path_part/1)}
+
+      _error ->
+        %{reason: :invalid_request}
+    end)
+  end
+
+  defp diagnostic_path_part(part) when is_atom(part) or is_integer(part), do: part
+  defp diagnostic_path_part(_part), do: :field
 
   defp list_items_to_string(list) do
     Enum.map(list, fn

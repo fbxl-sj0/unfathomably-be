@@ -79,7 +79,8 @@ defmodule Pleroma.Web.AdminAPI.UserControllerTest do
 
       with_mock Pleroma.Web.Federator,
         publish: fn _ -> nil end,
-        perform: fn _, _ -> nil end do
+        perform: fn _, _ -> nil end,
+        perform: fn _, _, _ -> nil end do
         conn =
           conn
           |> put_req_header("accept", "application/json")

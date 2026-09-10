@@ -294,11 +294,12 @@ defmodule Pleroma.FollowingRelationship do
       query,
       [_, user_actor: user_actor],
       fragment(
-        # "(actor's domain NOT in domain_blocks) OR (actor IS in followed AP IDs)"
+        # Materialize the followed-actor exception once. A plain subselect can
+        # be costed per actor rescan and make notifications scan the user table.
         """
         NOT (ap_id_host(?) = ANY(?)) OR
-          ? = ANY(SELECT ap_id FROM users AS u INNER JOIN following_relationships AS fr
-            ON u.id = fr.following_id WHERE fr.follower_id = ? AND fr.state = ?)
+          ? = ANY(ARRAY(SELECT ap_id FROM users AS u INNER JOIN following_relationships AS fr
+            ON u.id = fr.following_id WHERE fr.follower_id = ? AND fr.state = ?))
         """,
         user_actor.ap_id,
         ^domain_blocks,

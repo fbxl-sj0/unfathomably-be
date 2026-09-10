@@ -206,11 +206,16 @@ defmodule Pleroma.Web.ActivityPub.Builder do
 
   defp announce_activity_id(_actor, _object), do: Utils.generate_activity_id()
 
-  @spec delete(User.t(), String.t()) :: {:ok, map(), keyword()}
-  def delete(actor, object_id) do
+  @spec delete(User.t(), String.t(), keyword()) :: {:ok, map(), keyword()}
+  def delete(actor, object_id, opts \\ []) do
     object = Object.normalize(object_id, fetch: false)
 
     user = !object && User.get_cached_by_ap_id(object_id)
+
+    bcc =
+      opts
+      |> Keyword.get(:bcc, [])
+      |> ap_id_list()
 
     to =
       case {object, user} do
@@ -230,6 +235,7 @@ defmodule Pleroma.Web.ActivityPub.Builder do
      %{
        "id" => Utils.generate_activity_id(),
        "actor" => actor.ap_id,
+       "bcc" => bcc,
        "object" => object_id,
        "to" => to,
        "type" => "Delete"
@@ -470,8 +476,11 @@ defmodule Pleroma.Web.ActivityPub.Builder do
   # Re-rendering the same edit must not create a second logical ActivityPub
   # activity at receiving servers. Include both the object identity and its
   # revision timestamp so two objects edited at the same instant remain
-  # distinct. Actor and profile updates without revision metadata keep the
-  # historical random identifier because there is no stable revision to name.
+  # distinct. The identifier must be a real local activity route: URL fragments
+  # are never sent in HTTP requests, so a peer dereferencing an actor#updates
+  # identifier would receive the actor document instead of this Update.
+  # Actor and profile updates without revision metadata keep the historical
+  # random identifier because there is no stable revision to name.
   defp update_activity_id(
          %User{ap_id: actor_ap_id},
          %{"id" => object_ap_id, "updated" => updated}
@@ -483,7 +492,7 @@ defmodule Pleroma.Web.ActivityPub.Builder do
       |> :crypto.hash([object_ap_id, 0, updated])
       |> Base.url_encode64(padding: false)
 
-    "#{actor_ap_id}#updates/#{revision}"
+    "#{Pleroma.Web.Endpoint.url()}/activities/#{revision}"
   end
 
   defp update_activity_id(_actor, _object), do: Utils.generate_activity_id()
@@ -752,23 +761,25 @@ defmodule Pleroma.Web.ActivityPub.Builder do
 
   @spec event(ActivityDraft.t()) :: {:ok, map(), keyword()}
   def event(%ActivityDraft{} = draft) do
-    data = %{
-      "type" => "Event",
-      "to" => draft.to,
-      "cc" => draft.cc,
-      "name" => draft.params[:name],
-      "content" => draft.content_html,
-      "context" => draft.context,
-      "attachment" => draft.attachments,
-      "actor" => draft.user.ap_id,
-      "tag" => Keyword.values(draft.tags) |> Enum.uniq(),
-      "joinMode" => draft.params[:join_mode] || "free",
-      "location" => draft.location,
-      "location_id" => draft.location_id,
-      "location_provider" => draft.location_provider,
-      "startTime" => draft.start_time,
-      "endTime" => draft.end_time
-    }
+    data =
+      %{
+        "type" => "Event",
+        "to" => draft.to,
+        "cc" => draft.cc,
+        "name" => draft.params[:name],
+        "content" => draft.content_html,
+        "context" => draft.context,
+        "attachment" => draft.attachments,
+        "actor" => draft.user.ap_id,
+        "tag" => Keyword.values(draft.tags) |> Enum.uniq(),
+        "joinMode" => draft.params[:join_mode] || "free",
+        "location" => draft.location,
+        "location_id" => draft.location_id,
+        "location_provider" => draft.location_provider,
+        "startTime" => draft.start_time,
+        "endTime" => draft.end_time
+      }
+      |> Map.reject(fn {_key, value} -> is_nil(value) end)
 
     {:ok, data, []}
   end

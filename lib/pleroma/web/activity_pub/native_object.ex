@@ -25,15 +25,23 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
   ownership and attachment limits used for ordinary posts.
   """
 
+  alias Pleroma.Activity
+  alias Pleroma.AudioLibrary
   alias Pleroma.BookShelfEntry
   alias Pleroma.Formatter
+  alias Pleroma.GroupMembership
+  alias Pleroma.Object
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.Builder
+  alias Pleroma.Web.ActivityPub.CoordinationResponse
   alias Pleroma.Web.ActivityPub.Marketplace
   alias Pleroma.Web.ActivityPub.NeoDBActivityDiscovery
   alias Pleroma.Web.ActivityPub.Pipeline
   alias Pleroma.Web.ActivityPub.Utils
+  alias Pleroma.Web.ActivityPub.Visibility
   alias Pleroma.Web.CommonAPI.ActivityDraft
+  alias Pleroma.Web.Endpoint
+  alias Pleroma.Web.FederatedTarget
 
   @namespace "https://unfathomably.social/ns#"
   @family_field @namespace <> "family"
@@ -42,12 +50,56 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
   @secondary_field @namespace <> "secondary"
   @reference_field @namespace <> "reference"
   @software_project_type @namespace <> "SoftwareProject"
+  @coordination_context %{
+    # Existing Mutual Aid implementations use the historical ValueFlows IRI
+    # while current RDF-native implementations use the ontology IRI. Keep the
+    # legacy prefix for the object types already on the wire, but resolve every
+    # compact property we emit through the current vocabulary so JSON-LD stores
+    # do not silently discard lifecycle and participant data.
+    "ValueFlows" => "https://w3id.org/valueflows#",
+    "vf" => "https://w3id.org/valueflows/ont/vf#",
+    "action" => "vf:action",
+    "finished" => "vf:finished",
+    "hasEnd" => "vf:hasEnd",
+    "hasNumericalValue" => "vf:hasNumericalValue",
+    "hasUnit" => "vf:hasUnit",
+    "maid" => "https://mutual-aid.app/ns/core#",
+    "pair" => "http://virtual-assembly.org/ontologies/pair#",
+    "provider" => %{"@id" => "vf:provider", "@type" => "@id"},
+    "publishes" => %{"@id" => "vf:publishes", "@type" => "@id"},
+    "purpose" => "vf:purpose",
+    "receiver" => %{"@id" => "vf:receiver", "@type" => "@id"},
+    "reciprocal" => "ValueFlows:reciprocal",
+    "resource" => @namespace <> "resource",
+    "resourceQuantity" => "vf:resourceQuantity",
+    "satisfies" => %{"@id" => "vf:satisfies", "@type" => "@id"},
+    "skills" => @namespace <> "skills",
+    "state" => @namespace <> "state"
+  }
+  @coordination_proposal_types [
+    "ValueFlows:Proposal",
+    "https://w3id.org/valueflows#Proposal",
+    "https://w3id.org/valueflows/ont/vf#Proposal",
+    "vf:Proposal",
+    "maid:Offer",
+    "https://mutual-aid.app/ns/core#Offer",
+    "maid:Request",
+    "https://mutual-aid.app/ns/core#Request"
+  ]
+  @coordination_request_types [
+    "maid:Request",
+    "https://mutual-aid.app/ns/core#Request"
+  ]
 
   @templates %{
     "audio" => %{type: "Audio", kind: "audio_release"},
     "video" => %{type: "Video", kind: "video"},
     "longform" => %{type: "Article", kind: "longform_article"},
-    "photo" => %{type: "Image", kind: "photo_story"},
+    # Pixelfed and the broader microblogging ecosystem model a social photo
+    # post as a Note with image attachments. A top-level Image is a media
+    # object, and stock Pixelfed acknowledges but intentionally ignores it.
+    # Keep the richer photo identity in the native family and kind fields.
+    "photo" => %{type: "Note", kind: "photo_story"},
     "books" => %{type: "Review", kind: "book_review"},
     "bookmarks" => %{type: "Note", kind: "bookmark"},
     "software" => %{type: "Ticket", kind: "software_ticket"},
@@ -166,7 +218,9 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
       "duration" => {:text, 80},
       "elevation_gain" => {:decimal, 7, 2},
       "elevation_loss" => {:decimal, 7, 2},
+      "latitude" => {:decimal_range, 3, 6, -90, 90},
       "location" => {:text, 160},
+      "longitude" => {:decimal_range, 3, 6, -180, 180},
       "route_kind" => {:enum, ~w[trail hike run ride walk paddle other]},
       "start_time" => :datetime,
       "tags" => {:text, 200}
@@ -182,6 +236,7 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
       "location" => {:text, 160},
       "purpose" => {:enum, ~w[offer request]},
       "quantity" => {:decimal, 9, 2},
+      "response_kind" => {:enum, ~w[proposal commitment]},
       "resource" => {:text, 200},
       "skills" => {:text, 200},
       "unit" => {:text, 40}
@@ -213,10 +268,24 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
   @maximum_media_count 4
   @maximum_field_count 16
   @visibility_values ~w[public unlisted private]
+  @forgefed_ticket_actor_types ~w[Project Repository TicketTracker]
+  @editable_update_families ~w[audio longform routes video]
+  @wanderer_metric_tag_names ~w[category difficulty distance duration elevation_gain elevation_loss]
+  @preserved_update_fields ~w[
+    id published actor attributedTo to cc bto bcc audience context inReplyTo library libraryName
+    channel
+  ]
+  @preserved_update_media_fields ~w[
+    attachment bitrate duration icon mediaType size url uuid views
+  ]
 
   @spec create(User.t(), map()) :: {:ok, Pleroma.Activity.t()} | {:error, term()}
   def create(%User{} = user, params) when is_map(params) do
     with {:ok, family, template} <- validate_template(param(params, :template)),
+         {:ok, audio_library} <-
+           validate_audio_library(user, family, param(params, :library_id)),
+         {:ok, video_channel} <-
+           validate_video_channel(user, family, param(params, :channel_group_id)),
          {:ok, title} <-
            validate_required_text(param(params, :title), "Title", @maximum_title_length),
          {:ok, content} <- validate_required_text(param(params, :content), "Description", nil),
@@ -229,20 +298,28 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
          {:ok, reference} <- validate_reference(param(params, :reference_url)),
          {:ok, media_ids} <- validate_media_ids(param(params, :media_ids)),
          {:ok, fields} <- prepare_fields(family, param(params, :fields), params, template),
+         fields <- put_video_channel_name(fields, video_channel),
          :ok <- validate_workflow(family, fields, reference, media_ids),
-         {:ok, visibility} <- validate_visibility(param(params, :visibility)),
-         {:ok, draft} <-
-           ActivityDraft.create(user, %{
+         {:ok, coordination_source} <-
+           validate_coordination_source(user, family, fields, reference),
+         {:ok, visibility} <- validate_coordination_visibility(fields, param(params, :visibility)),
+         visibility <- coordination_visibility(fields, visibility),
+         draft_params <-
+           %{
              content_type: "text/plain",
              media_ids: media_ids,
              sensitive: is_binary(spoiler_text),
              spoiler_text: spoiler_text || "",
              status: content,
              visibility: visibility
-           }),
+           }
+           |> maybe_put(:group_id, video_channel && video_channel.id),
+         {:ok, draft} <-
+           ActivityDraft.create(user, draft_params),
          object <-
-           build_object(
-             draft.object,
+           draft.object
+           |> put_plain_text_source(content)
+           |> build_object(
              user,
              family,
              template,
@@ -250,20 +327,268 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
              reference,
              fields,
              visibility
+           )
+           |> put_audio_library(audio_library)
+           |> put_coordination_commitment(coordination_source),
+         recipients <-
+           Enum.uniq(
+             draft.to ++
+               draft.cc ++
+               AudioLibrary.audience(audio_library) ++
+               coordination_recipients(coordination_source)
            ),
-         recipients <- Enum.uniq(draft.to ++ draft.cc),
          {:ok, create_data, _meta} <- Builder.create(user, object, recipients),
+         create_data <- put_audio_library_delivery(create_data, audio_library),
          {:ok, create_data} <- Marketplace.add_peer_recipients(create_data, object),
-         {:ok, activity, _meta} <- Pipeline.common_pipeline(create_data, local: true) do
+         {:ok, activity, _meta} <- Pipeline.common_pipeline(create_data, local: true),
+         :ok <- maybe_publish_forgefed_ticket_offer(user, family, object, fields, reference),
+         %Activity{} = activity <- Activity.get_by_id_with_object(activity.id) do
       {:ok, activity}
+    else
+      nil -> {:error, :native_object_not_found}
+      error -> error
     end
   end
 
   def create(_user, _params), do: {:error, "Invalid native object request"}
 
+  # ForgeFed issue trackers accept a Ticket as the embedded object of an Offer,
+  # then return the authoritative issue URI in Accept.result. The ordinary
+  # Create above remains the local, streamable status; this second activity is
+  # the protocol transaction that asks a known remote tracker to create its
+  # native issue. Arbitrary repository links are deliberately not contacted.
+  defp maybe_publish_forgefed_ticket_offer(
+         %User{} = user,
+         "software",
+         object,
+         fields,
+         reference
+       ) do
+    target = fields["repository"] || reference
+
+    case forgefed_ticket_target(target) do
+      %User{} = tracker ->
+        target = tracker.ap_id
+
+        ticket =
+          %{
+            "type" => "Ticket",
+            "attributedTo" => user.ap_id,
+            "summary" => object["name"],
+            "content" => object["content"],
+            "mediaType" => object["mediaType"] || "text/html",
+            "context" => target
+          }
+          |> maybe_put("source", forgefed_ticket_source(object["source"]))
+
+        offer = %{
+          "@context" => [
+            "https://www.w3.org/ns/activitystreams",
+            "https://forgefed.org/ns"
+          ],
+          "id" => forgefed_offer_id(user.ap_id, object["id"]),
+          "type" => "Offer",
+          "actor" => user.ap_id,
+          "to" => [target],
+          "cc" => [],
+          "context" => object["id"],
+          "target" => target,
+          "published" => object["published"] || Utils.make_date(),
+          "object" => ticket
+        }
+
+        case Pipeline.common_pipeline(offer, local: true) do
+          {:ok, %Activity{}, _meta} -> :ok
+          {:error, _reason} = error -> error
+        end
+
+      nil ->
+        :ok
+    end
+  end
+
+  defp maybe_publish_forgefed_ticket_offer(_user, _family, _object, _fields, _reference),
+    do: :ok
+
+  # Vervis parses ForgeFed Ticket source as Pandoc Markdown. Keep the ordinary
+  # local object's editable source unchanged, but advertise the embedded Ticket
+  # using the interoperable media type expected by a native issue tracker.
+  defp forgefed_ticket_source(%{"content" => content})
+       when is_binary(content) and content != "" do
+    %{
+      "content" => content,
+      "mediaType" => "text/markdown; variant=Pandoc"
+    }
+  end
+
+  defp forgefed_ticket_source(_source), do: nil
+
+  defp forgefed_ticket_target(target) when is_binary(target) do
+    case User.get_cached_by_ap_id(target) do
+      %User{local: false, actor_type: actor_type} = user
+      when actor_type in @forgefed_ticket_actor_types ->
+        user
+
+      _ ->
+        nil
+    end
+  end
+
+  defp forgefed_ticket_target(_target), do: nil
+
+  defp forgefed_offer_id(actor_id, ticket_id)
+       when is_binary(actor_id) and is_binary(ticket_id) do
+    digest =
+      :crypto.hash(:sha256, actor_id <> <<0>> <> ticket_id <> <<0>> <> "ForgeFedOffer")
+      |> Base.url_encode64(padding: false)
+
+    Endpoint.url() <> "/activities/" <> digest
+  end
+
+  @doc "Updates an author-owned editable Worlds object through its bounded vocabulary."
+  @spec update(User.t(), String.t(), map()) ::
+          {:ok, Activity.t()} | {:error, term()}
+  def update(%User{} = user, activity_id, params)
+      when is_binary(activity_id) and is_map(params) do
+    with %Activity{} = activity <- Activity.get_by_id_with_object(activity_id),
+         %Object{} = original <- Object.normalize(activity, fetch: false),
+         {:ok, family, template} <- validate_template(param(params, :template)),
+         true <- family in @editable_update_families or {:error, :unsupported_template},
+         :ok <- validate_native_update_target(user, activity, original, family),
+         {:ok, title} <-
+           validate_required_text(param(params, :title), "Title", @maximum_title_length),
+         {:ok, content} <- validate_required_text(param(params, :content), "Description", nil),
+         {:ok, spoiler_text} <-
+           validate_optional_text(
+             param(params, :spoiler_text) || "",
+             "Content warning",
+             @maximum_spoiler_text_length
+           ),
+         {:ok, reference} <- validate_reference(param(params, :reference_url)),
+         {:ok, media_ids} <- validate_media_ids(param(params, :media_ids)),
+         {:ok, fields} <- prepare_fields(family, param(params, :fields), params, template),
+         :ok <-
+           validate_workflow(
+             family,
+             fields,
+             reference,
+             update_media_for_validation(media_ids, original)
+           ),
+         {:ok, visibility} <- validate_visibility(param(params, :visibility)),
+         :ok <- validate_unchanged_visibility(original, visibility),
+         draft_params <- %{
+           content_type: "text/plain",
+           media_ids: media_ids,
+           sensitive: is_binary(spoiler_text),
+           spoiler_text: spoiler_text || "",
+           status: content,
+           visibility: visibility
+         },
+         {:ok, draft} <- ActivityDraft.create(user, draft_params),
+         object <-
+           draft.object
+           |> put_plain_text_source(content)
+           |> build_object(user, family, template, title, reference, fields, visibility)
+           |> preserve_update_identity(original.data)
+           |> refresh_update_template_fields(family, title, reference, fields)
+           |> Map.put("updated", Utils.make_date()),
+         {:ok, update_data, _meta} <- Builder.update(user, object),
+         update_data <- put_native_update_delivery(update_data, family, original.data),
+         {:ok, update, _meta} <- Pipeline.common_pipeline(update_data, local: true),
+         :ok <- Pleroma.Web.ActivityPub.Utils.maybe_handle_group_updates(update),
+         %Activity{} = updated_activity <- Activity.get_by_id_with_object(activity.id) do
+      {:ok, updated_activity}
+    else
+      nil -> {:error, :not_found}
+      {:error, _reason} = error -> error
+      _ -> {:error, "The native object could not be updated"}
+    end
+  end
+
+  def update(_user, _activity_id, _params), do: {:error, "Invalid native object request"}
+
+  defp validate_native_update_target(
+         %User{id: user_id},
+         %Activity{data: %{"type" => "Create"}} = activity,
+         %Object{data: %{@family_field => object_family}},
+         family
+       )
+       when family in @editable_update_families and object_family == family do
+    case Activity.user_actor(activity) do
+      %User{id: ^user_id} -> :ok
+      _ -> {:error, :forbidden}
+    end
+  end
+
+  defp validate_native_update_target(_user, _activity, _object, _family),
+    do: {:error, "Only an authored editable native object can be edited here"}
+
+  defp validate_unchanged_visibility(original, visibility) do
+    if Visibility.get_visibility(original) == visibility do
+      :ok
+    else
+      {:error, "A native object's audience cannot be changed while editing"}
+    end
+  end
+
+  defp preserve_update_identity(object, original) do
+    object
+    |> preserve_fields(original, @preserved_update_fields)
+    |> preserve_update_media(original)
+  end
+
+  defp preserve_update_media(%{"attachment" => attachment} = object, _original)
+       when attachment not in [nil, []],
+       do: object
+
+  defp preserve_update_media(object, original) do
+    # The native editor currently sends metadata-only edits without selecting
+    # the already-uploaded file again. ActivityDraft represents that omission
+    # as an empty attachment list, which must not turn a playable Audio or Video
+    # object into a metadata-only shell. A non-empty replacement remains usable.
+    preserve_fields(object, original, @preserved_update_media_fields)
+  end
+
+  # Metadata-only edits retain the attachment already stored on the object.
+  # Workflow validation therefore needs to see that media even though no new
+  # upload IDs were submitted and preserve_update_media/2 restores it later.
+  defp update_media_for_validation([], %{data: data}) when is_map(data) do
+    data
+    |> Map.get("attachment")
+    |> List.wrap()
+  end
+
+  defp update_media_for_validation(media_ids, _original), do: media_ids
+
+  defp refresh_update_template_fields(object, "audio", title, reference, fields) do
+    put_template_fields(object, "audio", title, reference, fields)
+  end
+
+  defp refresh_update_template_fields(object, "routes", title, reference, fields) do
+    put_template_fields(object, "routes", title, reference, fields)
+  end
+
+  defp refresh_update_template_fields(object, _family, _title, _reference, _fields), do: object
+
+  defp preserve_fields(object, original, fields) do
+    Enum.reduce(fields, object, fn field, result ->
+      case Map.fetch(original, field) do
+        {:ok, value} -> Map.put(result, field, value)
+        :error -> Map.delete(result, field)
+      end
+    end)
+  end
+
+  # The standard Mastodon source endpoint reads ActivityStreams `source`.
+  # Keep the exact submitted text here instead of asking an editor to reverse
+  # rendered HTML, which is lossy for paragraphs, links, and long-form work.
+  defp put_plain_text_source(object, content) do
+    Map.put(object, "source", %{"content" => content, "mediaType" => "text/plain"})
+  end
+
   defp build_object(object, user, family, template, title, reference, fields, visibility) do
     object
-    |> Map.put("id", Utils.generate_object_id())
+    |> Map.put("id", native_object_id(family))
     |> Map.put("published", Utils.make_date())
     |> Map.put("type", object_type(template, family, fields))
     |> Map.put("actor", user.ap_id)
@@ -278,6 +603,16 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
     |> put_template_fields(family, title, reference, fields)
     |> put_discovery_hints(family, visibility)
   end
+
+  # Wanderer v0.20 identifies Trail activities by this canonical path before
+  # parsing the embedded Note. Giving native routes a stable, dereferenceable
+  # Trail identity also keeps later likes, replies, updates, and deletes tied to
+  # the same remote record instead of requiring recipient-specific rewrites.
+  defp native_object_id("routes") do
+    Endpoint.url() <> "/api/v1/trail/" <> Ecto.UUID.generate()
+  end
+
+  defp native_object_id(_family), do: Utils.generate_object_id()
 
   # Manyfold uses Mastodon's object-level indexable and discoverable terms to
   # decide whether a federated model belongs in its public catalogue. Keep the
@@ -300,15 +635,91 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
   defp object_type(_template, "books", %{"book_action" => "comment"}), do: "Comment"
   defp object_type(_template, "books", %{"book_action" => "quote"}), do: "Quotation"
   defp object_type(_template, "markets", %{"listing_type" => "request"}), do: "maid:Request"
+
+  # Bonfire currently has native Intent federation but no incoming Commitment
+  # adapter. It searches multi-valued ActivityPub types in order, so keeping
+  # Commitment first preserves the authoritative ValueFlows meaning while the
+  # Intent type lets Bonfire retain useful native coordination state. Note stays
+  # last for general ActivityPub implementations that understand neither type.
+  defp object_type(_template, "coordination", %{"response_kind" => "commitment"}),
+    do: ["ValueFlows:Commitment", "ValueFlows:Intent", "Note"]
+
+  defp object_type(_template, "coordination", %{"purpose" => "request"}),
+    do: ["ValueFlows:Proposal", "maid:Request"]
+
+  defp object_type(_template, "coordination", _fields),
+    do: ["ValueFlows:Proposal", "maid:Offer"]
+
   defp object_type(template, _family, _fields), do: template.type
 
   defp object_kind(_template, "books", %{"book_action" => "comment"}), do: "book_comment"
   defp object_kind(_template, "books", %{"book_action" => "quote"}), do: "book_quote"
+
+  defp object_kind(_template, "coordination", %{"response_kind" => "commitment"}),
+    do: "coordination_commitment"
+
   defp object_kind(template, _family, _fields), do: template.kind
 
   defp put_template_fields(object, "audio", _title, reference, fields) do
+    audio_url = first_attachment_url(object) || reference
+    artist_name = fields["artist"]
+    album_name = fields["album"] || object["name"]
+    published = object["published"]
+    actor = object["actor"]
+    object_id = object["id"]
+
+    artist = %{
+      "type" => "Artist",
+      "id" => object_id <> "/music/artist",
+      "name" => artist_name,
+      "published" => published,
+      "attributedTo" => actor,
+      "tag" => []
+    }
+
+    artist_credit = %{
+      "type" => "ArtistCredit",
+      "id" => object_id <> "/music/artist-credit",
+      "artist" => artist,
+      "joinphrase" => "",
+      "credit" => artist_name,
+      "index" => 0,
+      "published" => published
+    }
+
+    album =
+      %{
+        "type" => "Album",
+        "id" => object_id <> "/music/album",
+        "name" => album_name,
+        "published" => published,
+        "attributedTo" => actor,
+        "artist_credit" => [artist_credit],
+        "tag" => []
+      }
+      |> maybe_put("released", fields["release_date"])
+
+    track =
+      %{
+        "type" => "Track",
+        "id" => object_id <> "/music/track",
+        "name" => object["name"],
+        "published" => published,
+        "attributedTo" => actor,
+        "artist_credit" => [artist_credit],
+        "album" => album,
+        "position" => fields["track_number"] || 1,
+        "tag" => []
+      }
+      |> maybe_put("license", fields["license"])
+
     object
-    |> maybe_put("url", first_attachment_url(object) || reference)
+    |> Map.put("updated", object["published"])
+    |> Map.put("track", track)
+    |> maybe_put("url", audio_links(audio_url, object))
+    |> maybe_put("bitrate", first_attachment_value(object, "bitrate"))
+    |> maybe_put("duration", first_attachment_value(object, "duration"))
+    |> maybe_put("size", first_attachment_value(object, "size"))
     |> maybe_put("artist", fields["artist"])
     |> maybe_put("album", fields["album"])
     |> maybe_put("trackNumber", fields["track_number"])
@@ -318,12 +729,19 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
   end
 
   defp put_template_fields(object, "video", _title, reference, fields) do
+    video_url = first_attachment_url(object) || reference
+
     object
-    |> maybe_put("url", first_attachment_url(object) || reference)
+    |> Map.put("uuid", native_video_uuid(object["id"]))
+    |> Map.put("views", 0)
+    |> Map.put("duration", native_video_duration(object))
+    |> Map.put("mediaType", "text/html")
+    |> Map.put("icon", native_video_icon())
+    |> maybe_put("url", native_video_links(video_url, object))
     |> maybe_put("channel", fields["channel"])
-    |> maybe_put("category", fields["category"])
-    |> maybe_put("language", fields["language"])
-    |> maybe_put("tags", fields["tags"])
+    |> maybe_put("language", remote_identifier(fields["language"]))
+    |> maybe_put("tag", topic_tags(fields["tags"]))
+    |> maybe_put("licence", remote_identifier(fields["license"]))
     |> maybe_put("license", fields["license"])
   end
 
@@ -340,7 +758,10 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
 
   defp put_template_fields(object, "photo", _title, reference, fields) do
     object
-    |> maybe_put("url", first_attachment_url(object) || reference)
+    # A social photo remains a Note whose identity is its ActivityPub object.
+    # Putting the image URL here makes Pixelfed treat the file as the status
+    # URI and later address replies and Likes to media instead of the Note.
+    |> maybe_put("url", reference)
     |> maybe_put("album", fields["album"])
     |> maybe_put("takenAt", fields["taken_at"])
     |> maybe_put("license", fields["license"])
@@ -472,9 +893,10 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
     |> maybe_put("elevationLoss", fields["elevation_loss"])
     |> maybe_put("routeKind", fields["route_kind"])
     |> maybe_put("startTime", fields["start_time"])
-    |> maybe_put_location(fields["location"])
+    |> maybe_put_route_location(fields["location"], fields["latitude"], fields["longitude"])
     |> maybe_put("tag", topic_tags(fields["tags"]))
     |> put_wanderer_tags(fields)
+    |> put_wanderer_gpx_attachment(resource_url)
   end
 
   defp put_template_fields(object, "culture", title, reference, fields) do
@@ -490,6 +912,19 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
     |> Map.update("tag", [catalog], &(List.wrap(&1) ++ [catalog]))
   end
 
+  defp put_template_fields(
+         object,
+         "coordination",
+         title,
+         reference,
+         %{"response_kind" => "commitment"}
+       ) do
+    object
+    |> put_coordination_context()
+    |> maybe_put("target", reference)
+    |> Map.put("pair:label", title)
+  end
+
   defp put_template_fields(object, "coordination", title, reference, fields) do
     purpose = fields["purpose"] || "offer"
     local_actor = object["actor"] || object["attributedTo"]
@@ -497,7 +932,7 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
     intent =
       %{
         "action" => fields["flow_action"] || "transfer",
-        "name" => title,
+        "name" => fields["resource"] || title,
         "type" => "ValueFlows:Intent"
       }
       |> maybe_put("resource", fields["resource"])
@@ -508,9 +943,19 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
       |> maybe_put_intent_participant(purpose, local_actor)
 
     object
+    |> put_coordination_context()
     |> maybe_put("target", reference)
     |> Map.put("purpose", purpose)
-    |> Map.put("publishes", [intent])
+    |> Map.put("pair:label", title)
+    |> Map.put("publishes", [
+      %{
+        "id" => object["id"] <> "#proposed-intent",
+        "type" => "ValueFlows:ProposedIntent",
+        "attributedTo" => object["attributedTo"],
+        "reciprocal" => false,
+        "publishes" => Map.put(intent, "id", object["id"] <> "#intent")
+      }
+    ])
   end
 
   defp put_template_fields(object, "publishing", title, reference, fields) do
@@ -614,7 +1059,16 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
         {name, value} -> [%{"content" => value, "name" => name, "type" => "Note"}]
       end)
 
-    Map.update(object, "tag", metric_tags, &(List.wrap(&1) ++ metric_tags))
+    existing_tags =
+      object
+      |> Map.get("tag", [])
+      |> List.wrap()
+      |> Enum.reject(fn
+        %{"name" => name, "type" => "Note"} when name in @wanderer_metric_tag_names -> true
+        _tag -> false
+      end)
+
+    Map.put(object, "tag", existing_tags ++ metric_tags)
   end
 
   defp topic_tags(nil), do: nil
@@ -686,6 +1140,18 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
     Map.put(object, "location", %{"type" => "Place", "name" => location})
   end
 
+  defp maybe_put_route_location(object, nil, nil, nil), do: object
+
+  defp maybe_put_route_location(object, name, latitude, longitude) do
+    location =
+      %{"type" => "Place"}
+      |> maybe_put("name", name)
+      |> maybe_put("latitude", latitude)
+      |> maybe_put("longitude", longitude)
+
+    Map.put(object, "location", location)
+  end
+
   defp maybe_put_resource_quantity(object, nil, _unit), do: object
 
   defp maybe_put_resource_quantity(object, quantity, unit) do
@@ -740,28 +1206,62 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
   # The wire protocol still represents the first two as offers and the last as
   # a request. A zero price is added only for an explicitly shared giveaway,
   # because stock Flohmarkt requires a price and currency for imported items.
-  defp normalize_workflow_fields("markets", %{"listing_mode" => "giveaway"} = fields) do
-    fields = Map.put(fields, "listing_type", "offer")
+  #
+  # Coordinates are an interoperability detail rather than an authoring field.
+  # A client may obtain them from a map or device location, but this boundary
+  # reduces them to an approximate area and discards them unless the author has
+  # explicitly enabled marketplace delivery. This keeps privacy independent of
+  # the particular frontend used to create the listing.
+  defp normalize_workflow_fields("markets", fields) do
+    fields =
+      case fields["listing_mode"] do
+        "giveaway" ->
+          fields = Map.put(fields, "listing_type", "offer")
 
-    if fields["share_with_marketplaces"] == true do
-      Map.put(fields, "price", "0.00")
-    else
-      fields
-      |> Map.delete("price")
-      |> Map.delete("currency")
-    end
+          if fields["share_with_marketplaces"] == true do
+            Map.put(fields, "price", "0.00")
+          else
+            fields
+            |> Map.delete("price")
+            |> Map.delete("currency")
+          end
+
+        "wanted" ->
+          fields
+          |> Map.put("listing_type", "request")
+          |> Map.put("share_with_marketplaces", false)
+
+        "sell" ->
+          Map.put(fields, "listing_type", "offer")
+
+        _other ->
+          fields
+      end
+
+    normalize_marketplace_coordinates(fields)
   end
-
-  defp normalize_workflow_fields("markets", %{"listing_mode" => "wanted"} = fields) do
-    fields
-    |> Map.put("listing_type", "request")
-    |> Map.put("share_with_marketplaces", false)
-  end
-
-  defp normalize_workflow_fields("markets", %{"listing_mode" => "sell"} = fields),
-    do: Map.put(fields, "listing_type", "offer")
 
   defp normalize_workflow_fields(_family, fields), do: fields
+
+  defp normalize_marketplace_coordinates(%{"share_with_marketplaces" => true} = fields) do
+    fields
+    |> round_marketplace_coordinate("latitude")
+    |> round_marketplace_coordinate("longitude")
+  end
+
+  defp normalize_marketplace_coordinates(fields),
+    do: Map.drop(fields, ["latitude", "longitude"])
+
+  defp round_marketplace_coordinate(fields, key) do
+    case Map.fetch(fields, key) do
+      {:ok, value} ->
+        rounded = value |> Decimal.new() |> Decimal.round(2) |> Decimal.to_string(:normal)
+        Map.put(fields, key, rounded)
+
+      :error ->
+        fields
+    end
+  end
 
   defp validate_field_value(_key, nil, _spec), do: {:ok, nil}
   defp validate_field_value(_key, "", _spec), do: {:ok, nil}
@@ -901,6 +1401,15 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
   defp validate_workflow("publishing", _fields, nil, []),
     do: {:error, "Upload the publication or provide its canonical document page"}
 
+  defp validate_workflow(
+         "coordination",
+         %{"response_kind" => "commitment"},
+         reference,
+         _media_ids
+       )
+       when is_binary(reference),
+       do: :ok
+
   defp validate_workflow("coordination", %{"resource" => resource}, _reference, _media_ids)
        when is_binary(resource),
        do: :ok
@@ -919,6 +1428,14 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
 
   defp validate_workflow("software", %{"state" => _state}, nil, _media_ids),
     do: {:error, "Choose the project repository or provide the project object URL"}
+
+  defp validate_workflow("audio", fields, _reference, media_ids) do
+    cond do
+      media_ids == [] -> {:error, "Upload the media file before publishing"}
+      is_nil(fields["artist"]) -> {:error, "Artist or show is required"}
+      true -> :ok
+    end
+  end
 
   defp validate_workflow(family, _fields, _reference, []) when family in ~w[audio video photo],
     do: {:error, "Upload the media file before publishing"}
@@ -954,6 +1471,136 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
     do: {:error, "Choose a federated NeoDB catalog item before tracking or reviewing it"}
 
   defp validate_workflow(_family, _fields, _reference, _media_ids), do: :ok
+
+  # A participant response is resolved from a cached object the responder may
+  # already see. The public endpoint never accepts an organizer actor, Intent
+  # identifier, or audience from the browser. This prevents a crafted request
+  # from turning the coordination form into an arbitrary direct-message or
+  # JSON-LD delivery primitive.
+  defp validate_coordination_source(
+         %User{} = user,
+         "coordination",
+         %{"response_kind" => "commitment"} = fields,
+         reference
+       ) do
+    case Activity.get_create_by_object_ap_id_with_object(reference) do
+      %Activity{} = activity ->
+        if Visibility.visible_for_user?(activity, user) do
+          coordination_source(activity, user, fields)
+        else
+          {:error, "Choose a visible offer or request"}
+        end
+
+      _ ->
+        {:error, "Choose a visible offer or request"}
+    end
+  end
+
+  defp validate_coordination_source(_user, _family, _fields, _reference), do: {:ok, nil}
+
+  defp coordination_source(%Activity{} = activity, %User{} = user, fields) do
+    with %Object{data: %{} = data} <- Object.normalize(activity, fetch: false),
+         true <- coordination_proposal?(data),
+         object_id when is_binary(object_id) <- data["id"],
+         actor when is_binary(actor) <- coordination_actor(data, activity),
+         false <- actor == user.ap_id,
+         {:ok, terms} <- CoordinationResponse.terms(data),
+         {:ok, quantity} <- CoordinationResponse.quantity(terms.quantity, fields["quantity"]) do
+      {:ok,
+       %{
+         actor: actor,
+         data: data,
+         intent: terms.intent,
+         intent_id: terms.intent["id"],
+         object_id: object_id,
+         purpose: coordination_purpose(data),
+         quantity: quantity
+       }}
+    else
+      true -> {:error, "You cannot respond to your own coordination item"}
+      {:error, _reason} = error -> error
+      _ -> {:error, "Choose a visible offer or request"}
+    end
+  end
+
+  defp coordination_proposal?(data) do
+    types = List.wrap(data["type"])
+
+    Enum.any?(types, &(&1 in @coordination_proposal_types))
+  end
+
+  defp coordination_actor(data, activity) do
+    coordination_actor_id(data["actor"]) ||
+      coordination_actor_id(data["attributedTo"]) ||
+      coordination_actor_id(activity.actor)
+  end
+
+  defp coordination_actor_id(value) when is_binary(value), do: value
+  defp coordination_actor_id(%{"id" => value}) when is_binary(value), do: value
+
+  defp coordination_actor_id(values) when is_list(values),
+    do: Enum.find_value(values, &coordination_actor_id/1)
+
+  defp coordination_actor_id(_value), do: nil
+
+  defp coordination_purpose(data) do
+    cond do
+      data["purpose"] == "request" -> "request"
+      Enum.any?(List.wrap(data["type"]), &(&1 in @coordination_request_types)) -> "request"
+      true -> "offer"
+    end
+  end
+
+  # Direct is valid only for this server-addressed response workflow. Older
+  # clients may still send private; both paths emit only to the organizer.
+  defp validate_coordination_visibility(%{"response_kind" => "commitment"}, "direct"),
+    do: {:ok, "direct"}
+
+  defp validate_coordination_visibility(_fields, visibility), do: validate_visibility(visibility)
+
+  defp coordination_visibility(%{"response_kind" => "commitment"}, _visibility), do: "direct"
+  defp coordination_visibility(_fields, visibility), do: visibility
+
+  defp coordination_recipients(%{actor: actor}) when is_binary(actor), do: [actor]
+  defp coordination_recipients(_source), do: []
+
+  defp put_coordination_commitment(object, %{actor: actor} = source) do
+    intent = source.intent
+    source_data = source.data
+    responder = object["actor"] || object["attributedTo"]
+
+    {provider, receiver} =
+      case source.purpose do
+        "request" -> {responder, actor}
+        _offer -> {actor, responder}
+      end
+
+    object
+    |> put_coordination_context()
+    |> Map.put("context", source.object_id)
+    |> Map.put("inReplyTo", source.object_id)
+    |> Map.put("target", source.object_id)
+    |> Map.put("provider", provider)
+    |> Map.put("receiver", receiver)
+    |> Map.put("state", "committed")
+    |> Map.put("to", [actor])
+    |> Map.put("cc", [])
+    |> Map.put("indexable", false)
+    |> Map.put("discoverable", false)
+    |> maybe_put("satisfies", maybe_list(source.intent_id))
+    |> maybe_put("action", intent["action"] || source_data["action"] || "transfer")
+    |> maybe_put("resource", intent["resource"] || source_data["resource"])
+    |> maybe_put("resourceQuantity", source.quantity)
+    |> maybe_put("hasEnd", intent["hasEnd"] || source_data["hasEnd"])
+    |> maybe_put("skills", intent["skills"] || source_data["skills"])
+    |> maybe_put("location", intent["location"] || source_data["location"])
+    |> Map.delete("publishes")
+  end
+
+  defp put_coordination_commitment(object, _source), do: object
+
+  defp maybe_list(value) when is_binary(value) and value != "", do: [value]
+  defp maybe_list(_value), do: nil
 
   defp validate_book_action(%{"book_action" => "quote", "quote" => quote})
        when is_binary(quote) and byte_size(quote) > 0,
@@ -1045,6 +1692,213 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
 
   defp validate_visibility(_value), do: {:error, "Visibility is not supported"}
 
+  # PeerTube models a video channel as a Group actor. The public Worlds API
+  # accepts the local database identifier selected by the ordinary channel
+  # picker, resolves it server-side, and requires manager authority before the
+  # group can become the video's federation target. Actor URLs remain an
+  # implementation detail and cannot be supplied as arbitrary attribution.
+  defp validate_video_channel(%User{} = user, "video", value) when is_binary(value) do
+    case String.trim(value) do
+      "" ->
+        {:error, "Choose a video channel"}
+
+      identifier ->
+        with {:ok, %User{actor_type: "Group", local: true} = group} <-
+               FederatedTarget.resolve_group(identifier),
+             :ok <- GroupMembership.require_manager(user, group) do
+          {:ok, group}
+        else
+          {:error, :forbidden} ->
+            {:error, "Only a channel owner or moderator can publish videos to that channel"}
+
+          _ ->
+            {:error, "Choose a local video channel"}
+        end
+    end
+  end
+
+  defp validate_video_channel(_user, "video", _value), do: {:error, "Choose a video channel"}
+  defp validate_video_channel(_user, _family, _value), do: {:ok, nil}
+
+  defp validate_audio_library(%User{} = user, "audio", value) when is_binary(value) do
+    case String.trim(value) do
+      "" ->
+        {:error, "Choose a music library"}
+
+      identifier ->
+        case AudioLibrary.get_owned(user, identifier) do
+          {:ok, library} ->
+            {:ok, library}
+
+          {:error, :forbidden} ->
+            {:error, "Only the library owner can publish audio to that library"}
+
+          _ ->
+            {:error, "Choose one of your music libraries"}
+        end
+    end
+  end
+
+  defp validate_audio_library(_user, "audio", _value), do: {:error, "Choose a music library"}
+  defp validate_audio_library(_user, _family, _value), do: {:ok, nil}
+
+  defp put_audio_library(object, %User{actor_type: "Library"} = library) do
+    object
+    |> Map.put("library", library.ap_id)
+    |> Map.put("libraryName", library.name)
+    |> Map.update("cc", [library.follower_address], fn cc ->
+      Enum.uniq(List.wrap(cc) ++ [library.follower_address])
+    end)
+  end
+
+  defp put_audio_library(object, _library), do: object
+
+  defp put_audio_library_delivery(create_data, %User{actor_type: "Library"} = library) do
+    create_data = put_funkwhale_context(create_data)
+
+    case AudioLibrary.delivery_actor_ids(library) do
+      [] ->
+        create_data
+
+      followers ->
+        Map.update(create_data, "bcc", followers, &Enum.uniq(List.wrap(&1) ++ followers))
+    end
+  end
+
+  defp put_audio_library_delivery(create_data, _library), do: create_data
+
+  defp put_native_update_delivery(update_data, "audio", original) do
+    case Map.get(original, "library") do
+      library_id when is_binary(library_id) ->
+        case User.get_cached_by_ap_id(library_id) do
+          %User{actor_type: "Library"} = library ->
+            put_audio_library_delivery(update_data, library)
+
+          _ ->
+            put_funkwhale_context(update_data)
+        end
+
+      _ ->
+        put_funkwhale_context(update_data)
+    end
+  end
+
+  defp put_native_update_delivery(update_data, _family, _original), do: update_data
+
+  defp put_funkwhale_context(data) do
+    context =
+      data
+      |> Map.get("@context", "https://www.w3.org/ns/activitystreams")
+      |> List.wrap()
+      |> Kernel.++(["https://funkwhale.audio/ns"])
+      |> Enum.uniq()
+
+    Map.put(data, "@context", context)
+  end
+
+  defp put_coordination_context(data) do
+    context =
+      data
+      |> Map.get("@context", "https://www.w3.org/ns/activitystreams")
+      |> List.wrap()
+      |> Kernel.++([@coordination_context])
+      |> Enum.uniq()
+
+    Map.put(data, "@context", context)
+  end
+
+  defp audio_links(nil, _object), do: nil
+
+  defp audio_links(url, object) when is_binary(url) do
+    [
+      %{
+        "type" => "Link",
+        "href" => url,
+        "mediaType" => first_attachment_media_type(object) || "audio/mpeg"
+      }
+    ]
+  end
+
+  # PeerTube imports a Video only when it has a direct rendition with explicit
+  # dimensions and size. Upload analysis supplies these values when ffprobe can
+  # read them; zero remains an honest unknown value accepted by its validator.
+  defp native_video_links(nil, _object), do: nil
+
+  defp native_video_links(url, object) when is_binary(url) do
+    [
+      %{
+        "type" => "Link",
+        "href" => url,
+        "mediaType" => first_attachment_media_type(object) || "video/mp4",
+        "height" => first_attachment_link_value(object, "height") || 0,
+        "size" => first_attachment_value(object, "size") || 0
+      }
+    ]
+  end
+
+  defp native_video_duration(object) do
+    case first_attachment_value(object, "duration") do
+      "PT" <> _rest = duration -> duration
+      _value -> "PT0S"
+    end
+  end
+
+  defp native_video_uuid(id) when is_binary(id) do
+    candidate = id |> URI.parse() |> Map.get(:path, "") |> Path.basename()
+
+    case Ecto.UUID.cast(candidate) do
+      {:ok, uuid} -> uuid
+      :error -> Ecto.UUID.generate()
+    end
+  rescue
+    _error -> Ecto.UUID.generate()
+  end
+
+  defp native_video_uuid(_id), do: Ecto.UUID.generate()
+
+  # A thumbnail is mandatory in PeerTube's wire contract. The instance favicon
+  # is a real, locally served image and is a safe fallback until an optional
+  # cover image or generated video frame is available.
+  defp native_video_icon do
+    %{
+      "type" => "Image",
+      "url" => Endpoint.url() <> "/favicon.png",
+      "mediaType" => "image/png",
+      "width" => 0,
+      "height" => 0
+    }
+  end
+
+  defp remote_identifier(nil), do: nil
+  defp remote_identifier(value), do: %{"identifier" => value}
+
+  defp first_attachment_value(%{"attachment" => [attachment | _]}, key)
+       when is_map(attachment),
+       do: attachment[key]
+
+  defp first_attachment_value(_object, _key), do: nil
+
+  defp first_attachment_link_value(%{"attachment" => [%{"url" => urls} | _]}, key) do
+    Enum.find_value(List.wrap(urls), fn
+      link when is_map(link) -> link[key]
+      _value -> nil
+    end)
+  end
+
+  defp first_attachment_link_value(_object, _key), do: nil
+
+  defp first_attachment_media_type(%{"attachment" => [%{"mediaType" => media_type} | _]})
+       when is_binary(media_type),
+       do: media_type
+
+  defp first_attachment_media_type(_object), do: nil
+
+  defp put_video_channel_name(fields, %User{name: name}) when is_binary(name) do
+    Map.put(fields, "channel", name)
+  end
+
+  defp put_video_channel_name(fields, _video_channel), do: fields
+
   defp legacy_fields(family, params) do
     detail = param(params, :detail)
     secondary = param(params, :secondary)
@@ -1079,7 +1933,10 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
   defp primary_detail("games", fields), do: fields["state"]
   defp primary_detail("routes", fields), do: fields["distance"]
   defp primary_detail("culture", fields), do: fields["status"] || fields["category"]
-  defp primary_detail("coordination", fields), do: fields["purpose"]
+
+  defp primary_detail("coordination", fields),
+    do: fields["response_kind"] || fields["purpose"]
+
   defp primary_detail("publishing", fields), do: fields["license"]
 
   defp secondary_detail("markets", fields), do: fields["currency"]
@@ -1109,6 +1966,67 @@ defmodule Pleroma.Web.ActivityPub.NativeObject do
   end
 
   defp route_file_url?(_url), do: false
+
+  # Stock Wanderer only recognizes this exact historical media type when it
+  # downloads a remote GPX file into native Trail state. Normalize a matching
+  # uploaded Document and add one for direct GPX references when no attachment
+  # exists, while leaving images and non-GPX route formats untouched.
+  defp put_wanderer_gpx_attachment(object, resource_url) when is_binary(resource_url) do
+    if gpx_route_file_url?(resource_url) do
+      attachments = List.wrap(object["attachment"])
+
+      matching_attachment? =
+        Enum.any?(attachments, fn attachment -> attachment_url(attachment) == resource_url end)
+
+      attachments =
+        Enum.map(attachments, fn
+          %{} = attachment ->
+            if attachment_url(attachment) == resource_url do
+              attachment
+              |> Map.put("type", "Document")
+              |> Map.put("mediaType", "application/xml+gpx")
+            else
+              attachment
+            end
+
+          attachment ->
+            attachment
+        end)
+
+      attachments =
+        if matching_attachment? do
+          attachments
+        else
+          attachments ++
+            [
+              %{
+                "type" => "Document",
+                "mediaType" => "application/xml+gpx",
+                "url" => resource_url
+              }
+            ]
+        end
+
+      Map.put(object, "attachment", attachments)
+    else
+      object
+    end
+  end
+
+  defp put_wanderer_gpx_attachment(object, _resource_url), do: object
+
+  defp gpx_route_file_url?(url) when is_binary(url) do
+    url
+    |> URI.parse()
+    |> Map.get(:path, "")
+    |> Path.extname()
+    |> String.downcase()
+    |> Kernel.==(".gpx")
+  rescue
+    _ -> false
+  end
+
+  defp gpx_route_file_url?(_url), do: false
 
   defp attachment_url(values) when is_list(values), do: Enum.find_value(values, &attachment_url/1)
   defp attachment_url(%{"href" => href}) when is_binary(href), do: href

@@ -8,7 +8,7 @@ defmodule Pleroma.Mixfile do
       app: :pleroma,
       name: "unfathomably-be",
       compat_name: "unfathomably-be",
-      version: version("3.5.0"),
+      version: version("3.7.0"),
       elixir: "~> 1.20",
       elixirc_paths: elixirc_paths(Mix.env()),
       compilers: Mix.compilers(),
@@ -227,7 +227,7 @@ defmodule Pleroma.Mixfile do
       {:open_api_spex, "~> 3.22"},
       {:ecto_psql_extras, "~> 0.8"},
       {:icalendar, "~> 1.1"},
-      {:geospatial, "~> 0.3"},
+      {:geospatial, path: "vendor/geospatial", override: true},
       {:geo, "~> 4.1", override: true},
       {:tz_world, "~> 2.3", override: true},
       {:prom_ex, "~> 1.11"},
@@ -418,11 +418,13 @@ defmodule Pleroma.Mixfile do
     [
       # These advisories misclassify the vendored fixed Gun 2.5 and cowlib
       # 2.19 sources. The vendored security regression test proves that the
-      # relevant header and cookie injection protections remain present.
+      # relevant header, cookie, and Link construction protections remain
+      # present.
       ignore_advisories: [
         "GHSA-w4f7-4cxr-rv3c",
         "CVE-2026-43966",
-        "CVE-2026-43969"
+        "CVE-2026-43969",
+        "CVE-2026-43971"
       ]
     ]
   end

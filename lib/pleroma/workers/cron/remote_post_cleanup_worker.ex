@@ -27,8 +27,8 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
   alias Pleroma.FollowingRelationship
   alias Pleroma.Object
   alias Pleroma.Repo
-  alias Pleroma.Workers.Cron.DatabaseCleanupLock
   alias Pleroma.User
+  alias Pleroma.Workers.Cron.DatabaseCleanupLock
 
   require Logger
   require Pleroma.Constants
@@ -38,13 +38,14 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
   @default_candidate_scan_limit 5_000
   @default_candidate_query_chunk_size 10
   @default_max_scan_pages 10
-  @default_query_timeout_ms 30_000
-  @default_orphan_activity_batch_size 500
-  @default_orphan_activity_scan_limit 1_000
+  @default_query_timeout_ms 15_000
+  @query_checkout_buffer_ms 30_000
+  @default_orphan_activity_batch_size 100
+  @default_orphan_activity_scan_limit 250
   @default_orphan_activity_full_sweep_days 30
-  @default_orphan_activity_continuation_delay_seconds 5
-  @orphan_activity_continuation_work_multiplier 4
-  @max_orphan_activity_continuation_delay_seconds 300
+  @default_orphan_activity_continuation_delay_seconds 60
+  @orphan_activity_continuation_work_multiplier 12
+  @max_orphan_activity_continuation_delay_seconds 600
   @default_remote_cache_continuation_delay_seconds 30
   @default_tombstone_max_age_days 730
   @default_tombstone_batch_size 500
@@ -53,8 +54,8 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
   @max_batch_size 2_000
   @max_candidate_scan_limit 20_000
   @max_candidate_query_chunk_size 100
-  @max_orphan_activity_batch_size 10_000
-  @max_orphan_activity_scan_limit 20_000
+  @max_orphan_activity_batch_size 2_000
+  @max_orphan_activity_scan_limit 5_000
   @max_tombstone_batch_size 2_000
   @seconds_per_day 86_400
   @orphan_activity_state_name "remote_orphan_activities"
@@ -394,9 +395,17 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
   end
 
   defp prune_orphaned_activity_page do
+    statement_timeout_ms = query_timeout_ms()
+
     transaction_result =
       Repo.transaction(
         fn ->
+          # Let PostgreSQL cancel and roll back a slow page before DBConnection
+          # kills the socket. The cursor and deletions remain one transaction.
+          Repo.query!("SELECT set_config('statement_timeout', $1, true)", [
+            Integer.to_string(statement_timeout_ms)
+          ])
+
           case Repo.query!(
                  "SELECT pg_try_advisory_xact_lock(hashtext($1))",
                  [@orphan_activity_lock_name]
@@ -405,7 +414,7 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
             _ -> {:locked}
           end
         end,
-        timeout: query_timeout_ms()
+        timeout: statement_timeout_ms + @query_checkout_buffer_ms
       )
 
     case transaction_result do
@@ -678,8 +687,8 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
       when is_integer(elapsed_ms) and elapsed_ms >= 0 and is_integer(configured_delay_seconds) and
              configured_delay_seconds >= 1 do
     # Backlog cleanup must remain subordinate to live API and federation work.
-    # Waiting four times as long as the preceding database page caps sustained
-    # janitor activity at roughly one fifth of wall-clock time without requiring
+    # Waiting twelve times as long as the preceding database page caps sustained
+    # janitor activity below one thirteenth of wall-clock time without requiring
     # installation-specific guesses about table size or storage performance.
     measured_delay_seconds =
       div(elapsed_ms * @orphan_activity_continuation_work_multiplier + 999, 1_000)
@@ -1107,26 +1116,33 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
         """
         NOT EXISTS (
           SELECT 1
-          FROM activities AS local_activity
-          JOIN users AS local_user ON local_user.ap_id = local_activity.actor
+          FROM janitor_local_references AS local_reference
+          LEFT JOIN activities AS local_activity
+            ON local_reference.source_kind = 'a'
+            AND local_activity.id::text = local_reference.source_id
           LEFT JOIN objects AS local_object
-            ON local_object.data->>'id' = associated_object_id(local_activity.data)
-          WHERE local_activity.local = true
+            ON local_reference.source_kind = 'o'
+            AND local_object.id::text = local_reference.source_id
+          JOIN users AS local_user
+            ON local_user.ap_id = COALESCE(local_activity.actor, local_object.data->>'actor')
+          WHERE local_reference.reference = ?->>'id'
             AND local_user.local = true
             AND COALESCE(local_user.actor_type, 'Person') <> 'Group'
-            AND (
-              local_activity.data->>'object' = ?->>'id'
-              OR associated_object_id(local_activity.data) = ?->>'id'
-              OR local_object.data->>'inReplyTo' = ?->>'id'
-              OR (
-                ?->>'context' IS NOT NULL
-                AND local_activity.data->>'context' = ?->>'context'
-              )
-            )
+        )
+        AND (
+          ?->>'context' IS NULL
+          OR NOT EXISTS (
+            SELECT 1
+            FROM activities AS local_context_activity
+            JOIN users AS local_context_user
+              ON local_context_user.ap_id = local_context_activity.actor
+            WHERE local_context_activity.local = true
+              AND local_context_user.local = true
+              AND COALESCE(local_context_user.actor_type, 'Person') <> 'Group'
+              AND local_context_activity.data->>'context' = ?->>'context'
+          )
         )
         """,
-        object.data,
-        object.data,
         object.data,
         object.data,
         object.data
@@ -1141,22 +1157,20 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
         """
         NOT EXISTS (
           SELECT 1
-          FROM activities AS local_activity
-          JOIN users AS local_user ON local_user.ap_id = local_activity.actor
+          FROM janitor_local_references AS local_reference
+          LEFT JOIN activities AS local_activity
+            ON local_reference.source_kind = 'a'
+            AND local_activity.id::text = local_reference.source_id
           LEFT JOIN objects AS local_object
-            ON local_object.data->>'id' = associated_object_id(local_activity.data)
-          WHERE local_activity.local = true
+            ON local_reference.source_kind = 'o'
+            AND local_object.id::text = local_reference.source_id
+          JOIN users AS local_user
+            ON local_user.ap_id = COALESCE(local_activity.actor, local_object.data->>'actor')
+          WHERE local_reference.reference = ?->>'id'
             AND local_user.local = true
             AND COALESCE(local_user.actor_type, 'Person') <> 'Group'
-            AND (
-              local_activity.data->>'object' = ?->>'id'
-              OR associated_object_id(local_activity.data) = ?->>'id'
-              OR local_object.data->>'inReplyTo' = ?->>'id'
-            )
         )
         """,
-        object.data,
-        object.data,
         object.data
       )
     )

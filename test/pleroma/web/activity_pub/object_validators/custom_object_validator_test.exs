@@ -52,6 +52,24 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CustomObjectValidatorTest do
     assert authority == actor.ap_id
   end
 
+  test "preserves a custom object with an ActivityStreams type array", %{actor: actor} do
+    review = Map.put(review(actor), "type", ["Review", "Document"])
+
+    activity = %{
+      "actor" => actor.ap_id,
+      "cc" => review["cc"],
+      "context" => review["context"],
+      "id" => "https://bookwyrm.example/user/alice/status/1/activity",
+      "object" => review,
+      "to" => review["to"],
+      "type" => "Create"
+    }
+
+    assert {:ok, validated_activity, meta} = ObjectValidator.validate(activity, local: false)
+    assert validated_activity["object"]["type"] == ["Review", "Document"]
+    assert meta[:object_data]["type"] == ["Review", "Document"]
+  end
+
   test "rejects a same-domain actor who is not an object authority", %{actor: actor} do
     intruder =
       insert(:user,

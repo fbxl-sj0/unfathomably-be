@@ -24,6 +24,7 @@ defmodule Pleroma.Web.MastodonAPI.BookShelfControllerTest do
   alias Pleroma.Instances.Instance
   alias Pleroma.Notification
   alias Pleroma.Repo
+  alias Pleroma.Web.MediaProxy
 
   import Pleroma.Factory
 
@@ -85,6 +86,32 @@ defmodule Pleroma.Web.MastodonAPI.BookShelfControllerTest do
              {"must be at most 100 when measured as percent", _options} -> true
              _ -> false
            end)
+  end
+
+  test "renders remote cover images through the browser media proxy" do
+    clear_config([:media_proxy, :enabled], true)
+
+    %{conn: conn, user: user} = oauth_access(["read:statuses", "write:statuses"])
+    cover_url = "https://covers.example/book/edition-2.jpg"
+
+    assert {:ok, _entry} =
+             BookShelfEntry.put(user, %{
+               "book_uri" => "https://books.example/book/edition-2",
+               "shelf" => "to-read",
+               "presentation" => %{"image" => cover_url, "title" => "A Covered Book"}
+             })
+
+    assert %{"shelves" => shelves} =
+             conn
+             |> get("/api/v1/book_shelves")
+             |> json_response(:ok)
+
+    assert [%{"presentation" => %{"image" => proxy_url}}] =
+             shelves
+             |> Enum.flat_map(& &1["items"])
+
+    assert URI.parse(proxy_url).path =~ "/proxy/"
+    assert {:ok, ^cover_url} = MediaProxy.decode_url(proxy_url)
   end
 
   test "distinguishes federated BookWyrm books from local metadata URLs" do

@@ -398,6 +398,54 @@ defmodule Pleroma.Web.MastodonAPI.TimelineControllerTest do
       refute ordinary.id in ids
     end
 
+    test "only_native includes addressed unlisted objects only for their viewer" do
+      %{user: viewer, conn: viewer_conn} = oauth_access(["read:statuses"])
+      %{conn: outsider_conn} = oauth_access(["read:statuses"])
+      author = insert(:user)
+      book_uri = "https://bookwyrm.social/book/1"
+
+      {:ok, _book} =
+        Pleroma.Object.create(%{
+          "id" => book_uri,
+          "name" => "Viewer-aware native entry",
+          "type" => "Book"
+        })
+
+      {:ok, native} =
+        NativeObject.create(author, %{
+          "content" => "Shared with @#{viewer.nickname}",
+          "fields" => %{"author" => "Octavia Butler", "rating" => "5"},
+          "reference_url" => book_uri,
+          "template" => "books",
+          "title" => "Viewer-aware native entry",
+          "visibility" => "unlisted"
+        })
+
+      assert viewer.ap_id in native.recipients
+
+      viewer_native_ids =
+        viewer_conn
+        |> get("/api/v1/timelines/public?only_native=true")
+        |> json_response_and_validate_schema(:ok)
+        |> Enum.map(& &1["id"])
+
+      viewer_public_ids =
+        viewer_conn
+        |> get("/api/v1/timelines/public")
+        |> json_response_and_validate_schema(:ok)
+        |> Enum.map(& &1["id"])
+
+      outsider_native_ids =
+        outsider_conn
+        |> get("/api/v1/timelines/public?only_native=true")
+        |> json_response_and_validate_schema(:ok)
+        |> Enum.map(& &1["id"])
+
+      assert native.id in viewer_native_ids
+      refute native.id in viewer_public_ids
+      refute native.id in outsider_native_ids
+    end
+
     test "the public timeline includes only public statuses for an authenticated user" do
       %{user: user, conn: conn} = oauth_access(["read:statuses"])
 

@@ -22,6 +22,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AttachmentValidator do
     field(:name, :string)
     field(:summary, :string)
     field(:blurhash, :string)
+    field(:size, :integer)
 
     embeds_many :url, UrlObjectValidator, primary_key: false do
       field(:type, :string, default: "Link")
@@ -29,6 +30,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AttachmentValidator do
       field(:mediaType, ObjectValidators.MIME, default: "application/octet-stream")
       field(:width, :integer)
       field(:height, :integer)
+      field(:size, :integer)
     end
   end
 
@@ -50,7 +52,8 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AttachmentValidator do
       |> fix_url()
 
     struct
-    |> cast(data, [:id, :type, :mediaType, :name, :summary, :blurhash])
+    |> cast(data, [:id, :type, :mediaType, :name, :summary, :blurhash, :size])
+    |> validate_number(:size, greater_than_or_equal_to: 0)
     |> cast_embed(:url, with: &url_changeset/2, required: true)
   end
 
@@ -58,8 +61,9 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AttachmentValidator do
     data = fix_media_type(data)
 
     struct
-    |> cast(data, [:type, :href, :mediaType, :width, :height])
+    |> cast(data, [:type, :href, :mediaType, :width, :height, :size])
     |> validate_inclusion(:type, ["Link"])
+    |> validate_number(:size, greater_than_or_equal_to: 0)
     |> validate_required([:type, :href, :mediaType])
   end
 
@@ -78,7 +82,8 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AttachmentValidator do
         "type" => "Link",
         "mediaType" => mediaType,
         "width" => data["width"],
-        "height" => data["height"]
+        "height" => data["height"],
+        "size" => data["size"]
       }
     ]
   end
@@ -98,6 +103,12 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AttachmentValidator do
           "url",
           normalize_url_candidates(handle_href(data["href"], data["mediaType"], data))
         )
+
+      is_map(data["url"]) ->
+        # Compacted Link objects have the same meaning as a one-element URL
+        # array. Keep the parent MIME type when the Link omits it.
+        candidate = Map.put_new(data["url"], "mediaType", data["mediaType"])
+        Map.put(data, "url", normalize_url_candidates([candidate]))
 
       is_list(data["url"]) ->
         Map.put(data, "url", normalize_url_candidates(data["url"]))

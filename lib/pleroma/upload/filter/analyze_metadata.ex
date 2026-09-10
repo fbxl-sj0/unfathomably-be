@@ -50,6 +50,21 @@ defmodule Pleroma.Upload.Filter.AnalyzeMetadata do
     end
   end
 
+  def filter(%Pleroma.Upload{tempfile: file, content_type: "audio" <> _} = upload) do
+    case audio_metadata(file) do
+      {:ok, metadata} ->
+        {:ok, :filtered, struct(upload, metadata)}
+
+      {:error, reason} ->
+        Logger.warning("#{__MODULE__}: audio metadata failed: #{inspect(reason)}")
+        {:ok, :noop}
+    end
+  rescue
+    exception ->
+      Logger.warning("#{__MODULE__}: audio metadata failed: #{Exception.message(exception)}")
+      {:ok, :noop}
+  end
+
   def filter(_), do: {:ok, :noop}
 
   defp get_blurhash(file) do
@@ -149,5 +164,64 @@ defmodule Pleroma.Upload.Filter.AnalyzeMetadata do
       nil -> {:error, {:ffprobe, :command_not_found}}
       {:error, _} = error -> error
     end
+  end
+
+  defp audio_metadata(file) do
+    with executable when is_binary(executable) <- System.find_executable("ffprobe"),
+         {result, 0} <-
+           System.cmd(executable, [
+             "-v",
+             "error",
+             "-show_entries",
+             "format=duration,bit_rate",
+             "-of",
+             "json",
+             file
+           ]),
+         {:ok, %{"format" => format}} <- Jason.decode(result),
+         {:ok, %{size: size}} <- File.stat(file),
+         {:ok, duration} <- positive_float(format["duration"]),
+         bitrate when is_integer(bitrate) and bitrate > 0 <-
+           positive_integer(format["bit_rate"]) || round(size * 8 / duration) do
+      {:ok,
+       %{
+         bitrate: bitrate,
+         duration: day_time_duration(duration),
+         size: size
+       }}
+    else
+      nil -> {:error, {:ffprobe, :command_not_found}}
+      {_output, status} when is_integer(status) -> {:error, {:ffprobe, status}}
+      {:error, _reason} = error -> error
+      other -> {:error, {:invalid_audio_metadata, other}}
+    end
+  end
+
+  defp positive_float(value) when is_binary(value) do
+    case Float.parse(value) do
+      {number, ""} when number > 0 -> {:ok, number}
+      _result -> {:error, :invalid_duration}
+    end
+  end
+
+  defp positive_float(_value), do: {:error, :invalid_duration}
+
+  defp positive_integer(value) when is_binary(value) do
+    case Integer.parse(value) do
+      {number, ""} when number > 0 -> number
+      _result -> nil
+    end
+  end
+
+  defp positive_integer(_value), do: nil
+
+  defp day_time_duration(duration) do
+    seconds =
+      duration
+      |> :erlang.float_to_binary(decimals: 6)
+      |> String.trim_trailing("0")
+      |> String.trim_trailing(".")
+
+    "PT#{seconds}S"
   end
 end

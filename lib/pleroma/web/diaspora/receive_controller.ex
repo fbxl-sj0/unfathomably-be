@@ -38,9 +38,33 @@ defmodule Pleroma.Web.Diaspora.ReceiveController do
     {envelope, conn} = envelope_and_conn(conn, params)
 
     case Bridge.receive_public(envelope) do
-      :ok -> send_resp(conn, 202, "Accepted")
-      {:error, :not_relevant} -> send_resp(conn, 202, "Ignored")
-      _ -> send_resp(conn, 400, "Invalid diaspora* envelope")
+      :ok ->
+        send_resp(conn, 202, "Accepted")
+
+      {:error, :not_relevant} ->
+        send_resp(conn, 202, "Ignored")
+
+      {:error, reason}
+      when reason in [
+             :guid_conflict,
+             :invalid_envelope,
+             :invalid_reshare_root,
+             :invalid_fetched_post,
+             :private_reshare_root,
+             :reshare_author_mismatch
+           ] ->
+        send_resp(conn, 400, "Invalid diaspora* envelope")
+
+      {:error, {:http, status}} when status in [404, 410] ->
+        send_resp(conn, 202, "Original no longer available")
+
+      {:error, _reason} ->
+        # A valid delivery whose dependency is temporarily unavailable needs
+        # a sender retry. A 400 would permanently lose that public activity.
+        conn |> put_resp_header("retry-after", "60") |> send_resp(503, "Try again later")
+
+      _ ->
+        send_resp(conn, 400, "Invalid diaspora* envelope")
     end
   end
 

@@ -30,6 +30,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BE_ROOT="${BE_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 BE_IMAGE="${FEDERATION_SAFETY_BE_IMAGE:-}"
+NODE_IMAGE="${FEDERATION_SAFETY_NODE_IMAGE:-node:24-bookworm-slim}"
 
 if [ -n "${FE_ROOT:-}" ]; then
     RESOLVED_FE_ROOT="$FE_ROOT"
@@ -42,12 +43,18 @@ else
 fi
 
 SKIP_FE="${FEDERATION_SAFETY_SKIP_FE:-0}"
+SKIP_BE="${FEDERATION_SAFETY_SKIP_BE:-0}"
 
 log() {
     printf '\n==> %s\n' "$*"
 }
 
 run_backend_contract() {
+    if [ "$SKIP_BE" = "1" ]; then
+        log "skipping backend federation safety contract"
+        return
+    fi
+
     log "backend federation safety contract"
 
     if [ -n "$BE_IMAGE" ]; then
@@ -70,20 +77,29 @@ run_backend_contract() {
             -e MIX_DEPS_PATH=/tmp/unfathomably-federation-safety-deps \
             -e MIX_HOME=/tmp/mix \
             -e HEX_HOME=/tmp/hex \
-            -v "$BE_ROOT:/work" \
+            -v "$BE_ROOT:/source:ro" \
             "$BE_IMAGE" \
             bash -lc '
                 set -euo pipefail
-                cd /work
 
                 #
                 # Peer adapters may compile the mounted checkout as root.  A
                 # Private build and dependency paths prevent this non-root
-                # safety lane from sharing or attempting to clean those
-                # mutable artifacts.  Some Erlang dependencies also write
-                # generated files inside their own source directory.
+                # safety lane from sharing normal mutable artifacts. Path
+                # dependencies under vendor still write generated ebin files
+                # beside their source, so compile a writable copy rather than
+                # granting the test container write access to the checkout.
                 #
-                git config --global --add safe.directory /work >/dev/null 2>&1 || true
+                source_root=/tmp/unfathomably-federation-safety-source
+                mkdir -p "$source_root"
+                tar \
+                    --exclude=./.git \
+                    --exclude=./_build \
+                    --exclude=./deps \
+                    -C /source \
+                    -cf - . | tar -C "$source_root" -xf -
+                cd "$source_root"
+
                 mix local.hex --force >/dev/null
                 mix local.rebar --force >/dev/null
                 mix deps.get >/dev/null
@@ -113,6 +129,8 @@ run_backend_contract() {
 }
 
 run_frontend_contract() {
+    local work_root status=0
+
     if [ "$SKIP_FE" = "1" ]; then
         log "skipping frontend federation safety contract"
         return
@@ -125,12 +143,55 @@ run_frontend_contract() {
 
     log "frontend federation safety contract"
 
+    if command -v docker >/dev/null 2>&1; then
+        docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -v "$RESOLVED_FE_ROOT:/source:ro" \
+            "$NODE_IMAGE" \
+            bash -lc '
+                set -euo pipefail
+                work_root=/tmp/unfathomably-federation-safety-fe
+                mkdir -p "$work_root"
+                tar \
+                    --exclude=./node_modules \
+                    --exclude=./dist \
+                    --exclude=./coverage \
+                    --exclude=./.yarn/cache \
+                    --exclude=./.yarn/berry \
+                    --exclude=./.yarn/install-state.gz \
+                    -C /source \
+                    -cf - . | tar -C "$work_root" -xf -
+                cd "$work_root"
+                corepack yarn install --immutable
+                corepack yarn test:run \
+                    src/features/group/components/group-action-button.test.tsx \
+                    src/features/sources/index.test.tsx
+            '
+        return
+    fi
+
+    work_root="$(mktemp -d)"
+    tar \
+        --exclude=./node_modules \
+        --exclude=./dist \
+        --exclude=./coverage \
+        --exclude=./.yarn/cache \
+        --exclude=./.yarn/berry \
+        --exclude=./.yarn/install-state.gz \
+        -C "$RESOLVED_FE_ROOT" \
+        -cf - . | tar -C "$work_root" -xf -
+
     (
-        cd "$RESOLVED_FE_ROOT"
+        cd "$work_root"
+        corepack yarn install --immutable
         corepack yarn test:run \
             src/features/group/components/group-action-button.test.tsx \
             src/features/sources/index.test.tsx
-    )
+    ) || status=$?
+
+    rm -rf -- "$work_root"
+    return "$status"
 }
 
 run_backend_contract

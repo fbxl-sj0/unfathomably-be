@@ -45,6 +45,7 @@ defmodule Pleroma.Workers.NostrProfileBackfillWorker do
     max_content_events: 40,
     request_timeout_ms: 2_500,
     max_unhydrated_profiles: 200,
+    max_unhydrated_attempts: 12,
     unhydrated_candidate_multiplier: 4,
     metadata_batch_size: 40,
     max_batch_origin_relays: 8,
@@ -95,6 +96,7 @@ defmodule Pleroma.Workers.NostrProfileBackfillWorker do
   def enqueue_unhydrated_profiles do
     if Nostr.enabled?() do
       max_profiles = config_integer(:max_unhydrated_profiles)
+      max_attempts = config_integer(:max_unhydrated_attempts)
       candidate_limit = max_profiles * config_integer(:unhydrated_candidate_multiplier)
       now = System.system_time(:second)
 
@@ -104,6 +106,14 @@ defmodule Pleroma.Workers.NostrProfileBackfillWorker do
         |> where(
           [entity],
           fragment("COALESCE(?->>'profile_event_id', '') = ''", entity.metadata)
+        )
+        |> where(
+          [entity],
+          fragment(
+            "COALESCE(NULLIF(?->>'profile_backfill_attempts', '')::integer, 0) < ?",
+            entity.metadata,
+            ^max_attempts
+          )
         )
         |> order_by(
           [entity],
@@ -241,7 +251,7 @@ defmodule Pleroma.Workers.NostrProfileBackfillWorker do
   defp ingest_events(events, pubkeys) do
     requested = MapSet.new(pubkeys)
 
-    {_accepted, rejected} =
+    {accepted_metadata, rejected} =
       events
       |> Map.values()
       |> Enum.sort_by(&event_order/1)
@@ -251,28 +261,76 @@ defmodule Pleroma.Workers.NostrProfileBackfillWorker do
         if MapSet.member?(requested, pubkey) do
           case Bridge.ingest_event(event, relay_url, {:profile_backfill, pubkey}) do
             {:ok, _event} ->
-              {accepted + 1, rejected}
+              accepted = if event["kind"] in @metadata_kinds, do: accepted + 1, else: accepted
+              {accepted, rejected}
 
             {:error, prefix, reason} ->
-              {accepted, [{prefix, reason} | rejected]}
+              {accepted, [{prefix, reason, rejection_context(event, relay_url)} | rejected]}
           end
         else
-          {accepted, [{"restricted", "event author was not requested"} | rejected]}
+          {accepted,
+           [
+             {"restricted", "event author was not requested", rejection_context(event, relay_url)}
+             | rejected
+           ]}
         end
       end)
 
-    project_stored_metadata(pubkeys)
+    if accepted_metadata > 0 do
+      project_stored_metadata(pubkeys)
+    end
 
     if rejected != [] do
-      Logger.warning("Nostr profile backfill rejected signed relay events",
+      contexts = rejected |> Enum.map(&elem(&1, 2)) |> Enum.uniq() |> Enum.take(3)
+
+      Logger.warning("Nostr profile backfill rejected signed relay events: #{inspect(contexts)}",
         pubkeys: length(pubkeys),
         rejected: length(rejected),
-        reasons: rejected |> Enum.uniq() |> Enum.take(3) |> inspect()
+        reasons:
+          rejected
+          |> Enum.map(fn {prefix, reason, _context} -> {prefix, reason} end)
+          |> Enum.uniq()
+          |> Enum.take(3)
+          |> inspect(),
+        events:
+          rejected
+          |> Enum.map(&elem(&1, 2))
+          |> Enum.uniq()
+          |> Enum.take(3)
+          |> inspect()
       )
     end
 
     :ok
   end
+
+  defp rejection_context(event, relay_url) do
+    %{
+      event: abbreviated_hex(event["id"]),
+      pubkey: abbreviated_hex(event["pubkey"]),
+      kind: event["kind"],
+      relay: Protocol.normalize_relay_url(relay_url),
+      tags: tag_shape(event["tags"])
+    }
+  end
+
+  defp abbreviated_hex(value) when is_binary(value), do: String.slice(value, 0, 16)
+  defp abbreviated_hex(_value), do: nil
+
+  defp tag_shape(tags) when is_list(tags) do
+    %{
+      count: length(tags),
+      first_empty: Enum.find_index(tags, &(&1 == [])),
+      first_non_list: Enum.find_index(tags, &(not is_list(&1))),
+      first_non_binary:
+        Enum.find_index(tags, fn
+          tag when is_list(tag) -> Enum.any?(tag, &(not is_binary(&1)))
+          _tag -> false
+        end)
+    }
+  end
+
+  defp tag_shape(tags), do: %{container: inspect(tags, limit: 2, printable_limit: 32)}
 
   # Replaceable events may have been validated and stored before a referenced
   # contact caused its mirror User to be created. Reprojecting the stored winner
@@ -284,20 +342,42 @@ defmodule Pleroma.Workers.NostrProfileBackfillWorker do
     rejected =
       Event
       |> where([event], event.pubkey in ^pubkeys and event.kind in ^@metadata_kinds)
-      |> order_by([event], asc: event.created_at, asc: event.id)
+      |> distinct([event], [event.pubkey, event.kind])
+      |> order_by(
+        [event],
+        asc: event.pubkey,
+        asc: event.kind,
+        desc: event.created_at,
+        desc: event.id
+      )
       |> Repo.all()
       |> Enum.reduce([], fn event, rejected ->
         case project_stored_metadata_event(event) do
           :ok -> rejected
-          {:error, reason} -> [reason | rejected]
+          {:error, reason} -> [{reason, stored_projection_context(event)} | rejected]
         end
       end)
 
     if rejected != [] do
-      Logger.warning("Nostr stored profile metadata could not be projected",
+      contexts = rejected |> Enum.map(&elem(&1, 1)) |> Enum.uniq() |> Enum.take(3)
+
+      # Include bounded shapes in the message, not only Logger metadata: an
+      # operator's metadata allowlist must not erase the evidence for rejection.
+      Logger.warning("Nostr stored profile metadata could not be projected: #{inspect(contexts)}",
         pubkeys: length(pubkeys),
         rejected: length(rejected),
-        reasons: rejected |> Enum.uniq() |> Enum.take(3) |> inspect()
+        reasons:
+          rejected
+          |> Enum.map(&elem(&1, 0))
+          |> Enum.uniq()
+          |> Enum.take(3)
+          |> inspect(),
+        events:
+          rejected
+          |> Enum.map(&elem(&1, 1))
+          |> Enum.uniq()
+          |> Enum.take(3)
+          |> inspect()
       )
     end
 
@@ -344,6 +424,25 @@ defmodule Pleroma.Workers.NostrProfileBackfillWorker do
 
   defp project_stored_metadata_event(_event), do: :ok
 
+  defp stored_projection_context(%Event{} = event) do
+    content = if is_map(event.data), do: event.data["content"]
+
+    %{
+      event: abbreviated_hex(event.id),
+      pubkey: abbreviated_hex(event.pubkey),
+      kind: event.kind,
+      relay: Protocol.normalize_relay_url(event.relay_url),
+      content: profile_content_shape(content)
+    }
+  end
+
+  defp profile_content_shape(content) when is_binary(content) do
+    %{type: :string, bytes: byte_size(content)}
+  end
+
+  defp profile_content_shape(content),
+    do: %{type: inspect(content, limit: 1, printable_limit: 16)}
+
   defp normalize_projection_result({:ok, _value}), do: :ok
   defp normalize_projection_result(:ok), do: :ok
   defp normalize_projection_result({:error, reason}), do: {:error, reason}
@@ -358,7 +457,9 @@ defmodule Pleroma.Workers.NostrProfileBackfillWorker do
   defp retry_due?(%Entity{metadata: metadata}, now) do
     attempts = metadata_integer(metadata, "profile_backfill_attempts")
     attempted_at = metadata_integer(metadata, "profile_backfill_attempted_at")
-    attempted_at == 0 or now - attempted_at >= retry_delay(attempts)
+
+    attempts < config_integer(:max_unhydrated_attempts) and
+      (attempted_at == 0 or now - attempted_at >= retry_delay(attempts))
   end
 
   defp retry_delay(0), do: 0

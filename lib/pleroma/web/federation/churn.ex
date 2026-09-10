@@ -32,7 +32,10 @@ defmodule Pleroma.Web.Federation.Churn do
     :econnrefused,
     :ehostunreach,
     :enetunreach,
+    :invalid_address,
     :nxdomain,
+    :private_network_address,
+    :unresolvable_address,
     :unreachable_host
   ]
 

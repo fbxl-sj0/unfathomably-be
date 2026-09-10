@@ -5,6 +5,7 @@
 defmodule Pleroma.Workers.PublisherWorker do
   alias Pleroma.Activity
   alias Pleroma.ATProto.BridgyCompat
+  alias Pleroma.Config
   alias Pleroma.Instances
   alias Pleroma.Nostr.MostrCompat
   alias Pleroma.Web.Federator
@@ -13,6 +14,7 @@ defmodule Pleroma.Workers.PublisherWorker do
 
   @max_backoff_seconds 24 * 60 * 60
   @delivery_backoff_jitter_seconds 5 * 60
+  @terminal_delivery_http_statuses [400, 401, 403, 404, 405, 406, 410, 413, 415, 421, 422, 501]
 
   def backoff(%Job{attempt: attempt}) when is_integer(attempt) do
     attempt
@@ -28,14 +30,10 @@ defmodule Pleroma.Workers.PublisherWorker do
   end
 
   defp perform_enabled(%Job{args: %{"op" => "publish", "activity_id" => activity_id} = args}) do
-    case fetch_activity(activity_id) do
-      {:ok, activity} ->
-        activity = maybe_restore_activity_data(activity, args["activity_data"])
-
-        Federator.perform(:publish, activity)
-
-      {:cancel, _} = result ->
-        result
+    with {:ok, activity} <- fetch_activity(activity_id, args["activity_data"]),
+         {:ok, publish_options} <- publish_options(args) do
+      activity = maybe_restore_activity_data(activity, args["activity_data"])
+      Federator.perform(:publish, activity, publish_options)
     end
   end
 
@@ -58,8 +56,24 @@ defmodule Pleroma.Workers.PublisherWorker do
 
   defp perform_enabled(%Job{}), do: {:cancel, :bad_request}
 
+  # A single delivery can spend the full connection and response timeout in
+  # the HTTP adapter. The Oban deadline must leave that process enough time to
+  # return the connection to Gun's pool instead of killing it while checked out.
+  @default_delivery_timeout_ms :timer.seconds(60)
+  @default_publish_timeout_ms :timer.minutes(5)
+
   @impl Oban.Worker
-  def timeout(_job), do: :timer.seconds(10)
+  def timeout(%Job{args: %{"timeout" => timeout}})
+      when is_integer(timeout) and timeout > 0,
+      do: timeout
+
+  def timeout(%Job{args: %{"op" => "publish"}}) do
+    configured_timeout(:publish_timeout_ms, @default_publish_timeout_ms)
+  end
+
+  def timeout(_job) do
+    configured_timeout(:delivery_timeout_ms, @default_delivery_timeout_ms)
+  end
 
   defp validate_delivery_target(%Job{} = job, %{inbox: inbox} = params)
        when is_binary(inbox) do
@@ -126,6 +140,20 @@ defmodule Pleroma.Workers.PublisherWorker do
         mark_successful_delivery(params)
         result
 
+      {:error, {:error, reason}}
+      when reason in [:invalid_address, :private_network_address, :unresolvable_address] ->
+        {:cancel, reason}
+
+      {:error, reason}
+      when reason in [:invalid_address, :private_network_address, :unresolvable_address] ->
+        {:cancel, reason}
+
+      {:error, {:http, status}} when status in @terminal_delivery_http_statuses ->
+        {:cancel, {:terminal_delivery_http_status, status}}
+
+      {:error, %Tesla.Env{status: status}} when status in @terminal_delivery_http_statuses ->
+        {:cancel, {:terminal_delivery_http_status, status}}
+
       result ->
         result
     end
@@ -168,15 +196,47 @@ defmodule Pleroma.Workers.PublisherWorker do
 
   defp delivery_backoff_jitter(_job), do: 0
 
-  defp fetch_activity(activity_id) do
+  defp fetch_activity(activity_id, activity_data) do
     case Activity.get_by_id(activity_id) do
       %Activity{} = activity -> {:ok, activity}
-      nil -> {:cancel, :activity_not_found}
+      nil -> restore_missing_actor_delete(activity_id, activity_data)
     end
   rescue
     Ecto.Query.CastError -> {:cancel, :invalid_activity_id}
     Ecto.CastError -> {:cancel, :invalid_activity_id}
   end
+
+  defp restore_missing_actor_delete(
+         activity_id,
+         %{
+           "id" => id,
+           "type" => "Delete",
+           "actor" => actor,
+           "object" => object
+         } = data
+       )
+       when is_binary(activity_id) and activity_id != "" and is_binary(id) and id != "" and
+              is_binary(actor) and actor != "" and actor == object do
+    recipients =
+      data
+      |> Map.take(["to", "cc", "bto", "bcc"])
+      |> Map.values()
+      |> List.flatten()
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.uniq()
+
+    {:ok,
+     %Activity{
+       id: activity_id,
+       actor: actor,
+       data: data,
+       local: true,
+       recipients: recipients
+     }}
+  end
+
+  defp restore_missing_actor_delete(_activity_id, _activity_data),
+    do: {:cancel, :activity_not_found}
 
   defp existing_atom(value) when is_atom(value), do: {:ok, value}
 
@@ -205,4 +265,20 @@ defmodule Pleroma.Workers.PublisherWorker do
   end
 
   defp maybe_restore_activity_data(activity, _), do: activity
+
+  defp configured_timeout(key, default) do
+    case Config.get([__MODULE__, key], default) do
+      timeout when is_integer(timeout) and timeout > 0 -> timeout
+      _ -> default
+    end
+  end
+
+  defp publish_options(%{"delivery_key" => delivery_key})
+       when is_binary(delivery_key) and byte_size(delivery_key) > 0 and
+              byte_size(delivery_key) <= 256 do
+    {:ok, [delivery_key: delivery_key]}
+  end
+
+  defp publish_options(%{"delivery_key" => _}), do: {:cancel, :invalid_delivery_key}
+  defp publish_options(_), do: {:ok, []}
 end

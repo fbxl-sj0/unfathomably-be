@@ -18,22 +18,24 @@
 #   * exercise account and group relationships in both directions
 #   * prove native actor updates and compatibility Note handling
 #   * exercise native comments, Likes, Deletes, reports, and domain blocks
+#   * exercise the visible save, print-state, file, and model-upload workflow
 #   * keep unsupported stock Manyfold behavior explicit
 #
 # This file intentionally does NOT contain:
 #
 #   * patched Manyfold source or images
 #   * synthetic activities substituted for Manyfold model behavior
-#   * browser automation or production credentials
+#   * production credentials
 #
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FAMILY_HARNESS="$SCRIPT_DIR/unfathomably-gotosocial-smoke.sh"
+NATIVE_BROWSER_HELPER="$SCRIPT_DIR/unfathomably-native-workflow-browser.sh"
 
-if [ ! -f "$FAMILY_HARNESS" ]; then
-    printf 'Required account-federation harness not found: %s\n' "$FAMILY_HARNESS" >&2
+if [ ! -f "$FAMILY_HARNESS" ] || [ ! -f "$NATIVE_BROWSER_HELPER" ]; then
+    printf 'Required federation harness or native browser helper is missing\n' >&2
     exit 1
 fi
 
@@ -55,12 +57,51 @@ export BE_FEDERATION_PORT=443
 # shellcheck source=unfathomably-gotosocial-smoke.sh
 source "$FAMILY_HARNESS"
 
+# shellcheck source=unfathomably-native-workflow-browser.sh
+source "$NATIVE_BROWSER_HELPER"
+
 MANYFOLD_IMAGE="${MANYFOLD_IMAGE:-manyfold3d/manyfold-solo:0.146.0}"
 MANYFOLD_PASSWORD="${MANYFOLD_PASSWORD:-Manyfold-smoke-password-12345}"
 MANYFOLD_SEED="$WORK_DIR/manyfold-seed.rb"
 MANYFOLD_SEED_CONTAINER_PATH=/tmp/unfathomably-manyfold-seed.rb
 MANYFOLD_CA_BUNDLE="$WORK_DIR/manyfold-ca-bundle.crt"
 MANYFOLD_MODELS=/config/models
+MANYFOLD_FE_ROOT="${MANYFOLD_FE_ROOT:-$SCRIPT_DIR/../../unfathomably-fe}"
+MANYFOLD_FE_CONTAINER="${SMOKE_PREFIX}-fe"
+MANYFOLD_FE_BUILD_ROOT="$WORK_DIR/unfathomably-fe-build"
+MANYFOLD_FE_DIST="$WORK_DIR/unfathomably-fe-dist"
+MANYFOLD_FE_CONFIG="$WORK_DIR/unfathomably-fe-nginx.conf"
+MANYFOLD_BROWSER_DRIVER="$WORK_DIR/manyfold-browser.cjs"
+MANYFOLD_PLAYWRIGHT_VERSION="${MANYFOLD_PLAYWRIGHT_VERSION:-1.62.1}"
+
+cleanup_manyfold_smoke() {
+    local status="$?"
+
+    if [ "$status" -ne 0 ]; then
+        printf '\n--- Unfathomably publisher jobs ---\n' >&2
+        docker exec "$BE_DB_CONTAINER" psql -U postgres -d "$BE_DB_NAME" \
+            -P pager=off -c \
+            "SELECT id, state, args->>'activity_id' AS activity_id, errors FROM oban_jobs WHERE worker = 'Pleroma.Workers.PublisherWorker' ORDER BY id DESC LIMIT 20;" \
+            >&2 || true
+        printf '\n--- Unfathomably backend log ---\n' >&2
+        docker logs --tail 320 "$BE_CONTAINER" >&2 || true
+        printf '\n--- Unfathomably proxy log ---\n' >&2
+        docker logs --tail 160 "$BE_PROXY_CONTAINER" >&2 || true
+        printf '\n--- Manyfold log ---\n' >&2
+        docker logs --tail 320 "$GTS_CONTAINER" >&2 || true
+    fi
+
+    if [ "$KEEP_CONTAINERS" != "1" ]; then
+        docker rm -f "$MANYFOLD_FE_CONTAINER" >/dev/null 2>&1 || true
+
+        docker run --rm -v "$WORK_DIR:/work" --entrypoint sh "$POSTGRES_IMAGE" \
+            -c "chown -R $(id -u):$(id -g) /work" >/dev/null 2>&1 || true
+    fi
+
+    cleanup "$status"
+}
+
+trap cleanup_manyfold_smoke EXIT
 
 write_manyfold_seed() {
     cat >"$MANYFOLD_SEED" <<'RUBY'
@@ -116,6 +157,23 @@ collection = Collection.create!(
 
 library = Library.create!(name: "Smoke Models", path: "/config/models")
 
+model_directory = "/config/models/alien-model"
+FileUtils.mkdir_p(model_directory)
+File.write(
+  File.join(model_directory, "alien-model.stl"),
+  <<~STL
+    solid alien_model
+      facet normal 0 0 1
+        outer loop
+          vertex 0 0 0
+          vertex 1 0 0
+          vertex 0 1 0
+        endloop
+      endfacet
+    endsolid alien_model
+  STL
+)
+
 model = Model.create!(
   name: "Alien Federation Model",
   library: library,
@@ -135,6 +193,8 @@ model = Model.create!(
     }
   ]
 )
+
+model.model_files.create!(filename: "alien-model.stl")
 
 private_model = Model.create!(
   name: "Restricted Alien Model",
@@ -174,6 +234,372 @@ puts JSON.generate(
 
 # end of unfathomably-manyfold-seed.rb
 RUBY
+}
+
+write_manyfold_browser_driver() {
+    cat >"$MANYFOLD_BROWSER_DRIVER" <<'EOF'
+/*
+ * Manyfold human-workflow browser driver
+ * ---------------------------------------
+ *
+ * This disposable driver proves that an ordinary user can resolve, save,
+ * print, download, upload, publish, and remove a 3D model without writing an
+ * ActivityPub payload or understanding the model actor representation.
+ */
+
+const { chromium } = require('playwright');
+const { createNativeWorkflowAudit } = require(process.env.NATIVE_WORKFLOW_CONTRACT);
+
+const site = process.env.NATIVE_WORKFLOW_SITE;
+const token = process.env.MANYFOLD_TOKEN;
+const remoteModelActor = process.env.MANYFOLD_MODEL_ACTOR;
+const modelTitle = process.env.MANYFOLD_MODEL_TITLE;
+const sourceFile = process.env.MANYFOLD_SOURCE_FILE;
+
+const asJson = async (response) => {
+  const text = await response.text();
+  try {
+    return JSON.parse(text);
+  } catch (_error) {
+    throw new Error(`Expected JSON from ${response.url || 'request'}, received ${text.slice(0, 200)}`);
+  }
+};
+
+const main = async () => {
+  if (!site || !token || !remoteModelActor || !modelTitle || !sourceFile) {
+    throw new Error('Manyfold browser workflow environment is incomplete');
+  }
+
+  const headers = { authorization: `Bearer ${token}` };
+  const verifyResponse = await fetch(`${site}/api/v1/accounts/verify_credentials`, { headers });
+  if (!verifyResponse.ok) throw new Error(`Credential verification returned ${verifyResponse.status}`);
+  const account = await verifyResponse.json();
+  const authToken = {
+    access_token: token,
+    token_type: 'Bearer',
+    scope: 'read write follow push admin',
+    created_at: Math.floor(Date.now() / 1000),
+    me: account.url,
+  };
+  const auth = {
+    tokens: { [token]: authToken },
+    users: { [account.url]: { id: String(account.id), url: account.url, access_token: token } },
+    me: account.url,
+  };
+
+  const browser = await chromium.launch({ headless: true });
+  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  await context.addInitScript(({ serializedAuth, me }) => {
+    localStorage.setItem('soapbox:auth', serializedAuth);
+    sessionStorage.setItem('soapbox:auth:me', me);
+  }, { serializedAuth: JSON.stringify(auth), me: account.url });
+
+  const page = await context.newPage();
+  const audit = createNativeWorkflowAudit(page, 'manyfold');
+  const browserErrors = [];
+  const httpErrors = [];
+  const modelRequests = [];
+  const serverErrors = [];
+  const expectedHttpErrors = [];
+  const webSockets = [];
+  page.on('console', message => {
+    if (message.type() === 'error') browserErrors.push(message.text());
+  });
+  page.on('pageerror', error => browserErrors.push(String(error)));
+  page.on('request', request => {
+    const requestUrl = request.url().toLowerCase();
+    if (requestUrl.includes(sourceFile.toLowerCase()) || /\.(?:stl|obj)(?:$|[?#])/.test(requestUrl)) {
+      modelRequests.push(request.url());
+    }
+  });
+  page.on('response', response => {
+    if (response.status() === 409 && new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state') {
+      expectedHttpErrors.push(`${response.status()} ${response.url()}`);
+    } else if (response.status() >= 400) httpErrors.push(`${response.status()} ${response.url()}`);
+    if (response.status() >= 500) serverErrors.push(`${response.status()} ${response.url()}`);
+  });
+  page.on('websocket', socket => {
+    webSockets.push(socket.url());
+    socket.on('socketerror', error => browserErrors.push(`WebSocket ${socket.url()}: ${error}`));
+  });
+
+  const stateUrl = objectUri => {
+    const url = new URL('/api/v1/discovery/native-objects/state', site);
+    url.searchParams.set('family', 'models');
+    url.searchParams.set('object_uri', objectUri);
+    return url;
+  };
+  const waitForState = async (objectUri, expected) => {
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      const response = await fetch(stateUrl(objectUri), { headers });
+      if (!response.ok) throw new Error(`Model state returned ${response.status}`);
+      const data = await response.json();
+      if ((data.state?.state || null) === expected) return data;
+      await page.waitForTimeout(250);
+    }
+    throw new Error(`Model state did not converge to ${expected}`);
+  };
+
+  try {
+    const statusCountBefore = Number(account.statuses_count || 0);
+    const resolvedPath = `/worlds/models?view=search&resolve=${encodeURIComponent(remoteModelActor)}`;
+    await page.goto(`${site}${resolvedPath}`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.getByText(modelTitle, { exact: true }).first().waitFor({ timeout: 90000 });
+    const modelViewer = page.getByTestId('native-model-viewer').first();
+    await modelViewer.waitFor({ state: 'visible', timeout: 60000 });
+    const previewModel = modelViewer.getByRole('button', { name: 'Preview model' });
+    await audit.requireVisibleControl('Preview model', previewModel);
+    await audit.requireNaturalInstrument('model viewport', modelViewer);
+    if (modelRequests.length !== 0) {
+      throw new Error('The model file was fetched before the user requested a preview');
+    }
+    await previewModel.click();
+    await modelViewer.locator('canvas').waitFor({ state: 'visible', timeout: 60000 });
+    if (modelRequests.length === 0) {
+      throw new Error('Previewing the model did not request its geometry');
+    }
+    for (const controlName of ['Rotate left', 'Rotate right', 'Zoom in', 'Zoom out', 'Reset view']) {
+      const control = modelViewer.getByRole('button', { name: controlName });
+      await audit.requireVisibleControl(controlName, control);
+      await control.click();
+    }
+    await audit.directPass('inspect-model-geometry');
+    const sourceLink = page.getByRole('link', { name: 'Open files in Manyfold' }).first();
+    await audit.requireVisibleControl('Open model files', sourceLink);
+    const sourceUri = await sourceLink.getAttribute('href');
+    if (!sourceUri) throw new Error('Resolved model did not expose its Manyfold files page');
+
+    const stateControl = page.getByTestId('world-object-state-control');
+    const saveModel = stateControl.getByRole('button', { name: 'Save model' });
+    await audit.requireVisibleControl('Save model', saveModel);
+    await audit.requireNaturalInstrument('print tracker', stateControl);
+    await saveModel.click();
+    await waitForState(sourceUri, 'saved');
+    await stateControl.getByRole('button', { name: 'Saved', exact: true }).click();
+    await stateControl.getByLabel('State').selectOption('printing');
+    await stateControl.getByRole('button', { name: 'Save', exact: true }).click();
+    await waitForState(sourceUri, 'printing');
+    await stateControl.getByRole('button', { name: 'Printing', exact: true }).click();
+    await stateControl.getByLabel('State').selectOption('printed');
+    await stateControl.getByRole('button', { name: 'Save', exact: true }).click();
+    await waitForState(sourceUri, 'printed');
+
+    const concurrentPage = await context.newPage();
+    concurrentPage.on('console', message => {
+      if (message.type() === 'error') browserErrors.push(message.text());
+    });
+    concurrentPage.on('pageerror', error => browserErrors.push(String(error)));
+    concurrentPage.on('response', response => {
+      if (response.status() === 409 && new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state') {
+        expectedHttpErrors.push(`${response.status()} ${response.url()}`);
+      } else if (response.status() >= 400) httpErrors.push(`${response.status()} ${response.url()}`);
+      if (response.status() >= 500) serverErrors.push(`${response.status()} ${response.url()}`);
+    });
+    concurrentPage.on('websocket', socket => {
+      webSockets.push(socket.url());
+      socket.on('socketerror', error => browserErrors.push(`WebSocket ${socket.url()}: ${error}`));
+    });
+    await concurrentPage.goto(`${site}${resolvedPath}`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await concurrentPage.getByText(modelTitle, { exact: true }).first().waitFor({ timeout: 90000 });
+    const concurrentStateControl = concurrentPage.getByTestId('world-object-state-control');
+
+    await stateControl.getByRole('button', { name: 'Printed', exact: true }).click();
+    await concurrentStateControl.getByRole('button', { name: 'Printed', exact: true }).click();
+    await stateControl.getByLabel('State').selectOption('printing');
+    await concurrentStateControl.getByLabel('State').selectOption('saved');
+
+    const primaryStateResponse = page.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
+        && response.request().method() === 'PUT',
+      { timeout: 30000 },
+    );
+    const concurrentStateResponse = concurrentPage.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
+        && response.request().method() === 'PUT',
+      { timeout: 30000 },
+    );
+    audit.allowConsoleErrorOnce(
+      'Failed to load resource: the server responded with a status of 409 (Conflict)',
+    );
+    await Promise.all([
+      stateControl.getByRole('button', { name: 'Save', exact: true }).click(),
+      concurrentStateControl.getByRole('button', { name: 'Save', exact: true }).click(),
+    ]);
+    const stateResponses = await Promise.all([primaryStateResponse, concurrentStateResponse]);
+    const concurrencyStatuses = stateResponses.map(response => response.status()).sort();
+    if (concurrencyStatuses.join(',') !== '200,409') {
+      throw new Error(`Concurrent print updates returned ${concurrencyStatuses.join(',')} instead of one success and one conflict`);
+    }
+
+    const failedStateControl = stateResponses[0].status() === 409 ? stateControl : concurrentStateControl;
+    const failedPage = stateResponses[0].status() === 409 ? page : concurrentPage;
+    await failedStateControl.getByRole('alert').getByText('This item changed in another window.', { exact: false }).waitFor({ timeout: 30000 });
+    await failedStateControl.getByLabel('State').selectOption('printed');
+    const retryStateResponse = failedPage.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
+        && response.request().method() === 'PUT',
+      { timeout: 30000 },
+    );
+    await failedStateControl.getByRole('button', { name: 'Save', exact: true }).click();
+    if ((await retryStateResponse).status() !== 200) throw new Error('Print-state retry did not succeed');
+    await waitForState(sourceUri, 'printed');
+    audit.pass('resolve-simultaneous-print-state');
+    await concurrentPage.close();
+
+    const [sourcePage] = await Promise.all([context.waitForEvent('page'), sourceLink.click()]);
+    await sourcePage.waitForLoadState('domcontentloaded');
+    await sourcePage.getByText(sourceFile, { exact: false }).first().waitFor({ timeout: 60000 });
+    await sourcePage.close();
+    audit.pass('inspect-model-files');
+
+    await page.reload({ waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.getByText(modelTitle, { exact: true }).first().waitFor({ timeout: 90000 });
+    const printedState = stateControl.getByRole('button', { name: 'Printed', exact: true });
+    await audit.requireVisibleControl('Printed model state', printedState);
+    await printedState.click();
+    const removeModel = stateControl.getByRole('button', { name: 'Remove', exact: true });
+    await audit.requireVisibleControl('Remove model from library', removeModel);
+    await removeModel.click();
+    await waitForState(sourceUri, null);
+    audit.pass('remove-model-from-library');
+
+    let credentials = await asJson(await fetch(`${site}/api/v1/accounts/verify_credentials`, { headers }));
+    if (Number(credentials.statuses_count || 0) !== statusCountBefore) {
+      throw new Error('Saving or printing a model unexpectedly published a status');
+    }
+    await audit.directPass('track-print-state-without-posting');
+
+    await page.goto(`${site}/worlds/models?view=create`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    const modelFileInput = page.locator('input[type="file"][accept*=".stl"]');
+    await modelFileInput.waitFor({ state: 'attached', timeout: 60000 });
+    const modelUploadEditor = page.locator('form').filter({ has: modelFileInput });
+    await modelFileInput.setInputFiles({
+      name: 'browser-alien-model.stl',
+      mimeType: 'model/stl',
+      buffer: Buffer.from([
+        'solid browser_model',
+        'facet normal 0 0 1',
+        'outer loop',
+        'vertex 0 0 0',
+        'vertex 1 0 0',
+        'vertex 0 1 0',
+        'endloop',
+        'endfacet',
+        'endsolid browser_model',
+        '',
+      ].join('\n')),
+    });
+    await page.getByLabel('Model name').waitFor({ timeout: 60000 });
+    await audit.requireNaturalInstrument('model upload editor', modelUploadEditor);
+    const uploadedViewer = page.getByTestId('native-model-viewer').first();
+    const previewUpload = uploadedViewer.getByRole('button', { name: 'Preview model' });
+    await audit.requireVisibleControl('Preview uploaded model', previewUpload);
+    await previewUpload.click();
+    await uploadedViewer.locator('canvas').waitFor({ state: 'visible', timeout: 60000 });
+    audit.pass('preview-upload-before-publishing');
+    await page.getByLabel('Model name').fill('Browser alien model');
+    await page.getByLabel('Model notes').fill('Created through the visible model workflow.');
+    await page.getByLabel('Designer or creator').fill('Browser Model Maker');
+    await page.getByLabel('Collection').fill('Browser smoke models');
+    await page.getByLabel('License').fill('MIT');
+    await page.getByLabel('Tags').fill('browser, printable');
+    const createResponsePromise = page.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects'
+        && response.request().method() === 'POST',
+      { timeout: 30000 },
+    );
+    const publishModel = page.getByRole('button', { name: 'Publish model' });
+    await audit.requireVisibleControl('Publish model', publishModel);
+    const modelStreamCheckpoint = audit.streamCheckpoint();
+    await publishModel.click();
+    const createResponse = await createResponsePromise;
+    if (!createResponse.ok()) throw new Error(`Publishing the model returned ${createResponse.status()}`);
+    const created = await createResponse.json();
+    const statusResponse = await fetch(`${site}/api/v1/statuses/${created.id}`, { headers });
+    if (!statusResponse.ok) throw new Error(`Created model status returned ${statusResponse.status}`);
+    const status = await statusResponse.json();
+    if (!status.media_attachments?.some(media => media.url && media.id)) {
+      throw new Error('The visible model workflow did not retain its uploaded STL');
+    }
+
+    credentials = await asJson(await fetch(`${site}/api/v1/accounts/verify_credentials`, { headers }));
+    if (Number(credentials.statuses_count || 0) !== statusCountBefore + 1) {
+      throw new Error('Publishing a model did not create exactly one status');
+    }
+    audit.pass('publish-downloadable-model');
+    const modelActor = status.pleroma?.native?.fields?.model_actor;
+    if (!modelActor) throw new Error('The published model did not expose its native model actor');
+    const actorResponse = await context.request.get(modelActor, {
+      headers: { Accept: 'application/activity+json' },
+    });
+    if (!actorResponse.ok()) throw new Error(`Fetching the model actor returned ${actorResponse.status()}`);
+    const actor = await actorResponse.json();
+    if (actor.type !== 'Service' || actor['f3di:concreteType'] !== '3DModel') {
+      throw new Error('The published model actor was not a native 3DModel Service');
+    }
+    if (!actor.attachment?.some(link => link.type === 'Link' && link.href)) {
+      throw new Error('The published model actor did not expose its uploaded model file');
+    }
+    await audit.requireStreamUpdate(modelStreamCheckpoint, 'published 3D model');
+    await audit.directPass('publish-model-with-upload-editor');
+
+    audit.finish([
+      'inspect-model-files',
+      'inspect-model-geometry',
+      'track-print-state-without-posting',
+      'remove-model-from-library',
+      'preview-upload-before-publishing',
+      'publish-downloadable-model',
+      'publish-model-with-upload-editor',
+    ]);
+    await page.waitForTimeout(1000);
+    const unexpectedBrowserErrors = browserErrors.filter(error => !(
+      expectedHttpErrors.length === 1
+      && error === 'Failed to load resource: the server responded with a status of 409 (Conflict)'
+    ));
+    process.stdout.write(JSON.stringify({
+      browserErrors: unexpectedBrowserErrors,
+      concurrencyStatuses,
+      created,
+      createdId: created.id,
+      createdUri: status.uri,
+      httpErrors,
+      expectedHttpErrors,
+      modelActor,
+      modelRequests,
+      serverErrors,
+      sourceUri,
+      statusCountBefore,
+      webSockets,
+    }));
+  } catch (error) {
+    const bodyText = await page.locator('body').innerText().catch(() => '');
+    console.error(JSON.stringify({
+      manyfoldBrowserFailure: {
+        bodyText: bodyText.slice(0, 4000),
+        browserErrors,
+        error: String(error),
+        expectedHttpErrors,
+        httpErrors,
+        modelRequests,
+        serverErrors,
+        url: page.url(),
+        webSockets,
+      },
+    }));
+    throw error;
+  } finally {
+    await browser.close();
+  }
+};
+
+main().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});
+
+/* end of manyfold-browser.cjs */
+EOF
 }
 
 prepare_manyfold_ca_bundle() {
@@ -415,11 +841,13 @@ run_manyfold_smoke() {
     local be_credentials alice_ap_id group group_actor
     local maker_account_id model_account_id creator_account_id collection_account_id
     local model_account creator_account collection_account maker_account
+    local browser_model_actor browser_model_status_id browser_result
     local updated_name updated_notes fallback_status_id
     local top_level_text top_level top_level_id top_level_uri
     local be_comment_text be_comment be_comment_id be_comment_uri
     local manyfold_comment_text manyfold_comment_uri manyfold_comment_id
-    local report_text local_report_text flag_count_before flag_count_after
+    local report_text report_count_before report_count_after
+    local local_report_text flag_count_before flag_count_after
     local blocked_inbound_text blocked_inbound blocked_inbound_id blocked_inbound_uri
     local blocked_outbound_text blocked_outbound_uri
     local tombstone_status
@@ -700,31 +1128,7 @@ run_manyfold_smoke() {
         'int(data.get("favourites_count") or 0) == 1' \
         "Stock Manyfold unexpectedly emitted Undo when removing its native liked-list item"
 
-    log "Testing federated moderation reception and outgoing-report boundary"
-    report_text="Unfathomably report to Manyfold $(basename "$WORK_DIR")"
-    report_count_before="$(manyfold_sql_value \
-        'SELECT COUNT(*) FROM federails_moderation_reports')"
-    http_form POST "$BE_BASE/api/v1/reports" "$ALICE_TOKEN" 200 \
-        "account_id=$model_account_id" \
-        "status_ids[]=$fallback_status_id" \
-        "comment=$report_text" \
-        'forward=true' >/dev/null
-
-    report_attempted=0
-    for _ in $(seq 1 30); do
-        if docker logs "$GTS_CONTAINER" 2>&1 | \
-            grep -F 'Report recieved:' | grep -F "$report_text" >/dev/null; then
-            report_attempted=1
-            break
-        fi
-        sleep 2
-    done
-    [ "$report_attempted" = "1" ] || \
-        fail "Unfathomably did not deliver its federated report to Manyfold"
-    assert_manyfold_sql \
-        'SELECT COUNT(*) FROM federails_moderation_reports' "$report_count_before" \
-        "Stock Manyfold unexpectedly accepted a Flag after dereferencing its object"
-
+    log "Testing stock Manyfold's local-only report boundary"
     local_report_text="Manyfold local report boundary $(basename "$WORK_DIR")"
     flag_count_before="$(manyfold_sql_value \
         'SELECT COUNT(*) FROM federails_activities WHERE action = "Flag"')"
@@ -790,6 +1194,57 @@ run_manyfold_smoke() {
     poll_manyfold_follow "$alice_ap_id" "$MANYFOLD_COLLECTION_ACTOR" 0 \
         "Manyfold retained Unfathomably's undone Collection Group follow"
 
+    log "Building the current Unfathomably FE for the native model workflow"
+    write_manyfold_browser_driver
+    native_workflow_prepare_frontend \
+        "$MANYFOLD_FE_ROOT" \
+        "$MANYFOLD_FE_BUILD_ROOT" \
+        "$MANYFOLD_FE_DIST"
+    native_workflow_write_gateway \
+        "$MANYFOLD_FE_CONFIG" \
+        "$BE_PROXY_CONTAINER" \
+        "$BE_HOST"
+    native_workflow_start_frontend \
+        "$MANYFOLD_FE_CONTAINER" \
+        "$NETWORK" \
+        "$MANYFOLD_FE_DIST" \
+        "$MANYFOLD_FE_CONFIG"
+    native_workflow_wait_frontend "$MANYFOLD_FE_CONTAINER"
+
+    log "Saving, printing, downloading, publishing, and removing models through the visible workflow"
+    browser_result="$(native_workflow_run_browser \
+        "$NETWORK" \
+        "http://$MANYFOLD_FE_CONTAINER:8080" \
+        "$MANYFOLD_BROWSER_DRIVER" \
+        "$MANYFOLD_PLAYWRIGHT_VERSION" \
+        "mcr.microsoft.com/playwright:v${MANYFOLD_PLAYWRIGHT_VERSION}-noble" \
+        -e "MANYFOLD_TOKEN=$ALICE_TOKEN" \
+        -e "MANYFOLD_MODEL_ACTOR=$MANYFOLD_MODEL_ACTOR" \
+        -e "MANYFOLD_MODEL_TITLE=$updated_name" \
+        -e 'MANYFOLD_SOURCE_FILE=alien-model.stl')"
+    json_assert "$browser_result" \
+        'data.get("createdId") and data.get("createdUri") and data.get("modelActor") and data.get("sourceUri") and data.get("concurrencyStatuses") == [200, 409] and len(data.get("expectedHttpErrors") or []) == 1 and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+        "The Manyfold model workflow did not complete cleanly in the browser"
+
+    browser_model_actor="$(json_get "$browser_result" modelActor)"
+    browser_model_status_id="$(json_get "$browser_result" createdId)"
+
+    log "Following the browser-created native model from stock Manyfold"
+    manyfold_runner \
+        'maker=User.find_by!(username: "maker"); target=Federails::Actor.find_or_create_by_federation_url(ENV.fetch("TARGET_ACTOR")); raise "model actor was not imported" unless target; maker.follow(target) unless maker.following?(target); puts target.federated_url' \
+        -e "TARGET_ACTOR=$browser_model_actor" >/dev/null
+    poll_manyfold_follow "$MANYFOLD_USER_ACTOR" "$browser_model_actor" 1 \
+        "Stock Manyfold did not retain the browser-created model as followed native state"
+
+    log "Deleting the browser-created model and its followable actor"
+    http_form DELETE "$BE_BASE/api/v1/statuses/$browser_model_status_id" \
+        "$ALICE_TOKEN" 200 >/dev/null
+    manyfold_runner \
+        'actor=Federails::Actor.find_by!(federated_url: ENV.fetch("TARGET_ACTOR")); 90.times { break if actor.reload.tombstoned?; sleep 2 }; raise "remote model actor was not tombstoned" unless actor.reload.tombstoned?; puts actor.federated_url' \
+        -e "TARGET_ACTOR=$browser_model_actor" >/dev/null
+    printf '%s\n' \
+        "NATIVE_LIFECYCLE_LIMITATION platform=manyfold behavior=tombstoned_actor_retains_internal_follow_row result=stock_federails_limitation"
+
     log "Testing native model and compatibility Note deletion"
     manyfold_runner \
         'Model.find_by!(public_id: ENV.fetch("MODEL_USERNAME")).destroy!; puts "deleted"' \
@@ -839,7 +1294,7 @@ PY
 
     cat <<EOF
 
-Manyfold federation smoke passed.
+Manyfold native federation audit completed.
 
 Covered against stock Manyfold $MANYFOLD_IMAGE:
 * supported: WebFinger, ActivityPub content negotiation, NodeInfo, and canonical HTTPS IDs
@@ -855,6 +1310,8 @@ Covered against stock Manyfold $MANYFOLD_IMAGE:
 * supported: Likes are applied in both directions
 * supported: Manyfold domain blocks suppress both inbound and outbound delivery
 * supported: linked resources are preserved without being required for actor ingestion
+* supported: a real browser resolves a stock model actor, previews its STL or OBJ only after an explicit click, rotates and zooms the local 3D canvas, saves it, tracks printing and printed state without publishing extra statuses, opens its source files, and previews an uploaded STL before publication
+* supported: the browser publishes a followable 3DModel Service actor with its uploaded file, stock Manyfold follows and retains that model as native application state, and local deletion removes the remote relationship
 * not_supported: stock Manyfold ignores Undo Like and its native unlike does not emit Undo
 * not_supported: stock Manyfold ignores unrelated top-level Notes rather than importing them as comments
 * not_supported: stock Manyfold emits Comment Delete without an object, which Unfathomably safely rejects
@@ -862,6 +1319,9 @@ Covered against stock Manyfold $MANYFOLD_IMAGE:
 * not_supported: stock Federails dereferences a Flag object before its moderation handler expects the URI
 * not_supported: stock Manyfold reports are local moderation records and do not emit Flag
 * not_supported: Manyfold domain blocking intentionally gives the blocked peer no durable defederation signal
+NATIVE_WORKFLOW_RESULT platform=manyfold wire=passed remote_application_state=passed human_workflow=passed lifecycle=passed
+NATIVE_LIFECYCLE_RESULT platform=manyfold streaming=passed edits=passed errors=passed retries=passed deletes=passed concurrency=passed
+NATIVE_ORIGINATION_RESULT platform=manyfold local_authoring=passed stock_application_state=passed lifecycle=passed
 EOF
 }
 

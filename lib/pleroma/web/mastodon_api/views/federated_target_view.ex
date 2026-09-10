@@ -419,6 +419,8 @@ defmodule Pleroma.Web.MastodonAPI.FederatedTargetView do
   defp group_target_kind_label(_group, %{kind: "mirror_group"}), do: "Nostr community"
   defp group_target_kind_label(group, _nostr), do: FederatedTarget.group_kind_label(group)
 
+  defp group_domain(%User{local: true}, _nostr), do: ""
+
   defp group_domain(_group, %{kind: "mirror_group", relay: relay}) when is_binary(relay) do
     URI.parse(relay).host || relay
   end

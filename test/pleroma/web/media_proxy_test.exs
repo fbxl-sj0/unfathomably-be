@@ -85,6 +85,27 @@ defmodule Pleroma.Web.MediaProxyTest do
       assert decode_result(encoded) == url
     end
 
+    test "unwraps standard remote image proxy URLs before applying the local proxy" do
+      target = "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/example.jpg"
+
+      nested =
+        "https://ani.social/api/v3/image_proxy?url=#{URI.encode_www_form(target)}&format=webp"
+
+      assert nested |> MediaProxy.url() |> decode_result() == target
+      assert nested |> MediaProxy.browser_url() |> decode_result() == target
+    end
+
+    test "does not unwrap an insecure or nonstandard remote proxy URL" do
+      insecure =
+        "https://ani.social/api/v3/image_proxy?url=#{URI.encode_www_form("http://127.0.0.1/private.png")}"
+
+      nonstandard =
+        "https://ani.social/custom/image_proxy?url=#{URI.encode_www_form("https://images.example/cover.jpg")}"
+
+      assert insecure |> MediaProxy.url() |> decode_result() == insecure
+      assert nonstandard |> MediaProxy.url() |> decode_result() == nonstandard
+    end
+
     test "validates signature" do
       encoded = MediaProxy.url("https://pleroma.social")
 

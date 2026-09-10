@@ -3,12 +3,17 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 defmodule Pleroma.Web.ActivityPub.Pipeline do
+  import Ecto.Query
+
   alias Pleroma.Activity
   alias Pleroma.Config
+  alias Pleroma.FollowingRelationship
   alias Pleroma.Object
   alias Pleroma.Repo
+  alias Pleroma.User
   alias Pleroma.Utils
   alias Pleroma.Web.ActivityPub.ActivityPub
+  alias Pleroma.Web.ActivityPub.Builder
   alias Pleroma.Web.ActivityPub.CustomObject
   alias Pleroma.Web.ActivityPub.MRF
   alias Pleroma.Web.ActivityPub.ObjectValidator
@@ -16,6 +21,7 @@ defmodule Pleroma.Web.ActivityPub.Pipeline do
   alias Pleroma.Web.ActivityPub.SpecializedSideEffects
   alias Pleroma.Web.ActivityPub.Visibility
   alias Pleroma.Web.Federator
+  alias Pleroma.Workers.PendingFollowDeliveryWorker
 
   defp side_effects, do: Config.get([:pipeline, :side_effects], SideEffects)
   defp federator, do: Config.get([:pipeline, :federator], Federator)
@@ -37,12 +43,14 @@ defmodule Pleroma.Web.ActivityPub.Pipeline do
           meta
           |> Keyword.delete(:allow_untimestamped_update)
           |> Keyword.delete(:reused_create_activity_update)
+          |> Keyword.delete(:reused_follow_after_undo)
           |> side_effects().handle_after_transaction()
           |> Keyword.delete(:object_cache_refreshes)
 
         Pleroma.Nostr.maybe_enqueue_activity(activity, clean_meta)
         Pleroma.ATProto.maybe_enqueue_activity(activity, clean_meta)
         Pleroma.Diaspora.maybe_enqueue_activity(activity, clean_meta)
+        PendingFollowDeliveryWorker.maybe_enqueue(activity)
 
         {:ok, activity, clean_meta}
 
@@ -64,6 +72,8 @@ defmodule Pleroma.Web.ActivityPub.Pipeline do
          {_, {:ok, message, meta}} <- {:mrf, mrf().pipeline_filter(message, meta)},
          {_, :ok} <- {:object_lock, maybe_lock_mutated_object(message, meta)},
          {_, :continue} <-
+           {:reused_follow_after_undo, maybe_handle_reused_follow_after_undo(message, meta)},
+         {_, :continue} <-
            {:reused_create_activity_update,
             maybe_handle_reused_create_activity_update(message, meta)},
          {_, :continue} <- {:idempotent_create, maybe_skip_idempotent_create(message, meta)},
@@ -83,11 +93,102 @@ defmodule Pleroma.Web.ActivityPub.Pipeline do
       {:mrf, {:reject, message, _}} -> {:reject, message}
       {:idempotent_create, {:ok, activity, meta}} -> {:ok, activity, meta}
       {:idempotent_delete, {:ok, activity, meta}} -> {:ok, activity, meta}
+      {:reused_follow_after_undo, {:ok, activity, meta}} -> {:ok, activity, meta}
+      {:reused_follow_after_undo, {:error, _reason} = error} -> error
       {:reused_create_activity_update, {:ok, activity, meta}} -> {:ok, activity, meta}
       {:reused_create_activity_update, {:error, _reason} = error} -> error
       {:persisted_duplicate, {:ok, activity, meta}} -> {:ok, activity, meta}
       e -> {:error, e}
     end
+  end
+
+  #
+  # Takahe can reuse a Follow activity URI when an account refollows before
+  # its asynchronous worker deletes the old relationship row. Ordinary
+  # duplicate activities must remain idempotent, but a persisted Undo proves
+  # that this exact actor intentionally ended the old relationship. Replaying
+  # only the Follow side effects lets the new request proceed without replacing
+  # immutable activity data or weakening duplicate protection for other types.
+  #
+  defp maybe_handle_reused_follow_after_undo(
+         %{
+           "actor" => actor,
+           "id" => follow_id,
+           "object" => followed_object,
+           "type" => "Follow"
+         } = message,
+         meta
+       )
+       when is_binary(actor) and is_binary(follow_id) do
+    followed_id = object_id(followed_object)
+
+    if meta[:local] == false do
+      with followed_id when is_binary(followed_id) <- followed_id,
+           %Activity{local: false, data: stored} = activity <- Activity.get_by_ap_id(follow_id),
+           true <- same_follow_identity?(message, stored),
+           :ok <- lock_object_id(follow_id),
+           %User{} = follower <- User.get_cached_by_ap_id(actor),
+           %User{local: true} = followed <- User.get_cached_by_ap_id(followed_id),
+           nil <- FollowingRelationship.get(follower, followed),
+           true <- follow_was_undone?(activity, actor),
+           {:ok, replay_meta} <- replay_reused_follow(activity, followed, meta) do
+        {:ok, activity, replay_meta}
+      else
+        {:error, _reason} = error -> error
+        _not_a_safe_refollow -> :continue
+      end
+    else
+      :continue
+    end
+  end
+
+  defp maybe_handle_reused_follow_after_undo(_message, _meta), do: :continue
+
+  defp replay_reused_follow(%Activity{} = activity, %User{} = followed, meta) do
+    replay_meta = Keyword.put(meta, :reused_follow_after_undo, true)
+
+    with {:ok, _activity, replay_meta} <- side_effects().handle(activity, replay_meta) do
+      maybe_replay_reused_follow_accept(activity, followed, replay_meta)
+    end
+  end
+
+  defp maybe_replay_reused_follow_accept(_activity, %User{is_locked: true}, meta),
+    do: {:ok, meta}
+
+  defp maybe_replay_reused_follow_accept(%Activity{} = activity, %User{} = followed, meta) do
+    with {:ok, accept_data, _meta} <- Builder.accept(followed, activity),
+         %Activity{data: stored_accept} = accept_activity <-
+           Activity.get_by_ap_id(accept_data["id"]),
+         true <- same_response_identity?(stored_accept, accept_data),
+         {:ok, _accept_activity, accept_meta} <-
+           side_effects().handle(accept_activity, meta),
+         {:ok, _job_or_disabled} <-
+           Federator.redeliver(accept_activity, "refollow:" <> Ecto.UUID.generate()) do
+      {:ok, accept_meta}
+    else
+      nil -> {:error, :reused_follow_accept_not_found}
+      false -> {:error, :reused_follow_accept_id_collision}
+      {:error, _reason} = error -> error
+      result -> {:error, {:invalid_reused_follow_accept_result, result}}
+    end
+  end
+
+  defp same_response_identity?(stored, expected) do
+    Enum.all?(["id", "type", "actor", "object"], fn key -> stored[key] == expected[key] end)
+  end
+
+  defp same_follow_identity?(incoming, stored) do
+    Enum.all?(["id", "type", "actor"], fn key -> incoming[key] == stored[key] end) and
+      object_id(incoming["object"]) == object_id(stored["object"])
+  end
+
+  defp follow_was_undone?(%Activity{data: %{"id" => follow_id}, inserted_at: inserted_at}, actor) do
+    Activity
+    |> where([activity], activity.actor == ^actor)
+    |> where([activity], activity.inserted_at >= ^inserted_at)
+    |> where([activity], fragment("?->>'type' = 'Undo'", activity.data))
+    |> where([activity], fragment("associated_object_id(?) = ?", activity.data, ^follow_id))
+    |> Repo.exists?()
   end
 
   #
@@ -220,19 +321,60 @@ defmodule Pleroma.Web.ActivityPub.Pipeline do
   ]
 
   defp maybe_lock_mutated_object(%{"type" => "Undo"} = message, meta) do
-    message
-    |> mutated_object_id(meta)
-    |> lock_object_id()
+    lock_mutated_objects(message, meta)
   end
 
   defp maybe_lock_mutated_object(%{"type" => type} = message, meta)
        when type in @object_mutation_types do
-    message
-    |> mutated_object_id(meta)
-    |> lock_object_id()
+    lock_mutated_objects(message, meta)
   end
 
   defp maybe_lock_mutated_object(_message, _meta), do: :ok
+
+  defp lock_mutated_objects(message, meta) do
+    message
+    |> mutation_lock_ids(meta)
+    |> Enum.reduce_while(:ok, fn id, :ok ->
+      case lock_object_id(id) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  # Creating/deleting a reply or quote also changes its target's counters.
+  # Acquire that complete lock set in the same order before persisting activity
+  # rows, otherwise a parent Delete can deadlock against the child's counters.
+  # These are cached, validated references; this helper never fetches a peer.
+  @doc false
+  def mutation_lock_ids(message, meta) do
+    id = mutated_object_id(message, meta)
+
+    data =
+      case message["type"] do
+        type when type in ["Create", "Update"] ->
+          meta[:object_data] || message["object"]
+
+        "Delete" when is_binary(id) ->
+          case Object.get_by_ap_id(id) do
+            %Object{data: data} -> data
+            _ -> %{}
+          end
+
+        _ ->
+          %{}
+      end
+
+    related =
+      if is_map(data),
+        do: [object_id(data["inReplyTo"]), object_id(data["quoteUrl"])],
+        else: []
+
+    [id | related]
+    |> Enum.filter(&is_binary/1)
+    |> Enum.uniq()
+    |> Enum.sort()
+  end
 
   defp mutated_object_id(%{"type" => type, "object" => object}, meta)
        when type in ["Create", "Update"] do

@@ -58,6 +58,53 @@ defmodule Pleroma.BookShelfEntryTest do
     assert %DateTime{} = finished.finished_at
     assert DateTime.compare(finished.finished_at, finished.started_at) in [:eq, :gt]
   end
+
+  test "page progress is bounded before PostgreSQL integer encoding" do
+    user = insert(:user)
+
+    attrs = %{
+      "book_uri" => "https://books.example/book/progress-boundary",
+      "shelf" => "reading",
+      "progress_mode" => "page",
+      "progress" => 2_147_483_647
+    }
+
+    assert {:ok, entry} = BookShelfEntry.put(user, attrs)
+    assert entry.progress == 2_147_483_647
+
+    assert {:error, %Ecto.Changeset{} = changeset} =
+             BookShelfEntry.put(user, Map.put(attrs, "progress", 2_147_483_648))
+
+    assert Keyword.has_key?(changeset.errors, :progress)
+    assert BookShelfEntry.get(user, attrs["book_uri"]).progress == entry.progress
+  end
+
+  test "a stale shelf revision cannot overwrite newer reading progress" do
+    user = insert(:user)
+    book_uri = "https://books.example/editions/a-memory-called-empire"
+
+    assert {:ok, entry} =
+             BookShelfEntry.put(user, %{
+               "book_uri" => book_uri,
+               "shelf" => "reading",
+               "progress" => 20,
+               "progress_mode" => "percent"
+             })
+
+    assert {:error, :stale_book_shelf} =
+             BookShelfEntry.put(user, %{
+               "book_uri" => book_uri,
+               "shelf" => "reading",
+               "progress" => 80,
+               "progress_mode" => "percent",
+               "expected_updated_at" => "2000-01-01T00:00:00"
+             })
+
+    assert %BookShelfEntry{progress: 20, updated_at: updated_at} =
+             BookShelfEntry.get(user, book_uri)
+
+    assert updated_at == entry.updated_at
+  end
 end
 
 # end of book_shelf_entry_test.exs

@@ -561,8 +561,10 @@ defmodule Pleroma.Web.MastodonAPI.StatusViewTest do
   end
 
   test "requeues a quote whose Create activity has no cached object" do
+    clear_config([:instance, :federating], true)
+
     user = insert(:user)
-    quote_url = "https://remote.example/objects/missing-quote"
+    quote_url = "https://remote.example/objects/status-view-missing-quote"
 
     quote_post =
       insert(:note_activity,

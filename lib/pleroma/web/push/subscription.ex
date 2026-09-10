@@ -7,6 +7,7 @@ defmodule Pleroma.Web.Push.Subscription do
 
   import Ecto.Changeset
 
+  alias Pleroma.HTTP.PublicAddress
   alias Pleroma.Repo
   alias Pleroma.User
   alias Pleroma.Web.OAuth.Token
@@ -53,14 +54,26 @@ defmodule Pleroma.Web.Push.Subscription do
           }
         } = params
       ) do
-    Repo.insert(%Subscription{
-      user_id: user.id,
-      token_id: token.id,
+    %Subscription{user_id: user.id, token_id: token.id}
+    |> changeset(%{
       endpoint: endpoint,
       key_auth: ensure_base64_urlsafe(key_auth),
       key_p256dh: ensure_base64_urlsafe(key_p256dh),
       data: alerts(params)
     })
+    |> Repo.insert(
+      on_conflict: {:replace, [:endpoint, :key_auth, :key_p256dh, :data, :updated_at]},
+      conflict_target: [:user_id, :token_id],
+      returning: true
+    )
+  end
+
+  def changeset(%Subscription{} = subscription, attrs) do
+    subscription
+    |> cast(attrs, [:endpoint, :key_auth, :key_p256dh, :data])
+    |> validate_required([:endpoint, :key_auth, :key_p256dh, :data])
+    |> validate_length(:endpoint, max: 2_048)
+    |> validate_change(:endpoint, &validate_endpoint/2)
   end
 
   @doc "Gets subsciption by user & token"
@@ -101,4 +114,17 @@ defmodule Pleroma.Web.Push.Subscription do
     |> String.replace("/", "_")
     |> String.replace("=", "")
   end
+
+  defp validate_endpoint(:endpoint, endpoint) when is_binary(endpoint) do
+    with {:ok, %URI{scheme: "https", host: host, userinfo: nil}}
+         when is_binary(host) and host != "" <-
+           URI.new(endpoint),
+         true <- PublicAddress.public_url?(endpoint) do
+      []
+    else
+      _ -> [endpoint: "must be a public HTTPS URL"]
+    end
+  end
+
+  defp validate_endpoint(:endpoint, _endpoint), do: [endpoint: "must be a public HTTPS URL"]
 end

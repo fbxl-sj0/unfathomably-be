@@ -6,8 +6,8 @@ defmodule Pleroma.Web.ActivityPub.GroupActivityVerifier do
   @moduledoc """
   Selects the authoritative activity from a FEP-1b12 group wrapper.
 
-  A group server may safely inline an activity whose identifier shares the
-  enclosing Announce identifier's origin. Cross-origin activities are only
+  A group server may safely inline an activity only when its identifier and
+  actor share the enclosing Announce identifier's origin. Cross-origin activities are only
   forwarding hints: the canonical activity is fetched from its own identifier
   before the normal incoming validators apply it. This prevents a group server
   from changing an activity that belongs to another origin.
@@ -40,6 +40,11 @@ defmodule Pleroma.Web.ActivityPub.GroupActivityVerifier do
     activity_actor = Utils.get_ap_id(activity["actor"])
 
     cond do
+      not is_nil(activity_id) and not same_origin?(activity_id, activity_actor) ->
+        # An attacker-owned activity ID does not authenticate a victim actor,
+        # even when the outer group owns that ID or its endpoint serves JSON.
+        {:error, {:reject, :group_activity_origin_mismatch}}
+
       same_origin?(announce_id, activity_id) ->
         {:ok, activity}
 
@@ -59,7 +64,9 @@ defmodule Pleroma.Web.ActivityPub.GroupActivityVerifier do
   defp fetch_canonical(activity, activity_id, fetcher) do
     case fetcher.(activity_id) do
       {:ok, %{"id" => ^activity_id, "type" => type} = canonical} ->
-        if type == activity["type"] do
+        if type == activity["type"] and
+             Utils.get_ap_id(canonical["actor"]) == Utils.get_ap_id(activity["actor"]) and
+             same_origin?(activity_id, Utils.get_ap_id(canonical["actor"])) do
           {:ok, canonical}
         else
           {:error, {:reject, :group_activity_origin_mismatch}}

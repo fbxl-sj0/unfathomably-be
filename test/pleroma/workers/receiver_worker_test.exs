@@ -106,7 +106,7 @@ defmodule Pleroma.Workers.ReceiverWorkerTest do
   test "it does not retry terminal HTTP errors" do
     params = insert(:note_activity).data
 
-    for status <- [400, 405, 406, 501] do
+    for status <- [400, 405, 406, 421, 501] do
       with_mock Pleroma.Web.Federator,
         perform: fn :incoming_ap_doc, _ -> {:error, {:http, status}} end do
         assert {:cancel, {:http, ^status}} =

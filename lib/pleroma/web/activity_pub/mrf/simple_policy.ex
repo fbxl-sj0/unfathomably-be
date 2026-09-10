@@ -297,7 +297,14 @@ defmodule Pleroma.Web.ActivityPub.MRF.SimplePolicy do
 
   def filter(%{"id" => actor, "type" => actor_type} = activity)
       when is_binary(actor) and
-             actor_type in ["Application", "Group", "Organization", "Person", "Service"] do
+             actor_type in [
+               "Application",
+               "Group",
+               "Library",
+               "Organization",
+               "Person",
+               "Service"
+             ] do
     actor_info = URI.parse(actor)
 
     with {:ok, activity} <- check_accept(actor_info, activity),

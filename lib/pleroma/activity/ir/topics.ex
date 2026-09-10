@@ -177,11 +177,13 @@ defmodule Pleroma.Activity.Ir.Topics do
     tags
   end
 
-  defp hashtags_to_topics(object) do
+  defp hashtags_to_topics(%Object{} = object) do
     object
     |> Object.hashtags()
     |> Enum.map(fn hashtag -> "hashtag:" <> hashtag end)
   end
+
+  defp hashtags_to_topics(_object), do: []
 
   defp remote_topics(%{local: true}), do: []
 
@@ -194,6 +196,8 @@ defmodule Pleroma.Activity.Ir.Topics do
 
   defp remote_topics(_), do: []
 
+  # Remote Listen activities can arrive before their referenced Track is hydrated.
+  defp attachment_topics(nil, _activity), do: []
   defp attachment_topics(%{data: %{"attachment" => []}}, _act), do: []
 
   defp attachment_topics(_object, %{local: true} = activity) do

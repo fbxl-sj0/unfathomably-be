@@ -9,12 +9,15 @@ defmodule Pleroma.Web.StreamerView do
   alias Pleroma.Conversation.Participation
   alias Pleroma.Marker
   alias Pleroma.Notification
+  alias Pleroma.Object
   alias Pleroma.User
   alias Pleroma.Web.MastodonAPI.NotificationView
 
   require Pleroma.Constants
 
   def render("update.json", %Activity{} = activity, %User{} = user, topic) do
+    activity = preload_status_object(activity)
+
     %{
       stream: render("stream.json", %{topic: topic}),
       event: "update",
@@ -30,6 +33,8 @@ defmodule Pleroma.Web.StreamerView do
   end
 
   def render("status_update.json", %Activity{} = activity, %User{} = user, topic) do
+    activity = preload_status_object(activity)
+
     %{
       stream: render("stream.json", %{topic: topic}),
       event: "status.update",
@@ -59,6 +64,8 @@ defmodule Pleroma.Web.StreamerView do
   end
 
   def render("update.json", %Activity{} = activity, topic) do
+    activity = preload_status_object(activity)
+
     %{
       stream: render("stream.json", %{topic: topic}),
       event: "update",
@@ -73,6 +80,8 @@ defmodule Pleroma.Web.StreamerView do
   end
 
   def render("status_update.json", %Activity{} = activity, topic) do
+    activity = preload_status_object(activity)
+
     %{
       stream: render("stream.json", %{topic: topic}),
       event: "status.update",
@@ -205,6 +214,15 @@ defmodule Pleroma.Web.StreamerView do
 
   def render("stream.json", %{topic: stream}) when stream in Pleroma.Constants.public_streams(),
     do: [stream]
+
+  # Incoming federation often reaches the streamer with the object association
+  # unloaded. Load it once at the rendering boundary so every status helper can
+  # reuse the same object instead of normalizing it repeatedly.
+  defp preload_status_object(%Activity{object: %Object{}} = activity), do: activity
+
+  defp preload_status_object(%Activity{id: id} = activity) do
+    Activity.get_by_id_with_object(id) || activity
+  end
 
   defp maybe_error(%{error: :bad_topic}), do: %{error: "bad_topic"}
   defp maybe_error(%{error: :unauthorized}), do: %{error: "unauthorized"}

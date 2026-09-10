@@ -96,12 +96,15 @@ defmodule Pleroma.Workers.Cron.GroupDiscussionCleanupWorker do
         {count, continue?}
 
       {:error, %Postgrex.Error{postgres: %{code: :query_canceled}}} ->
-        Logger.debug("Group discussion cleanup reached its query budget and will continue later")
-        {0, true}
+        Logger.warning(
+          "Group discussion cleanup reached its query budget; deferring to the next cron run"
+        )
+
+        {0, false}
 
       {:error, reason} ->
         Logger.warning("Group discussion cleanup skipped after query failure: #{inspect(reason)}")
-        {0, true}
+        {0, false}
     end
   end
 
@@ -209,7 +212,7 @@ defmodule Pleroma.Workers.Cron.GroupDiscussionCleanupWorker do
           remaining_count <= 0 ->
             {:halt, {:ok, selected_objects, evaluated_ids, true}}
 
-          work_budget_exhausted?(deadline_ms) or competing_cleanup_active?() ->
+          work_budget_exhausted?(deadline_ms) ->
             {:halt, {:ok, selected_objects, evaluated_ids, true}}
 
           true ->
@@ -235,19 +238,9 @@ defmodule Pleroma.Workers.Cron.GroupDiscussionCleanupWorker do
     )
   end
 
-  defp competing_cleanup_active? do
-    Oban.Job
-    |> where(
-      [job],
-      job.worker == "Pleroma.Workers.Cron.RemotePostCleanupWorker" and
-        job.state == "executing"
-    )
-    |> Repo.exists?()
-  rescue
-    _ -> true
-  catch
-    :exit, _reason -> true
-  end
+  # DatabaseCleanupLock already excludes other cleanup work for this slice.
+  # Oban's executing state also covers a worker that is about to yield; checking
+  # it while holding the lock makes both workers repeatedly defer to each other.
 
   defp work_budget_exhausted?(deadline_ms) do
     System.monotonic_time(:millisecond) >= deadline_ms
@@ -336,7 +329,28 @@ defmodule Pleroma.Workers.Cron.GroupDiscussionCleanupWorker do
         """
         EXISTS (
           SELECT 1
-          FROM users AS group_actor
+          FROM (
+            VALUES
+              (?->'to'),
+              (?->'cc'),
+              (?->'bto'),
+              (?->'bcc'),
+              (?->'to'),
+              (?->'cc'),
+              (?->'bto'),
+              (?->'bcc'),
+              (?->'target'),
+              (?->'context')
+          ) AS audience(value)
+          CROSS JOIN LATERAL jsonb_array_elements_text(
+            CASE jsonb_typeof(audience.value)
+              WHEN 'array' THEN audience.value
+              WHEN 'string' THEN jsonb_build_array(audience.value)
+              ELSE '[]'::jsonb
+            END
+          ) AS addressed_actor(ap_id)
+          JOIN users AS group_actor
+            ON group_actor.ap_id = addressed_actor.ap_id
           WHERE group_actor.local = false
             AND group_actor.is_active = true
             AND group_actor.invisible = false
@@ -347,21 +361,8 @@ defmodule Pleroma.Workers.Cron.GroupDiscussionCleanupWorker do
                 AND group_actor.ap_id ~* ?
               )
             )
-            AND (
-              (?->'to') \\? group_actor.ap_id
-              OR (?->'cc') \\? group_actor.ap_id
-              OR (?->'bto') \\? group_actor.ap_id
-              OR (?->'bcc') \\? group_actor.ap_id
-              OR (?->'to') \\? group_actor.ap_id
-              OR (?->'cc') \\? group_actor.ap_id
-              OR (?->'bto') \\? group_actor.ap_id
-              OR (?->'bcc') \\? group_actor.ap_id
-              OR ?->>'target' = group_actor.ap_id
-              OR ?->>'context' = group_actor.ap_id
-            )
         )
         """,
-        ^group_service_actor_regex,
         object.data,
         object.data,
         object.data,
@@ -371,7 +372,8 @@ defmodule Pleroma.Workers.Cron.GroupDiscussionCleanupWorker do
         activity.data,
         activity.data,
         object.data,
-        object.data
+        object.data,
+        ^group_service_actor_regex
       )
     )
   end
@@ -383,25 +385,42 @@ defmodule Pleroma.Workers.Cron.GroupDiscussionCleanupWorker do
         """
         NOT EXISTS (
           SELECT 1
-          FROM activities AS local_activity
-          JOIN users AS local_user ON local_user.ap_id = local_activity.actor
-          LEFT JOIN objects AS local_object
-            ON local_object.data->>'id' = associated_object_id(local_activity.data)
-          WHERE local_activity.local = true
+          FROM janitor_local_references AS local_reference
+          JOIN activities AS local_activity
+            ON local_activity.id = local_reference.source_id::uuid
+          JOIN users AS local_user
+            ON local_user.ap_id = local_activity.actor
+          WHERE local_reference.reference = ?->>'id'
+            AND local_reference.source_kind = 'a'
             AND local_user.local = true
             AND COALESCE(local_user.actor_type, 'Person') <> 'Group'
-            AND (
-              local_activity.data->>'object' = ?->>'id'
-              OR associated_object_id(local_activity.data) = ?->>'id'
-              OR local_object.data->>'inReplyTo' = ?->>'id'
-              OR (
-                ?->>'context' IS NOT NULL
-                AND local_activity.data->>'context' = ?->>'context'
-              )
-            )
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM janitor_local_references AS local_reference
+          JOIN objects AS local_object
+            ON local_object.id = local_reference.source_id::bigint
+          JOIN users AS local_user
+            ON local_user.ap_id = local_object.data->>'actor'
+          WHERE local_reference.reference = ?->>'id'
+            AND local_reference.source_kind = 'o'
+            AND local_user.local = true
+            AND COALESCE(local_user.actor_type, 'Person') <> 'Group'
+        )
+        AND (
+          ?->>'context' IS NULL
+          OR NOT EXISTS (
+            SELECT 1
+            FROM activities AS local_context_activity
+            JOIN users AS local_context_user
+              ON local_context_user.ap_id = local_context_activity.actor
+            WHERE local_context_activity.local = true
+              AND local_context_user.local = true
+              AND COALESCE(local_context_user.actor_type, 'Person') <> 'Group'
+              AND local_context_activity.data->>'context' = ?->>'context'
+          )
         )
         """,
-        object.data,
         object.data,
         object.data,
         object.data,
@@ -442,7 +461,28 @@ defmodule Pleroma.Workers.Cron.GroupDiscussionCleanupWorker do
           """
           NOT EXISTS (
             SELECT 1
-            FROM users AS group_actor
+            FROM (
+              VALUES
+                (?->'to'),
+                (?->'cc'),
+                (?->'bto'),
+                (?->'bcc'),
+                (?->'to'),
+                (?->'cc'),
+                (?->'bto'),
+                (?->'bcc'),
+                (?->'target'),
+                (?->'context')
+            ) AS audience(value)
+            CROSS JOIN LATERAL jsonb_array_elements_text(
+              CASE jsonb_typeof(audience.value)
+                WHEN 'array' THEN audience.value
+                WHEN 'string' THEN jsonb_build_array(audience.value)
+                ELSE '[]'::jsonb
+              END
+            ) AS addressed_actor(ap_id)
+            JOIN users AS group_actor
+              ON group_actor.ap_id = addressed_actor.ap_id
             JOIN following_relationships AS group_follow
               ON group_follow.following_id = group_actor.id
             JOIN users AS local_follower
@@ -457,35 +497,23 @@ defmodule Pleroma.Workers.Cron.GroupDiscussionCleanupWorker do
                 group_actor.actor_type = 'Group'
                 OR (
                   group_actor.actor_type IN ('Application', 'Service')
-                  AND group_actor.ap_id ~* ?
-                )
+                AND group_actor.ap_id ~* ?
               )
-              AND (
-                (?->'to') \\? group_actor.ap_id
-                OR (?->'cc') \\? group_actor.ap_id
-                OR (?->'bto') \\? group_actor.ap_id
-                OR (?->'bcc') \\? group_actor.ap_id
-                OR (?->'to') \\? group_actor.ap_id
-                OR (?->'cc') \\? group_actor.ap_id
-                OR (?->'bto') \\? group_actor.ap_id
-                OR (?->'bcc') \\? group_actor.ap_id
-                OR ?->>'target' = group_actor.ap_id
-                OR ?->>'context' = group_actor.ap_id
-              )
+            )
           )
           """,
+          object.data,
+          object.data,
+          object.data,
+          object.data,
+          activity.data,
+          activity.data,
+          activity.data,
+          activity.data,
+          object.data,
+          object.data,
           ^follow_accept,
-          ^group_service_actor_regex,
-          object.data,
-          object.data,
-          object.data,
-          object.data,
-          activity.data,
-          activity.data,
-          activity.data,
-          activity.data,
-          object.data,
-          object.data
+          ^group_service_actor_regex
         )
     )
   end

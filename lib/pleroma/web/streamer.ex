@@ -231,6 +231,29 @@ defmodule Pleroma.Web.Streamer do
     do_stream_topics(topics, items)
   end
 
+  @doc """
+  Streams a viewer-specific status update to one user's authenticated tabs.
+
+  Favourite state is part of the rendered status for the viewing user. It must
+  therefore stay on that user's private stream rather than being broadcast as
+  a public ActivityPub Update.
+  """
+  def stream_status_update(%User{id: user_id}, %Activity{} = activity) do
+    topic = "user:#{user_id}"
+
+    Registry.dispatch(@registry, topic, fn sockets ->
+      Enum.each(sockets, fn
+        {_pid, false} ->
+          :ok
+
+        {pid, _oauth_token_id} ->
+          send(pid, {:render_with_user, StreamerView, "status_update.json", activity, topic})
+      end)
+    end)
+
+    :ok
+  end
+
   def filtered_by_user?(user, item, streamed_type \\ :activity)
 
   def filtered_by_user?(%User{} = user, %Activity{} = item, streamed_type) do

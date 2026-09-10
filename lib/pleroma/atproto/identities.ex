@@ -18,6 +18,7 @@
 defmodule Pleroma.ATProto.Identities do
   import Ecto.Query
 
+  alias Ecto.Changeset
   alias Pleroma.ATProto.Client
   alias Pleroma.ATProto.Identity
   alias Pleroma.ATProto.URL
@@ -158,14 +159,21 @@ defmodule Pleroma.ATProto.Identities do
         )
 
       Repo.transaction(fn ->
-        with {:ok, user} <- Repo.insert(user),
-             {:ok, identity} <-
-               %Identity{}
-               |> Identity.changeset(Map.put(attrs.identity, :user_id, user.id))
-               |> Repo.insert() do
-          {user, identity}
-        else
-          {:error, error} -> Repo.rollback(error)
+        # Author feeds and independent reply repairs can discover the same DID.
+        # Serialize only the database claim, then recheck after the winning
+        # transaction commits. Profile HTTP and RSA generation stay outside it.
+        Ecto.Adapters.SQL.query!(
+          Repo,
+          "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+          ["atproto:identity:" <> did]
+        )
+
+        case get_by_did(did) do
+          %Identity{user: %User{} = winner} = identity ->
+            {winner, identity}
+
+          nil ->
+            insert_profile(user, attrs)
         end
       end)
       |> case do
@@ -176,6 +184,24 @@ defmodule Pleroma.ATProto.Identities do
         {:error, _error} ->
           fetch_winner(did)
       end
+    end
+  end
+
+  defp insert_profile(user, attrs) do
+    changeset =
+      user
+      |> Changeset.change()
+      |> Changeset.unique_constraint(:ap_id, name: :users_ap_id_index)
+      |> Changeset.unique_constraint(:nickname, name: :users_nickname_index)
+
+    with {:ok, user} <- Repo.insert(changeset),
+         {:ok, identity} <-
+           %Identity{}
+           |> Identity.changeset(Map.put(attrs.identity, :user_id, user.id))
+           |> Repo.insert() do
+      {user, identity}
+    else
+      {:error, error} -> Repo.rollback(error)
     end
   end
 
@@ -190,7 +216,7 @@ defmodule Pleroma.ATProto.Identities do
       )
 
     Repo.transaction(fn ->
-      with {:ok, user} <- user |> Ecto.Changeset.change(user_attrs) |> Repo.update(),
+      with {:ok, user} <- user |> Changeset.change(user_attrs) |> Repo.update(),
            {:ok, _identity} <- identity |> Identity.changeset(attrs.identity) |> Repo.update() do
         user
       else

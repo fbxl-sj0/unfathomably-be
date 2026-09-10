@@ -3,6 +3,8 @@
         "https://www.w3.org/ns/activitystreams",
         "https://w3id.org/security/v1",
         {
+            "sc": "http://schema.org#",
+            "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
             "Emoji": "toot:Emoji",
             "Hashtag": "as:Hashtag",
             "PropertyValue": "schema:PropertyValue",

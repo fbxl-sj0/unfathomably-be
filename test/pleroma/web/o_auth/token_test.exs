@@ -69,4 +69,26 @@ defmodule Pleroma.Web.OAuth.TokenTest do
 
     assert tokens == 2
   end
+
+  test "prunes only the oldest active tokens above the per-user limit" do
+    app = insert(:oauth_app)
+    user = insert(:user)
+    other_user = insert(:user)
+
+    tokens =
+      for _ <- 1..4 do
+        {:ok, token} = Token.create(app, user)
+        token
+      end
+
+    {:ok, other_token} = Token.create(app, other_user)
+
+    assert Token.prune_excess_active_tokens(2) == 2
+
+    remaining_ids = user |> Token.get_user_tokens() |> Enum.map(& &1.id) |> MapSet.new()
+    expected_ids = tokens |> Enum.reverse() |> Enum.take(2) |> Enum.map(& &1.id) |> MapSet.new()
+
+    assert remaining_ids == expected_ids
+    assert Enum.map(Token.get_user_tokens(other_user), & &1.id) == [other_token.id]
+  end
 end

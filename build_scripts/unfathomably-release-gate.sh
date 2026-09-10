@@ -13,6 +13,7 @@
 #
 # Responsibilities:
 #
+#   * reject missing, duplicate, or contradictory native workflow results
 #   * run every configured federation smoke test first
 #   * stop immediately and report a federation failure if a smoke test fails
 #   * run backend and frontend unit tests only after federation is green
@@ -166,6 +167,10 @@ run_federation_gate() {
         log "skipping federation gate"
         return
     fi
+
+    run_logged \
+        "native-workflow-contract-audit" \
+        bash "$BE_ROOT/build_scripts/unfathomably-native-workflow-contract-audit.sh"
 
     run_logged \
         "federation-smoke-image" \

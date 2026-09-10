@@ -541,12 +541,14 @@ server {
     }
 
     location ~ ^/(media|proxy) {
-        slice 1m;
         proxy_cache pleroma_media_cache;
-        proxy_cache_key $host$uri$is_args$args$slice_range;
-        proxy_set_header Range $slice_range;
-        proxy_cache_valid 200 206 301 304 1h;
+        proxy_cache_key $host$uri$is_args$args;
+        proxy_cache_valid 200 301 304 1h;
         proxy_cache_lock on;
+        # Range responses vary by remote origin. Pass them through and keep
+        # partial responses out of the whole-object cache.
+        proxy_cache_bypass $http_authorization $http_range;
+        proxy_no_cache $http_authorization $http_range;
         proxy_ignore_client_abort on;
         proxy_buffering on;
         chunked_transfer_encoding on;

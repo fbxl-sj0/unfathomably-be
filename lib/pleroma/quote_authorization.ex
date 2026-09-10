@@ -37,6 +37,7 @@ defmodule Pleroma.QuoteAuthorization do
     field(:quoted_actor, :string)
     field(:request_ap_id, :string)
     field(:authorization_ap_id, :string)
+    field(:verification_attempted_at, :naive_datetime)
     field(:state, :string)
     field(:policy, :string)
     field(:local, :boolean, default: false)
@@ -235,6 +236,10 @@ defmodule Pleroma.QuoteAuthorization do
           WHERE quote_record.local = false
             AND quote_record.state = 'pending'
             AND quote_record.authorization_ap_id IS NULL
+            AND (
+              quote_record.verification_attempted_at IS NULL
+              OR quote_record.verification_attempted_at < NOW() - INTERVAL '1 day'
+            )
             AND jsonb_typeof(object.data->'quoteAuthorization') = 'string'
             AND object.data->>'quoteAuthorization' <> ''
             AND NOT EXISTS (
@@ -255,7 +260,20 @@ defmodule Pleroma.QuoteAuthorization do
       )
 
     Enum.count(rows, fn [quote_object_id, authorization] ->
-      match?({:ok, _job}, QuoteAuthorizationWorker.enqueue(quote_object_id, authorization))
+      case QuoteAuthorizationWorker.enqueue(quote_object_id, authorization) do
+        {:ok, %Oban.Job{conflict?: false}} ->
+          # Oban's terminal history is deliberately short-lived. Keep recovery
+          # pacing on the quote itself so pruning cannot restart an hourly loop
+          # against a missing document. A new signed Update still verifies now.
+          __MODULE__
+          |> where([record], record.quote_object_id == ^quote_object_id)
+          |> Repo.update_all(set: [verification_attempted_at: NaiveDateTime.utc_now()])
+
+          true
+
+        _ ->
+          false
+      end
     end)
   end
 

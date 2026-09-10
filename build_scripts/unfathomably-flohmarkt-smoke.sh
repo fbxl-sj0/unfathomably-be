@@ -31,9 +31,15 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FAMILY_HARNESS="$SCRIPT_DIR/unfathomably-gotosocial-smoke.sh"
+NATIVE_WORKFLOW_BROWSER="$SCRIPT_DIR/unfathomably-native-workflow-browser.sh"
 
 if [ ! -f "$FAMILY_HARNESS" ]; then
     printf 'Required account-federation harness not found: %s\n' "$FAMILY_HARNESS" >&2
+    exit 1
+fi
+
+if [ ! -f "$NATIVE_WORKFLOW_BROWSER" ]; then
+    printf 'Required native-workflow browser helper not found: %s\n' "$NATIVE_WORKFLOW_BROWSER" >&2
     exit 1
 fi
 
@@ -55,6 +61,10 @@ export BE_FEDERATION_PORT=443
 # shellcheck source=unfathomably-gotosocial-smoke.sh
 source "$FAMILY_HARNESS"
 
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=unfathomably-native-workflow-browser.sh
+source "$NATIVE_WORKFLOW_BROWSER"
+
 FLOHMARKT_VERSION="${FLOHMARKT_VERSION:-0.21.0}"
 FLOHMARKT_SOURCE_COMMIT="${FLOHMARKT_SOURCE_COMMIT:-22b27d9086cfb0248ed836bef21361724d3fb0b2}"
 FLOHMARKT_IMAGE="${FLOHMARKT_IMAGE:-codeberg.org/flohmarkt/flohmarkt@sha256:8d26184f3be0da494456d014abfe60ac60f42f35809ce2aa0f4c373586d54ac7}"
@@ -74,21 +84,395 @@ FLOHMARKT_DB_PASSWORD="${FLOHMARKT_DB_PASSWORD:-flohmarkt-smoke-couchdb-password
 FLOHMARKT_DB_NAME="${FLOHMARKT_DB_NAME:-flohmarkt}"
 FLOHMARKT_SETUP_CODE="${FLOHMARKT_SETUP_CODE:-UNFATHOMABLY-FLOHMARKT-SETUP}"
 FLOHMARKT_SESSION=""
+FLOHMARKT_FE_ROOT="${FLOHMARKT_FE_ROOT:-$SCRIPT_DIR/../../unfathomably-fe}"
+FLOHMARKT_FE_CONTAINER="${PREFIX}-fe"
+FLOHMARKT_FE_BUILD_ROOT="$WORK_DIR/unfathomably-fe-build"
+FLOHMARKT_FE_DIST="$WORK_DIR/unfathomably-fe-dist"
+FLOHMARKT_FE_CONFIG="$WORK_DIR/unfathomably-fe-nginx.conf"
+FLOHMARKT_BROWSER_DRIVER="$WORK_DIR/flohmarkt-browser.cjs"
+FLOHMARKT_PLAYWRIGHT_VERSION="${FLOHMARKT_PLAYWRIGHT_VERSION:-1.62.1}"
 
 cleanup_flohmarkt_smoke() {
     local incoming_status="$?"
     local status="${1:-$incoming_status}"
+
+    if [ "$status" -ne 0 ]; then
+        printf '\n%s\n' '===== Marketplace delivery state =====' >&2
+        docker exec "$BE_DB_CONTAINER" psql -U postgres -d "$BE_DB_NAME" -Atq <<'SQL' >&2 || true
+SELECT jsonb_pretty(
+  jsonb_build_object(
+    'activity_id', activity.data->>'id',
+    'bcc', activity.data->'bcc',
+    'currency', object.data->>'priceCurrency',
+    'latitude', object.data->>'latitude',
+    'longitude', object.data->>'longitude',
+    'marketplace_delivery', object.data->'marketplaceDelivery',
+    'object_id', object.data->>'id',
+    'recipients', to_jsonb(activity.recipients),
+    'title', object.data->>'name'
+  )
+)
+FROM activities AS activity
+INNER JOIN objects AS object
+  ON object.data->>'id' = associated_object_id(activity.data)
+WHERE activity.data->>'type' = 'Create'
+  AND object.data->>'https://unfathomably.social/ns#family' = 'markets'
+ORDER BY activity.id DESC
+LIMIT 5;
+
+SELECT concat(id, '|', state, '|', worker, '|', args::text)
+FROM oban_jobs
+WHERE queue = 'federator_outgoing'
+ORDER BY id DESC
+LIMIT 20;
+SQL
+        printf '\n%s\n' '===== Unfathomably failure diagnostics =====' >&2
+        docker logs --tail 300 "$BE_CONTAINER" 2>&1 >&2 || true
+        printf '\n%s\n' '===== Flohmarkt failure diagnostics =====' >&2
+        docker logs --tail 300 "$FLOHMARKT_CONTAINER" 2>&1 >&2 || true
+    fi
 
     if [ "$KEEP_CONTAINERS" = "1" ]; then
         cleanup "$status"
     fi
 
     docker rm -f \
+        "$FLOHMARKT_FE_CONTAINER" \
         "$FLOHMARKT_INIT_CONTAINER" \
         "$FLOHMARKT_CONTAINER" \
         "$FLOHMARKT_DB_CONTAINER" >/dev/null 2>&1 || true
     docker volume rm "$FLOHMARKT_DB_VOLUME" >/dev/null 2>&1 || true
     cleanup "$status"
+}
+
+write_flohmarkt_browser_driver() {
+    cat >"$FLOHMARKT_BROWSER_DRIVER" <<'EOF'
+/*
+ * Flohmarkt human-workflow browser driver
+ * ----------------------------------------
+ *
+ * This disposable driver proves that a person can browse and save a received
+ * classified listing, contact its seller with the listing already attached,
+ * and publish a photo-backed listing without learning ActivityPub vocabulary.
+ */
+
+const { chromium } = require('playwright');
+const { createNativeWorkflowAudit } = require(process.env.NATIVE_WORKFLOW_CONTRACT);
+
+const site = process.env.NATIVE_WORKFLOW_SITE;
+const token = process.env.FLOHMARKT_TOKEN;
+const receivedTitle = process.env.FLOHMARKT_RECEIVED_TITLE;
+const createdTitle = process.env.FLOHMARKT_CREATED_TITLE;
+const imageBase64 = process.env.FLOHMARKT_IMAGE_BASE64;
+
+const asJson = async response => {
+  const body = await response.text();
+  if (!response.ok) throw new Error(`${response.request().method()} ${response.url()} returned ${response.status()}: ${body.slice(0, 500)}`);
+  return JSON.parse(body);
+};
+
+const main = async () => {
+  if (!site || !token || !receivedTitle || !createdTitle || !imageBase64) throw new Error('Flohmarkt browser workflow environment is incomplete');
+
+  const headers = { authorization: `Bearer ${token}` };
+  const verifyResponse = await fetch(`${site}/api/v1/accounts/verify_credentials`, { headers });
+  if (!verifyResponse.ok) throw new Error(`Credential verification returned ${verifyResponse.status}`);
+  const account = await verifyResponse.json();
+  const authToken = {
+    access_token: token,
+    token_type: 'Bearer',
+    scope: 'read write follow push admin',
+    created_at: Math.floor(Date.now() / 1000),
+    me: account.url,
+  };
+  const auth = {
+    tokens: { [token]: authToken },
+    users: { [account.url]: { id: String(account.id), url: account.url, access_token: token } },
+    me: account.url,
+  };
+
+  const accountStatuses = async () => {
+    const response = await fetch(`${site}/api/v1/accounts/${account.id}/statuses?limit=80&exclude_reblogs=true`, { headers });
+    if (!response.ok) throw new Error(`Account statuses returned ${response.status}`);
+    return response.json();
+  };
+
+  const png = Buffer.from(imageBase64, 'base64');
+  const browser = await chromium.launch({
+    headless: true,
+    args: [`--unsafely-treat-insecure-origin-as-secure=${site}`],
+  });
+  const context = await browser.newContext({
+    geolocation: { latitude: 45.4215, longitude: -75.6972 },
+    ignoreHTTPSErrors: true,
+    permissions: ['geolocation'],
+  });
+  await context.grantPermissions(['geolocation'], { origin: new URL(site).origin });
+  await context.addInitScript(({ serializedAuth, me }) => {
+    localStorage.setItem('soapbox:auth', serializedAuth);
+    sessionStorage.setItem('soapbox:auth:me', me);
+  }, { serializedAuth: JSON.stringify(auth), me: account.url });
+  await context.addInitScript(() => {
+    // The disposable gateway is plain HTTP. Supply Playwright's configured
+    // position through the browser API so the visible consent workflow still
+    // exercises the same callback, privacy rounding, and form state as HTTPS.
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: {
+        getCurrentPosition: (success) => success({ coords: { latitude: 45.4215, longitude: -75.6972 } }),
+      },
+    });
+  });
+
+  const page = await context.newPage();
+  const audit = createNativeWorkflowAudit(page, 'flohmarkt');
+  const browserErrors = [];
+  const httpErrors = [];
+  const resourceEvents = [];
+  const serverErrors = [];
+  const expectedHttpErrors = [];
+  const webSockets = [];
+  const expectedConflictConsole = 'Failed to load resource: the server responded with a status of 409 (Conflict)';
+  page.on('console', message => {
+    if (message.type() === 'error' && message.text() !== expectedConflictConsole) browserErrors.push(message.text());
+  });
+  page.on('pageerror', error => browserErrors.push(String(error)));
+  page.on('response', response => {
+    if (response.status() === 409 && new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state') {
+      expectedHttpErrors.push(`${response.status()} ${response.url()}`);
+    } else if (response.status() >= 400) httpErrors.push(`${response.status()} ${response.url()}`);
+    if (response.status() >= 500) serverErrors.push(`${response.status()} ${response.url()}`);
+
+    const pathname = new URL(response.url()).pathname;
+    if (pathname.includes('compose-modal') || pathname.startsWith('/api/v1/accounts/')) {
+      resourceEvents.push(`${response.status()} ${response.request().resourceType()} ${pathname}`);
+    }
+  });
+  page.on('requestfailed', request => resourceEvents.push(`FAILED ${request.resourceType()} ${request.url()}: ${request.failure()?.errorText || 'unknown error'}`));
+  page.on('websocket', socket => {
+    webSockets.push(socket.url());
+    socket.on('socketerror', error => browserErrors.push(`WebSocket ${socket.url()}: ${error}`));
+  });
+
+  try {
+    const faviconUrl = new URL('/favicon.png', account.url).toString();
+    const faviconResponse = await context.request.get(faviconUrl);
+    const faviconBody = await faviconResponse.body();
+    const favicon = {
+      bytes: faviconBody.length,
+      contentType: faviconResponse.headers()['content-type'] || '',
+      status: faviconResponse.status(),
+    };
+    const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    if (favicon.status !== 200 || !favicon.contentType.startsWith('image/png') || !faviconBody.subarray(0, 8).equals(pngSignature)) {
+      throw new Error(`Instance favicon was not a valid PNG response: ${JSON.stringify(favicon)}`);
+    }
+
+    const statusesBefore = await accountStatuses();
+    await page.goto(`${site}/worlds/marketplace?view=search`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    const listingCard = page.locator('article').filter({ hasText: receivedTitle }).last();
+    await listingCard.waitFor({ timeout: 60000 });
+    const listingText = await listingCard.innerText();
+    for (const fact of ['25 CAD', 'seller', 'flohmarkt-ref.example.com']) {
+      if (!listingText.includes(fact)) throw new Error(`Received listing did not expose ${fact}`);
+    }
+    audit.pass('discover-listing');
+
+    const saveResponse = page.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
+        && response.request().method() === 'PUT',
+      { timeout: 30000 },
+    );
+    const watchListing = listingCard.locator('button').filter({ hasText: /Watch|Save|Add/ }).first();
+    await audit.requireNaturalInstrument('listing watch control', watchListing);
+    await watchListing.click();
+    const savedState = await asJson(await saveResponse);
+    const statusesAfterSave = await accountStatuses();
+    if (statusesAfterSave.length !== statusesBefore.length) throw new Error('Saving a listing unexpectedly published a status');
+    await audit.directPass('save-without-posting');
+
+    const concurrentPage = await context.newPage();
+    concurrentPage.on('console', message => {
+      if (message.type() === 'error' && message.text() !== expectedConflictConsole) browserErrors.push(message.text());
+    });
+    concurrentPage.on('pageerror', error => browserErrors.push(String(error)));
+    concurrentPage.on('response', response => {
+      if (response.status() === 409 && new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state') {
+        expectedHttpErrors.push(`${response.status()} ${response.url()}`);
+      } else if (response.status() >= 400) httpErrors.push(`${response.status()} ${response.url()}`);
+      if (response.status() >= 500) serverErrors.push(`${response.status()} ${response.url()}`);
+    });
+    concurrentPage.on('websocket', socket => {
+      webSockets.push(socket.url());
+      socket.on('socketerror', error => browserErrors.push(`WebSocket ${socket.url()}: ${error}`));
+    });
+    await concurrentPage.goto(`${site}/worlds/marketplace?view=search`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    const concurrentCard = concurrentPage.locator('article').filter({ hasText: receivedTitle }).last();
+    await concurrentCard.waitFor({ timeout: 60000 });
+
+    await listingCard.getByRole('button', { name: 'Update' }).click();
+    await concurrentCard.getByRole('button', { name: 'Update' }).click();
+    await listingCard.getByLabel('State').selectOption('contacted');
+    await concurrentCard.getByLabel('State').selectOption('closed');
+
+    const primaryStateResponse = page.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
+        && response.request().method() === 'PUT',
+      { timeout: 30000 },
+    );
+    const concurrentStateResponse = concurrentPage.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
+        && response.request().method() === 'PUT',
+      { timeout: 30000 },
+    );
+    audit.allowConsoleErrorOnce(expectedConflictConsole);
+    await Promise.all([
+      listingCard.getByRole('button', { name: 'Save' }).click(),
+      concurrentCard.getByRole('button', { name: 'Save' }).click(),
+    ]);
+    const stateResponses = await Promise.all([primaryStateResponse, concurrentStateResponse]);
+    const concurrencyStatuses = stateResponses.map(response => response.status()).sort();
+    if (concurrencyStatuses.join(',') !== '200,409') {
+      throw new Error(`Concurrent listing updates returned ${concurrencyStatuses.join(',')} instead of one success and one conflict`);
+    }
+
+    const failedCard = stateResponses[0].status() === 409 ? listingCard : concurrentCard;
+    await failedCard.getByRole('alert').getByText('This item changed in another window.', { exact: false }).waitFor({ timeout: 30000 });
+    await failedCard.getByLabel('State').selectOption('contacted');
+    const retryStateResponse = (stateResponses[0].status() === 409 ? page : concurrentPage).waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
+        && response.request().method() === 'PUT',
+      { timeout: 30000 },
+    );
+    await failedCard.getByRole('button', { name: 'Save' }).click();
+    if ((await retryStateResponse).status() !== 200) throw new Error('Listing state retry did not succeed');
+
+    const finalStateResponse = await fetch(
+      `${site}/api/v1/discovery/native-objects/state?family=marketplace&object_uri=${encodeURIComponent(savedState.state.object_uri)}`,
+      { headers: { authorization: `Bearer ${token}` } },
+    );
+    const finalState = await asJson(finalStateResponse);
+    if (finalState.state?.state !== 'contacted') throw new Error('The retried listing state did not become authoritative');
+    const statusesAfterConcurrency = await accountStatuses();
+    if (statusesAfterConcurrency.length !== statusesBefore.length) {
+      throw new Error('Simultaneous saved-listing changes unexpectedly published statuses');
+    }
+    audit.pass('resolve-simultaneous-listing-state');
+
+    await listingCard.getByRole('button', { name: 'Message seller' }).click();
+    let composerText = '';
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      composerText = await page.locator('textarea, [contenteditable="true"]').evaluateAll(elements => elements
+        .map(element => 'value' in element ? element.value : element.textContent)
+        .filter(Boolean)
+        .join('\n'));
+      if (composerText.includes(receivedTitle) && composerText.includes('https://')) break;
+      await page.waitForTimeout(500);
+    }
+    if (!composerText.includes(receivedTitle) || !composerText.includes('https://')) {
+      throw new Error('Seller message did not retain the listing context');
+    }
+    const sellerMessageText = `BROWSER-FLOHMARKT-CONVERSATION-${Date.now()}`;
+    const conversationEditor = page.getByRole('textbox').last();
+    await audit.requireNaturalInstrument('marketplace conversation', conversationEditor);
+    await conversationEditor.click();
+    await conversationEditor.press('Control+End');
+    await conversationEditor.type(`\n\n${sellerMessageText}`);
+    const sellerMessageResponse = page.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/statuses'
+        && response.request().method() === 'POST',
+      { timeout: 30000 },
+    );
+    await page.getByRole('button', { name: /^Message!?$/ }).last().click();
+    const sellerMessage = await asJson(await sellerMessageResponse);
+    await audit.directPass('message-seller-with-context');
+
+    await page.goto(`${site}/worlds/marketplace?view=create`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.getByRole('button', { name: 'Sell', exact: true }).click();
+    const listingFileInput = page.getByLabel('Files and images');
+    await listingFileInput.waitFor({ state: 'visible', timeout: 60000 });
+    const listingEditor = page.locator('form').filter({ has: listingFileInput });
+    await audit.requireNaturalInstrument('photo listing editor', listingEditor);
+    const mediaUploadPromise = page.waitForResponse(
+      response => ['/api/v1/media', '/api/v2/media'].includes(new URL(response.url()).pathname)
+        && response.request().method() === 'POST',
+      { timeout: 30000 },
+    );
+    await listingFileInput.setInputFiles({
+      name: 'browser-radio.png',
+      mimeType: 'image/png',
+      buffer: png,
+    });
+    await asJson(await mediaUploadPromise);
+    await page.getByLabel('Item or request').fill(createdTitle);
+    await page.getByLabel('Listing description').fill('BROWSER-FLOHMARKT-LISTING A tested portable radio with a clear photo and minor case wear.');
+    await page.getByLabel('Price', { exact: true }).fill('45');
+    await page.getByLabel('Currency', { exact: true }).fill('CAD');
+    await page.getByLabel('Where is it?', { exact: true }).fill('Ottawa public library');
+    await page.getByLabel('Tags', { exact: true }).fill('radio, electronics, portable');
+
+    await page.getByText('Share this listing with nearby marketplaces', { exact: false }).click();
+    await page.getByRole('button', { name: /approximate area/i }).click();
+    await page.getByText('Approximate area ready', { exact: true }).waitFor({ timeout: 30000 });
+
+    const publishButton = page.getByRole('button', { name: 'Publish listing' });
+    await publishButton.waitFor({ state: 'visible', timeout: 30000 });
+    for (let attempt = 0; attempt < 60 && !(await publishButton.isEnabled()); attempt += 1) {
+      await page.waitForTimeout(500);
+    }
+    if (!(await publishButton.isEnabled())) throw new Error('Photo-backed listing remained unpublishable');
+
+    const createResponsePromise = page.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects'
+        && response.request().method() === 'POST',
+      { timeout: 30000 },
+    );
+    const statusesBeforeCreate = await accountStatuses();
+    const listingStreamCheckpoint = audit.streamCheckpoint();
+    await publishButton.click();
+    const created = await asJson(await createResponsePromise);
+    const statusesAfterCreate = await accountStatuses();
+    if (statusesAfterCreate.length !== statusesBeforeCreate.length + 1) throw new Error('Publishing one listing did not create exactly one status');
+    await audit.requireStreamUpdate(listingStreamCheckpoint, 'published marketplace listing');
+    await audit.directPass('publish-photo-listing');
+
+    await page.goto(`${site}/worlds/marketplace?view=library`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    const libraryCard = page.locator('article').filter({ hasText: receivedTitle }).first();
+    await libraryCard.getByRole('button', { name: 'Update' }).click();
+    const removeStateResponse = page.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
+        && response.request().method() === 'DELETE',
+      { timeout: 30000 },
+    );
+    const removeListing = libraryCard.getByRole('button', { name: 'Remove' });
+    await audit.requireNaturalInstrument('saved listing control', removeListing);
+    await removeListing.click();
+    await asJson(await removeStateResponse);
+
+    await audit.directPass('manage-saved-listing');
+    audit.finish([
+      'discover-listing',
+      'save-without-posting',
+      'message-seller-with-context',
+      'publish-photo-listing',
+      'manage-saved-listing',
+    ]);
+
+    process.stdout.write(JSON.stringify({ browserErrors, concurrencyStatuses, created, expectedHttpErrors, favicon, httpErrors, resourceEvents, savedState, sellerMessage, sellerMessageText, serverErrors, webSockets }));
+  } catch (error) {
+    const bodyText = await page.locator('body').innerText().catch(() => '');
+    console.error(JSON.stringify({ flohmarktBrowserFailure: { bodyText: bodyText.slice(0, 5000), browserErrors, error: String(error), expectedHttpErrors, httpErrors, resourceEvents, serverErrors, webSockets } }));
+    throw error;
+  } finally {
+    await browser.close();
+  }
+};
+
+main().catch(error => {
+  console.error(error);
+  process.exit(1);
+});
+EOF
 }
 
 trap cleanup_flohmarkt_smoke EXIT
@@ -339,11 +723,17 @@ run_flohmarkt_smoke() {
     local setup login webfinger actor actor_doc followers follower_page
     local seller_account_id alice_actor
     local instance_follow_settings instance_follow_summary
+    local marketplace_connector marketplace_connector_id marketplace_connector_status
+    local marketplace_readiness marketplace_ready marketplace_connector_summary
+    local connector_listing nodeinfo_seed nodeinfo_seed_id
     local item item_id item_iri item_page item_ap status_id status_data raw_native
     local updated_item conversation conversation_id be_reply be_reply_id be_reply_uri
     local native_reply native_reply_text native_reply_status_id
     local report_text reports local_report local_report_id flags_before flags_after
     local blocked_reply blocked_reply_id blocked_item blocked_item_id
+    local browser_result browser_created browser_created_id browser_created_uri
+    local browser_message browser_message_id browser_message_text browser_message_uri
+    local browser_image_base64 browser_listing_state marketplace_readiness_after_follow
 
     prepare_smoke_tls
     prepare_flohmarkt_files
@@ -389,6 +779,17 @@ run_flohmarkt_smoke() {
         "Flohmarkt actor discovery lost its Person identity or public key"
     actor="$(json_get "$actor_doc" id)"
 
+    #
+    # Flohmarkt 0.21.0 assumes its reduced item-count view has at least one
+    # row when rendering NodeInfo. Keep one disposable native item present so
+    # connector discovery tests federation instead of tripping that unrelated
+    # empty-inventory IndexError in the stock peer.
+    #
+    log "Preparing stock Flohmarkt's NodeInfo item-count view"
+    nodeinfo_seed="$(flohmarkt_request POST /api/v1/item/ 200 \
+        '{"name":"Federation discovery fixture","price":"1","currency":"CAD","currency_url":"","images":[],"tags":["fixture"],"description":"Disposable item used while proving stock NodeInfo discovery.","coordinates":{"lat":45.4215,"lng":-75.6972}}')"
+    nodeinfo_seed_id="$(json_get "$nodeinfo_seed" item.id)"
+
     log "Migrating and starting Unfathomably"
     docker run -d \
         --name "$BE_DB_CONTAINER" \
@@ -422,20 +823,19 @@ run_flohmarkt_smoke() {
         '"peers" not in data.get("marketplace", {}) and data.get("marketplace", {}).get("service_actor", "").endswith("/users/instance")' \
         "Author-facing marketplace readiness leaked connector peer details"
 
-    if JSON_INPUT="$marketplace_readiness" python3 - <<'PY'
-import json
-import os
+    marketplace_ready="$(json_get "$marketplace_readiness" marketplace.ready)"
 
-data = json.loads(os.environ["JSON_INPUT"]).get("marketplace", {})
-raise SystemExit(0 if data.get("ready") is True and data.get("connected_peers") == 1 else 1)
-PY
-    then
-        marketplace_connector_summary="supported: the Flohmarkt instance actor accepted Unfathomably's explicit marketplace Follow"
+    if [ "$marketplace_ready" = "true" ]; then
+        instance_follow_settings="$(poll_flohmarkt_json /api/v1/admin/ \
+            '"https://unfathomably-flohmarkt.example.com" in (data.get("following") or [])' \
+            "Marketplace readiness became active without a reciprocal stock Flohmarkt instance Follow")"
+        marketplace_connector_summary="supported: stock Flohmarkt automatically reciprocated the connector Follow and Unfathomably verified both accepted service-actor relationships before enabling delivery"
+        instance_follow_summary="supported: Flohmarkt's automatic reciprocal instance Follow received Accept from Unfathomably"
     else
         json_assert "$marketplace_readiness" \
             'data.get("marketplace", {}).get("ready") is False and data.get("marketplace", {}).get("pending_peers") == 1' \
-            "Marketplace readiness was neither accepted nor pending"
-        marketplace_connector_summary="stock_limitation: Flohmarkt retained Unfathomably's marketplace Follow as pending, so no local listing is delivered before an Accept"
+            "Pending marketplace readiness did not report the one missing reciprocal peer"
+        marketplace_connector_summary="supported: Unfathomably withholds marketplace delivery until both instance actors have accepted each other"
     fi
 
     log "Verifying author-controlled marketplace delivery consent"
@@ -457,21 +857,12 @@ PY
         "Flohmarkt did not retain the Unfathomably follower in its bounded collection")"
 
     log "Exercising Flohmarkt's native instance-follow boundary"
-    flohmarkt_request GET "/api/v1/admin/follow_instance/?url=$(urlencode "https://$BE_HOST")" 200 >/dev/null
-    instance_follow_settings="$(poll_flohmarkt_json /api/v1/admin/ \
-        '"https://unfathomably-flohmarkt.example.com" in (data.get("following") or []) or "https://unfathomably-flohmarkt.example.com" in (data.get("pending_following") or [])' \
-        "Flohmarkt did not retain its native instance Follow state")"
-    if JSON_INPUT="$instance_follow_settings" python3 - <<'PY'
-import json
-import os
-
-data = json.loads(os.environ["JSON_INPUT"])
-raise SystemExit(0 if "https://unfathomably-flohmarkt.example.com" in (data.get("following") or []) else 1)
-PY
-    then
-        instance_follow_summary="supported: Flohmarkt's instance actor followed and received Accept from Unfathomably"
-    else
-        instance_follow_summary="stock_limitation: Flohmarkt retained the outbound instance Follow as pending because its user inbox does not dispatch Accept"
+    if [ "$marketplace_ready" != "true" ]; then
+        flohmarkt_request GET "/api/v1/admin/follow_instance/?url=$(urlencode "https://$BE_HOST")" 200 >/dev/null
+        instance_follow_settings="$(poll_flohmarkt_json /api/v1/admin/ \
+            '"https://unfathomably-flohmarkt.example.com" in (data.get("following") or [])' \
+            "Flohmarkt's reciprocal instance Follow did not receive an Accept from Unfathomably")"
+        instance_follow_summary="supported: Flohmarkt's explicit reciprocal instance Follow received Accept from Unfathomably"
     fi
 
     log "Creating a native Flohmarkt listing"
@@ -498,25 +889,11 @@ PY
         'data.get("pleroma", {}).get("native", {}).get("fields", {}).get("platform") == "flohmarkt" and data.get("pleroma", {}).get("native", {}).get("fields", {}).get("price") == "25" and data.get("pleroma", {}).get("native", {}).get("fields", {}).get("currency")' \
         "Unfathomably did not expose bounded Flohmarkt listing metadata"
 
-    raw_native="$(docker exec -i "$BE_DB_CONTAINER" psql -U postgres -d "$BE_DB_NAME" -Atq \
-        -v object_id="$item_iri" <<'SQL'
-SELECT concat(data->'flohmarkt:data'->>'price', '|', jsonb_array_length(data->'attachment'))
-FROM objects
-WHERE data->>'id' = :'object_id';
-SQL
-)"
-    [[ "$raw_native" == 25\|* ]] || fail "Unfathomably did not retain Flohmarkt JSON-LD and bounded attachments"
-
-    object_count="$(docker exec -i "$BE_DB_CONTAINER" psql -U postgres -d "$BE_DB_NAME" -Atq \
-        -v object_id="$item_iri" <<'SQL'
-SELECT COUNT(*)
-FROM objects
-WHERE data->>'id' = :'object_id';
-SQL
-)"
-    [ "$object_count" = "1" ] || \
-        fail "Flohmarkt listing was duplicated instead of retaining one canonical object"
-
+    # Stock Flohmarkt 0.21.0 updates the item before notifying existing
+    # conversations, then references an undefined `item` variable in that
+    # notification branch. Prove the genuine stock-to-Unfathomably Update
+    # before the later browser workflow creates a conversation; the remaining
+    # conversation tests still exercise both directions independently.
     log "Updating the native Flohmarkt listing"
     flohmarkt_request PUT "/api/v1/item/$item_id" 200 \
         '{"name":"Alien federation radio revised","price":"30","currency":"CAD","currency_url":"","images":[],"tags":["radio","federation"],"description":"FLOHMARKT-LISTING-UPDATED The receiver now hears replies.","coordinates":{"lat":45.4215,"lng":-75.6972}}' >/dev/null
@@ -536,9 +913,115 @@ if native_fields.get("price") != "30":
 PY
     then
         initial_update_summary="supported: stock Flohmarkt delivered a follower-only listing Update"
+        browser_received_title="Alien federation radio revised"
     else
         initial_update_summary="stock_limitation: stock Flohmarkt did not deliver its follower-only listing Update until an explicit Conversation recipient existed"
+        browser_received_title="Alien federation radio"
     fi
+
+    log "Building the current Unfathomably FE for the native marketplace workflow"
+    marketplace_readiness_after_follow="$(http_form GET \
+        "$BE_BASE/api/v1/discovery/native-objects/connectors" "$ALICE_TOKEN" 200)"
+    json_assert "$marketplace_readiness_after_follow" \
+        'data.get("marketplace", {}).get("ready") is True' \
+        "Stock Flohmarkt did not accept the connector required for visible listing delivery"
+    write_flohmarkt_browser_driver
+    native_workflow_prepare_frontend \
+        "$FLOHMARKT_FE_ROOT" \
+        "$FLOHMARKT_FE_BUILD_ROOT" \
+        "$FLOHMARKT_FE_DIST"
+    native_workflow_write_gateway \
+        "$FLOHMARKT_FE_CONFIG" \
+        "$BE_PROXY_CONTAINER" \
+        "$BE_HOST"
+    native_workflow_start_frontend \
+        "$FLOHMARKT_FE_CONTAINER" \
+        "$NETWORK" \
+        "$FLOHMARKT_FE_DIST" \
+        "$FLOHMARKT_FE_CONFIG"
+    native_workflow_wait_frontend "$FLOHMARKT_FE_CONTAINER"
+
+    log "Browsing, saving, contacting, and publishing listings through the visible workflow"
+    browser_image_base64="$(base64 <"$BE_ROOT/priv/static/favicon.png" | tr -d '\r\n')"
+    browser_result="$(native_workflow_run_browser \
+        "$NETWORK" \
+        "http://$FLOHMARKT_FE_CONTAINER:8080" \
+        "$FLOHMARKT_BROWSER_DRIVER" \
+        "$FLOHMARKT_PLAYWRIGHT_VERSION" \
+        "mcr.microsoft.com/playwright:v${FLOHMARKT_PLAYWRIGHT_VERSION}-noble" \
+        -e "FLOHMARKT_TOKEN=$ALICE_TOKEN" \
+        -e "FLOHMARKT_IMAGE_BASE64=$browser_image_base64" \
+        -e "FLOHMARKT_RECEIVED_TITLE=$browser_received_title" \
+        -e 'FLOHMARKT_CREATED_TITLE=Browser marketplace radio')"
+    json_assert "$browser_result" \
+        'data.get("created", {}).get("id") and data.get("created", {}).get("uri") and data.get("savedState", {}).get("state") and data.get("sellerMessage", {}).get("id") and data.get("sellerMessage", {}).get("uri") and data.get("sellerMessageText") and data.get("concurrencyStatuses") == [200, 409] and len(data.get("expectedHttpErrors") or []) == 1 and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+        "The Flohmarkt marketplace workflow did not complete cleanly in the browser"
+    browser_created="$(json_get "$browser_result" created)"
+    browser_created_id="$(json_get "$browser_created" id)"
+    browser_created_uri="$(json_get "$browser_created" uri)"
+    browser_message="$(json_get "$browser_result" sellerMessage)"
+    browser_message_id="$(json_get "$browser_message" id)"
+    browser_message_uri="$(json_get "$browser_message" uri)"
+    browser_message_text="$(json_get "$browser_result" sellerMessageText)"
+    poll_flohmarkt_json "/api/v1/conversation/by_item/$item_id" \
+        "any('$browser_message_text' in (message.get('content') or '') for conversation in data for message in conversation.get('messages') or [])" \
+        "The browser-written seller message did not become native Flohmarkt Conversation state" >/dev/null
+    http_form DELETE "$BE_BASE/api/v1/statuses/$browser_message_id" "$ALICE_TOKEN" 200 >/dev/null
+    poll_flohmarkt_json "/api/v1/conversation/by_item/$item_id" \
+        "any(message.get('id') == '$browser_message_uri' and message.get('overridden') is True for conversation in data for message in conversation.get('messages') or [])" \
+        "Flohmarkt did not apply deletion of the browser-written seller message" >/dev/null
+    poll_json_assert \
+        "http_form GET '$BE_BASE/api/v1/statuses/$browser_created_id' '$ALICE_TOKEN' 200" \
+        'data.get("uri") == "'$browser_created_uri'" and data.get("pleroma", {}).get("native", {}).get("fields", {}).get("listing_type") == "offer" and data.get("pleroma", {}).get("native", {}).get("fields", {}).get("price") == "45" and data.get("pleroma", {}).get("native", {}).get("fields", {}).get("currency") == "CAD" and len(data.get("media_attachments") or []) == 1' \
+        "The browser-published listing lost its marketplace fields or photo" >/dev/null
+    browser_delivery_state="$(docker exec -i "$BE_DB_CONTAINER" psql -U postgres -d "$BE_DB_NAME" -Atq \
+        -v object_id="$browser_created_uri" -v peer_actor="https://$GTS_HOST/users/instance" <<'SQL'
+SELECT
+  object.data->'marketplaceDelivery' = 'true'::jsonb
+  AND (object.data->>'latitude')::numeric BETWEEN 45.41 AND 45.43
+  AND (object.data->>'longitude')::numeric BETWEEN -75.71 AND -75.69
+  AND activity.data->'bcc' ? :'peer_actor'
+  AND to_jsonb(activity.recipients) ? :'peer_actor'
+FROM activities AS activity
+INNER JOIN objects AS object
+  ON object.data->>'id' = associated_object_id(activity.data)
+WHERE activity.data->>'type' = 'Create'
+  AND object.data->>'id' = :'object_id'
+ORDER BY activity.id DESC
+LIMIT 1;
+SQL
+)"
+    [ "$browser_delivery_state" = "t" ] || {
+        printf '%s\n' "$browser_delivery_state" >&2
+        fail "The browser listing was not persisted with connector eligibility and its marketplace recipient"
+    }
+    browser_listing_state="$(poll_flohmarkt_json "/api/v1/item/any?skip=0" \
+        '"Browser marketplace radio" in str(data) and "45" in str(data)' \
+        "The browser-published listing did not become native Flohmarkt item state")"
+    [ -n "$browser_listing_state" ] || fail "Flohmarkt returned empty item state for the browser listing"
+    http_form DELETE "$BE_BASE/api/v1/statuses/$browser_created_id" "$ALICE_TOKEN" 200 >/dev/null
+    poll_flohmarkt_json "/api/v1/item/any?skip=0" \
+        '"Browser marketplace radio" not in str(data)' \
+        "Flohmarkt did not remove the browser-published listing after Delete" >/dev/null
+
+    raw_native="$(docker exec -i "$BE_DB_CONTAINER" psql -U postgres -d "$BE_DB_NAME" -Atq \
+        -v object_id="$item_iri" <<'SQL'
+SELECT concat(data->'flohmarkt:data'->>'price', '|', jsonb_array_length(data->'attachment'))
+FROM objects
+WHERE data->>'id' = :'object_id';
+SQL
+)"
+    [[ "$raw_native" == 25\|* ]] || fail "Unfathomably did not retain Flohmarkt JSON-LD and bounded attachments"
+
+    object_count="$(docker exec -i "$BE_DB_CONTAINER" psql -U postgres -d "$BE_DB_NAME" -Atq \
+        -v object_id="$item_iri" <<'SQL'
+SELECT COUNT(*)
+FROM objects
+WHERE data->>'id' = :'object_id';
+SQL
+)"
+    [ "$object_count" = "1" ] || \
+        fail "Flohmarkt listing was duplicated instead of retaining one canonical object"
 
     log "Round-tripping a private Unfathomably reply into native Conversation state"
     be_reply="$(http_form POST "$BE_BASE/api/v1/statuses" "$ALICE_TOKEN" 200 \
@@ -645,6 +1128,7 @@ PY
         'not data[0].get("following") and not data[0].get("requested") and not data[0].get("blocking")' \
         "Unfathomably did not clean its local Flohmarkt follow and block relationships"
     flohmarkt_request GET "/api/v1/admin/unfollow_instance/?url=$(urlencode "https://$BE_HOST")" 200 >/dev/null
+    flohmarkt_request DELETE "/api/v1/item/$nodeinfo_seed_id" 204 >/dev/null
     flohmarkt_request DELETE "/api/v1/report/$local_report_id" 204 >/dev/null
     http_json DELETE \
         "$BE_BASE/api/v1/pleroma/admin/federation_connectors/marketplace/$marketplace_connector_id" \
@@ -654,6 +1138,10 @@ PY
     check_logs "$FLOHMARKT_CONTAINER" "Flohmarkt"
 
     cat <<EOF
+
+NATIVE_WORKFLOW_RESULT platform=flohmarkt wire=passed remote_application_state=passed human_workflow=passed lifecycle=passed
+NATIVE_LIFECYCLE_RESULT platform=flohmarkt streaming=passed edits=passed errors=passed retries=passed deletes=passed concurrency=passed
+NATIVE_ORIGINATION_RESULT platform=flohmarkt local_authoring=passed stock_application_state=passed lifecycle=passed
 
 Flohmarkt federation smoke passed.
 
@@ -668,6 +1156,8 @@ The matching source contract was inspected at $FLOHMARKT_SOURCE_COMMIT:
 * $instance_follow_summary
 * not_supported: Flohmarkt has no Person or Group outbound-follow UI and no Group follow or group-unfollow semantics
 * supported: native listing Create, Delete, and canonical Note identity reach Unfathomably
+* supported: a real browser browses listing facts, saves without posting, writes a private seller message that becomes native Flohmarkt Conversation state, and publishes a photo-backed listing through ordinary marketplace controls
+* supported: the browser-published listing becomes native Flohmarkt item state and deletes cleanly from both applications
 * $initial_update_summary
 * backend_contract: corrected same-ID Flohmarkt Update payloads are authority-bound, serialized, and retry-idempotent in focused tests
 * stock_limitation: Flohmarkt 0.21.0's Conversation-linked native Update path fails inside its notification loop before ActivityPub delivery

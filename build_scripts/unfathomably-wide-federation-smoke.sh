@@ -16,7 +16,8 @@
 #   * run the shared moderation and defederation safety contract
 #   * exercise public target discovery, follow, content hydration,
 #     favourite, unfavourite, and follow cleanup through Unfathomably
-#   * run the locally controlled peer adapters and retain their full logs
+#   * run the locally controlled peer adapters, retain their full logs, and
+#     preserve both remote-workflow and local-origination evidence
 #   * optionally exercise reply and reply-delete against public targets
 #   * record which full-matrix capabilities still require a local peer
 #   * distinguish unsupported platform behavior from behavior that was
@@ -43,9 +44,10 @@ REPORT_DIR="${FEDERATION_WIDE_REPORT_DIR:-/tmp/unfathomably-wide-federation-smok
 ACTIONS="${FEDERATION_WIDE_ACTIONS:-1}"
 PUBLIC_REPLIES="${FEDERATION_WIDE_PUBLIC_REPLIES:-0}"
 REQUIRE_FULL="${FEDERATION_WIDE_REQUIRE_FULL:-1}"
+REQUIRE_NATIVE_WORKFLOWS="${FEDERATION_WIDE_REQUIRE_NATIVE_WORKFLOWS:-1}"
 RUN_LOCAL_ADAPTERS="${FEDERATION_WIDE_LOCAL_ADAPTERS:-1}"
 RUN_PUBLIC_AUDIT="${FEDERATION_WIDE_PUBLIC_AUDIT:-1}"
-LOCAL_PLATFORMS="${FEDERATION_WIDE_LOCAL_PLATFORMS:-bookwyrm,forgefed,manyfold,ibis,neodb,wanderer,dokieli,flohmarkt,castling,bonfire-valueflows,zenpub,activitypods,mutual-aid,fedigroups,gancio,mobilizon,wordpress,xwiki,writefreely,snac,mitra,owncast,sharkey,wafrn,postmarks}"
+LOCAL_PLATFORMS="${FEDERATION_WIDE_LOCAL_PLATFORMS:-bookwyrm,forgefed,manyfold,ibis,neodb,wanderer,dokieli,flohmarkt,castling,bonfire-valueflows,zenpub,activitypods,mutual-aid,fedigroups,gancio,mobilizon,wordpress,xwiki,writefreely,snac,mitra,owncast,sharkey,wafrn,postmarks,hollo,ghost,loops,takahe}"
 LOCAL_KEEP_CONTAINERS="${FEDERATION_WIDE_KEEP_CONTAINERS:-0}"
 RUN_SAFETY="${FEDERATION_WIDE_SAFETY:-1}"
 SAFETY_BE_IMAGE="${FEDERATION_WIDE_SAFETY_BE_IMAGE:-${UNFATHOMABLY_SMOKE_IMAGE:-${SMOKE_IMAGE:-unfathomably-elixir-smoke:otp29}}}"
@@ -69,7 +71,7 @@ Options:
   --local-platforms CSV   Comma-separated disposable peer adapters. Default:
                           bookwyrm,forgefed,manyfold,ibis,neodb,wanderer,dokieli,flohmarkt,castling,bonfire-valueflows,zenpub,activitypods,mutual-aid,fedigroups,gancio,mobilizon,
                           wordpress,xwiki,writefreely,snac,mitra,owncast,sharkey,
-                          wafrn,postmarks.
+                          wafrn,postmarks,hollo,ghost,loops,takahe.
   --local-only            Run disposable local adapters without public targets.
   --public-only           Run the earlier public-target lane only.
   --no-safety             Skip the shared moderation/defederation contract.
@@ -79,6 +81,8 @@ Options:
   --no-actions            Skip favourite/unfavourite checks.
   --allow-partial         Exit zero when public-target checks pass even though
                           reverse-direction full-matrix checks are not tested.
+  --allow-wire-only       Do not require the four-layer ordinary-user workflow
+                          result from specialized local adapters.
   -h, --help              Show this help.
 
 The wide local lane first runs the shared moderation and defederation safety
@@ -95,8 +99,8 @@ reverse comments, reverse reactions, reverse deletes, moderation, and modlog
 visibility. Capabilities that require an authenticated local peer are marked
 not_tested here and should be covered by the platform-specific Docker harnesses.
 
-All 39 names accepted by --local-platforms dispatch to their authoritative
-peer-specific Docker harness. The default list is the 25 newest adapters so
+All 47 names accepted by --local-platforms dispatch to their authoritative
+peer-specific Docker harness. The default list is the 29 newest adapters so
 the older established lanes are not repeated in every ordinary invocation.
 The public portion remains available for externally hosted targets. If a
 platform cannot perform a capability, the matrix says unsupported. If a
@@ -165,6 +169,10 @@ while [ "$#" -gt 0 ]; do
             REQUIRE_FULL=0
             shift
             ;;
+        --allow-wire-only)
+            REQUIRE_NATIVE_WORKFLOWS=0
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -188,7 +196,7 @@ EOF
 fi
 
 if [ "$RUN_LOCAL_ADAPTERS" = "1" ]; then
-    "$SCRIPT_DIR/unfathomably-smoke-image.sh"
+    bash "$SCRIPT_DIR/unfathomably-smoke-image.sh"
 fi
 
 mkdir -p "$REPORT_DIR"
@@ -210,7 +218,7 @@ failures=0
 
 adapter_script() {
     case "$1" in
-        activitypods|bonfire-valueflows|bookwyrm|castling|discourse|dokieli|fedigroups|flohmarkt|forgefed|friendica|funkwhale|gancio|gotosocial|hubzilla|ibis|iceshrimp|lemmy|manyfold|mastodon|mbin|misskey|mitra|mobilizon|mutual-aid|neodb|nodebb|owncast|peertube|piefed|pixelfed|postmarks|sharkey|snac|wafrn|wanderer|wordpress|writefreely|xwiki|zenpub)
+        activitypods|bonfire-valueflows|bookwyrm|castling|discourse|dokieli|fedigroups|flohmarkt|forgefed|friendica|funkwhale|gancio|ghost|gotosocial|hollo|hubzilla|ibis|iceshrimp|lemmy|loops|manyfold|mastodon|mbin|misskey|mitra|mobilizon|mutual-aid|neodb|nodebb|owncast|peertube|piefed|pixelfed|postmarks|sharkey|snac|takahe|vervis|wafrn|wanderer|wordpress|writefreely|xwiki|zenpub)
             printf '%s/unfathomably-%s-smoke.sh\n' "$SCRIPT_DIR" "$1"
             ;;
         *)
@@ -224,14 +232,67 @@ record_local_adapter() {
     local result="$2"
     local output="$3"
 
-    python3 - "$platform" "$result" "$output" "$local_summary_file" "$local_matrix_file" <<'PY'
+    python3 - "$platform" "$result" "$output" "$local_summary_file" "$local_matrix_file" "$REQUIRE_NATIVE_WORKFLOWS" <<'PY'
 import pathlib
+import shlex
 import sys
 
-platform, result, output_path, summary_path, matrix_path = sys.argv[1:]
+platform, result, output_path, summary_path, matrix_path, require_native = sys.argv[1:]
 output = pathlib.Path(output_path)
 lines = output.read_text(encoding="utf-8", errors="replace").splitlines() if output.exists() else []
 capabilities = []
+native_workflow = {}
+native_origination = {}
+browser_workflows = []
+stream_workflows = []
+native_lifecycle = {}
+native_workflow_markers = 0
+native_origination_markers = 0
+native_lifecycle_markers = 0
+
+native_platforms = {
+    "activitypods",
+    "bonfire-valueflows",
+    "bookwyrm",
+    "castling",
+    "flohmarkt",
+    "forgefed",
+    "vervis",
+    "funkwhale",
+    "gancio",
+    "manyfold",
+    "mobilizon",
+    "mutual-aid",
+    "neodb",
+    "owncast",
+    "peertube",
+    "pixelfed",
+    "wanderer",
+}
+
+native_capabilities = {
+    "wire": "native_wire_compatibility",
+    "remote_application_state": "native_stock_peer_application_state",
+    "human_workflow": "native_ordinary_user_workflow",
+    "lifecycle": "native_lifecycle",
+}
+
+native_origination_capabilities = {
+    "local_authoring": "native_local_authoring",
+    "stock_application_state": "native_origin_stock_peer_application_state",
+    "lifecycle": "native_origin_lifecycle",
+}
+
+dimensioned_lifecycle_platforms = {"castling", "wanderer"}
+
+dimensioned_lifecycle_capabilities = {
+    "streaming": "native_lifecycle_streaming",
+    "edits": "native_lifecycle_edits",
+    "errors": "native_lifecycle_errors",
+    "retries": "native_lifecycle_retries",
+    "deletes": "native_lifecycle_deletes",
+    "concurrency": "native_lifecycle_concurrency",
+}
 
 for line in lines:
     stripped = line.strip()
@@ -242,6 +303,59 @@ for line in lines:
     elif stripped.startswith("* stock_limitation:"):
         note = stripped.removeprefix("* stock_limitation:").strip()
         capabilities.append(("unsupported", f"stock limitation: {note}"))
+    elif stripped.startswith("NATIVE_WORKFLOW_RESULT "):
+        native_workflow_markers += 1
+        fields = {}
+
+        for token in shlex.split(stripped)[1:]:
+            if "=" in token:
+                key, value = token.split("=", 1)
+                fields[key] = value
+
+        if fields.get("platform") == platform:
+            native_workflow = fields
+    elif stripped.startswith("NATIVE_ORIGINATION_RESULT "):
+        native_origination_markers += 1
+        fields = {}
+
+        for token in shlex.split(stripped)[1:]:
+            if "=" in token:
+                key, value = token.split("=", 1)
+                fields[key] = value
+
+        if fields.get("platform") == platform:
+            native_origination = fields
+    elif stripped.startswith("NATIVE_LIFECYCLE_RESULT "):
+        native_lifecycle_markers += 1
+        fields = {}
+
+        for token in shlex.split(stripped)[1:]:
+            if "=" in token:
+                key, value = token.split("=", 1)
+                fields[key] = value
+
+        if fields.get("platform") == platform:
+            native_lifecycle = fields
+    elif stripped.startswith("BROWSER_WORKFLOW_RESULT "):
+        fields = {}
+
+        for token in shlex.split(stripped)[1:]:
+            if "=" in token:
+                key, value = token.split("=", 1)
+                fields[key] = value
+
+        if fields.get("platform") == platform:
+            browser_workflows.append(fields)
+    elif stripped.startswith("NATIVE_WORKFLOW_STREAM "):
+        fields = {}
+
+        for token in shlex.split(stripped)[1:]:
+            if "=" in token:
+                key, value = token.split("=", 1)
+                fields[key] = value
+
+        if fields.get("platform") == platform:
+            stream_workflows.append(fields)
 
 missing_explicit_results = False
 if not capabilities:
@@ -249,7 +363,173 @@ if not capabilities:
     note = "adapter exited successfully without explicit supported or not_supported capability lines" if missing_explicit_results else "adapter did not complete"
     capabilities.append(("failed", note))
 
-effective_result = "failed" if missing_explicit_results else result
+native_required = require_native == "1" and platform in native_platforms
+native_failed = False
+origination_failed = False
+browser_workflow_failed = False
+stream_workflow_failed = False
+dimensioned_lifecycle_failed = False
+
+if native_required:
+    if native_workflow_markers != 1:
+        native_failed = True
+        capabilities.append(("failed", f"native workflow result count: expected 1, received {native_workflow_markers}"))
+
+    for field, capability in native_capabilities.items():
+        status = native_workflow.get(field)
+
+        if status == "passed":
+            capabilities.append(("passed", capability))
+        else:
+            native_failed = True
+            note = "missing four-layer native workflow result" if status is None else f"reported {status}"
+            capabilities.append(("failed", f"{capability}: {note}"))
+
+    if native_origination_markers != 1:
+        origination_failed = True
+        capabilities.append(("failed", f"native origination result count: expected 1, received {native_origination_markers}"))
+
+    for field, capability in native_origination_capabilities.items():
+        status = native_origination.get(field)
+
+        if status == "passed":
+            capabilities.append(("passed", capability))
+        elif status in {"failed", "not_tested", "unsupported"}:
+            origination_failed = True
+            capabilities.append((status, f"{capability}: reported {status}"))
+        else:
+            origination_failed = True
+            note = "missing native origination result" if status is None else f"reported invalid status {status}"
+            capabilities.append(("failed", f"{capability}: {note}"))
+
+    if platform in dimensioned_lifecycle_platforms:
+        if native_lifecycle_markers != 1:
+            dimensioned_lifecycle_failed = True
+            capabilities.append((
+                "failed",
+                f"dimensioned native lifecycle result count: expected 1, received {native_lifecycle_markers}",
+            ))
+
+        for field, capability in dimensioned_lifecycle_capabilities.items():
+            status = native_lifecycle.get(field)
+
+            if status == "passed":
+                capabilities.append(("passed", capability))
+            elif status == "not_supported":
+                capabilities.append(("unsupported", f"{capability}: measured stock limitation"))
+            else:
+                dimensioned_lifecycle_failed = True
+                note = "missing dimensioned lifecycle evidence" if status is None else f"reported {status}"
+                capabilities.append(("failed", f"{capability}: {note}"))
+
+    browser_required = (
+        native_workflow.get("human_workflow") == "passed"
+        or native_origination.get("local_authoring") == "passed"
+    )
+
+    if browser_required and not browser_workflows:
+        browser_workflow_failed = True
+        capabilities.append(("failed", "native browser workflow emitted no runtime result"))
+
+    total_stream_update_events = 0
+
+    for index, browser in enumerate(browser_workflows, start=1):
+        problems = []
+
+        if browser.get("human_workflow") != "passed":
+            problems.append(f"human_workflow={browser.get('human_workflow', 'missing')}")
+
+        for field in (
+            "tasks",
+            "direct_actions",
+            "instrument_interactions",
+            "natural_instruments",
+            "websocket_connections",
+        ):
+            try:
+                value = int(browser.get(field, "0"))
+            except ValueError:
+                value = 0
+
+            if value < 1:
+                problems.append(f"{field}={browser.get(field, 'missing')}")
+
+        try:
+            total_stream_update_events += int(browser.get("stream_update_events", "0"))
+        except ValueError:
+            problems.append(f"stream_update_events={browser.get('stream_update_events', 'missing')}")
+
+        for field in ("browser_errors", "backend_5xx"):
+            try:
+                value = int(browser.get(field, "-1"))
+            except ValueError:
+                value = -1
+
+            if value != 0:
+                problems.append(f"{field}={browser.get(field, 'missing')}")
+
+        if problems:
+            browser_workflow_failed = True
+            capabilities.append((
+                "failed",
+                f"native browser workflow run {index}: {', '.join(problems)}",
+            ))
+
+    if native_workflow.get("lifecycle") == "passed" and total_stream_update_events < 1:
+        browser_workflow_failed = True
+        capabilities.append((
+            "failed",
+            "native lifecycle reported passed without a streamed browser update",
+        ))
+
+    if native_workflow.get("lifecycle") == "passed" and not stream_workflows:
+        stream_workflow_failed = True
+        capabilities.append((
+            "failed",
+            "native lifecycle reported passed without checkpointed stream evidence",
+        ))
+
+    for index, stream in enumerate(stream_workflows, start=1):
+        problems = []
+
+        if stream.get("result") != "passed":
+            problems.append(f"result={stream.get('result', 'missing')}")
+
+        try:
+            update_events = int(stream.get("update_events", "0"))
+        except ValueError:
+            update_events = 0
+
+        try:
+            navigation_count = int(stream.get("navigation_count", "-1"))
+        except ValueError:
+            navigation_count = -1
+
+        if update_events < 1:
+            problems.append(f"update_events={stream.get('update_events', 'missing')}")
+        if navigation_count != 0:
+            problems.append(f"navigation_count={stream.get('navigation_count', 'missing')}")
+
+        if problems:
+            stream_workflow_failed = True
+            capabilities.append((
+                "failed",
+                f"native stream checkpoint {index}: {', '.join(problems)}",
+            ))
+
+    if stream_workflows and not stream_workflow_failed:
+        capabilities.append((
+            "passed",
+            f"checkpointed native stream updates: {len(stream_workflows)}",
+        ))
+
+    if browser_workflows and not browser_workflow_failed:
+        capabilities.append((
+            "passed",
+            f"native browser workflow runs: {len(browser_workflows)}; streamed updates: {total_stream_update_events}",
+        ))
+
+effective_result = "failed" if missing_explicit_results or native_failed or origination_failed or browser_workflow_failed or stream_workflow_failed or dimensioned_lifecycle_failed else result
 
 with open(summary_path, "a", encoding="utf-8") as handle:
     handle.write(f"{platform}\t{effective_result}\t{output_path}\n")
@@ -259,7 +539,7 @@ with open(matrix_path, "a", encoding="utf-8") as handle:
         clean = capability.replace("\t", " ").replace("\n", " ")[:300]
         handle.write(f"{platform}\t{status}\t{clean}\n")
 
-if missing_explicit_results:
+if missing_explicit_results or native_failed or origination_failed or browser_workflow_failed or stream_workflow_failed or dimensioned_lifecycle_failed:
     raise SystemExit(2)
 PY
 }

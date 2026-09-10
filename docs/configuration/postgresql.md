@@ -6,6 +6,36 @@ Pleroma performance is largely dependent on performance of the underlying databa
 
 [PgTune](https://pgtune.leopard.in.ua) can be used to get recommended settings. Be sure to set "Number of Connections" to 20, otherwise it might produce settings hurtful to database performance. It is also recommended to not use "Network Storage" option.
 
+## Application connection pool
+
+Unfathomably's browser requests, ActivityPub inboxes, Oban workers, metrics,
+and protocol bridges share the Ecto Repo pool. The default pool size is 10,
+which is appropriate for small installations. A federation-heavy server can
+exhaust that pool even when PostgreSQL itself remains healthy.
+
+Check for `connection not available and request was dropped from queue` before
+changing the pool. Increasing `queue_target` lets callers wait longer but does
+not create database capacity, and increasing the pool cannot repair a slow or
+missing-index query. Inspect both queue pressure and slow query plans.
+
+Keep connections in reserve for migrations, administrative sessions, and
+recovery. For example, a dedicated PostgreSQL server with
+`max_connections = 25` can use a 15-connection application pool while leaving
+10 connections outside the application:
+
+```elixir
+config :pleroma, Pleroma.Repo,
+  pool_size: 15,
+  queue_target: 2_000,
+  queue_interval: 1_000
+
+config :pleroma, :dangerzone, override_repo_pool_size: true
+```
+
+The danger-zone acknowledgement is required because an oversized Repo pool can
+prevent maintenance or recovery access. Measure the host before applying this
+example; do not copy it to a shared or memory-constrained PostgreSQL server.
+
 ## Disable generic query plans
 
 When PostgreSQL receives a query, it decides on a strategy for searching the requested data, this is called a query plan. The query planner has two modes: generic and custom. Generic makes a plan for all queries of the same shape, ignoring the parameters, which is then cached and reused. Custom, on the contrary, generates a unique query plan based on query parameters.

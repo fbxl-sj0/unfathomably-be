@@ -260,6 +260,30 @@ defmodule Pleroma.Web.StreamerTest do
       refute Streamer.filtered_by_user?(user, activity)
     end
 
+    test "it streams status changes to token-backed authenticated sockets", %{
+      user: user,
+      token: oauth_token
+    } do
+      Streamer.get_topic_and_add_socket("user", user, oauth_token)
+      activity = insert(:note_activity)
+
+      assert :ok = Streamer.stream_status_update(user, activity)
+
+      assert_receive {:render_with_user, StreamerView, "status_update.json", ^activity, _}
+    end
+
+    test "status rendering preloads an incoming activity object" do
+      activity = insert(:note_activity)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert StreamerView.render("update.json", activity, "public") =~
+                   ~s("event":"update")
+        end)
+
+      refute log =~ "Object.normalize() called without preloaded object"
+    end
+
     test "it safely filters an activity without an actor", %{user: user} do
       activity =
         :note_activity

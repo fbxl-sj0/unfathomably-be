@@ -10,6 +10,10 @@ defmodule Pleroma.Web.ErrorView do
     %{errors: %{detail: "Page not found"}}
   end
 
+  def render("400.json", _assigns) do
+    %{errors: %{detail: "Bad request"}}
+  end
+
   def render("500.json", assigns) do
     Logger.error("Internal server error: #{inspect(assigns[:reason])}")
 

@@ -11,7 +11,7 @@ defmodule Pleroma.Web.ActivityPub.FeatureAuthorizationController do
     with {:ok, document} <- FeatureAuthorization.authorization_document(id) do
       conn
       |> put_resp_header("cache-control", "public, max-age=30")
-      |> put_resp_content_type("application/activity+json")
+      |> put_resp_content_type("application/activity+json", nil)
       |> json(document)
     else
       _other -> send_resp(conn, :not_found, "Not found")

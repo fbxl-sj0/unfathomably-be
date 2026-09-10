@@ -189,6 +189,29 @@ defmodule Pleroma.Web.FederatorTest do
       assert upgraded.data["rating"] == 4.5
     end
 
+    test "queues BookWyrm native and compatibility Creates separately" do
+      activity_id = "http://mastodon.example.org/users/admin/reviews/queued/activity"
+      object_id = "http://mastodon.example.org/users/admin/reviews/queued"
+
+      fallback = %{
+        "actor" => "http://mastodon.example.org/users/admin",
+        "id" => activity_id,
+        "type" => "Create",
+        "object" => %{"id" => object_id, "type" => "Article"}
+      }
+
+      native = put_in(fallback, ["object", "type"], "Review")
+
+      assert {:ok, fallback_job} = Federator.incoming_ap_doc(fallback)
+      assert {:ok, native_job} = Federator.incoming_ap_doc(native)
+      assert {:ok, duplicate_job} = Federator.incoming_ap_doc(fallback)
+
+      refute native_job.id == fallback_job.id
+      assert duplicate_job.id == fallback_job.id
+      assert fallback_job.args["activity_key"] == "Create:#{activity_id}:Article"
+      assert native_job.args["activity_key"] == "Create:#{activity_id}:Review"
+    end
+
     test "processes a BookWyrm Delete that reuses its Create activity ID" do
       actor = "http://mastodon.example.org/users/admin"
       activity_id = "http://mastodon.example.org/users/admin/comments/1/activity"

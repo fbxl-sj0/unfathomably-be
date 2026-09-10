@@ -344,7 +344,7 @@ defmodule Pleroma.User.Search do
   end
 
   defp filter_internal_users(query) do
-    from(q in query, where: q.actor_type != "Application")
+    from(q in query, where: q.actor_type != "Application" or q.local == false)
   end
 
   defp filter_deactivated_users(query) do

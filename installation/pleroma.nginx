@@ -98,15 +98,26 @@ server {
     #     allow all;
     # }
 
-    location ~ ^/(media|proxy) {
+    location ~ ^/(media|proxy)(/|$) {
         proxy_cache        pleroma_media_cache;
-        slice              1m;
-        proxy_cache_key    $host$uri$is_args$args$slice_range;
-        proxy_set_header   Range $slice_range;
+        # HEAD must not download a GET body or share its cache entry.
+        proxy_cache_convert_head off;
+        proxy_cache_key    $request_method$host$uri$is_args$args;
         proxy_set_header   Host $host;
-        proxy_cache_valid  200 206 301 304 1h;
+        proxy_set_header   X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header   X-Forwarded-Proto $scheme;
+        proxy_set_header   Connection "";
+        # Configuring a cache suppresses these headers unless set explicitly,
+        # even when the browser's ranged request bypasses the cache.
+        proxy_set_header   Range $http_range;
+        proxy_set_header   If-Range $http_if_range;
+        proxy_cache_valid  200 301 304 1h;
         proxy_cache_lock   on;
-        proxy_no_cache     $pleroma_media_no_cache;
+        # A remote origin may return less than a requested nginx slice. Passing
+        # browser ranges through avoids invalid slice responses, while bypassing
+        # the cache prevents a partial response from becoming the whole object.
+        proxy_cache_bypass $http_authorization $http_range;
+        proxy_no_cache     $http_authorization $http_range $pleroma_media_no_cache;
         proxy_ignore_client_abort on;
         proxy_buffering    on;
         chunked_transfer_encoding on;

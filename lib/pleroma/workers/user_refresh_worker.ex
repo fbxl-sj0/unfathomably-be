@@ -34,10 +34,13 @@ defmodule Pleroma.Workers.UserRefreshWorker do
   @terminal_refresh_errors [
     :actor_tombstone,
     :forbidden,
+    :invalid_address,
     :native_nostr_disabled,
     :native_nostr_lookup_failed,
     :native_nostr_not_found,
     :not_found,
+    :private_network_address,
+    :unresolvable_address,
     :connect_timeout,
     :recv_response_timeout,
     :timeout,

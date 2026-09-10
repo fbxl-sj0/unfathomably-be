@@ -8,6 +8,7 @@ defmodule Pleroma.Web.OAuth.Token do
   use Ecto.Schema
 
   import Ecto.Changeset
+  import Ecto.Query
 
   alias Pleroma.Repo
   alias Pleroma.User
@@ -123,6 +124,43 @@ defmodule Pleroma.Web.OAuth.Token do
     |> put_token()
     |> put_refresh_token(attrs)
     |> Repo.insert()
+  end
+
+  @doc "Deletes the oldest active OAuth sessions above the per-user limit."
+  @spec prune_excess_active_tokens(pos_integer()) :: non_neg_integer()
+  def prune_excess_active_tokens(limit) when is_integer(limit) and limit > 0 do
+    now = NaiveDateTime.utc_now()
+
+    ranked_tokens =
+      from(token in Token,
+        where:
+          not is_nil(token.user_id) and
+            (is_nil(token.valid_until) or token.valid_until > ^now),
+        windows: [
+          user_tokens: [
+            partition_by: token.user_id,
+            order_by: [desc: token.inserted_at, desc: token.id]
+          ]
+        ],
+        select: %{id: token.id, position: over(row_number(), :user_tokens)}
+      )
+
+    tokens =
+      Token
+      |> join(:inner, [token], ranked in subquery(ranked_tokens), on: ranked.id == token.id)
+      |> where([_token, ranked], ranked.position > ^limit)
+      |> Repo.all()
+
+    Enum.each(tokens, &Pleroma.Web.Streamer.close_streams_by_oauth_token/1)
+
+    case Enum.map(tokens, & &1.id) do
+      [] ->
+        0
+
+      token_ids ->
+        {count, _} = Token |> where([token], token.id in ^token_ids) |> Repo.delete_all()
+        count
+    end
   end
 
   def delete_user_tokens(%User{id: user_id}) do

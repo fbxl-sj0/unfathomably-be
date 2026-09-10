@@ -122,22 +122,46 @@ defmodule Pleroma.Web.ActivityPub.ReadingDiscovery do
   end
 
   defp reading_query(object_ids, limit, offset) do
-    Activity
-    |> from(as: :activity)
-    |> where(
-      [activity: activity],
-      fragment("?->>'type' = 'Create'", activity.data) and
-        ^Constants.as_public() in activity.recipients
+    candidates =
+      from(activity in Activity,
+        join: object in Object,
+        on: fragment("?->>'id' = associated_object_id(?)", object.data, activity.data),
+        where: fragment("?->>'type' = 'Create'", activity.data),
+        where: ^Constants.as_public() in activity.recipients,
+        where: fragment("associated_object_id(?)", activity.data) in ^object_ids,
+        where:
+          fragment(
+            """
+            jsonb_exists(coalesce(?->'to', '[]'::jsonb), ?) OR
+            jsonb_exists(coalesce(?->'cc', '[]'::jsonb), ?) OR
+            ?->>'to' = ? OR ?->>'cc' = ?
+            """,
+            object.data,
+            ^Constants.as_public(),
+            object.data,
+            ^Constants.as_public(),
+            object.data,
+            ^Constants.as_public(),
+            object.data,
+            ^Constants.as_public()
+          ),
+        distinct: object.id,
+        order_by: [asc: object.id, desc: activity.id],
+        select: %{activity_id: activity.id, object_id: object.id}
+      )
+
+    # Count reading objects, not delivery envelopes. The current object and its
+    # Create must both be public, including after a subsequent audience edit.
+    from(candidate in subquery(candidates),
+      join: activity in Activity,
+      on: activity.id == candidate.activity_id,
+      join: object in Object,
+      on: object.id == candidate.object_id,
+      order_by: [desc: activity.id],
+      limit: ^limit,
+      offset: ^offset,
+      select: {activity, object}
     )
-    |> where(
-      [activity: activity],
-      fragment("associated_object_id(?)", activity.data) in ^object_ids
-    )
-    |> Activity.with_joined_object()
-    |> order_by([activity: activity], desc: activity.id)
-    |> limit(^limit)
-    |> offset(^offset)
-    |> select([activity: activity, object: object], {activity, object})
   end
 
   defp maybe_search(query, "", _matching_book_ids), do: query
@@ -252,23 +276,26 @@ defmodule Pleroma.Web.ActivityPub.ReadingDiscovery do
   defp reading_kind(_data, "SuggestionListItem"), do: "suggestion_item"
   defp reading_kind(_data, _type), do: "reading"
 
+  # Compatibility Article/Note forms often have no name. Use the semantic
+  # reading kind already established by the book relationship, otherwise valid
+  # comments and ratings disappear only after the database page is selected.
   defp reading_title(data, type) do
     case value(data, "name") |> short_text(300) do
-      nil -> default_title(type)
+      nil -> default_title(reading_kind(data, type))
       title -> title
     end
   end
 
-  defp default_title("Review"), do: "Book review"
-  defp default_title("Comment"), do: "Book comment"
-  defp default_title("Quotation"), do: "Book quotation"
-  defp default_title("Rating"), do: "Book rating"
-  defp default_title("Shelf"), do: "Reading shelf"
-  defp default_title("BookList"), do: "Book list"
-  defp default_title("SuggestionList"), do: "Reading suggestions"
-  defp default_title("ShelfItem"), do: "Shelf entry"
-  defp default_title("ListItem"), do: "Book-list entry"
-  defp default_title("SuggestionListItem"), do: "Suggested book"
+  defp default_title("review"), do: "Book review"
+  defp default_title("comment"), do: "Book comment"
+  defp default_title("quotation"), do: "Book quotation"
+  defp default_title("rating"), do: "Book rating"
+  defp default_title("shelf"), do: "Reading shelf"
+  defp default_title("book_list"), do: "Book list"
+  defp default_title("suggestion_list"), do: "Reading suggestions"
+  defp default_title("shelf_item"), do: "Shelf entry"
+  defp default_title("list_item"), do: "Book-list entry"
+  defp default_title("suggestion_item"), do: "Suggested book"
   defp default_title(_type), do: nil
 
   defp matching_book_ids(""), do: []

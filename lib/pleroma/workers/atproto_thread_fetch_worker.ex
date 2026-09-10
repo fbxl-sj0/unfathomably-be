@@ -4,12 +4,13 @@
 # File: workers/atproto_thread_fetch_worker.ex
 #
 # Purpose:
-#   Hydrate an ATProto post thread when its local context is opened.
+#   Hydrate opened ATProto threads and repair followed replies missing parents.
 #
 # Responsibilities:
 #   - map a projected ActivityPub status back to its ATProto URI
 #   - request the bounded AppView parent and reply tree through the bridge
 #   - deduplicate concurrent context hydration for the same ATProto post
+#   - pace background ancestry repair without deleting an unavailable child
 #
 # This file intentionally does NOT render timelines, implement AppView HTTP,
 # or translate records directly into ActivityPub objects.
@@ -30,6 +31,33 @@ defmodule Pleroma.Workers.ATProtoThreadFetchWorker do
     ]
 
   @op "hydrate_atproto_thread"
+  @ancestor_op "repair_atproto_ancestors"
+
+  # Keep failed or unavailable ancestry on a daily cooldown across feed polls.
+  @ancestor_cooldown 86_400
+
+  def enqueue_ancestors(uri) when is_binary(uri) do
+    %{"op" => @ancestor_op, "uri" => uri}
+    |> new(
+      unique: [
+        period: @ancestor_cooldown,
+        states: [
+          :available,
+          :scheduled,
+          :executing,
+          :retryable,
+          :suspended,
+          :completed,
+          :cancelled,
+          :discarded
+        ],
+        keys: [:op, :uri]
+      ]
+    )
+    |> Oban.insert()
+  end
+
+  def enqueue_ancestors(_uri), do: {:error, :invalid_at_uri}
 
   @spec enqueue_for_activity(Activity.t()) :: :scheduled | :ignored
   def enqueue_for_activity(%Activity{id: activity_id}) do
@@ -42,6 +70,18 @@ defmodule Pleroma.Workers.ATProtoThreadFetchWorker do
   def enqueue_for_activity(_), do: :ignored
 
   @impl Oban.Worker
+  def perform(%Oban.Job{args: %{"op" => @ancestor_op, "uri" => uri}}) when is_binary(uri) do
+    if Pleroma.Federation.enabled?() and Pleroma.ATProto.enabled?() do
+      case Bridge.repair_reply_ancestors(uri) do
+        {:ok, _activity} -> :ok
+        {:error, reason} when reason in [:not_found, :invalid_reply] -> {:cancel, reason}
+        {:error, reason} -> {:error, reason}
+      end
+    else
+      {:cancel, :federation_disabled}
+    end
+  end
+
   def perform(%Oban.Job{args: %{"op" => @op, "uri" => uri}}) when is_binary(uri) do
     if Pleroma.Federation.enabled?() do
       case Bridge.resolve_uri(uri) do

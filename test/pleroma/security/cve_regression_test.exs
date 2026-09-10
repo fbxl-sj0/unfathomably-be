@@ -58,6 +58,11 @@ defmodule Pleroma.Security.CVERegressionTest do
       assert PublicAddress.public_url?("https://8.8.8.8/")
       assert PublicAddress.public_url?("https://[2001:4860:4860::8888]/")
       refute PublicAddress.public_url?("https://user:password@8.8.8.8/")
+
+      assert :ok = PublicAddress.check_public_url("https://8.8.8.8/")
+
+      assert {:error, :invalid_address} =
+               PublicAddress.check_public_url("https://user:password@8.8.8.8/")
     end
 
     test "media proxy verifies the decoded remote destination" do
@@ -159,6 +164,20 @@ defmodule Pleroma.Security.CVERegressionTest do
 
     assert {:error, :unauthorized} =
              Pleroma.Web.Streamer.get_topic("hashtag", nil, nil, %{"tag" => "security"})
+  end
+end
+
+defmodule Pleroma.Security.PublicAddressAllowlistTest do
+  use Pleroma.DataCase, async: false
+
+  alias Pleroma.HTTP.PublicAddress
+
+  test "private-address exceptions require an exact configured host" do
+    clear_config([:http, :private_address_allowlist], ["127.0.0.1"])
+
+    assert {:ok, {127, 0, 0, 1}} = PublicAddress.resolve_public_address("127.0.0.1")
+    assert PublicAddress.public_url?("http://127.0.0.1/private-peer")
+    refute PublicAddress.public_url?("http://127.0.0.2/private-peer")
   end
 end
 

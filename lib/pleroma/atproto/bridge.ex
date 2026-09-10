@@ -35,9 +35,12 @@ defmodule Pleroma.ATProto.Bridge do
   alias Pleroma.Web.ActivityPub.ActivityPub
   alias Pleroma.Web.CommonAPI
   alias Pleroma.Web.CommonAPI.ActivityDraft
+  alias Pleroma.Workers.ATProtoThreadFetchWorker
 
   @post_collection "app.bsky.feed.post"
   @maximum_thread_posts 200
+  # Follow refreshes need ancestry, not another copy of every reply or quote.
+  @maximum_reply_ancestors 6
 
   def resolve_url(url) when is_binary(url) do
     with {:ok, actor, rkey} <- parse_post_url(url),
@@ -79,8 +82,12 @@ defmodule Pleroma.ATProto.Bridge do
           case item do
             %{"post" => %{} = post} ->
               case ingest_post(post, "follow") do
-                {:ok, _activity} -> %{summary | ingested: summary.ingested + 1}
-                {:error, _reason} -> %{summary | failed: summary.failed + 1}
+                {:ok, _activity} ->
+                  maybe_enqueue_reply_ancestors(post)
+                  %{summary | ingested: summary.ingested + 1}
+
+                {:error, _reason} ->
+                  %{summary | failed: summary.failed + 1}
               end
 
             _ ->
@@ -108,6 +115,98 @@ defmodule Pleroma.ATProto.Bridge do
   end
 
   def ingest_author_feed(_identity), do: {:error, :invalid_identity}
+
+  @doc "Repairs a retained reply without expanding its descendants or republishing it."
+  def repair_reply_ancestors(uri) when is_binary(uri) do
+    with %Record{local: false, ap_activity_id: id, data: post} when is_binary(id) <-
+           Store.get(uri),
+         %Activity{} = activity <- Activity.get_by_id(id),
+         parent_uri when is_binary(parent_uri) <- reply_parent_uri(post),
+         {:ok, _did, @post_collection, _rkey} <- Store.split_uri(parent_uri),
+         false <- parent_uri == uri do
+      if cached_reply_parent?(parent_uri) do
+        repair_existing_reply(activity, post)
+      else
+        fetch_reply_ancestors(uri)
+      end
+    else
+      nil -> {:error, :not_found}
+      _ -> {:error, :invalid_reply}
+    end
+  end
+
+  def repair_reply_ancestors(_uri), do: {:error, :invalid_reply}
+
+  defp fetch_reply_ancestors(uri) do
+    case Client.get_post_thread(uri, 0, @maximum_reply_ancestors) do
+      {:ok, %{"thread" => %{"post" => %{"uri" => ^uri}} = thread}} ->
+        # Enforce the limit locally too: an AppView may return more than asked.
+        ancestors = ancestor_thread(thread, @maximum_reply_ancestors + 1, [])
+        ingest_thread_response(%{"thread" => ancestors}, uri, "interaction")
+
+      {:ok, %{"thread" => %{"notFound" => true}}} ->
+        {:error, :not_found}
+
+      {:ok, %{"thread" => %{"blocked" => true}}} ->
+        {:error, :not_found}
+
+      {:ok, _response} ->
+        {:error, :unexpected_thread}
+
+      {:error, reason} = error ->
+        if terminal_lookup_error?(reason), do: {:error, :not_found}, else: error
+    end
+  end
+
+  defp ancestor_thread(%{"post" => %{"uri" => uri} = post} = thread, remaining, seen)
+       when remaining > 0 do
+    if uri in seen do
+      %{}
+    else
+      expected_parent = reply_parent_uri(post)
+
+      parent =
+        case thread["parent"] do
+          %{"post" => %{"uri" => ^expected_parent}} = parent ->
+            ancestor_thread(parent, remaining - 1, [uri | seen])
+
+          _ ->
+            %{}
+        end
+
+      %{"post" => post, "parent" => parent}
+    end
+  end
+
+  defp ancestor_thread(_thread, _remaining, _seen), do: %{}
+
+  defp maybe_enqueue_reply_ancestors(post) do
+    parent_uri = reply_parent_uri(post)
+
+    with {:ok, _did, @post_collection, _rkey} <- Store.split_uri(parent_uri),
+         false <- parent_uri == post["uri"],
+         false <- cached_reply_parent?(parent_uri) do
+      ATProtoThreadFetchWorker.enqueue_ancestors(post["uri"])
+    else
+      _ -> :ignored
+    end
+  end
+
+  defp cached_reply_parent?(uri) do
+    with id when is_binary(id) <- mapped_activity_id(uri),
+         %Activity{} = activity <- Activity.get_by_id(id),
+         %Object{data: %{"type" => type}} <- Object.normalize(activity, fetch: false) do
+      type != "Tombstone"
+    else
+      _ -> false
+    end
+  end
+
+  defp reply_parent_uri(%{"record" => %{"reply" => %{"parent" => %{"uri" => uri}}}})
+       when is_binary(uri),
+       do: uri
+
+  defp reply_parent_uri(_post), do: nil
 
   def delete_projection(uri) when is_binary(uri) do
     with %Record{ap_activity_id: activity_id} = record <- Store.get(uri),
@@ -495,9 +594,10 @@ defmodule Pleroma.ATProto.Bridge do
   end
 
   defp repair_existing_reply(%Activity{} = activity, post) when is_map(post) do
-    parent_uri = get_in(post, ["record", "reply", "parent", "uri"])
+    parent_uri = reply_parent_uri(post)
 
-    with parent_activity_id when is_binary(parent_activity_id) <- mapped_activity_id(parent_uri),
+    with false <- parent_uri == post["uri"],
+         parent_activity_id when is_binary(parent_activity_id) <- mapped_activity_id(parent_uri),
          %Activity{} = parent_activity <- Activity.get_by_id(parent_activity_id) do
       Pleroma.Federation.ThreadLink.repair(activity, parent_activity)
     else

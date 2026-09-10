@@ -25,6 +25,14 @@ defmodule Pleroma.Workers.PublisherWorkerTest do
     test "caps publisher retry delays at one day" do
       assert PublisherWorker.backoff(%Oban.Job{attempt: 1_000}) == 24 * 60 * 60
     end
+
+    test "allows full fanout longer than a single inbox delivery" do
+      assert PublisherWorker.timeout(%Oban.Job{args: %{"op" => "publish"}}) ==
+               :timer.minutes(5)
+
+      assert PublisherWorker.timeout(%Oban.Job{args: %{"op" => "publish_one"}}) ==
+               :timer.seconds(60)
+    end
   end
 
   describe "Oban job priority:" do
@@ -71,11 +79,100 @@ defmodule Pleroma.Workers.PublisherWorkerTest do
                Federator.publish(activity)
     end
 
+    test "keeps actor Delete data across actor cleanup" do
+      actor = insert(:user)
+      {:ok, delete_data, _meta} = Builder.delete(actor, actor.ap_id)
+      {:ok, delete, _meta} = ActivityPub.persist(delete_data, local: true)
+
+      assert {:ok,
+              %Oban.Job{
+                args: %{
+                  "activity_id" => activity_id,
+                  "activity_data" => %{
+                    "type" => "Delete",
+                    "actor" => actor_id,
+                    "object" => object_id
+                  }
+                }
+              }} = Federator.publish(delete)
+
+      assert activity_id == delete.id
+      assert actor_id == actor.ap_id
+      assert object_id == actor.ap_id
+    end
+
     test "cancels publish jobs for missing activities" do
       activity = insert(:note_activity)
       {:ok, _activity} = Repo.delete(activity)
 
       job = %Oban.Job{args: %{"op" => "publish", "activity_id" => activity.id}}
+
+      assert {:cancel, :activity_not_found} = PublisherWorker.perform(job)
+    end
+
+    test "restores a missing actor Delete from its durable publish snapshot" do
+      actor = insert(:user)
+
+      data = %{
+        "id" => actor.ap_id <> "/delete",
+        "type" => "Delete",
+        "actor" => actor.ap_id,
+        "object" => actor.ap_id,
+        "to" => [actor.follower_address]
+      }
+
+      job = %Oban.Job{
+        args: %{
+          "op" => "publish",
+          "activity_id" => Ecto.UUID.generate(),
+          "activity_data" => data
+        }
+      }
+
+      with_mock Federator,
+        perform: fn :publish, activity, [] ->
+          assert activity.data == data
+          assert activity.actor == actor.ap_id
+          assert activity.local
+          assert activity.recipients == [actor.follower_address]
+          {:ok, :published}
+        end do
+        assert {:ok, :published} = PublisherWorker.perform(job)
+      end
+    end
+
+    test "does not restore a missing Create from a publish snapshot" do
+      activity = insert(:note_activity)
+      {:ok, _activity} = Repo.delete(activity)
+
+      job = %Oban.Job{
+        args: %{
+          "op" => "publish",
+          "activity_id" => activity.id,
+          "activity_data" => activity.data
+        }
+      }
+
+      assert {:cancel, :activity_not_found} = PublisherWorker.perform(job)
+    end
+
+    test "does not restore an object Delete from a publish snapshot" do
+      actor = insert(:user)
+
+      data = %{
+        "id" => actor.ap_id <> "/delete-object",
+        "type" => "Delete",
+        "actor" => actor.ap_id,
+        "object" => actor.ap_id <> "/objects/1"
+      }
+
+      job = %Oban.Job{
+        args: %{
+          "op" => "publish",
+          "activity_id" => Ecto.UUID.generate(),
+          "activity_data" => data
+        }
+      }
 
       assert {:cancel, :activity_not_found} = PublisherWorker.perform(job)
     end
@@ -197,6 +294,31 @@ defmodule Pleroma.Workers.PublisherWorkerTest do
       assert {:snooze, seconds} = PublisherWorker.perform(job)
       assert seconds >= 60
       assert seconds <= 24 * 60 * 60 + 5 * 60
+    end
+
+    test "cancels permanent delivery failures" do
+      job = %Oban.Job{
+        args: %{
+          "op" => "publish_one",
+          "module" => "Elixir.Pleroma.Web.ActivityPub.Publisher",
+          "params" => %{"inbox" => "https://remote.example/inbox"}
+        }
+      }
+
+      with_mock Federator,
+        perform: fn :publish_one, _module, _params ->
+          {:error, {:error, :private_network_address}}
+        end do
+        assert {:cancel, :private_network_address} = PublisherWorker.perform(job)
+      end
+
+      with_mock Federator,
+        perform: fn :publish_one, _module, _params ->
+          {:error, %Tesla.Env{status: 421}}
+        end do
+        assert {:cancel, {:terminal_delivery_http_status, 421}} =
+                 PublisherWorker.perform(job)
+      end
     end
   end
 end

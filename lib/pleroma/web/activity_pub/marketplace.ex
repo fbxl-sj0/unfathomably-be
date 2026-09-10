@@ -153,7 +153,7 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
         connected_peers: connected_peers,
         pending_peers: pending_peers,
         ready: connected_peers > 0,
-        requirements: ["public_offer", "price", "currency", "latitude", "longitude"],
+        requirements: ["public_offer", "price", "currency", "approximate_location"],
         service_actor: service_actor_ap_id(),
         unavailable_peers: unavailable_peers
       }
@@ -174,23 +174,24 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
     }
   end
 
-  def add_peer_recipients(create_data, object) when is_map(create_data) and is_map(object) do
+  def add_peer_recipients(activity_data, object)
+      when is_map(activity_data) and is_map(object) do
     recipients =
-      if eligible_listing?(object) and public_activity?(create_data),
+      if eligible_listing?(object) and public_activity?(activity_data),
         do: connected_peer_actor_ids(),
         else: []
 
     data =
       if recipients == [] do
-        create_data
+        activity_data
       else
-        Map.update(create_data, "bcc", recipients, &Enum.uniq(List.wrap(&1) ++ recipients))
+        Map.update(activity_data, "bcc", recipients, &Enum.uniq(List.wrap(&1) ++ recipients))
       end
 
     {:ok, data}
   end
 
-  def add_peer_recipients(create_data, _object), do: {:ok, create_data}
+  def add_peer_recipients(activity_data, _object), do: {:ok, activity_data}
 
   def prepare_delivery_json(json, inbox) when is_binary(json) and is_binary(inbox) do
     with true <- marketplace_peer_inbox?(inbox),
@@ -241,7 +242,7 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
          actor when is_binary(actor) <- activity["actor"] do
       {:ok,
        activity
-       |> Map.delete("bcc")
+       |> public_marketplace_delivery()
        |> Map.put("@context", activity_context())
        |> Map.put(
          "object",
@@ -259,7 +260,7 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
       if object["state"] in ["sold", "withdrawn"] do
         {:ok,
          activity
-         |> Map.delete("bcc")
+         |> public_marketplace_delivery()
          |> Map.put("type", "Delete")
          |> Map.put("object", %{"id" => item_id, "type" => "Tombstone"})}
       else
@@ -267,7 +268,7 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
              actor when is_binary(actor) <- activity["actor"] do
           {:ok,
            activity
-           |> Map.delete("bcc")
+           |> public_marketplace_delivery()
            |> Map.put("@context", activity_context())
            |> Map.put(
              "object",
@@ -289,7 +290,34 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
          {:ok, item_id} <- compatibility_item_id(object) do
       {:ok,
        activity
-       |> Map.delete("bcc")
+       |> public_marketplace_delivery()
+       |> Map.put("object", %{"id" => item_id, "type" => "Tombstone"})}
+    else
+      _ -> {:error, :not_marketplace_listing}
+    end
+  end
+
+  # Outgoing normalization replaces a deleted local object with a Tombstone
+  # before the per-inbox adapter runs. The original database row is already
+  # gone at that point, so reconstruct only the deterministic Flohmarkt item
+  # URI from same-origin local identifiers rather than trying to reload it.
+  defp flohmarkt_activity(
+         %{
+           "actor" => actor_ap_id,
+           "object" => %{
+             "formerType" => former_type,
+             "id" => object_ap_id,
+             "type" => "Tombstone"
+           },
+           "type" => "Delete"
+         } = activity
+       )
+       when is_binary(actor_ap_id) and is_binary(object_ap_id) and is_binary(former_type) do
+    with true <- String.ends_with?(former_type, "Offer"),
+         {:ok, item_id} <- compatibility_item_id(object_ap_id, actor_ap_id) do
+      {:ok,
+       activity
+       |> public_marketplace_delivery()
        |> Map.put("object", %{"id" => item_id, "type" => "Tombstone"})}
     else
       _ -> {:error, :not_marketplace_listing}
@@ -297,6 +325,15 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
   end
 
   defp flohmarkt_activity(_activity), do: {:error, :not_marketplace_activity}
+
+  # The service actor selects Flohmarkt's shared inbox outside the payload. It is
+  # not a local Flohmarkt user and must not remain in the delivered audience.
+  defp public_marketplace_delivery(activity) do
+    activity
+    |> Map.delete("bcc")
+    |> Map.put("to", [@public])
+    |> Map.put("cc", [])
+  end
 
   defp flohmarkt_note(object, actor, follower_address, item_id, coordinates) do
     title = scalar(object["name"])
@@ -309,7 +346,8 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
       "actor" => actor,
       "attributedTo" => actor,
       "attachment" =>
-        List.wrap(object["attachment"]) ++ [fep0837_proposal(object, actor, item_id, coordinates)],
+        List.wrap(object["attachment"]) ++
+          fep0837_attachments(object, actor, item_id, coordinates),
       "cc" => [follower_address],
       "content" => content,
       "flohmarkt:data" => %{
@@ -330,7 +368,14 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
     }
   end
 
-  defp fep0837_proposal(object, actor, item_id, coordinates) do
+  defp fep0837_attachments(object, actor, item_id, coordinates) do
+    case currency_resource(scalar(object["priceCurrency"])) do
+      nil -> []
+      resource -> [fep0837_proposal(object, actor, item_id, coordinates, resource)]
+    end
+  end
+
+  defp fep0837_proposal(object, actor, item_id, coordinates, currency_resource) do
     %{
       "attributedTo" => actor,
       "content" => scalar(object["content"]),
@@ -353,6 +398,7 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
       "purpose" => "offer",
       "reciprocal" => %{
         "action" => "transfer",
+        "resourceConformsTo" => currency_resource,
         "resourceQuantity" => %{
           "hasNumericalValue" => scalar(object["price"]),
           "hasUnit" => scalar(object["priceCurrency"])
@@ -363,6 +409,51 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
       "type" => "Proposal"
     }
   end
+
+  # FEP-0837 models the requested currency as a resource URI. Stock Flohmarkt
+  # resolves Wikidata entities to display symbols, so keep the mapping explicit
+  # and fall back to its native payload for codes we cannot identify safely.
+  defp currency_resource(currency) when is_binary(currency) do
+    qid =
+      case String.upcase(currency) do
+        "AED" -> "Q200294"
+        "AUD" -> "Q259502"
+        "BRL" -> "Q173117"
+        "BTC" -> "Q131723"
+        "CAD" -> "Q1104069"
+        "CHF" -> "Q25344"
+        "CNY" -> "Q39099"
+        "CZK" -> "Q131016"
+        "DKK" -> "Q25417"
+        "EUR" -> "Q4916"
+        "GBP" -> "Q25224"
+        "HKD" -> "Q31015"
+        "IDR" -> "Q41588"
+        "ILS" -> "Q131309"
+        "INR" -> "Q80524"
+        "JPY" -> "Q8146"
+        "KRW" -> "Q202040"
+        "NOK" -> "Q132643"
+        "NZD" -> "Q1472704"
+        "PHP" -> "Q17193"
+        "PLN" -> "Q123213"
+        "SAR" -> "Q199857"
+        "SEK" -> "Q122922"
+        "SGD" -> "Q190951"
+        "THB" -> "Q177882"
+        "TRY" -> "Q172872"
+        "TWD" -> "Q208526"
+        "UAH" -> "Q81893"
+        "USD" -> "Q4917"
+        "VND" -> "Q192090"
+        "ZAR" -> "Q181907"
+        _ -> nil
+      end
+
+    if qid, do: "https://www.wikidata.org/entity/" <> qid
+  end
+
+  defp currency_resource(_currency), do: nil
 
   defp activity_context do
     [
@@ -391,7 +482,7 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
       |> Enum.map(& &1.actor_ap_id)
       |> Enum.filter(fn actor_ap_id ->
         case User.get_cached_by_ap_id(actor_ap_id) do
-          %User{} = remote_actor -> FollowingRelationship.following?(service_actor, remote_actor)
+          %User{} = remote_actor -> connection_status(service_actor, remote_actor) == :active
           nil -> false
         end
       end)
@@ -416,11 +507,7 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
   defp connection_status(%User{} = remote_actor) do
     case User.get_cached_by_ap_id(service_actor_ap_id()) do
       %User{} = service_actor ->
-        case FollowingRelationship.get(service_actor, remote_actor) do
-          %{state: :follow_accept} -> :active
-          %{state: :follow_pending} -> :pending
-          _ -> :unavailable
-        end
+        connection_status(service_actor, remote_actor)
 
       nil ->
         :unavailable
@@ -428,6 +515,20 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
   end
 
   defp connection_status(_), do: :unavailable
+
+  # Marketplace replication is an operator-to-operator relationship rather
+  # than an ordinary one-way subscription. Delivery must not become active
+  # until both service actors have explicitly accepted the other direction.
+  defp connection_status(service_actor, remote_actor) do
+    outbound = FollowingRelationship.get(service_actor, remote_actor)
+    inbound = FollowingRelationship.get(remote_actor, service_actor)
+
+    case {outbound, inbound} do
+      {%{state: :follow_accept}, %{state: :follow_accept}} -> :active
+      {%{state: state}, _} when state in [:follow_accept, :follow_pending] -> :pending
+      _ -> :unavailable
+    end
+  end
 
   defp follow_peer(service_actor, remote_actor) do
     if FollowingRelationship.following?(service_actor, remote_actor) do
@@ -523,7 +624,7 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
 
   defp bounded_coordinate(value, minimum, maximum) when is_binary(value) do
     case Float.parse(value) do
-      {number, ""} when number >= minimum and number <= maximum -> {:ok, value}
+      {number, ""} when number >= minimum and number <= maximum -> {:ok, number}
       _ -> {:error, :invalid_coordinates}
     end
   end
@@ -531,11 +632,20 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
   defp bounded_coordinate(_value, _minimum, _maximum), do: {:error, :invalid_coordinates}
 
   defp compatibility_item_id(object) do
-    with object_id when is_binary(object_id) <- object["id"],
-         %URI{scheme: scheme, host: host, path: path} <- URI.parse(object_id),
-         true <- scheme in ["http", "https"] and is_binary(host),
-         uuid when is_binary(uuid) and uuid != "" <- Path.basename(path),
-         nickname when is_binary(nickname) and nickname != "" <- actor_nickname(object) do
+    compatibility_item_id(object["id"], object["actor"])
+  end
+
+  defp compatibility_item_id(object_id, actor_ap_id)
+       when is_binary(object_id) and is_binary(actor_ap_id) do
+    with %URI{scheme: object_scheme, host: object_host, path: object_path} <-
+           URI.parse(object_id),
+         %URI{scheme: actor_scheme, host: actor_host, path: actor_path} <-
+           URI.parse(actor_ap_id),
+         true <-
+           object_scheme in ["http", "https"] and actor_scheme in ["http", "https"] and
+             is_binary(object_host) and object_host == actor_host,
+         uuid when is_binary(uuid) and uuid != "" <- Path.basename(object_path),
+         nickname when is_binary(nickname) and nickname != "" <- Path.basename(actor_path) do
       {:ok, Endpoint.url() <> "/users/" <> nickname <> "/items/" <> uuid}
     else
       _ -> {:error, :invalid_object_id}
@@ -544,11 +654,7 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
     _ -> {:error, :invalid_object_id}
   end
 
-  defp actor_nickname(%{"actor" => actor}) when is_binary(actor) do
-    actor |> URI.parse() |> Map.get(:path, "") |> Path.basename()
-  end
-
-  defp actor_nickname(_object), do: nil
+  defp compatibility_item_id(_object_id, _actor_ap_id), do: {:error, :invalid_object_id}
 
   defp public_url(object, fallback) do
     case object["url"] do

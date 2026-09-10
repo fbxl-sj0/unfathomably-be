@@ -35,7 +35,7 @@ defmodule Pleroma.Web.ActivityPub.CastlingDiscovery do
   @detail_concurrency 3
   @detail_timeout 16_000
 
-  def searches(query, limit, offset) do
+  def searches(query, limit, offset, viewing_user \\ nil) do
     query = normalized_query(query)
     limit = limit |> max(1) |> min(30)
 
@@ -47,7 +47,7 @@ defmodule Pleroma.Web.ActivityPub.CastlingDiscovery do
       |> Enum.take(3)
       |> Enum.map(&search_index(&1, query, limit, offset))
 
-    [ChessObjectDiscovery.search(query, limit, offset) | external_results]
+    [ChessObjectDiscovery.search(query, limit, offset, viewing_user) | external_results]
   end
 
   defp search_index(index, _query, _limit, offset) when offset > 0 do

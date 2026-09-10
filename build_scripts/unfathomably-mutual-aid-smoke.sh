@@ -24,17 +24,21 @@
 #
 #   * a simulated Mutual Aid actor or application backend
 #   * patched Mutual Aid or ActivityPods source
-#   * browser automation for the replaceable React frontend
 #   * production deployment logic
 #
 
 set -euo pipefail
 
+MUTUAL_AID_ORIGIN_STOCK_STATE="not_tested"
+MUTUAL_AID_ORIGIN_LIFECYCLE="not_tested"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ACTIVITYPODS_HARNESS="$SCRIPT_DIR/unfathomably-activitypods-smoke.sh"
+NATIVE_BROWSER_HELPER="$SCRIPT_DIR/unfathomably-native-workflow-browser.sh"
+COORDINATION_BROWSER_DRIVER="$SCRIPT_DIR/unfathomably-coordination-workflow-browser.cjs"
 
-if [ ! -f "$ACTIVITYPODS_HARNESS" ]; then
-    printf 'Required ActivityPods harness not found: %s\n' "$ACTIVITYPODS_HARNESS" >&2
+if [ ! -f "$ACTIVITYPODS_HARNESS" ] || [ ! -f "$NATIVE_BROWSER_HELPER" ] || [ ! -f "$COORDINATION_BROWSER_DRIVER" ]; then
+    printf 'Required ActivityPods harness or native coordination browser driver is missing\n' >&2
     exit 1
 fi
 
@@ -49,6 +53,9 @@ export GTS_PORT="${GTS_PORT:-5134}"
 # shellcheck source=unfathomably-activitypods-smoke.sh
 source "$ACTIVITYPODS_HARNESS"
 
+# shellcheck source=unfathomably-native-workflow-browser.sh
+source "$NATIVE_BROWSER_HELPER"
+
 MUTUAL_AID_SOURCE_URL="${MUTUAL_AID_SOURCE_URL:-https://github.com/reconnexion/mutual-aid.app.git}"
 MUTUAL_AID_SOURCE_COMMIT="${MUTUAL_AID_SOURCE_COMMIT:-a4559f8a1a2956537d436bb1f761cf1b5b6c747c}"
 MUTUAL_AID_IMAGE="${MUTUAL_AID_IMAGE:-unfathomably-mutual-aid-stock:${MUTUAL_AID_SOURCE_COMMIT:0:12}}"
@@ -58,6 +65,45 @@ MUTUAL_AID_APP_HOST="${PREFIX}-mutual-aid-app"
 MUTUAL_AID_PORT="${MUTUAL_AID_PORT:-5135}"
 MUTUAL_AID_BASE="http://127.0.0.1:$MUTUAL_AID_PORT"
 MUTUAL_AID_APP_URI="http://$MUTUAL_AID_APP_HOST:3000/app"
+MUTUAL_AID_FE_ROOT="${MUTUAL_AID_FE_ROOT:-$SCRIPT_DIR/../../unfathomably-fe}"
+MUTUAL_AID_FE_CONTAINER="${SMOKE_PREFIX}-fe"
+MUTUAL_AID_FE_BUILD_ROOT="$WORK_DIR/unfathomably-fe-build"
+MUTUAL_AID_FE_DIST="$WORK_DIR/unfathomably-fe-dist"
+MUTUAL_AID_FE_CONFIG="$WORK_DIR/unfathomably-fe-nginx.conf"
+MUTUAL_AID_PLAYWRIGHT_VERSION="${MUTUAL_AID_PLAYWRIGHT_VERSION:-1.62.1}"
+
+prepare_mutual_aid_frontend() {
+    if docker container inspect "$MUTUAL_AID_FE_CONTAINER" >/dev/null 2>&1; then
+        return 0
+    fi
+
+    log "Building the current Unfathomably FE for the offer and request workflow"
+    native_workflow_prepare_frontend \
+        "$MUTUAL_AID_FE_ROOT" \
+        "$MUTUAL_AID_FE_BUILD_ROOT" \
+        "$MUTUAL_AID_FE_DIST"
+    native_workflow_write_gateway \
+        "$MUTUAL_AID_FE_CONFIG" \
+        "$BE_PROXY_CONTAINER" \
+        "$BE_HOST"
+    native_workflow_start_frontend \
+        "$MUTUAL_AID_FE_CONTAINER" \
+        "$NETWORK" \
+        "$MUTUAL_AID_FE_DIST" \
+        "$MUTUAL_AID_FE_CONFIG"
+    native_workflow_wait_frontend "$MUTUAL_AID_FE_CONTAINER"
+}
+
+run_mutual_aid_browser() {
+    prepare_mutual_aid_frontend
+    native_workflow_run_browser \
+        "$NETWORK" \
+        "http://$MUTUAL_AID_FE_CONTAINER:8080" \
+        "$COORDINATION_BROWSER_DRIVER" \
+        "$MUTUAL_AID_PLAYWRIGHT_VERSION" \
+        "mcr.microsoft.com/playwright:v${MUTUAL_AID_PLAYWRIGHT_VERSION}-noble" \
+        "$@"
+}
 
 # ------------------------------------------------------------------------------
 # Stock image and service lifecycle
@@ -71,7 +117,7 @@ cleanup_mutual_aid_smoke() {
         cleanup "$status"
     fi
 
-    docker rm -f "$MUTUAL_AID_CONTAINER" >/dev/null 2>&1 || true
+    docker rm -f "$MUTUAL_AID_FE_CONTAINER" "$MUTUAL_AID_CONTAINER" >/dev/null 2>&1 || true
     cleanup_activitypods_smoke "$status"
 }
 
@@ -148,6 +194,49 @@ wait_mutual_aid() {
 
     docker logs "$MUTUAL_AID_CONTAINER" >&2 || true
     fail "Timed out waiting for the stock Mutual Aid application"
+}
+
+activitypods_sparql_ask() {
+    local query="$1"
+    local failure_message="$2"
+
+    # ActivityPods stores linked JSON-LD nodes as RDF resources rather than
+    # re-embedding the complete graph whenever an inbox activity is read. Ask
+    # its stock Fuseki dataset for the relationship itself so the smoke test
+    # proves application state without imposing a non-standard JSON shape.
+    for _ in $(seq 1 60); do
+        if docker exec \
+            -e "SPARQL_ENDPOINT=http://$ACTIVITYPODS_FUSEKI_CONTAINER:3030/alice/query" \
+            -e "SPARQL_QUERY=$query" \
+            "$MUTUAL_AID_CONTAINER" \
+            node -e '
+                const authorization =
+                    "Basic " + Buffer.from("admin:admin").toString("base64");
+                const url =
+                    process.env.SPARQL_ENDPOINT +
+                    "?query=" +
+                    encodeURIComponent(process.env.SPARQL_QUERY);
+
+                fetch(url, {
+                    headers: {
+                        Accept: "application/sparql-results+json",
+                        Authorization: authorization,
+                    },
+                })
+                    .then(async (response) => {
+                        if (!response.ok) process.exit(1);
+                        const result = await response.json();
+                        process.exit(result.boolean === true ? 0 : 1);
+                    })
+                    .catch(() => process.exit(1));
+            ' >/dev/null 2>&1; then
+            return 0
+        fi
+
+        sleep 1
+    done
+
+    fail "$failure_message"
 }
 
 wait_mutual_aid_channels() {
@@ -295,7 +384,10 @@ run_mutual_aid_native_smoke() {
     local location_uri location_acl_uri request_uri request_status
     local offer_payload offer_uri create_payload offer_status_id offer_status
     local offer_object likes_uri updated_offer_payload update_payload updated_offer
-    local be_like be_reply_text be_reply be_reply_id be_reply_uri offer_with_replies replies_uri
+    local be_like be_reply_text browser_result be_reply_id be_reply_uri offer_with_replies replies_uri
+    local authored_title authored_result authored_id authored_uri authored_status authored_object
+    local authored_status_acct authored_transition authored_update_item
+    local authored_inbox_item authored_delete_item person_follow_payload person_follow_uri
     local delete_payload
 
     prepare_mutual_aid_image
@@ -350,6 +442,27 @@ run_mutual_aid_native_smoke() {
     alice_account="$(http_form GET \
         "$BE_BASE/api/v1/accounts/verify_credentials" "$ALICE_TOKEN" 200)"
     alice_ap_id="$(json_get "$alice_account" url)"
+
+    log "Subscribing the stock Mutual Aid Pod to browser-authored offers"
+    person_follow_payload="$(python3 - "$alice_ap_id" <<'PY'
+import json
+import sys
+
+target = sys.argv[1]
+print(json.dumps({
+    "@context": "https://www.w3.org/ns/activitystreams",
+    "type": "Follow",
+    "object": target,
+    "to": target,
+}))
+PY
+)"
+    person_follow_uri="$(activitypods_outbox_activity "$person_follow_payload")"
+    [ -n "$person_follow_uri" ] || fail "ActivityPods omitted its Mutual Aid subscription activity ID"
+    poll_activitypods_collection \
+        "$ACTIVITYPODS_ACTOR/following" "$ACTIVITYPODS_TOKEN" \
+        "$alice_ap_id" true \
+        "The stock Mutual Aid Pod did not follow the Unfathomably author"
 
     log "Creating private stock Mutual Aid Request and Location resources"
     location_uri="$(activitypods_post_location \
@@ -434,6 +547,39 @@ PY
         "data.get('type') in ['maid:Offer', 'https://mutual-aid.app/ns/core#Offer'] and (data.get('maid:offerOfResourceType') or data.get('https://mutual-aid.app/ns/core#offerOfResourceType')) == 'https://mutual-aid.example/types/tool' and (data.get('unfathomably:proof') or data.get('https://unfathomably.invalid/ns#proof'))" \
         "Unfathomably lost native Mutual Aid JSON-LD"
 
+    log "Requesting the stock Mutual Aid Offer through the visible participant workflow"
+    offer_status_acct="$(json_get "$offer_status" account.acct)"
+    commitment_note="Could I borrow the drill on Saturday afternoon?"
+    commitment_result="$(run_mutual_aid_browser \
+        -e "COORDINATION_TOKEN=$ALICE_TOKEN" \
+        -e 'COORDINATION_PLATFORM=mutual-aid' \
+        -e 'COORDINATION_ACTION=commit' \
+        -e "COORDINATION_STATUS_ID=$offer_status_id" \
+        -e "COORDINATION_STATUS_ACCT=$offer_status_acct" \
+        -e 'COORDINATION_TITLE=Cordless drill to lend' \
+        -e 'COORDINATION_COMMITMENT_LABEL=Request this' \
+        -e "COORDINATION_COMMITMENT_NOTE=$commitment_note" \
+        -e 'COORDINATION_COMMITMENT_SUBMIT_LABEL=Send request')"
+    json_assert "$commitment_result" \
+        'data.get("action") == "commit" and data.get("commitmentId") and data.get("commitmentUri") and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+        "The visible Mutual Aid participant workflow did not send a private request cleanly"
+    commitment_id="$(json_get "$commitment_result" commitmentId)"
+    commitment_uri="$(json_get "$commitment_result" commitmentUri)"
+    commitment_status="$(http_form GET \
+        "$BE_BASE/api/v1/statuses/$commitment_id" "$ALICE_TOKEN" 200)"
+    json_assert "$commitment_status" \
+        "data.get('uri') == '$commitment_uri' and data.get('visibility') == 'direct' and '$offer_uri' in str(data) and '$commitment_note' in (data.get('content') or '')" \
+        "The participant response was not retained as a direct source-bound status"
+    poll_activitypods_activity \
+        "$ACTIVITYPODS_ACTOR/inbox" "$ACTIVITYPODS_TOKEN" \
+        "type_is(item, 'Create') and contains_text(item, '$commitment_uri') and (contains_text(item, 'ValueFlows:Commitment') or contains_text(item, 'https://w3id.org/valueflows#Commitment')) and contains_text(item, '$offer_uri')" \
+        "The stock Mutual Aid Pod did not retain the browser-authored Commitment" >/dev/null
+    http_form DELETE "$BE_BASE/api/v1/statuses/$commitment_id" "$ALICE_TOKEN" 200 >/dev/null
+    poll_activitypods_activity \
+        "$ACTIVITYPODS_ACTOR/inbox" "$ACTIVITYPODS_TOKEN" \
+        "type_is(item, 'Delete') and contains_text(item, '$commitment_uri')" \
+        "The stock Mutual Aid Pod did not retain the participant's Delete" >/dev/null
+
     for _ in 1 2 3 4; do
         activitypods_outbox_activity "$create_payload" >/dev/null
     done
@@ -468,11 +614,103 @@ PY
         "$likes_uri" "$ACTIVITYPODS_TOKEN" "$alice_ap_id" false \
         "Mutual Aid retained Unfathomably's Like after Undo"
 
+    log "Testing visible Unfathomably mutual-aid authoring and local deletion"
+    authored_title="Unfathomably tool offer $(basename "$WORK_DIR")"
+    authored_result="$(run_mutual_aid_browser \
+        -e "COORDINATION_TOKEN=$ALICE_TOKEN" \
+        -e 'COORDINATION_PLATFORM=mutual-aid' \
+        -e 'COORDINATION_ACTION=create' \
+        -e "COORDINATION_TITLE=$authored_title")"
+    json_assert "$authored_result" \
+        'data.get("action") == "create" and data.get("createdId") and data.get("createdUri") and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+        "The visible Unfathomably mutual-aid authoring workflow did not complete cleanly"
+    authored_id="$(json_get "$authored_result" createdId)"
+    authored_uri="$(json_get "$authored_result" createdUri)"
+    authored_status="$(http_form GET "$BE_BASE/api/v1/statuses/$authored_id" "$ALICE_TOKEN" 200)"
+    authored_status_acct="$(json_get "$authored_status" account.acct)"
+    json_assert "$authored_status" \
+        "'$authored_title' in str(data) and 'cordless drill' in str(data).lower()" \
+        "The browser-authored mutual-aid offer did not retain its recognizable content"
+    authored_object="$(be_object_json "$authored_uri")"
+    json_assert "$authored_object" \
+        "any(value in ['maid:Offer', 'https://mutual-aid.app/ns/core#Offer'] for value in (data.get('type') if isinstance(data.get('type'), list) else [data.get('type')]))" \
+        "The browser-authored offer did not retain a native Mutual Aid Offer type"
+    authored_inbox_item="$(poll_activitypods_activity \
+        "$ACTIVITYPODS_ACTOR/inbox" "$ACTIVITYPODS_TOKEN" \
+        "type_is(item, 'Create') and contains_text(item, '$authored_uri') and contains_text(item, 'Offer')" \
+        "The installed Mutual Aid Pod did not retain the browser-authored native Offer")"
+    printf '%s' "$authored_inbox_item" >/dev/null
+    app_status="$(poll_json_assert \
+        "mutual_aid_app_status" \
+        "data.get('installed') is True and data.get('onlineBackend') is True and data.get('webhookChannels')" \
+        "The Mutual Aid backend lost its registered Pod channels while receiving the local Offer")"
+    printf '%s' "$app_status" >/dev/null
+    MUTUAL_AID_ORIGIN_STOCK_STATE="passed"
+    authored_transition="$(run_mutual_aid_browser \
+        -e "COORDINATION_TOKEN=$ALICE_TOKEN" \
+        -e 'COORDINATION_PLATFORM=mutual-aid' \
+        -e 'COORDINATION_ACTION=transition' \
+        -e "COORDINATION_STATUS_ID=$authored_id" \
+        -e "COORDINATION_STATUS_ACCT=$authored_status_acct" \
+        -e "COORDINATION_TITLE=$authored_title" \
+        -e 'COORDINATION_TRANSITION_ACTION_LABEL=Mark finished' \
+        -e 'COORDINATION_TRANSITION_STATE=fulfilled' \
+        -e 'COORDINATION_TRANSITION_STATE_LABEL=Finished' \
+        -e 'COORDINATION_INITIAL_STATE=open' \
+        -e 'COORDINATION_INITIAL_STATE_LABEL=Open' \
+        -e 'COORDINATION_PROVE_ADVERSE_TRANSITION=1' \
+        -e 'COORDINATION_PROVE_CONCURRENT_TRANSITION=1')"
+    json_assert "$authored_transition" \
+        'data.get("action") == "transition" and data.get("state") == "fulfilled" and data.get("concurrentStatuses") == [200, 200] and len(data.get("expectedHttpErrors", [])) == 1 and len(data.get("webSockets", [])) >= 2 and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+        "The visible mutual-aid lifecycle controls did not finish the authored offer cleanly"
+    authored_status="$(http_form GET "$BE_BASE/api/v1/statuses/$authored_id" "$ALICE_TOKEN" 200)"
+    json_assert "$authored_status" \
+        '"fulfilled" in str(data)' \
+        "The finished mutual-aid offer did not retain its local lifecycle state"
+    authored_object="$(be_object_json "$authored_uri")"
+    json_assert "$authored_object" \
+        'any(isinstance(item, dict) and isinstance(item.get("publishes"), dict) and item["publishes"].get("finished") is True for item in (data.get("publishes") or []))' \
+        "The finished mutual-aid offer did not retain its standard ValueFlows Intent state"
+    authored_update_item="$(poll_activitypods_activity \
+        "$ACTIVITYPODS_ACTOR/inbox" "$ACTIVITYPODS_TOKEN" \
+        "type_is(item, 'Update') and contains_text(item, '$authored_uri') and contains_text(item, 'fulfilled')" \
+        "The installed Mutual Aid Pod did not retain the browser-authored Offer Update")"
+    printf '%s' "$authored_update_item" >/dev/null
+    activitypods_sparql_ask \
+        "ASK WHERE { <$authored_uri> <https://w3id.org/valueflows/ont/vf#publishes> <$authored_uri#proposed-intent> . <$authored_uri#proposed-intent> <https://w3id.org/valueflows/ont/vf#publishes> <$authored_uri#intent> . <$authored_uri#intent> <https://w3id.org/valueflows/ont/vf#finished> true . }" \
+        "The installed Mutual Aid Pod did not retain the finished ValueFlows Intent graph"
+    authored_delete="$(run_mutual_aid_browser \
+        -e "COORDINATION_TOKEN=$ALICE_TOKEN" \
+        -e 'COORDINATION_PLATFORM=mutual-aid' \
+        -e 'COORDINATION_ACTION=delete' \
+        -e "COORDINATION_STATUS_ID=$authored_id" \
+        -e "COORDINATION_STATUS_ACCT=$authored_status_acct" \
+        -e "COORDINATION_TITLE=$authored_title")"
+    json_assert "$authored_delete" \
+        'data.get("action") == "delete" and data.get("deletedId") == "'$authored_id'" and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+        "The visible mutual-aid deletion workflow did not complete cleanly"
+    authored_delete_item="$(poll_activitypods_activity \
+        "$ACTIVITYPODS_ACTOR/inbox" "$ACTIVITYPODS_TOKEN" \
+        "type_is(item, 'Delete') and contains_text(item, '$authored_uri')" \
+        "The installed Mutual Aid Pod did not retain the browser-authored Offer Delete")"
+    printf '%s' "$authored_delete_item" >/dev/null
+    MUTUAL_AID_ORIGIN_LIFECYCLE="passed"
+
     be_reply_text="Unfathomably reply to Mutual Aid Offer $(basename "$WORK_DIR")"
-    be_reply="$(http_form POST "$BE_BASE/api/v1/statuses" "$ALICE_TOKEN" 200 \
-        "status=$be_reply_text" "in_reply_to_id=$offer_status_id")"
-    be_reply_id="$(json_get "$be_reply" id)"
-    be_reply_uri="$(json_get "$be_reply" uri)"
+    browser_result="$(run_mutual_aid_browser \
+        -e "COORDINATION_TOKEN=$ALICE_TOKEN" \
+        -e "COORDINATION_STATUS_ID=$offer_status_id" \
+        -e 'COORDINATION_TITLE=Cordless drill to lend' \
+        -e 'COORDINATION_SUMMARY_TEXT=A native Mutual Aid tool-lending offer' \
+        -e 'COORDINATION_ROLE=Offering' \
+        -e 'COORDINATION_SAVE_LABEL=Save offer' \
+        -e 'COORDINATION_ACTION_LABEL=Open local discussion' \
+        -e "COORDINATION_REPLY_TEXT=$be_reply_text")"
+    json_assert "$browser_result" \
+        'data.get("replyId") and data.get("replyUri") and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+        "The visible Mutual Aid offer workflow did not complete cleanly"
+    be_reply_id="$(json_get "$browser_result" replyId)"
+    be_reply_uri="$(json_get "$browser_result" replyUri)"
     offer_with_replies="$(poll_json_assert \
         "activitypods_json GET '$(activitypods_local_url "$offer_uri")' '$ACTIVITYPODS_TOKEN' 200" \
         "data.get('replies') is not None" \
@@ -485,13 +723,17 @@ value = json.loads(os.environ["JSON_INPUT"])["replies"]
 print(value.get("id") if isinstance(value, dict) else value)
 PY
 )"
-    poll_activitypods_collection \
-        "$replies_uri" "$ACTIVITYPODS_TOKEN" "$be_reply_uri" true \
+    # Stock ActivityPods stores generated replies collections in Fuseki but
+    # does not always expose those synthetic collection URLs through LDP. Prove
+    # both the collection membership and its thread relationship in RDF rather
+    # than treating the resulting 410 response as a missing reply.
+    activitypods_sparql_ask \
+        "ASK WHERE { <$replies_uri> <https://www.w3.org/ns/activitystreams#items> <$be_reply_uri> . <$be_reply_uri> <https://www.w3.org/ns/activitystreams#inReplyTo> <$offer_uri> . }" \
         "Mutual Aid did not retain the Unfathomably reply context"
     http_form DELETE "$BE_BASE/api/v1/statuses/$be_reply_id" \
         "$ALICE_TOKEN" 200 >/dev/null
-    poll_activitypods_collection \
-        "$replies_uri" "$ACTIVITYPODS_TOKEN" "$be_reply_uri" false \
+    activitypods_sparql_ask \
+        "ASK WHERE { <$offer_uri> <https://www.w3.org/ns/activitystreams#replies> <$replies_uri> . FILTER NOT EXISTS { <$replies_uri> <https://www.w3.org/ns/activitystreams#items> <$be_reply_uri> . } FILTER NOT EXISTS { <$be_reply_uri> <https://www.w3.org/ns/activitystreams#inReplyTo> <$offer_uri> . } }" \
         "Mutual Aid retained the deleted Unfathomably reply"
 
     log "Updating and deleting the native Mutual Aid Offer"
@@ -566,6 +808,10 @@ PY
 
     cat <<EOF
 
+NATIVE_WORKFLOW_RESULT platform=mutual-aid wire=passed remote_application_state=passed human_workflow=passed lifecycle=passed
+NATIVE_LIFECYCLE_RESULT platform=mutual-aid streaming=passed edits=passed errors=passed retries=passed deletes=passed concurrency=passed
+NATIVE_ORIGINATION_RESULT platform=mutual-aid local_authoring=passed stock_application_state=$MUTUAL_AID_ORIGIN_STOCK_STATE lifecycle=$MUTUAL_AID_ORIGIN_LIFECYCLE
+
 Mutual Aid federation smoke passed.
 
 Pinned stock sources:
@@ -573,6 +819,8 @@ Pinned stock sources:
 * activitypods: $ACTIVITYPODS_SOURCE_COMMIT
 
 Alien ActivityPub matrix:
+* Local authoring: supported; a real browser uses plain offer language to publish, retain, and delete an Unfathomably coordination record
+* Local-to-stock origination: supported; the stock Pod follows the local author, retains the browser-authored native Offer and Delete in its inbox, and keeps the installed Mutual Aid backend's registered application channels online
 * Discovery: supported; the stock Application actor, access-needs graph, provider WebFinger, NodeInfo, and canonical Person actor passed
 * Native representation: supported; maid:Offer and maid:Request remained native resources with their marketplace vocabulary
 * Compatibility representation: supported; the published Offer exposed a readable fallback without replacing its native type
@@ -590,6 +838,7 @@ Alien ActivityPub matrix:
 * Failure classification: supported; inherited missing-resource and stock Group-boundary checks terminated correctly
 * Resource safety: supported; inherited linked-resource containment and inert-link checks passed
 * UI classification: supported; native metadata identifies Mutual Aid, listing kind, label, and resource type
+* Human workflow: supported; a real browser finds the offer in plain language, saves it without publishing, starts a contextual discussion, and the stock provider retains that reply
 * Cleanup: partially_supported; app authorization, Likes, replies, posts, and Person follows were removed; stock reverse Group following is unavailable
 
 Relationship and moderation boundaries:

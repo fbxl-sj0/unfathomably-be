@@ -62,7 +62,7 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.LikeHandlingTest do
 
   test "it derives context for a Like unwrapped from a group Announce" do
     user = insert(:user)
-    liker = insert(:user, local: false)
+    liker = insert(:user, local: false, ap_id: "https://lemmy.example/u/liker")
 
     group =
       insert(:user,

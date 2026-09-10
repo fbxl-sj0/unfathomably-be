@@ -255,6 +255,11 @@ defmodule Pleroma.Web.ApiSpec.PleromaEventOperation do
           description: "Location ID from geospatial provider",
           nullable: true
         },
+        group_id: %Schema{
+          type: :string,
+          nullable: true,
+          description: "Local Group id that hosts the event. The author must manage the Group."
+        },
         language: %Schema{
           type: :string,
           nullable: true,

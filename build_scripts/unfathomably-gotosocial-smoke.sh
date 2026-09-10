@@ -81,6 +81,11 @@ fi
 
 SMOKE_TLS_DIR="${SMOKE_TLS_DIR:-$WORK_DIR/tls}"
 SMOKE_CA_CERT="${SMOKE_CA_CERT:-$SMOKE_TLS_DIR/ca.crt}"
+BE_RUN_ROOT="$WORK_DIR/unfathomably-be"
+BE_CACHE_KEY="$(printf '%s' "$BE_ROOT" | cksum | cut -d ' ' -f 1)"
+BE_CACHE_ROOT="${UNFATHOMABLY_SMOKE_CACHE_ROOT:-${TMPDIR:-/tmp}/unfathomably-smoke-build-cache-$(id -u)-$BE_CACHE_KEY}"
+BE_DEPS_CACHE="$BE_CACHE_ROOT/deps"
+BE_BUILD_CACHE="$BE_CACHE_ROOT/_build"
 
 BE_SECRET="$WORK_DIR/be/dev.secret.exs"
 BE_UPLOADS="$WORK_DIR/be/uploads"
@@ -115,6 +120,15 @@ cleanup() {
         "$BE_DB_CONTAINER" >/dev/null 2>&1 || true
     docker network rm "$NETWORK" >/dev/null 2>&1 || true
     docker volume rm "$GTS_VOLUME" >/dev/null 2>&1 || true
+
+    if [[ -f "$BE_RUN_ROOT/.unfathomably-smoke-source" ]] &&
+        [[ "$BE_RUN_ROOT" == "$WORK_DIR/unfathomably-be" ]]; then
+        docker run --rm -v "$BE_RUN_ROOT:/source" alpine:3.20 \
+            sh -c 'find /source -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +' >/dev/null 2>&1 || true
+    fi
+
+    normalize_be_cache_permissions
+
     rm -rf "$WORK_DIR"
     exit "$status"
 }
@@ -128,6 +142,67 @@ require_command() {
 require_command curl
 require_command docker
 require_command python3
+
+normalize_be_cache_permissions() {
+    if [ ! -f "$BE_CACHE_ROOT/.unfathomably-smoke-cache" ]; then
+        return 0
+    fi
+
+    local cache_uid
+    local cache_gid
+
+    cache_uid="$(id -u)"
+    cache_gid="$(id -g)"
+
+    # Rootless Docker maps container root to the invoking host user. Chowning
+    # to the host's numeric uid inside that user namespace instead maps files
+    # to a subordinate host uid and makes the next lane unable to clean them.
+    if docker info --format '{{json .SecurityOptions}}' 2>/dev/null | grep -q 'name=rootless'; then
+        cache_uid=0
+        cache_gid=0
+    fi
+
+    docker run --rm \
+        -e "CACHE_UID=$cache_uid" \
+        -e "CACHE_GID=$cache_gid" \
+        -v "$BE_CACHE_ROOT:/cache" \
+        alpine:3.20 \
+        sh -c 'chown -R "$CACHE_UID:$CACHE_GID" /cache' >/dev/null
+}
+
+prepare_be_run_root() {
+    if [ -f "$BE_RUN_ROOT/.unfathomably-smoke-source" ]; then
+        return 0
+    fi
+
+    mkdir -p "$BE_RUN_ROOT"
+    tar \
+        --exclude='./.git' \
+        --exclude='./_build' \
+        --exclude='./deps' \
+        --exclude='./erl_crash.dump' \
+        --exclude='./test/instance/static' \
+        -C "$BE_ROOT" -cf - . | tar -C "$BE_RUN_ROOT" -xf -
+
+    mkdir -p "$BE_DEPS_CACHE" "$BE_BUILD_CACHE"
+    touch "$BE_CACHE_ROOT/.unfathomably-smoke-cache"
+    normalize_be_cache_permissions
+
+    for cache_dir in deps _build; do
+        if [ -d "$BE_ROOT/$cache_dir" ]; then
+            cache_target="$BE_CACHE_ROOT/$cache_dir"
+
+            if [ -z "$(find "$cache_target" -mindepth 1 -maxdepth 1 -print -quit)" ] &&
+                ! tar -C "$BE_ROOT" -cf - "$cache_dir" 2>/dev/null | tar -C "$BE_CACHE_ROOT" -xf -; then
+                rm -rf "$cache_target"
+                mkdir -p "$cache_target"
+            fi
+        fi
+    done
+
+    chmod -R u+rwX "$BE_RUN_ROOT" "$BE_CACHE_ROOT"
+    touch "$BE_RUN_ROOT/.unfathomably-smoke-source"
+}
 
 json_get() {
     local json="$1"
@@ -147,6 +222,8 @@ for part in sys.argv[1].split("."):
 
 if value is None:
     print("")
+elif isinstance(value, bool):
+    print("true" if value else "false")
 elif isinstance(value, (dict, list)):
     print(json.dumps(value))
 else:
@@ -173,7 +250,9 @@ try:
         if value is None:
             print("")
             raise SystemExit(0)
-    if isinstance(value, (dict, list)):
+    if isinstance(value, bool):
+        print("true" if value else "false")
+    elif isinstance(value, (dict, list)):
         print(json.dumps(value))
     else:
         print(value)
@@ -194,7 +273,16 @@ import sys
 
 data = json.loads(os.environ["JSON_INPUT"])
 expr = sys.argv[1]
-safe_builtins = {"all": all, "any": any, "int": int, "len": len, "str": str}
+safe_builtins = {
+    "all": all,
+    "any": any,
+    "dict": dict,
+    "int": int,
+    "isinstance": isinstance,
+    "len": len,
+    "list": list,
+    "str": str,
+}
 if not eval(expr, {"__builtins__": safe_builtins}, {"data": data}):
     raise SystemExit(1)
 PY
@@ -305,7 +393,16 @@ import sys
 
 data = json.loads(os.environ["JSON_INPUT"])
 expr = sys.argv[1]
-safe_builtins = {"all": all, "any": any, "int": int, "len": len, "str": str}
+safe_builtins = {
+    "all": all,
+    "any": any,
+    "dict": dict,
+    "int": int,
+    "isinstance": isinstance,
+    "len": len,
+    "list": list,
+    "str": str,
+}
 if not eval(expr, {"__builtins__": safe_builtins}, {"data": data}):
     raise SystemExit(1)
 PY
@@ -408,6 +505,7 @@ config :pleroma, :frontend_configurations, soapbox_fe: %{}
 config :pleroma, :database, rum_enabled: false
 config :pleroma, configurable_from_database: false
 config :pleroma, :rate_limit, nil
+config :pleroma, :http, private_address_allowlist: ["$GTS_HOST"]
 config :pleroma, :modules, runtime_dir: "$WORK_DIR/runtime-$BE_HOST"
 config :pleroma, Pleroma.ScheduledActivity, daily_user_limit: 1000, total_user_limit: 10000
 EOF
@@ -429,7 +527,10 @@ server {
 
     location / {
         proxy_pass http://$BE_APP_HOST:4000;
+        proxy_http_version 1.1;
         proxy_set_header Host $BE_HOST;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$http_connection;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto http;
     }
@@ -447,7 +548,10 @@ server {
 
     location / {
         proxy_pass http://$BE_APP_HOST:4000;
+        proxy_http_version 1.1;
         proxy_set_header Host $BE_HOST;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$http_connection;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;
     }
@@ -513,6 +617,8 @@ docker_run_mix() {
         tls_setup='update-ca-certificates >/dev/null; '
     fi
 
+    prepare_be_run_root
+
     if ! docker run --rm \
         --name "$name" \
         --network "$NETWORK" \
@@ -520,7 +626,9 @@ docker_run_mix() {
         -e MIX_HOME=/tmp/mix \
         -e HEX_HOME=/tmp/hex \
         "${tls_args[@]}" \
-        -v "$BE_ROOT:/work" \
+        -v "$BE_RUN_ROOT:/work" \
+        -v "$BE_DEPS_CACHE:/work/deps" \
+        -v "$BE_BUILD_CACHE:/work/_build" \
         -v "$BE_SECRET:/work/config/dev.secret.exs:ro" \
         "$IMAGE" \
         bash -lc "set -euo pipefail; ${tls_setup}cd /work; git config --global --add safe.directory /work >/dev/null 2>&1 || true; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; $*" \
@@ -567,6 +675,8 @@ start_be() {
         tls_setup='update-ca-certificates >/dev/null; '
     fi
 
+    prepare_be_run_root
+
     docker run -d \
         --name "$BE_CONTAINER" \
         --hostname "$BE_APP_HOST" \
@@ -576,7 +686,9 @@ start_be() {
         -e MIX_HOME=/tmp/mix \
         -e HEX_HOME=/tmp/hex \
         "${tls_args[@]}" \
-        -v "$BE_ROOT:/work" \
+        -v "$BE_RUN_ROOT:/work" \
+        -v "$BE_DEPS_CACHE:/work/deps" \
+        -v "$BE_BUILD_CACHE:/work/_build" \
         -v "$BE_SECRET:/work/config/dev.secret.exs:ro" \
         "$IMAGE" \
         bash -lc "set -euo pipefail; ${tls_setup}cd /work; git config --global --add safe.directory /work >/dev/null 2>&1 || true; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; exec mix phx.server" \
@@ -733,8 +845,10 @@ start_gts_proxy() {
 }
 
 wait_gotosocial() {
+    local health_path="${GTS_HEALTH_PATH:-/api/v1/instance}"
+
     for _ in $(seq 1 180); do
-        if curl -fsS "$GTS_BASE/api/v1/instance" >/dev/null 2>&1; then
+        if curl -fsS "$GTS_BASE$health_path" >/dev/null 2>&1; then
             return 0
         fi
 
@@ -911,7 +1025,7 @@ resolve_account_id() {
     local token="$2"
     local acct="$3"
     local message="$4"
-    local result id query type_query
+    local result id query type_query index candidate_acct candidate_ap_id candidate_url first_acct
 
     if [ "$base" = "$GTS_BASE" ] && declare -F resolve_gts_be_account_id >/dev/null; then
         resolve_gts_be_account_id "$acct"
@@ -932,9 +1046,30 @@ resolve_account_id() {
 
     for _ in $(seq 1 90); do
         result="$(http_form GET "$base/api/v2/search?q=$(urlencode "$query")&resolve=true${type_query}&limit=5" "$token" 200 || true)"
+        first_acct="$(json_get_optional "$result" accounts.0.acct)"
+
+        for index in 0 1 2 3 4; do
+            id="$(json_get_optional "$result" "accounts.$index.id")"
+            candidate_acct="$(json_get_optional "$result" "accounts.$index.acct")"
+            candidate_ap_id="$(json_get_optional "$result" "accounts.$index.pleroma.ap_id")"
+            candidate_url="$(json_get_optional "$result" "accounts.$index.url")"
+
+            if [ -n "$id" ]; then
+                if [ "${candidate_acct#@}" = "${acct#@}" ] ||
+                    [ "$candidate_ap_id" = "$acct" ] ||
+                    [ "$candidate_url" = "$acct" ]; then
+                    printf '%s\n' "$id"
+                    return 0
+                fi
+            fi
+        done
+
+        # Some older compatibility APIs return an account ID without an acct
+        # field. Preserve that fallback, but never substitute a differently
+        # named search result for the actor the smoke test requested.
         id="$(json_get_optional "$result" accounts.0.id)"
 
-        if [ -n "$id" ]; then
+        if [ -n "$id" ] && [ -z "$first_acct" ]; then
             printf '%s\n' "$id"
             return 0
         fi
@@ -1133,7 +1268,7 @@ probe_gts_group_actor() {
     local token="$1"
     local group_acct="$2"
     local group_id="$3"
-    local result account_id follow_result post text be_id query type_query
+    local result account_id post text be_id query type_query
 
     query="$group_acct"
     type_query="&type=accounts"
@@ -1155,19 +1290,31 @@ probe_gts_group_actor() {
         return 0
     fi
 
-    follow_result="$(http_form POST "$GTS_BASE/api/v1/accounts/$account_id/follow" "$token" 200 || true)"
-    if ! JSON_INPUT="$follow_result" python3 - <<'PY'
+    http_form POST "$GTS_BASE/api/v1/accounts/$account_id/follow" "$token" 200 >/dev/null || true
+    local followed=0
+
+    for _ in $(seq 1 90); do
+        result="$(http_form GET "$GTS_BASE/api/v1/accounts/relationships?id[]=$account_id" "$token" 200 || true)"
+
+        if [ -n "$result" ] && JSON_INPUT="$result" python3 - <<'PY'
 import json
 import os
 
 try:
-    data = json.loads(os.environ["JSON_INPUT"])
+    data = json.loads(os.environ["JSON_INPUT"])[0]
 except Exception:
     raise SystemExit(1)
-if not (data.get("following") or data.get("requested")):
-    raise SystemExit(1)
+raise SystemExit(0 if data.get("following") or data.get("requested") else 1)
 PY
-    then
+        then
+            followed=1
+            break
+        fi
+
+        sleep 2
+    done
+
+    if [ "$followed" != "1" ]; then
         printf 'not_supported: stock %s resolved Group actor %s but did not follow it\n' "$GTS_LABEL" "$group_acct"
         return 0
     fi
@@ -1302,7 +1449,20 @@ BE_GROUP_ID="$(json_get "$BE_GROUP" id)"
 log "Following accounts in both directions"
 BE_ACCOUNT_ID="$(resolve_account_id "$GTS_BASE" "$GTS_TOKEN" "alice@$BE_HOST" "$GTS_LABEL could not resolve Unfathomably account")"
 GTS_FOLLOW_BE="$(http_form POST "$GTS_BASE/api/v1/accounts/$BE_ACCOUNT_ID/follow" "$GTS_TOKEN" 200)"
-json_assert "$GTS_FOLLOW_BE" 'data.get("following") is True or data.get("requested") is True' "$GTS_LABEL could not follow Unfathomably account"
+if ! JSON_INPUT="$GTS_FOLLOW_BE" python3 - <<'PY'
+import json
+import os
+
+data = json.loads(os.environ["JSON_INPUT"])
+if not (data.get("following") or data.get("requested")):
+    raise SystemExit(1)
+PY
+then
+    # Worker-driven peers such as Takahe return the relationship snapshot from
+    # before their queued Follow has run. The bounded relationship poll below
+    # is authoritative and still fails if the peer never sends the activity.
+    log "$GTS_LABEL queued the Follow; waiting for relationship settlement"
+fi
 
 # The remote Follow is deliberately sent first. Some peers correctly publish
 # HTTP actor IDs on an isolated test network while generic WebFinger clients
@@ -1347,7 +1507,6 @@ GTS_TO_BE_POST="$(http_form POST "$GTS_BASE/api/v1/statuses" "$GTS_TOKEN" 200 \
     "status=$GTS_TO_BE_TEXT @alice@$BE_HOST" \
     "visibility=public")"
 GTS_TO_BE_ID="$(json_get "$GTS_TO_BE_POST" id)"
-GTS_TO_BE_URI="$(json_get "$GTS_TO_BE_POST" uri)"
 BE_VIEW_OF_GTS_ID="$(poll_home_status_by_text "$BE_BASE" "$ALICE_TOKEN" "$GTS_TO_BE_TEXT" "Unfathomably did not receive $GTS_LABEL post")"
 
 BE_LIKE_GTS="$(http_form POST "$BE_BASE/api/v1/statuses/$BE_VIEW_OF_GTS_ID/favourite" "$ALICE_TOKEN" 200)"

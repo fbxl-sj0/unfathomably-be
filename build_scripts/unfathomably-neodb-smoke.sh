@@ -30,9 +30,10 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FAMILY_HARNESS="$SCRIPT_DIR/unfathomably-gotosocial-smoke.sh"
+NATIVE_BROWSER_HELPER="$SCRIPT_DIR/unfathomably-native-workflow-browser.sh"
 
-if [ ! -f "$FAMILY_HARNESS" ]; then
-    printf 'Required account-federation harness not found: %s\n' "$FAMILY_HARNESS" >&2
+if [ ! -f "$FAMILY_HARNESS" ] || [ ! -f "$NATIVE_BROWSER_HELPER" ]; then
+    printf 'Required account-federation harness or native browser helper is missing\n' >&2
     exit 1
 fi
 
@@ -54,6 +55,9 @@ export BE_FEDERATION_PORT=443
 # shellcheck source=unfathomably-gotosocial-smoke.sh
 source "$FAMILY_HARNESS"
 
+# shellcheck source=unfathomably-native-workflow-browser.sh
+source "$NATIVE_BROWSER_HELPER"
+
 NEODB_IMAGE="${NEODB_IMAGE:-neodb/neodb:0.16.5}"
 NEODB_POSTGRES_IMAGE="${NEODB_POSTGRES_IMAGE:-postgres:14-alpine}"
 NEODB_REDIS_IMAGE="${NEODB_REDIS_IMAGE:-redis:7-alpine}"
@@ -73,6 +77,13 @@ TAKAHE_DB_PASSWORD="${TAKAHE_DB_PASSWORD:-takahe-smoke-database-password}"
 NEODB_TOKEN="${NEODB_TOKEN:-neodb-smoke-access-token}"
 NEODB_CA_BUNDLE="$WORK_DIR/neodb-ca-bundle.crt"
 NEODB_TYPESENSE_VOLUME="${PREFIX}-typesense-data"
+NEODB_FE_ROOT="${NEODB_FE_ROOT:-$SCRIPT_DIR/../../unfathomably-fe}"
+NEODB_FE_CONTAINER="${SMOKE_PREFIX}-fe"
+NEODB_FE_BUILD_ROOT="$WORK_DIR/unfathomably-fe-build"
+NEODB_FE_DIST="$WORK_DIR/unfathomably-fe-dist"
+NEODB_FE_CONFIG="$WORK_DIR/unfathomably-fe-nginx.conf"
+NEODB_BROWSER_DRIVER="$WORK_DIR/neodb-browser.cjs"
+NEODB_PLAYWRIGHT_VERSION="${NEODB_PLAYWRIGHT_VERSION:-1.62.1}"
 
 NEODB_ENV=(
     -e 'NEODB_DEBUG=False'
@@ -116,6 +127,14 @@ NEODB_MOUNTS=(
     -v "$NEODB_CA_BUNDLE:/etc/ssl/certs/ca-certificates.crt:ro"
 )
 
+configure_neodb_backend() {
+    cat >>"$BE_SECRET" <<EOF
+
+config :pleroma, :native_discovery,
+  neodb_indexes: ["https://$GTS_HOST"]
+EOF
+}
+
 cleanup_neodb_smoke() {
     local incoming_status="$?"
     local status="${1:-$incoming_status}"
@@ -125,6 +144,7 @@ cleanup_neodb_smoke() {
     fi
 
     docker rm -f \
+        "$NEODB_FE_CONTAINER" \
         "$TAKAHE_STATOR_CONTAINER" \
         "$TAKAHE_WEB_CONTAINER" \
         "$NEODB_WORKER_CONTAINER" \
@@ -451,6 +471,297 @@ poll_be_report_by_text() {
     fail "$message"
 }
 
+write_neodb_browser_driver() {
+    cat >"$NEODB_BROWSER_DRIVER" <<'EOF'
+/*
+ * NeoDB human-workflow browser driver
+ * ------------------------------------
+ *
+ * This disposable driver proves that an ordinary user can discover received
+ * cultural activity, track the catalog item without posting, revisit it in a
+ * library, and deliberately publish one review. Protocol and database checks
+ * remain in the parent shell harness.
+ */
+
+const { chromium } = require('playwright');
+const { createNativeWorkflowAudit } = require(process.env.NATIVE_WORKFLOW_CONTRACT);
+
+const site = process.env.NATIVE_WORKFLOW_SITE;
+const token = process.env.NEODB_TOKEN;
+const itemTitle = process.env.NEODB_ITEM_TITLE;
+const reviewText = process.env.NEODB_REVIEW_TEXT;
+
+const asJson = async response => {
+  const body = await response.text();
+  if (!response.ok) throw new Error(`${response.request().method()} ${response.url()} returned ${response.status()}: ${body.slice(0, 500)}`);
+  return JSON.parse(body);
+};
+
+const main = async () => {
+  if (!site || !token || !itemTitle || !reviewText) throw new Error('NeoDB browser workflow environment is incomplete');
+
+  const headers = { authorization: `Bearer ${token}` };
+  const verifyResponse = await fetch(`${site}/api/v1/accounts/verify_credentials`, { headers });
+  if (!verifyResponse.ok) throw new Error(`Credential verification returned ${verifyResponse.status}`);
+  const account = await verifyResponse.json();
+  const authToken = {
+    access_token: token,
+    token_type: 'Bearer',
+    scope: 'read write follow push admin',
+    created_at: Math.floor(Date.now() / 1000),
+    me: account.url,
+  };
+  const auth = {
+    tokens: { [token]: authToken },
+    users: { [account.url]: { id: String(account.id), url: account.url, access_token: token } },
+    me: account.url,
+  };
+
+  const accountStatuses = async () => {
+    const response = await fetch(`${site}/api/v1/accounts/${account.id}/statuses?limit=80&exclude_reblogs=true`, { headers });
+    if (!response.ok) throw new Error(`Account statuses returned ${response.status}`);
+    return response.json();
+  };
+
+  const stateUrl = new URL('/api/v1/discovery/native-objects/state', site);
+  const browser = await chromium.launch({ headless: true });
+  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  await context.addInitScript(({ serializedAuth, me }) => {
+    localStorage.setItem('soapbox:auth', serializedAuth);
+    sessionStorage.setItem('soapbox:auth:me', me);
+  }, { serializedAuth: JSON.stringify(auth), me: account.url });
+
+  const page = await context.newPage();
+  const audit = createNativeWorkflowAudit(page, 'neodb');
+  const browserErrors = [];
+  const httpErrors = [];
+  const serverErrors = [];
+  const expectedHttpErrors = [];
+  const webSockets = [];
+  page.on('console', message => {
+    if (message.type() === 'error') browserErrors.push(message.text());
+  });
+  page.on('pageerror', error => browserErrors.push(String(error)));
+  page.on('response', response => {
+    if (response.status() === 409 && new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state') {
+      expectedHttpErrors.push(`${response.status()} ${response.url()}`);
+    } else if (response.status() >= 400) httpErrors.push(`${response.status()} ${response.url()}`);
+    if (response.status() >= 500) serverErrors.push(`${response.status()} ${response.url()}`);
+  });
+  page.on('websocket', socket => {
+    webSockets.push(socket.url());
+    socket.on('socketerror', error => browserErrors.push(`WebSocket ${socket.url()}: ${error}`));
+  });
+
+  try {
+    const statusesBefore = await accountStatuses();
+    await page.goto(`${site}/worlds/culture?view=search`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.getByText('More ways to find things', { exact: true }).click();
+    const reviewLink = page.getByRole('link', { name: 'Review or track' }).last();
+    await audit.requireVisibleControl('Review or track catalog item', reviewLink);
+    const reviewHref = await reviewLink.getAttribute('href');
+    if (!reviewHref) throw new Error('Received NeoDB activity did not expose the review workflow');
+    audit.pass('discover-catalog-item');
+    await Promise.all([
+      page.waitForURL(url => url.pathname === '/worlds/culture' && url.searchParams.get('view') === 'create', { timeout: 30000 }),
+      reviewLink.click(),
+    ]);
+
+    await page.getByText('Selected catalog item', { exact: true }).waitFor({ timeout: 30000 });
+    const firstStateResponse = page.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
+        && response.request().method() === 'PUT',
+      { timeout: 30000 },
+    );
+    const addToList = page.getByRole('button', { name: 'Add to list' });
+    await audit.requireVisibleControl('Add to list', addToList);
+    await audit.requireNaturalInstrument('catalog list control', addToList);
+    await addToList.click();
+    await asJson(await firstStateResponse);
+
+    const statusesAfterSave = await accountStatuses();
+    if (statusesAfterSave.length !== statusesBefore.length) throw new Error('Adding a catalog item to a list unexpectedly published a status');
+    await audit.directPass('add-to-list-without-posting');
+
+    await page.getByRole('button', { name: 'Update' }).click();
+    const catalogStateControl = page.getByTestId('world-object-state-control');
+    await audit.requireNaturalInstrument('catalog state and rating', catalogStateControl);
+    await catalogStateControl.getByLabel('State').selectOption('complete');
+    const fourStars = page.getByRole('button', { name: 'Rate 4 stars', exact: true });
+    await fourStars.click();
+    const updateStateResponse = page.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
+        && response.request().method() === 'PUT',
+      { timeout: 30000 },
+    );
+    const saveState = page.getByRole('button', { name: 'Save' });
+    await audit.requireVisibleControl('Save catalog state', saveState);
+    await saveState.click();
+    const savedState = await asJson(await updateStateResponse);
+    if (savedState.state?.state !== 'complete' || savedState.state?.rating !== 8) throw new Error('Culture library did not retain completed and rated state');
+    const statusesAfterUpdate = await accountStatuses();
+    if (statusesAfterUpdate.length !== statusesBefore.length) throw new Error('Changing catalog state or rating unexpectedly published a status');
+    await audit.directPass('rate-and-track-without-posting');
+
+    const concurrentPage = await context.newPage();
+    concurrentPage.on('console', message => {
+      if (message.type() === 'error') browserErrors.push(message.text());
+    });
+    concurrentPage.on('pageerror', error => browserErrors.push(String(error)));
+    concurrentPage.on('response', response => {
+      if (response.status() === 409 && new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state') {
+        expectedHttpErrors.push(`${response.status()} ${response.url()}`);
+      } else if (response.status() >= 400) httpErrors.push(`${response.status()} ${response.url()}`);
+      if (response.status() >= 500) serverErrors.push(`${response.status()} ${response.url()}`);
+    });
+    concurrentPage.on('websocket', socket => {
+      webSockets.push(socket.url());
+      socket.on('socketerror', error => browserErrors.push(`WebSocket ${socket.url()}: ${error}`));
+    });
+    await concurrentPage.goto(new URL(reviewHref, site).toString(), { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await concurrentPage.getByText('Selected catalog item', { exact: true }).waitFor({ timeout: 30000 });
+    const concurrentStateControl = concurrentPage.getByTestId('world-object-state-control');
+
+    await catalogStateControl.getByRole('button', { name: 'Complete', exact: true }).click();
+    await concurrentStateControl.getByRole('button', { name: 'Complete', exact: true }).click();
+    await catalogStateControl.getByLabel('State').selectOption('progress');
+    await concurrentStateControl.getByLabel('State').selectOption('wishlist');
+
+    const primaryStateResponse = page.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
+        && response.request().method() === 'PUT',
+      { timeout: 30000 },
+    );
+    const concurrentStateResponse = concurrentPage.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
+        && response.request().method() === 'PUT',
+      { timeout: 30000 },
+    );
+    await Promise.all([
+      catalogStateControl.getByRole('button', { name: 'Save', exact: true }).click(),
+      concurrentStateControl.getByRole('button', { name: 'Save', exact: true }).click(),
+    ]);
+    const stateResponses = await Promise.all([primaryStateResponse, concurrentStateResponse]);
+    const concurrencyStatuses = stateResponses.map(response => response.status()).sort();
+    if (concurrencyStatuses.join(',') !== '200,409') {
+      throw new Error(`Concurrent catalog updates returned ${concurrencyStatuses.join(',')} instead of one success and one conflict`);
+    }
+
+    const failedStateControl = stateResponses[0].status() === 409 ? catalogStateControl : concurrentStateControl;
+    const failedPage = stateResponses[0].status() === 409 ? page : concurrentPage;
+    await failedStateControl.getByRole('alert').getByText('This item changed in another window.', { exact: false }).waitFor({ timeout: 30000 });
+    await failedStateControl.getByLabel('State').selectOption('complete');
+    await failedStateControl.getByRole('button', { name: 'Rate 4 stars', exact: true }).click();
+    const retryStateResponse = failedPage.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
+        && response.request().method() === 'PUT',
+      { timeout: 30000 },
+    );
+    await failedStateControl.getByRole('button', { name: 'Save', exact: true }).click();
+    if ((await retryStateResponse).status() !== 200) throw new Error('Catalog-state retry did not succeed');
+    stateUrl.searchParams.set('family', 'culture');
+    stateUrl.searchParams.set('object_uri', savedState.state.object_uri);
+    const finalState = await asJson(await fetch(stateUrl, { headers }));
+    if (finalState.state?.state !== 'complete' || finalState.state?.rating !== 8) {
+      throw new Error('The retried culture state did not become authoritative');
+    }
+    const statusesAfterConcurrency = await accountStatuses();
+    if (statusesAfterConcurrency.length !== statusesBefore.length) {
+      throw new Error('Simultaneous catalog tracking unexpectedly published statuses');
+    }
+    audit.pass('resolve-simultaneous-catalog-state');
+    await concurrentPage.close();
+
+    await page.goto(`${site}/worlds/culture?view=library`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.locator('article').filter({ hasText: itemTitle }).first().waitFor({ timeout: 30000 });
+    audit.pass('revisit-item-in-library');
+
+    await page.goto(new URL(reviewHref, site).toString(), { waitUntil: 'domcontentloaded', timeout: 60000 });
+    const rating = page.getByRole('button', { name: '4 out of 5 stars' });
+    const review = page.getByLabel('Your review');
+    await review.waitFor({ timeout: 30000 });
+    const reviewEditor = review.locator('xpath=ancestor::form[1]');
+    await audit.requireNaturalInstrument('catalog review editor', reviewEditor);
+    await audit.requireVisibleControl('Culture rating', rating);
+    await rating.click();
+    await audit.requireVisibleControl('Culture review', review);
+    await review.fill(reviewText);
+    const createResponsePromise = page.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects'
+        && response.request().method() === 'POST',
+      { timeout: 30000 },
+    );
+    const publishReview = page.getByRole('button', { name: 'Publish review' });
+    await audit.requireVisibleControl('Publish review', publishReview);
+    const reviewStreamCheckpoint = audit.streamCheckpoint();
+    await publishReview.click();
+    const created = await asJson(await createResponsePromise);
+    const statusesAfterReview = await accountStatuses();
+    if (statusesAfterReview.length !== statusesBefore.length + 1) throw new Error('Publishing one review did not create exactly one status');
+    await audit.requireStreamUpdate(reviewStreamCheckpoint, 'published catalog review');
+    await audit.directPass('publish-deliberate-review');
+
+    await page.goto(`${site}/worlds/culture?view=library`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    const libraryCard = page.locator('article').filter({ hasText: itemTitle }).first();
+    await libraryCard.getByRole('button', { name: 'Update' }).click();
+    const removeStateResponse = page.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
+        && response.request().method() === 'DELETE',
+      { timeout: 30000 },
+    );
+    const removeItem = libraryCard.getByRole('button', { name: 'Remove' });
+    await audit.requireVisibleControl('Remove from library', removeItem);
+    await audit.requireNaturalInstrument('catalog library control', removeItem);
+    await removeItem.click();
+    await asJson(await removeStateResponse);
+
+    stateUrl.searchParams.set('family', 'culture');
+    stateUrl.searchParams.set('object_uri', savedState.state.object_uri);
+    const removedStateResponse = await fetch(stateUrl, { headers });
+    if (!removedStateResponse.ok) throw new Error(`Removed culture state lookup returned ${removedStateResponse.status}`);
+    const removedState = await removedStateResponse.json();
+    if (removedState.state !== null) throw new Error('Removed culture item remained in the Worlds library');
+
+    await audit.directPass('remove-from-library');
+    audit.finish([
+      'discover-catalog-item',
+      'add-to-list-without-posting',
+      'rate-and-track-without-posting',
+      'revisit-item-in-library',
+      'publish-deliberate-review',
+      'remove-from-library',
+    ]);
+    /*
+     * Chromium reports an expected 409 response as a generic console error
+     * without including the response URL.  Pair only as many of those generic
+     * messages as there are independently observed expected responses.  Any
+     * unmatched resource error remains fatal instead of being hidden.
+     */
+    const expectedConsoleErrors = [];
+    for (let remaining = expectedHttpErrors.length; remaining > 0; remaining -= 1) {
+      const index = browserErrors.indexOf('Failed to load resource: the server responded with a status of 409 (Conflict)');
+      if (index === -1) break;
+      expectedConsoleErrors.push(browserErrors.splice(index, 1)[0]);
+    }
+    process.stdout.write(JSON.stringify({ browserErrors, concurrencyStatuses, created, expectedConsoleErrors, expectedHttpErrors, finalState, httpErrors, savedState, serverErrors, webSockets }));
+  } catch (error) {
+    const bodyText = await page.locator('body').innerText().catch(() => '');
+    console.error(JSON.stringify({ neodbBrowserFailure: { bodyText: bodyText.slice(0, 5000), browserErrors, error: String(error), expectedHttpErrors, httpErrors, serverErrors, webSockets } }));
+    throw error;
+  } finally {
+    await browser.close();
+  }
+};
+
+main().catch(error => {
+  console.error(error);
+  process.exit(1);
+});
+
+/* end of neodb-browser.cjs */
+EOF
+}
+
 run_neodb_smoke() {
     local nodeinfo_links nodeinfo webfinger actor_json
     local neodb_actor be_credentials alice_ap_id
@@ -470,12 +781,16 @@ run_neodb_smoke() {
     local private_state private_mark_uri private_status_id private_status private_text
     local neodb_report_text be_report_text
     local neodb_block be_block
+    local browser_result browser_created browser_created_id browser_created_uri
+    local browser_remote_status_id browser_remote_status
 
     write_be_secret
+    configure_neodb_backend
     write_proxy_configs
 
     log "Creating isolated NeoDB federation network"
     docker rm -f \
+        "$NEODB_FE_CONTAINER" \
         "$GTS_PROXY_CONTAINER" \
         "$GTS_CONTAINER" \
         "$TAKAHE_STATOR_CONTAINER" \
@@ -719,6 +1034,53 @@ run_neodb_smoke() {
         "from activities.models import Post; print(Post.objects.filter(object_uri='$review_uri').count())" \
         1 "NeoDB duplicated its Takahe compatibility Article during Review update"
 
+    log "Building the current Unfathomably FE for the native culture workflow"
+    write_neodb_browser_driver
+    native_workflow_prepare_frontend \
+        "$NEODB_FE_ROOT" \
+        "$NEODB_FE_BUILD_ROOT" \
+        "$NEODB_FE_DIST"
+    native_workflow_write_gateway \
+        "$NEODB_FE_CONFIG" \
+        "$BE_PROXY_CONTAINER" \
+        "$BE_HOST"
+    native_workflow_start_frontend \
+        "$NEODB_FE_CONTAINER" \
+        "$NETWORK" \
+        "$NEODB_FE_DIST" \
+        "$NEODB_FE_CONFIG"
+    native_workflow_wait_frontend "$NEODB_FE_CONTAINER"
+
+    log "Discovering, tracking, reviewing, revisiting, and removing a catalog item through the visible workflow"
+    browser_result="$(native_workflow_run_browser \
+        "$NETWORK" \
+        "http://$NEODB_FE_CONTAINER:8080" \
+        "$NEODB_BROWSER_DRIVER" \
+        "$NEODB_PLAYWRIGHT_VERSION" \
+        "mcr.microsoft.com/playwright:v${NEODB_PLAYWRIGHT_VERSION}-noble" \
+        -e "NEODB_TOKEN=$ALICE_TOKEN" \
+        -e 'NEODB_ITEM_TITLE=Alien Federation Film' \
+        -e 'NEODB_REVIEW_TEXT=Browser review of the native NeoDB catalog workflow.')"
+    json_assert "$browser_result" \
+        'data.get("created", {}).get("id") and data.get("created", {}).get("uri") and data.get("savedState", {}).get("state", {}).get("state") == "complete" and data.get("savedState", {}).get("state", {}).get("rating") == 8 and data.get("finalState", {}).get("state", {}).get("state") == "complete" and data.get("finalState", {}).get("state", {}).get("rating") == 8 and data.get("concurrencyStatuses") == [200, 409] and len(data.get("expectedHttpErrors") or []) == 1 and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+        "The NeoDB culture workflow did not complete cleanly in the browser"
+    browser_created="$(json_get "$browser_result" created)"
+    browser_created_id="$(json_get "$browser_created" id)"
+    browser_created_uri="$(json_get "$browser_created" uri)"
+    browser_remote_status_id="$(resolve_status_id "$GTS_BASE" "$NEODB_TOKEN" \
+        "$browser_created_uri" "NeoDB could not resolve the browser-published cultural review")"
+    browser_remote_status="$(http_form GET "$GTS_BASE/api/v1/statuses/$browser_remote_status_id" \
+        "$NEODB_TOKEN" 200)"
+    json_assert "$browser_remote_status" \
+        "'Browser review of the native NeoDB catalog workflow.' in (data.get('content') or '')" \
+        "NeoDB did not retain the browser-published review in application state"
+    poll_takahe_value \
+        "from activities.models import Post; print(Post.objects.filter(object_uri='$browser_created_uri', local=False).count())" \
+        1 "NeoDB did not retain the browser-published review in Takahe state"
+    http_form DELETE "$BE_BASE/api/v1/statuses/$browser_created_id" "$ALICE_TOKEN" 200 >/dev/null
+    poll_status_missing "$GTS_BASE" "$NEODB_TOKEN" "$browser_remote_status_id" \
+        "NeoDB retained the browser-published review after deletion"
+
     log "Round-tripping an Unfathomably reply into Takahe state"
     be_reply="$(http_form POST "$BE_BASE/api/v1/statuses" "$ALICE_TOKEN" 200 \
         'status=Unfathomably reply to native NeoDB review' \
@@ -832,6 +1194,7 @@ Covered against stock NeoDB $NEODB_IMAGE:
 * supported: Person follows, Accepts, unfollows, and cleanup in both directions
 * supported: ordinary posts, replies, Likes, Undo Likes, and Deletes in both directions
 * supported: native Movie, Mark, Status, Comment, Rating, Review, and Shelf representations survive
+* supported: a real browser discovers received NeoDB catalog activity, changes list and rating state without publishing, revisits the item in its library, deliberately publishes exactly one review, and removes local state
 * supported: compatibility Article and native Review remain one canonical status
 * supported: exact actor authority controls native Updates and Deletes
 * supported: native Mark state changes retain immutable history and create a new Note while Review Updates retain one canonical Article
@@ -848,6 +1211,9 @@ Covered against stock NeoDB $NEODB_IMAGE:
 * supported: native journal Deletes and relationship cleanup remove local state
 * $group_summary
 * not_supported: NeoDB domain blocking gives the blocked peer no durable defederation signal
+NATIVE_WORKFLOW_RESULT platform=neodb wire=passed remote_application_state=passed human_workflow=passed lifecycle=passed
+NATIVE_LIFECYCLE_RESULT platform=neodb streaming=passed edits=passed errors=passed retries=passed deletes=passed concurrency=passed
+NATIVE_ORIGINATION_RESULT platform=neodb local_authoring=passed stock_application_state=passed lifecycle=passed
 EOF
 }
 

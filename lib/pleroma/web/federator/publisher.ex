@@ -55,7 +55,10 @@ defmodule Pleroma.Web.Federator.Publisher do
   @callback publish(User.t(), Activity.t()) :: :ok | {:error, any()}
 
   @spec publish(User.t(), Activity.t()) :: :ok | {:error, any()}
-  def publish(%User{} = user, %Activity{} = activity) do
+  def publish(%User{} = user, %Activity{} = activity), do: publish(user, activity, [])
+
+  @spec publish(User.t(), Activity.t(), keyword()) :: :ok | {:error, any()}
+  def publish(%User{} = user, %Activity{} = activity, options) when is_list(options) do
     if Pleroma.Federation.enabled?() do
       errors =
         Config.get([:instance, :federation_publisher_modules])
@@ -63,7 +66,7 @@ defmodule Pleroma.Web.Federator.Publisher do
           if module.is_representable?(activity) do
             Logger.debug("Publishing #{activity.data["id"]} using #{inspect(module)}")
 
-            case module.publish(user, activity) do
+            case publish_with_options(module, user, activity, options) do
               :ok -> errors
               {:ok, _result} -> errors
               {:error, reason} -> [{module, reason} | errors]
@@ -80,6 +83,16 @@ defmodule Pleroma.Web.Federator.Publisher do
       end
     else
       :ok
+    end
+  end
+
+  defp publish_with_options(module, user, activity, []), do: module.publish(user, activity)
+
+  defp publish_with_options(module, user, activity, options) do
+    if function_exported?(module, :publish, 3) do
+      module.publish(user, activity, options)
+    else
+      module.publish(user, activity)
     end
   end
 
@@ -126,20 +139,32 @@ defmodule Pleroma.Web.Federator.Publisher do
     bcc =
       data
       |> Map.get("bcc", [])
-      |> Enum.reduce([], fn ap_id, bcc ->
-        case Pleroma.List.get_by_ap_id(ap_id) do
-          %Pleroma.List{user_id: ^user_id} = list ->
-            {:ok, following} = Pleroma.List.get_following(list)
-            bcc ++ Enum.map(following, & &1.ap_id)
-
-          _ ->
-            bcc
-        end
-      end)
+      |> List.wrap()
+      |> Enum.flat_map(&expand_bcc_recipient(&1, user_id))
 
     [to, cc, bcc]
     |> Enum.concat()
     |> Enum.map(&User.get_cached_by_ap_id/1)
     |> Enum.filter(fn user -> user && !user.local end)
   end
+
+  # Pleroma lists use private ActivityPub collection IDs in bcc, but bcc is
+  # also a normal ActivityStreams recipient field and may contain actor IDs.
+  # Expand only a list owned by the sender; otherwise retain a non-list value
+  # so direct blind-copy delivery is not silently discarded.
+  defp expand_bcc_recipient(ap_id, user_id) when is_binary(ap_id) do
+    case Pleroma.List.get_by_ap_id(ap_id) do
+      %Pleroma.List{user_id: ^user_id} = list ->
+        {:ok, following} = Pleroma.List.get_following(list)
+        Enum.map(following, & &1.ap_id)
+
+      %Pleroma.List{} ->
+        []
+
+      nil ->
+        [ap_id]
+    end
+  end
+
+  defp expand_bcc_recipient(_ap_id, _user_id), do: []
 end

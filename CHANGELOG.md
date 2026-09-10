@@ -4,8 +4,1151 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## [Unreleased]
+## [3.7.0] - 2026-09-10
+### Fixed
+- Kept private replies addressed only to their selected permitted recipients,
+  without restoring parent groups, other participants, or follower collections.
+  ActivityPub normalization cannot infer a non-public group audience solely
+  from a parent reference or a link in message content.
+- Bound embedded group activities to their claimed actor origin and require
+  canonical refetches to retain that actor, rejecting forged forwarded actor
+  claims without disabling authorized group moderation of remote objects.
+- Returned a normal not-linked result when a Bluesky account is disconnected
+  during an expired-session retry, without refreshing the removed credentials.
+- Revoked OAuth access tokens, refresh tokens, authorization codes, and their
+  streaming sessions immediately on account deletion instead of waiting for
+  slow account cleanup.
+- Kept API validation logs useful without recording rejected request values,
+  passwords, tokens, or arbitrary map keys; HTTP validation errors are unchanged.
+- Corrected regression fixtures for group actor origins, rate-limit cache
+  isolation, optional Nostr backfill configuration, publisher deadlines, and
+  normalized terminal receiver errors.
+- Materialized the followed-account exception set once in notification
+  domain-block queries, retaining followed-account exceptions and host matching.
+- Accepted compacted single-option ActivityPub polls and single Link objects
+  in attachment URLs without weakening option or media URL validation.
+- Supported Nostr live-only subscriptions with limit zero and deterministic
+  event-ID ordering when history timestamps tie.
+- Required active accounts in the independent admin-role plug as defense in
+  depth alongside the existing OAuth inactive-account check.
+- Added configurable ZIP preflight budgets for entry count, per-file expanded
+  size, and total expanded size before frontend or emoji archive extraction.
+- Serialized Bluesky mirror identity creation by DID so concurrent followed-feed
+  and ancestry imports reuse the winning account instead of raising duplicate
+  actor errors. Conflicting unrelated local accounts remain protected.
+- Repaired Bluesky replies whose parents were never imported by followed-feed
+  refreshes. Bounded background ancestry fetches now restore existing reply
+  links without reposting statuses, crawling descendants, or deleting replies
+  when a parent is unavailable, with a daily cooldown for missing ancestry.
+- Added bounded, signed diaspora* history loading after following a person and
+  when opening a followed profile, without crawling pods or importing unsigned
+  stream JSON. Public reshares fetch and verify missing originals.
+- Fixed diaspora* post fetch compatibility, hCard link preference, native GUID
+  collision checks and concurrent projection, contact/delete result handling,
+  and retryable receive failures without relaxing private audience boundaries.
+- Accepted ordinary remote reply chains beyond the former 64-ancestor limit
+  while retaining a bounded traversal, ancestor locks, and cycle protection.
+  Validation now distinguishes actual locks from malformed or over-budget
+  ancestry instead of reporting every rejection as a locked discussion.
+- Accepted Hubzilla-style public conversation Add(Collection, Create) delivery
+  through the existing verified group-Announce pipeline, checking container
+  ownership and fetching cross-origin activities from their original server.
+- Retried one closed HTTP/2 stream for empty GET/HEAD requests before returning
+  a response, without replaying writes, retrying HTTP status failures, or
+  interrupting unrelated pooled streams.
+- Identified stock Bluesky PDS email-policy rejections in automatic provisioning
+  diagnostics without logging email addresses, credentials, or response bodies.
+- Kept My listings discovery owner-first so PostgreSQL uses the sparse
+  marketplace index instead of inspecting every post on an active account,
+  without changing listing ownership, visibility, or pagination checks.
+- Add a concurrent owner/listing index for private and public marketplace ads
+  so "My listings" does not inspect every unrelated post by the account before
+  returning a page. Keep the existing ownership and visibility checks intact.
+- Buffer small proxied images before committing the HTTP response so upstream
+  body timeouts and truncated images can use the existing uncached placeholder
+  instead of causing browser protocol errors. Preserve bounded large-media
+  streaming, range responses, failure diagnostics, and request limits.
+
+- Included native marketplace ads in received listing discovery and added
+  an authenticated owner-only inventory, retaining private and closed own
+  listings without exposing them publicly. Listing pages now deduplicate
+  Create envelopes and advance past expired or malformed candidates.
+- Added a short shared HTTP-429 cooldown for object prefetches, collection reads,
+  and ingestion requests with different thread options, preventing repeated
+  requests from bypassing the existing object-fetch failure cache. Successful
+  content, permission checks, and normal worker retry behavior are unchanged.
+- Aligned frontend link-authoring labels with the native-object API's actual
+  publishing behavior so creating a federated link post is not described as
+  saving a private bookmark. Backend audiences and publishing behavior are
+  unchanged.
+- Added project-only ForgeFed discovery for public local software projects and
+  known remote projects, repositories, and trackers. Filtering and object
+  deduplication happen before pagination so busy commit streams cannot hide
+  projects or exhaust directory pages.
+- Paired Worlds frontend delivery with bounded module preloading and corrected
+  chunk-load error propagation; application errors remain visible rather than
+  being turned into successful undefined imports.
+- Fixed untitled BookWyrm-compatible Article and Note reading records disappearing
+  after pagination. Reading discovery now uses semantic fallback titles,
+  deduplicates Create envelopes before paging, and requires the current object
+  audience as well as its Create envelope to remain public.
+- Integrated the existing project-scoped discovery and culture category APIs
+  with direct frontend issue-board navigation and visible category selection;
+  frontend discovery caches no longer reuse viewer-specific results across
+  accounts or servers. No backend permissions or API contracts were relaxed.
+- Aligned frontend read-only sessions with the existing marker and notification
+  write-scope requirements. Forbidden writes remain rejected by the backend;
+  browser audits no longer advertise unsupported token permissions.
+- Added bounded project/tracker-specific ticket discovery with scope metadata,
+  distinct ticket pagination, and current-object audience checks. Archived and
+  moved projects no longer advertise issue filing as available.
+- Integrated frontend Worlds refinements for account-isolated private libraries,
+  draft-preserving saved state, immediate local publication browsing, cultural
+  tracking, and project issue boards. No migration or social backfill is required.
+
+### Frontend integration
+- Aligned status-backed Worlds with the existing native presentation API so
+  specialized controls remain available inside ordinary federated posts.
+- Updated the companion frontend's chess submission safeguards, route-label
+  safety and track previews, model preview workflow, and account-scoped caches.
+  These repairs use existing backend endpoints and require no migration.
+
+- Added shared coordination-response term validation for rendering and publishing.
+  Quantified requests require an explicit positive partial or full amount, retain
+  their source unit, and deliver only to the organizer. Closed, malformed,
+  unresolved, or multi-term exchanges remain private-discussion workflows rather
+  than silently committing the responder to the first or entire request.
+- Accepted explicit direct visibility for coordination commitments while retaining
+  older private-visibility callers and the normal native-object visibility limits.
+### Frontend integration
+- Align audio editing with the existing status-source and native-object update
+  APIs, preserving stored media and federation audiences during metadata edits.
+- Align event creation and editing with the current APIs through fresh draft
+  schedules, date validation, lossless description loading, and draft cleanup.
+  These workflow fixes are implemented in Unfathomably FE; no backend migration
+  or API change is required.
+
+
+### Fixed
+- Retried HTML-only object and collection responses once with a single
+  ActivityPub Accept type for peers with narrow content negotiation, preserving
+  signed redirects, SSRF protection, and object identity/origin containment.
+- Kept the remote representation size in Cowboy HEAD responses instead of
+  replacing it with the zero-byte metadata response body length.
+- Preserved the original HEAD method through the endpoint for remote media
+  metadata, and updated nginx guidance to forward Range/If-Range explicitly
+  and keep HEAD cache entries separate from GET responses.
+- Rejected book page-progress values outside the database integer range before
+  writing shelf state, returning validation errors instead of encoding failures.
+- Fixed progressive playback of large remote media by bounding byte-range
+  requests to the configured response limit, allowing HEAD metadata for larger
+  files, and preventing a failed full download or seek from poisoning other
+  ranges. Size and HTTP rejection caches now use the configured cooldown
+  instead of remaining permanent by default.
+- Fixed group janitor starvation caused by checking a competing job's state
+  after acquiring the cleanup lock, and let PostgreSQL cancel slow orphan
+  cleanup queries before the connection checkout expires.
+- Preserved quote-verification recovery cooldowns after terminal job pruning,
+  without weakening quote authorization or delaying signed object updates.
+- Included reply and quote counter targets in ordered mutation locks to avoid
+  parent-deletion deadlocks during concurrent federation.
+- Accepted bounded descriptive custom emoji names from Misskey while retaining
+  Unicode, matching-tag, character-count, and byte-count validation.
+- Paced rejected automatic Bluesky registrations with durable daily retries
+  and prevented pending registrations from monopolizing scheduler batches.
+- Kept bounded Nostr rejection evidence visible even when Logger metadata
+  filters omit event context. Documented the September 5-8 log audit.
+- Enabled managed Bluesky identities by default for confirmed active local
+  users when a local PDS is configured, using bounded background provisioning
+  that excludes synthetic, invisible, inactive, and unconfirmed accounts and
+  preserves existing externally linked identities.
+- Bounded periodic Nostr profile hydration attempts, avoided duplicate stored
+  metadata projection passes when relays return no new metadata, and added
+  privacy-safe event shape diagnostics for terminal projection failures.
+- Treated secondary remote fetches that lose a concurrent Create race as
+  successful when the exact requested object is already present locally.
+- Reduced orphan-activity janitor page and transaction sizes so maintenance on
+  large databases remains subordinate to live inbox and API traffic.
+- Closed truncated HTTP/1 media-proxy streams with a normal shutdown reason so
+  an upstream chunk timeout no longer produces an abnormal Ranch process error.
+- Moved Nostr subscription filter queries out of WebSocket callbacks into
+  coalesced supervised refresh tasks, and stopped replacing unchanged
+  subscription sets so relay reconnects cannot kill database-owning socket
+  processes or churn identical subscriptions.
+- Hardened source promotion so incomplete deployment artifacts missing required
+  runtime assets are rejected before rsync can remove the live copies, and
+  restored the default static-page stylesheet on source deployments.
+
 ### Added
+- Added FEP-c0e0 `emojiReactions` discovery for local Note, Question, and
+  Article objects, with visibility-aware and bounded ActivityPub collection
+  pages that expose existing local reactions as interoperable EmojiReact
+  activities.
+- Added a durable 52-project federation-matrix delta audit covering all 2,969
+  upstream commits since the previous review boundary.
+
+### Changed
+- Enabled Oban's current weekly reindexer service so high-churn job indexes
+  release accumulated bloat without requiring manual database maintenance.
+
+### Fixed
+- Reworked Delete federation recipient discovery into indexed direct-action and
+  object-reference queries, preventing Nostr-origin Deletes from timing out
+  while searching large activity and object tables for remote interactors.
+- Preserved invalid, private, and unresolvable destination distinctions through
+  outbound HTTP validation and made all federation worker paths cancel those
+  deterministic failures instead of retrying dead DNS names.
+- Unwrapped standard Lemmy-compatible image-proxy URLs before applying the
+  local signed media proxy, while retaining HTTPS-only targets and the normal
+  public-address check, so healthy original images are not hidden behind a
+  failing peer proxy.
+- Added bounded event, relay, kind, author, and tag-shape context to malformed
+  signed Nostr profile-backfill diagnostics without logging event content.
+- Reworked remote-post and group-discussion retention checks to use the
+  trigger-maintained local-reference catalogue and addressed actor IDs instead
+  of repeatedly scanning the full activity and user tables, kept catalogue
+  joins on their typed primary keys, and stopped failed group-cleanup queries
+  from scheduling one-minute retry loops.
+- Classified HTTP 421 and private-network federation deliveries as terminal,
+  cached deterministic object-containment failures for a bounded cooldown,
+  and gave full outgoing fanout jobs a separate five-minute execution budget.
+- Made Web Push subscription replacement a single conflict-safe upsert so
+  simultaneous client registration cannot race through delete and insert.
+- Rendered malformed request bodies as normal HTTP 400 client errors and kept
+  common framework diagnostic probes out of the frontend fallback shell.
+- Made Nostr mirror identity creation conflict-safe and projected only the
+  newest stored winner for each replaceable profile or relay-list event.
+- Registered the connection-pool telemetry logger with a module-qualified
+  callback, removing telemetry's startup performance warning.
+- Kept external Nostr relay sessions alive with protocol pings, added bounded
+  jittered reconnect backoff, retained process identity across initial
+  handshake failures, and surfaced sanitized disconnect reasons so overlapping
+  supervisor retries, idle-timeout, process replacement, and peer-policy churn no longer stay
+  invisible.
+- Rejected malformed unsigned relayed Create envelopes before object lookup,
+  preventing missing, non-object, and private-network object references from
+  turning a compatibility fallback into a controller error or outbound probe.
+
+### Security
+- Restricted new Web Push subscriptions to resolvable public HTTPS endpoints
+  and enforced the public-address policy again during delivery and redirects,
+  closing a user-controlled SSRF path while retaining diverse standards-based
+  push providers.
+- Confirmed all Hex dependencies are current and unretired, retained explicit
+  vendored Gun and Cowlib security regression coverage, and reviewed path and
+  pinned Git dependencies outside the ordinary package advisory inventory.
+
+## [3.6.0] - 2026-08-29
+
+- Completed a 113-route authenticated Chromium release audit with every page
+  held open for at least ten minutes, authenticated WebSocket verification,
+  real media loading, and correlated Pleroma, PostgreSQL, and Oban monitoring.
+- Routed remote book-library cover images through signed same-origin media
+  proxy URLs, preserving the strict image CSP while allowing Open Library and
+  other catalogue artwork to render on profile Worlds pages.
+- Fixed nginx media-cache examples that could abort valid remote images and
+  videos with `invalid range in slice response`. Byte-range requests now pass
+  directly to the backend and bypass the whole-object cache, avoiding HTTP/2
+  protocol errors and partial-response cache poisoning.
+- Collapsed concurrent synchronous remote-object misses through a short Cachex
+  single-flight window and briefly cached transient and remote 5xx failures,
+  preventing one unavailable object from multiplying fetches and warning noise.
+- Bounded accumulated OAuth credentials by teaching the recurring application
+  janitor to retain only the newest configurable active sessions per user,
+  closing streams and deleting older credentials above the default limit of
+  100.
+- Kept cached public posts available through the static frontend when their
+  remote author is temporarily unavailable or no longer resolvable, using the
+  existing safe placeholder identity instead of returning a false 404.
+- Made WebFinger HTTP fixtures independent of unrelated test-file ordering and
+  operating-system test partitioning while retaining the real Tesla Host
+  header behavior in production.
+- Removed release-gate dependencies on test order and kept nested source
+  fixtures in deployment archives by anchoring runtime-directory exclusions
+  to the repository root.
+- Backported Nine Nines' Cowlib Link-header builder validation for
+  CVE-2026-43971, rejecting directive smuggling through targets, relation
+  values, and attribute keys, with vendored dependency regression coverage.
+- Updated every resolvable Hex dependency to its current release, including
+  Ecto 3.14.2, Joken 2.7.0, Oban 2.24.0, Phoenix 1.8.13, LiveView 1.2.11,
+  PubSub 2.3.0, Swoosh 1.28.0, and Telemetry Metrics 1.2.0.
+
+- Completed a live stock-peer audit of all 17 specialized workflow lanes. The
+  audit proves native browser controls, remote application state, streaming,
+  lifecycle, retry, delete, and concurrency behavior where supported, while
+  retaining explicit failures for Bonfire defects and Forgejo's peer-software
+  allowlist instead of treating those boundaries as compatibility passes.
+- Hardened the stock Ghost lifecycle harness so repeated Create and Delete
+  delivery resolves both database and ActivityPub identifiers, captures the
+  actual redelivery result without late log races, and verifies idempotent
+  terminal state without assuming a particular local activity ID format.
+- Completed the stock Ghost long-form lifecycle gate by concurrently
+  redelivering signed Article Creates and Deletes, requiring one active row
+  before deletion and one terminal row afterward without duplication or
+  resurrection. Remote Article edits remain an explicit Ghost 1.2.8 stock
+  limitation instead of leaving retry and concurrency behavior untested.
+- Added a stock Vervis ForgeFed lane that proves tracker discovery, visible
+  issue filing, causal authenticated streaming, signed Ticket Offers, strict
+  Accept.result handling, native ticket state, and the authoritative issue on
+  initialized peers. Clean Vervis 0.1 registration is also measured: it can
+  verify a Person without publishing the Create-self record required by its
+  own Factory grant, so the lane reports that stock provisioning limitation
+  rather than seeding Vervis tables or claiming a false clean-peer pass. The
+  existing Forgejo allowlist failure remains a separate monitored
+  incompatibility instead of being hidden or spoofed.
+- Added strict same-origin shared HTTP-signature key document support for
+  ForgeFed resource actors, including JSON-LD `@id`, signed actor binding,
+  bounded document and key sizes, exact key identifiers, and explicit shared
+  ownership checks, optional legacy Ed25519 algorithm labels, and short-lived
+  verified-key reuse to avoid duplicate retrieval during one validation
+  transaction, including fallback when the legacy RSA-oriented verifier raises
+  on an otherwise valid Ed25519 key and identity mapping through the signed
+  resource actor rather than the shared key URL.
+- Completed native ForgeFed issue submission state by linking each Offer to its
+  local Ticket, accepting only same-origin results from the intended tracker,
+  recording rejected submissions, and exposing accepted remote issue links to
+  clients.
+- Fixed native ForgeFed Ticket Offers to advertise their editable source as
+  Pandoc Markdown, matching stock Vervis parsing while leaving the local
+  streamable status source unchanged.
+- Fixed ActivityPub actor, object, collection, and authorization responses to
+  emit the exact `application/activity+json` media type without Plug's automatic
+  charset parameter, allowing strict ForgeFed peers such as Vervis to fetch
+  signing actors during native issue delivery.
+- Fixed ForgeFed resource actor discovery for trackers and repositories that
+  legitimately omit `preferredUsername` by assigning a stable internal handle,
+  allowing exact URL resolution and native issue workflows without weakening
+  ordinary remote-account identity checks.
+- Added native ForgeFed issue origination for known remote ticket trackers:
+  the visible local Ticket now publishes the protocol-required idless Ticket
+  inside an Offer through the normal signed ActivityPub pipeline, allowing a
+  compatible forge to return its authoritative issue in `Accept.result`.
+- Refined ForgeFed discovery so File issue is offered for TicketTracker actors
+  and resources that advertise `ticketsTrackedBy`, rather than incorrectly
+  treating a Factory actor or an arbitrary repository URL as an issue tracker.
+- Fixed native Manyfold 3D model creation responses so the newly provisioned
+  followable model actor is returned immediately instead of appearing only
+  after the status is fetched again.
+- Improved Bonfire ValueFlows participation by keeping Commitment authoritative
+  while advertising Intent and Note compatibility types for Bonfire's available
+  native Intent importer without claiming runtime retention when the peer cannot
+  originate a Proposal. Refreshed the Bonfire audit to current source and
+  toolchain pins, recorded its reproducible stock release asset and migration
+  transaction blockers without promoting patched evidence, tested Proposal
+  participation independently of EconomicEvent export, and stopped confusing
+  the native Intent resource with the Proposal title.
+- Fixed quoted-status hydration on detail views, Mastodon account search with
+  `read:accounts` tokens, and dotted ActivityPub actor routes so remote content
+  remains discoverable without weakening actor, scope, or path validation.
+- Kept unpersisted compatibility Create payloads out of relay mirroring while
+  preserving their direct inbox delivery, and made relay rejection explicit
+  instead of passing a missing activity ID into the publication pipeline.
+- Hardened specialized-object timelines so unlisted native objects are visible
+  only to addressed viewers, preserved existing attachments across metadata-only
+  audio/video updates, and kept GPX geometry in document traversal order.
+- Made the shared stock federation harness exclude generated crash/runtime test
+  artifacts from source staging and removed dead captures, keeping repeated
+  stock-peer runs clean under strict Bash and ShellCheck validation.
+- Completed the stock Castling.club workflow proof with a visible 64-square
+  board, two browser users, streamed authoritative moves without reloads,
+  stale-position rejection, concurrent delivery idempotence, and no typed
+  notation requirement.
+- Fixed locally authored Video wire payloads so stock PeerTube can import them:
+  direct renditions now carry measured playback metadata, stable identity,
+  timing, audience, and a real thumbnail fallback while richer Worlds metadata
+  remains available under its namespace; PeerTube poll failures can no longer
+  be swallowed by command substitution in the stock lane.
+- Fixed local Group actor ownership metadata so channel-oriented peers such as
+  PeerTube can resolve a same-host Person owner while Threadiverse peers retain
+  the moderators collection, and made the stock lane verify completed follows
+  instead of treating queued server-follow work as success.
+- Fixed the PeerTube native workflow proxy and audit so WebSocket upgrades
+  reach the backend and publishing waits for that authenticated stream, and
+  multi-word titles remain intact through lifecycle polling; the lane now
+  recognizes stock PeerTube's server service actor on completed server follows
+  and permits only the exact diagnostic from its deliberately injected stale
+  edit while proving recovery; added regression coverage proving channel videos
+  stream to their author.
+- Fixed valid empty ActivityPub group collections so newly-created and quiet
+  PeerTube channels render an empty preview instead of returning HTTP 502.
+- Corrected the PeerTube browser workflow audit to evaluate the complete
+  progressive video editor after its required file upload reveals the fields.
+- Completed the stock Manyfold native workflow by adapting forwarded Flags to
+  Federails' actor-only moderation contract, fixing the visible model browser
+  audit, and reclaiming root-owned disposable build files during cleanup.
+- Fixed outbound federation health tracking so a peer's deterministic HTTP
+  422 rejection cancels only that incompatible delivery instead of marking
+  the healthy host unreachable and delaying later valid activities.
+- Made the stock Funkwhale lane reclaim generated vendored Gun and cowlib files
+  from earlier root-run matrix containers before its non-root Mix build, and
+  normalize its disposable caches so native clean targets remain repeatable.
+- Updated the stock Forgejo compatibility lane to recognize both validation
+  and internal-error forms of its documented peer-software allowlist refusal,
+  while continuing to report the boundary as unsupported interoperability.
+- Fixed authenticated delete streaming for normalized embedded Tombstones so
+  native projects, issues, marketplace listings, routes, and other specialized
+  statuses disappear from open clients without requiring a page reload.
+- Made the BookWyrm simultaneous-tab lifecycle audit expand independently
+  collapsed reading-progress controls before testing conflict recovery.
+- Distinguished native and compatibility embedded object types in incoming
+  Create-job uniqueness, so BookWyrm's Review is not discarded when its
+  compatibility Article reuses the same activity ID.
+- Preserved rich native objects when specialist servers publish a slightly
+  newer generic Article, Note, or Page for the same canonical item, preventing
+  BookWyrm review metadata from being downgraded by its compatibility status.
+- Kept local specialist-object deletions live on authenticated status streams
+  by carrying the authoritative Create activity ID into the internal Delete
+  event instead of depending on a second lookup after lifecycle updates.
+- Kept marketplace connector delivery pending until the local and remote
+  service actors have both accepted each other, matching the operator-consent
+  promise instead of activating after only the outbound Follow succeeds.
+- Added a visibility-checked, SSRF-safe GPX preview endpoint so federated
+  Wanderer routes without redundant location coordinates still render as
+  bounded local maps instead of disappearing from the human workflow.
+- Fixed rapid remote object Updates from whole-second-clock producers such as
+  Wanderer so timestamp inheritance is rebased inside the serialized object
+  update path, preserving authenticated same-second edit order without letting
+  genuinely older updates replace newer state.
+- Fixed rapid post deletion after an outbound delivery had begun by treating
+  the executing delivery outcome as uncertain and federating a compensating
+  Delete, while still suppressing cleanup for work that never started.
+- Preserved publisher jobs and both peer logs when the stock Manyfold lane
+  fails, so native Comment delete delivery can be diagnosed before disposable
+  application state is removed.
+- Made specialist lifecycle browser audits wait for an established authenticated
+  status stream before destructive actions, preventing fast issue or project
+  deletes from outrunning their WebSocket subscription.
+- Fixed persistent smoke cache ownership repair under rootless Docker by using
+  the container-root mapping rather than creating subordinate-uid build files.
+- Normalized JSON booleans in the shared federation smoke helpers so readiness
+  gates cannot mistake Python `True` and `False` spellings for shell values.
+- Accepted the exact trailing-slash spelling difference used between some
+  BookWyrm actor references and actor documents while retaining strict origin,
+  path, query, and fragment containment.
+- Made persistent smoke build caches hand root-created files back to the host
+  user through a marker-guarded container, preventing cross-lane permission
+  failures without touching canonical source ownership.
+- Added failure-time frontend, backend, proxy, worker, and database diagnostics
+  to the stock Pixelfed lane so accepted-but-unmaterialized replies can be
+  repaired from concrete delivery evidence instead of a terminal timeout.
+- Fixed the stock PeerTube lane to actively discover a newly created channel
+  before enforcing cached lookup, follow, and strict Group workflow contracts.
+- Fixed the Owncast browser concurrency gate to follow the streamed Like to
+  Unlike state instead of reusing a stale accessible-name locator.
+- Hardened the NeoDB browser workflow gate against asynchronous catalogue
+  editor rendering so a valid human review form is not reported as missing.
+- Reused isolated Mix dependency and build caches at stable container paths
+  across sequential stock-platform smoke lanes, substantially reducing native
+  workflow matrix and repair-rerun time without writing generated files into
+  canonical source.
+- Seeded disposable stock-platform smoke trees from readable Mix build caches,
+  preserving source isolation while avoiding full dependency recompilation for
+  every specialized federation lane.
+- Made stock-platform smoke cleanup remove root-owned build output only from
+  marker-verified disposable BE trees, preventing successful native workflow
+  lanes from being reported as failures during teardown.
+- Strengthened the stock Gancio lane with an explicit Application actor and
+  content-negotiation contract plus failure-time actor response and both peer
+  logs, so resolution regressions can be separated from reference-image changes.
+- Isolated every shared federation-family BE build and runtime in one
+  disposable writable source copy, preventing root-owned generated path
+  dependencies from contaminating canonical source or breaking later stock
+  peer lanes according to execution order.
+- Fixed the stock Flohmarkt lane to verify both automatic and explicit
+  reciprocal service-actor follows against application state, and seeded a
+  disposable listing so Flohmarkt 0.21.0's empty-inventory NodeInfo bug does
+  not obscure marketplace interoperability results.
+- Improved the stock BookWyrm federation lane's failure diagnostics so web and
+  worker delivery errors are preserved before its disposable peer containers
+  are removed.
+- Made the frontend half of the shared federation-safety gate install and test
+  from an immutable disposable source copy instead of requiring a pre-existing
+  local `node_modules` state.
+- Isolated the shared federation-safety build from mutable source-tree path
+  dependencies, preventing root-owned generated vendor files from breaking a
+  later non-root compatibility matrix run.
+- Fixed the wide federation runner to invoke its smoke-image helper through
+  Bash, so source archives that do not preserve executable bits can still run
+  the complete local compatibility matrix.
+- Corrected the Bonfire ValueFlows federation lane so its compatibility-
+  rewritten Cooperation build is identified as a patched reference peer and
+  can no longer promote useful browser or application-state observations as
+  stock interoperability evidence.
+- Fixed reply deletion against stock ActivityPods by retaining an embedded
+  Tombstone identity while using the compact `as:Note` former type required by
+  its collection-cleanup matcher.
+- Fixed the stock Mutual Aid reply lifecycle proof to inspect ActivityPods'
+  retained RDF collection when its generated replies URL returns 410, avoiding
+  a false failure while still proving thread insertion and deletion cleanup.
+- Fixed the coordination browser contract to prove the primary Worlds search
+  before expanding the specialized tracking and current local-discussion
+  workflow.
+- Corrected the stock Mutual Aid lifecycle proof to follow ActivityPods' RDF
+  links instead of requiring linked ValueFlows Intent nodes to be re-embedded
+  in inbox JSON responses.
+- Fixed native Mutual Aid and ValueFlows JSON-LD contexts so RDF-backed peers
+  retain compact proposal, participant, quantity, and lifecycle fields instead
+  of silently dropping them from federated Create and Update activities.
+- Allowed repository-authored federation smoke assertions to use safe Python
+  list/dict type checks, preventing valid native-object proofs from failing in
+  the restricted JSON assertion evaluator.
+- Accepted compact and fully expanded ValueFlows Commitment types when proving
+  stock Mutual Aid inbox retention, matching normal JSON-LD compaction choices.
+- Strengthened native coordination browser audits to compare exact authored
+  status IDs instead of cached aggregate counters, proving single-create and
+  no-extra-post behavior without false failures after earlier lifecycle cleanup.
+### Fixed
+- Made WebFinger fixture ownership independent of whole-suite file order so
+  memory-bounded and CI-partitioned test runs exercise the same network mocks.
+- Restored cached public profile cards when a known remote source returns an
+  invalid preview body, without weakening native-object audience checks.
+- Registered structured logger metadata introduced by native model and Nostr
+  workflows, and aligned JSON-LD and ValueFlows filenames with their modules
+  so strict source analysis remains useful and warning-free.
+- Preserved the exact plain-text source for locally authored native objects so
+  owner editors, including the long-form Article editor, do not have to
+  reconstruct editable text from rendered HTML.
+- Added a browser-driven stock Ghost long-form workflow that publishes through
+  the headline/body editor, verifies canonical native `Article` state in both
+  applications, proves no-reload streaming, edits under the same local object
+  identity, and deletes through visible post controls; retry and concurrency
+  work remains explicit.
+- Updated the stock Ghost lane to ActivityPub 1.2.8, whose key-value store
+  correctly distinguishes an uncached signing key from a negative cache entry,
+  allowing first-contact HTTP signatures to be verified normally.
+- Added bounded long-form Article updates and a stock Ghost browser proof that
+  visible edits preserve the canonical object, audience, and exact editable
+  source while streaming without a reload. The lane now reports Ghost
+  ActivityPub 1.2.8's actor-only inbound `Update` handling as an explicit stock
+  limitation instead of waiting for an unsupported remote Article revision.
+- Fixed locally authored PeerTube Video imports and edits by restoring the
+  playable Link array and reaction collection links required on the outgoing
+  wire, and by delivering one authoritative channel Update directly to remote
+  followers instead of an incompatible duplicate Group Announce.
+- Defined the Event discussion workflow instrument as the complete reply form
+  so browser audits account for both text entry and the visible Post action.
+- Made the Event browser workflow target the semantic content-editable reply
+  surface instead of a positional textbox that could resolve to global search
+  after native Discussion routing was introduced.
+- Made native-workflow browser audits tolerate the short asynchronous state
+  propagation of real editors before declaring a visible control disabled,
+  while retaining a bounded failure for controls that never become usable.
+- Removed stale unreachable fallback clauses and restored contiguous
+  ActivityPub handler grouping so strict current-Elixir compilation remains
+  warning-free after the specialist federation repairs.
+- Stopped external follower-counter refreshes from treating blank remote
+  collection addresses as fetchable endpoints, and classified an absent
+  collection as an expected remote capability gap rather than a warning.
+- Fixed the stock Gancio event-edit smoke assertion so ordinary titles with
+  spaces remain one predicate while proving concurrent browser updates.
+- Fixed native Event federation to omit absent optional location and schedule
+  properties instead of serializing JSON nulls that stock Gancio rejects.
+- Fixed authenticated account resolution for visible remote `Application`
+  actors such as stock Gancio relays, while continuing to hide local and
+  invisible service actors from ordinary account search.
+- Fixed the native-workflow browser gateway so HTTP-isolated compatibility
+  lanes such as stock Gancio use their configured backend scheme instead of
+  failing browser API requests against an HTTPS-only proxy assumption.
+- Reordered the stock Flohmarkt smoke workflow so listing Update federation is
+  proven before a conversation exists, avoiding Flohmarkt 0.21.0's own
+  undefined-variable notification crash without dropping conversation tests.
+- Fixed marketplace Delete adaptation after local object removal by recognizing
+  normalized Offer Tombstones and reconstructing the same-origin Flohmarkt item
+  identifier without depending on an already-deleted database row.
+- Routed marketplace listing Deletes through the same active, consent-gated
+  connector set as Creates and Updates, preventing withdrawn listings from
+  remaining visible on connected Flohmarkt servers.
+- Preserved trusted blind delivery routes through Delete construction so
+  connector peers that received an object also receive its withdrawal without
+  exposing their addresses in the public ActivityPub audience.
+- Completed FEP-0837 marketplace currency metadata for common currencies and
+  retained native Flohmarkt delivery as a safe fallback for unknown codes.
+- Emitted validated marketplace coordinates as JSON numbers so stock Flohmarkt
+  can apply geographic perimeter checks to received listings.
+- Adapted outgoing Deletes for stock Flohmarkt's Tombstone-only conversation
+  lifecycle while keeping the standard bare-object form for other peers.
+- Stopped follower-counter refreshes from fetching advertised first pages for
+  remote collections that already declare `totalItems: 0`, avoiding needless
+  load and transient errors from peers with fragile empty-page handlers.
+- Fixed reciprocal stock Flohmarkt instance follows by routing instance-actor
+  `Accept` delivery through Flohmarkt's functional root inbox while preserving
+  personal-inbox delivery for its users and ordinary activities, and by using
+  its native audience-free Accept form to avoid its broken local-recipient
+  lookup.
+- Fixed ActivityPub blind-copy delivery so remote actor IDs in `bcc` are
+  delivered normally while sender-owned local list IDs retain their private
+  expansion behavior, allowing explicitly connected marketplace peers to
+  receive opted-in listings without exposing connector recipients on the wire.
+- Fixed a fast-delete race where a peer could accept a Create after the local
+  delete path loaded its stale delivery marker, causing the compensating
+  Delete to be suppressed even though the publisher had attempted delivery.
+- Fixed federated moderation reports to stock BookWyrm by adapting its outgoing
+  `Flag.to` recipient to BookWyrm's scalar actor form without changing stored
+  reports or report delivery to other ActivityPub software.
+- Fixed local status deletion after federation by carrying the authoritative
+  Create ID as trusted pipeline metadata instead of invalid ActivityPub wire
+  data, preserving exact stream deletion without rejecting non-URI database IDs.
+- Fixed the standalone PeerTube smoke environment so its explicitly trusted
+  Docker peer is allowlisted without weakening the production private-address
+  fetch guard, allowing channel discovery to test the real group resolver.
+- Fixed the NeoDB browser concurrency audit so its deliberately induced and
+  independently verified `409 Conflict` remains visible test evidence without
+  being misclassified as an unrelated browser-console failure.
+- Fixed the Mutual Aid stock harness to reuse its inherited ActivityPods FE
+  through one defined browser runner, allowing visible offer requests,
+  authoring, lifecycle changes, discussion, and deletion to reach their native
+  application-state assertions instead of stopping at an undefined helper.
+- Strengthened the native-workflow contract audit so Bonfire ValueFlows human
+  workflow and local-authoring results must remain failed until the visible
+  plain-language browser workflow promotes their shared runtime gate.
+- Fixed the Bonfire ValueFlows smoke contract so its human-workflow result is
+  earned by the plain-language offer authoring, stale/concurrent lifecycle,
+  and deletion browser workflow instead of depending on optional stock
+  EconomicEvent ActivityPub exposure.
+- Fixed Gun-backed HTTP calls in short-lived release and maintenance runtimes
+  so intentionally absent pool supervision returns a normal error instead of
+  crashing periodic clients through a missing concurrency-limiter term.
+- Fixed retained stock Funkwhale smoke reruns so cleanup removes the generated
+  frontend container before deleting and recreating the isolated Docker
+  network.
+- Made the stock Funkwhale lane distinguish its exact accepted-library
+  `Library`/`Actor` past-activity task defect from unrelated worker crashes,
+  but only after proving the approved follow, scan, ingestion, lifecycle, and
+  live model mismatch independently.
+- Updated the stock Funkwhale browser workflow to verify both direct and
+  confirmation-dialog unfollows instead of mistaking the current one-click
+  interface for a failed cleanup.
+- Kept federated Funkwhale Listen activities in listening history and outbound
+  federation without broadcasting them as invalid `null` Mastodon status
+  updates, and made the stock workflow serve playable media with CORS headers
+  while safely rebuilding disposable FE output in retained diagnostic runs.
+- Fixed Funkwhale Track listens that referenced independently stored objects so
+  streaming preloads the Track and safely handles not-yet-hydrated remote
+  objects instead of returning HTTP 500 after recording the listen.
+- Fixed configured Funkwhale discovery against current servers by preferring
+  the v2 track API with a v1 fallback, resolving the playable ActivityPub Audio
+  upload instead of its metadata-only Track, and making the stock browser lane
+  prove that the exact discovered item supplies playback and interaction.
+- Kept the stock Funkwhale browser workflow aligned with the current feed-first
+  Audio page: a followed track can be discovered and played directly when it is
+  already visible, while the received-audio search remains the fallback.
+- Fixed stock Funkwhale music-library edits by giving nested Track, Album,
+  ArtistCredit, and Artist resources stable dereferenceable URLs and delivering
+  entity-specific Track, Artist, and Album updates instead of an invalid Audio
+  replacement. The stock lifecycle gate now proves all revised metadata is
+  applied through one bounded stock metadata probe and rejects any skipped
+  invalid update payload.
+- Fixed the stock Funkwhale lifecycle assertion so browser-authored track
+  titles containing spaces or shell punctuation remain one bounded expression.
+- Fixed the stock Funkwhale browser workflow audit so its deliberately injected
+  stale-edit conflict permits exactly one matching Chromium diagnostic without
+  hiding any unexpected browser or backend failure.
+- Fixed stock Funkwhale Library scans by emitting the `items` property expected
+  by `CollectionPage` without a duplicate `orderedItems` alias, required scan
+  completion in the stock harness, and made browser resource errors identify
+  their recent HTTP 4xx request.
+- Fixed metadata-only edits of marked native Audio, Video, and Route objects so
+  standard ActivityStreams types still use the extension-preserving updater,
+  and retained existing playable media when no replacement upload is selected.
+- Preserved Funkwhale's JSON-LD vocabulary on complete native Audio objects so
+  stock peers retain Library, Track, Album, ArtistCredit, file metadata, and
+  playable-link fields during both direct inbox delivery and library scans.
+- Kept ActivityPub Accept/Reject actor-validation clauses grouped so the
+  Library-owner delegation support compiles without clause-order warnings.
+- Added real audio size, duration, and bitrate extraction and a complete
+  Funkwhale-compatible Upload, Track, Album, ArtistCredit, and Artist graph for
+  native Library publication, while restoring playable top-level audio Links
+  after internal media normalization.
+- Kept non-empty audio Library pages internally consistent during concurrent
+  publication by never reporting fewer total items than the page contains.
+- Fixed the stock Funkwhale workflow proxy so authenticated browser WebSocket
+  upgrades remain WebSockets instead of being downgraded to long-lived SSE
+  requests during native audio lifecycle validation.
+- Fixed the stock Funkwhale workflow lane so browser-authored media and static
+  files use paths visible inside the isolated BE container instead of
+  host-only work-directory paths.
+- Updated the test-only Mox dependency to 1.3.0 during the locked dependency
+  refresh used for the focused ActivityPub regression suite.
+- Fixed Funkwhale music-library follows so the library owner can securely sign
+  follow responses on behalf of the owned Library actor without granting that
+  authority to unrelated users or other actor types.
+- Preserved ActivityPub and JSON profile negotiation for existing local actors
+  with dotted nicknames, and made new music-library actor identifiers RFC 4122
+  UUIDs so Phoenix cannot mistake part of their stable URL for a format and
+  stock Funkwhale can materialize their native library identity.
+  Public music-library actors now also advertise their ActivityStreams public
+  audience, and their collection pages expose embedded Audio objects through
+  native `items` plus the `orderedItems` compatibility alias, allowing stock
+  Funkwhale to preserve visibility and scan playable library state. Automatic
+  Library follow responses are authored by the owning actor so peers can
+  authenticate the signer through their normal actor-key path.
+- Isolated Funkwhale smoke-test Mix dependencies and build output inside its
+  disposable work directory, gave unprivileged NIF downloads a disposable
+  cache, and ran BE containers under the invoking user so path dependencies do
+  not pollute staged source. The stock Funkwhale containers now trust both
+  their public CA roots and the temporary smoke CA, preserving secure remote
+  JSON-LD context resolution during local HTTPS federation tests, while the BE
+  test config allowlists only the named stock Funkwhale host for private-network
+  actor resolution without weakening production SSRF protection.
+- Updated compatible Hex dependency locks to `quic` 1.8.1 and Tesla 1.21.2.
+- Protected stock Bonfire from terminal ValueFlows Proposal updates that its
+  create-only remote update path would duplicate, while preserving ordinary
+  nonterminal updates and authoritative, source-verifiable deletions.
+- Tightened the stock Bonfire ValueFlows lane so only its proven Proposal
+  Tombstone delete-clause failure and absent GraphQL root schema are classified
+  as stock limitations; unknown lifecycle results and crash classes remain
+  fatal.
+- Fixed the native workflow contract audit to compare the first runtime-gate
+  promotion when a harness has multiple successful branches, avoiding an
+  integer-comparison warning without weakening gate-order validation.
+- Fixed outgoing Updates for safe native custom objects whose JSON-LD type is
+  an array, allowing ValueFlows lifecycle changes and other specialized object
+  edits to reach remote peers instead of failing publisher preparation.
+- Fixed the Bonfire smoke lane's `KEEP_CONTAINERS=1` diagnostic mode so failed
+  stock runs retain their containers and work directory for inbox forensics.
+- Routed native lifecycle changes through the normal custom-object Update
+  pipeline before persistence, restoring cache invalidation, federation, and
+  authenticated WebSocket updates for passive tabs and other clients.
+- Made native lifecycle transitions idempotent under optimistic concurrency,
+  so two browser tabs requesting the same final state both succeed while stale
+  requests for a different state still receive an authoritative conflict.
+- Corrected the shared coordination browser contract to emulate the
+  authoritative state returned by a real concurrent-update conflict and to
+  distinguish that deliberate 409 from unexpected browser failures at both
+  the workflow and shared console-audit layers.
+- Fixed multi-vocabulary native objects such as ValueFlows proposals so the
+  Mastodon API exposes one stable primary native type instead of an array that
+  can make clients discard the entire specialized card and its lifecycle tools.
+- Accepted Bonfire's local canonical URL for a materialized ProposedIntent join
+  edge while continuing to require the remote Proposal and Intent identities,
+  provider ownership, and complete native graph.
+- Aligned the stock Bonfire application-state assertion with the ordinary
+  coordination editor's `transfer` action instead of rejecting a valid native
+  graph for not using the unrelated `use` action.
+- Corrected the pinned stock Bonfire ValueFlows lane to carry the recovered
+  Proposal creator into nested ProposedIntent and Intent creation, and stopped
+  scalar ActivityPub metadata from being fetched as business objects.
+- Corrected the pinned stock Bonfire ValueFlows remapper so an ActivityPub
+  self-context reaches Proposal normalization without being fetched as a
+  pre-existing scope, while external scopes retain normal resolution.
+- Corrected the pinned stock Bonfire ValueFlows lane so an ActivityPub
+  self-context fallback is not mistaken for a Proposal's external business
+  scope, while genuine `inScopeOf` relationships remain enforced.
+- Corrected the pinned stock Bonfire ValueFlows lane so JSON-LD vocabulary
+  declarations pass through unchanged instead of being fetched as nested
+  economic records.
+- Stopped locally generated thread contexts and reply collections on top-level
+  coordination proposals from being serialized as ValueFlows economic scope
+  objects, while retaining stored local threading and normal audience delivery.
+- Added a visible ValueFlows participant workflow to the stock Bonfire lane and
+  made coordination commitments retain their native type while advertising a
+  private `Note` fallback, allowing peers without an incoming Commitment
+  adapter to preserve requests without leaking them into public timelines.
+- Pinned the stock Bonfire GraphQL and ValueFlows UI extension revisions
+  directly so its native lane remains reproducible when optional extension
+  lock entries disappear or an incompatible unpinned UI revision advances.
+- Disabled Bonfire's optional AI dependencies through its supported stock
+  Docker build switch so the ValueFlows lane remains buildable on Alpine
+  without an unavailable precompiled XLA archive.
+- Corrected the Bonfire ValueFlows lane to validate its packaged native schema
+  instead of requiring a stale configured GraphQL aggregate module that the
+  stock Cooperation release does not contain and ActivityPub does not use.
+- Fixed native Event edit federation to Group-hosted Event platforms by sending
+  embedded Event Updates to capable shared inboxes while retaining the Group
+  Announce path used by ordinary group federation peers.
+- Fixed locked-thread authority handling so the exact ActivityPub author of an
+  object can continue its own locked discussion without granting that override
+  to unrelated actors.
+- Fixed native workflow WebSocket audits to count delete lifecycle frames, and
+  made the Mobilizon lane request an explicitly open comment policy instead of
+  relying on Mobilizon's ambiguous default Event options.
+- Stabilized the stock Pixelfed browser lifecycle gate on filesystems without
+  native file watchers by selecting Phoenix LiveReload's portable polling
+  backend, and added bounded authenticated status-response diagnostics for
+  interaction-state failures while keeping its visible Like/Unlike toggle
+  locator valid across both action states and accepting both immediate and
+  confirmation-based profile unfollow workflows.
+- Fixed native browser workflow evidence for transient editors by retaining
+  real user-interaction counts in a page-scoped instrument ledger after a
+  successfully submitted modal or form unmounts.
+- Fixed the stock ActivityPods browser gate to open compact Worlds results
+  through their local title link instead of requiring a full status-card
+  `article` wrapper.
+- Fixed the stock ActivityPods browser gate to discover general PAIR Projects
+  through the Coordination world before switching to Development for the
+  software-project and issue lifecycle.
+- Fixed authenticated Worlds feeds so unlisted native objects addressed to the
+  signed-in participant remain discoverable without exposing them through the
+  ordinary public timeline or to unrelated accounts.
+- Fixed the stock Castling concurrent-redelivery gate to execute its bounded
+  Elixir probe through the source container's Mix environment with its second
+  Endpoint listener disabled, instead of relying on a nonexistent release RPC
+  path or competing for the running test server's port, and accept all valid
+  `2xx` delivery acknowledgements rather than requiring synchronous `200`;
+  the idempotence query now correctly distinguishes Activity and Object IDs.
+- Fixed the stock Castling browser gate to accept its stale-move mode and
+  classify stale-turn rejection as a lifecycle outcome after the already
+  measured board action, allowing retry idempotence and cleanup to complete.
+- Fixed native discovery status attachment for string-backed federated object
+  identifiers so private chess games and other received Worlds items render
+  normally instead of returning a client error during Ecto association preload.
+- Fixed directly addressed Castling games so the authenticated player is part
+  of the Worlds discovery visibility query and the received move carries its
+  local status candidate URL, allowing the playable board to appear without
+  exposing private games to anonymous or unrelated viewers.
+- Fixed grouped group-follow notification retrieval so the persisted group
+  types are accepted by model validation, default and v2 API filters, grouped
+  by their target group, and queried without an inapplicable status-object
+  join; also corrected the Castling challenge harness to require a board only
+  after the challenge has created a game.
+- Cleaned the shelf and world-state removal APIs so their optimistic-concurrency
+  defaults compile without multi-clause default-argument warnings.
+- Added regression coverage proving directly addressed chess games remain
+  discoverable only to their players while public games remain anonymously
+  discoverable, complementing the board-driven stock Castling workflow lane.
+- Classified ForgeFed's stock Forgejo software-allowlist boundary as measured
+  unsupported error, retry, and concurrency behavior rather than unfinished
+  lifecycle work, while retaining the failing wire/application-state result
+  and the complete local project and issue workflow evidence.
+- Completed the Pixelfed photo lifecycle harness with visible caption editing,
+  edited-caption delivery into stock Pixelfed, causal authenticated-tab
+  streaming, recoverable reaction errors, retries, and concurrent Like
+  convergence through ordinary photo and post controls.
+- Fixed Mastodon Like and Unlike actions so an authenticated user's other open
+  tabs receive the viewer-specific `status.update` state without exposing that
+  private interaction state to anonymous or public streams, completing the
+  supported Owncast reaction error, retry, concurrency, and streaming workflow.
+- Strengthened native browser-workflow contracts so chess boards require all
+  64 direct-manipulation squares, lazy audio and video controls must produce a
+  real player surface, maps and model workspaces must expose visual surfaces,
+  file workflows must include their chooser, and compound shelf, rating,
+  player-selection, and lifecycle tasks must expose complete control groups.
+- Made aggregate native lifecycle results honest: a lane with any explicit
+  `not_tested` dimension can no longer claim lifecycle success or print a
+  passing smoke summary, while a measured stock `not_supported` boundary
+  remains distinct from an unfinished test.
+- Completed the ActivityPods lifecycle error contract with a real two-tab
+  project-issue race that requires a stale transition to return `409`, update
+  the visible issue state, and succeed when retried through the same control.
+- Prevented simultaneous Worlds lifecycle actions from silently overwriting
+  one another by adding revision-aware project, issue, marketplace, game, and
+  coordination transitions with a visible conflict-and-retry response in the
+  frontend while retaining compatibility for older clients.
+- Completed the Gancio author lifecycle gate through the visible event editor,
+  recoverable conflict and retry, simultaneous tabs, causal streaming, stock
+  Event update convergence, and deletion through the event actions menu.
+- Fixed the NeoDB browser lane to operate the real catalog-state selector and
+  completed its lifecycle gate with simultaneous list/rating tabs, visible
+  conflict recovery, retry, and private-state convergence without feed posts.
+- Fixed the Manyfold browser lane to operate the real print-state selector and
+  completed its lifecycle gate with simultaneous tracker tabs, visible stale
+  state recovery, retry, and private-state convergence without feed posts.
+- Completed the Flohmarkt lifecycle gate with simultaneous saved-listing tabs,
+  visible conflict recovery and retry, private-state convergence, and proof
+  that marketplace tracking does not publish accidental feed statuses.
+- Made private Worlds tracking state revision-aware so simultaneous tabs cannot
+  silently overwrite saved listings, print or route progress, ratings, notes,
+  or completion state, and return a clear refresh-and-retry conflict instead.
+- Made private BookWyrm-style shelf updates revision-aware under a row lock so
+  simultaneous reader tabs cannot silently overwrite progress, return a clear
+  conflict for refresh and retry, and remain separate from public feed posts.
+- Closed a native-workflow test loophole by requiring every specialized
+  federation lane to publish separate streaming, edit, recoverable-error,
+  retry, delete, and concurrency results, keeping unfinished application
+  lifecycle work visible instead of hiding it behind an aggregate smoke pass.
+- Replaced direct-API cleanup in the ForgeFed and Owncast workflow lanes with
+  visible project, issue, Like, and Unlike controls, while retaining Forgejo's
+  current software-allowlist rejection as an explicit monitored boundary.
+- Completed the locally authored Funkwhale and PeerTube lifecycle gates through
+  visible stale-edit recovery, retry, simultaneous browser-tab edits, causal
+  streaming, stock-native convergence, and deletion from familiar media action
+  menus instead of direct harness API cleanup.
+- Completed the Mutual Aid lifecycle gate with recoverable conflicts,
+  retry, simultaneous browser-tab transitions, causal streaming, installed-Pod
+  Update retention, and deletion through the visible coordination actions menu.
+- Replaced harness-only deletion of locally authored Bonfire and Mutual Aid
+  offers with the same visible owner workflow users operate in the frontend.
+- Completed the Mobilizon author lifecycle gate through visible event error
+  feedback, retry, simultaneous editor tabs, causal streaming, stock calendar
+  convergence, and deletion through the event actions menu.
+- Completed the Bonfire ValueFlows lifecycle gate with recoverable stale-change
+  feedback, simultaneous two-tab transitions, causal streaming in both tabs,
+  stock-native Intent completion, and authoritative deletion evidence.
+- Fixed native lifecycle controls so streamed changes from another tab or
+  participant replace stale local state instead of leaving obsolete actions
+  visible.
+- Corrected specialized-workflow reporting so Owncast no longer counts an
+  unrelated uploaded video as native live-stream authoring, while ForgeFed
+  reports its working local project/issue UI separately from Forgejo's measured
+  peer-software rejection.
+- Added a real participant workflow for federated coordination records: users
+  can offer help or request an offer with a private note, while the backend
+  derives a source-bound ValueFlows Commitment and its audience from the
+  visible offer or request instead of accepting protocol identifiers from the
+  browser.
+- Aligned the stock Owncast browser lane with the actual live-stream workflow:
+  discovery now requires deliberate inline playback before contacting the
+  stream player, while lifecycle dimensions explicitly retain Owncast's
+  unsupported remote-edit and remote-delete boundaries instead of hiding them
+  behind a broad pass result.
+- Added author-safe audio metadata editing through the native track workflow,
+  preserving library delivery and audience details while exposing ordinary
+  track, artist, album, release, genre, and license controls to users.
+- Split Funkwhale lifecycle reporting into explicit streaming, edit, error,
+  retry, delete, and concurrency dimensions so create/delete transport evidence
+  cannot be mistaken for complete native application behavior.
+- Extended the Funkwhale native harness through the visible audio metadata
+  editor, requiring a causal WebSocket update and proving stock Funkwhale
+  replaces the old native Track title instead of duplicating the upload.
+- Added author-safe native video editing and extended the PeerTube harness to
+  require a visible metadata edit, causal WebSocket delivery, retained channel
+  attribution in stock PeerTube, and honest partial lifecycle reporting.
+- Corrected coordination lifecycle federation so offer/request completion uses
+  the standard nested ValueFlows Intent finished flag rather than implying a
+  fulfilment event that was never recorded.
+- Extended the shared Bonfire and Mutual Aid browser workflow through direct
+  coordination lifecycle controls, causal streaming, one-status invariants,
+  stock Pod Update retention, and Bonfire-native Intent completion state.
+- Extended the Mobilizon author-origin lane through the visible Manage Event
+  calendar editor, requiring a causal no-reload WebSocket update and the revised
+  title in stock Mobilizon before deletion; untested retry and concurrency
+  dimensions now remain explicit instead of being hidden by an aggregate pass.
+- Fixed Funkwhale-compatible audio-library compilation after pagination and
+  shared controller helpers changed, preserving keyset/offset selection,
+  public-audience item counts, collection rendering through the correct module,
+  and normal validation responses without private-helper import conflicts.
+- Removed a stale test-only duplicate of the production Cachex proxy so modern
+  Elixir parallel compilers cannot race while defining the same module twice.
+- Fixed native resource readiness so artwork, captions, and unrelated files no
+  longer satisfy audio, video, photo, book, culture, model, or route authoring;
+  malformed text route files now stop before upload and support a visible retry
+  with a corrected GPX, TCX, or KML file.
+- Began replacing the aggregate native lifecycle verdict with enforced
+  streaming, edit, error, retry, delete, and concurrency dimensions; Castling
+  now distinguishes tested behavior from measured immutable-game limitations.
+- Replaced the Castling lane's passive duplicate-row observation with four
+  concurrent signed redeliveries of one real move, requiring successful stock
+  inbox requests without duplicate inbox rows, moves, or game advancement.
+- Added a browser-level stale-turn race to the stock Castling lane: when the
+  authoritative game advances after a player chooses a legal board move, the
+  frontend must explain the conflict and send no move post.
+- Replaced protocol-shaped Worlds workflow descriptions with the human tasks
+  the interfaces must actually support, including opponent selection and
+  click-or-drag board play for chess, private shelf and progress controls for
+  books, map-first GPX routes, preview-first model uploads, and local project
+  and issue management.
+- Made checkpointed stream evidence mandatory for native lifecycle success in
+  the wide matrix, including at least one post-action update and a zero main-
+  frame navigation count.
+- Applied the same post-action stream checkpoint to BookWyrm reviews,
+  Flohmarkt listings, Manyfold models, NeoDB reviews, Wanderer routes, and both
+  Castling move modes before their browser workflows can finish.
+- Applied checkpointed no-reload streaming assertions to event, coordination,
+  audio, video, photo, ActivityPods project, and ForgeFed-local project
+  creation, so successful HTTP responses alone no longer prove live workflow
+  lifecycle behavior.
+- Added an owner-authorized native route update path and promoted Wanderer to
+  the dimensioned lifecycle gate: its browser now edits route fields through a
+  route-shaped form, receives the update over WebSocket, proves revised stock
+  Trail state, concurrently redelivers the signed Update four times without
+  duplication, and deletes the route from both applications.
+- Added checkpointed native-workflow stream assertions, allowing browser lanes
+  to require a post-action status frame while proving the open page did not
+  navigate or reload; earlier unrelated frames cannot satisfy the gate.
+- Added centralized browser streaming evidence to native workflow results;
+  every run now reports WebSocket connections and update frames, and the wide
+  matrix rejects lifecycle success without an authenticated connection and at
+  least one streamed status update across the platform workflow.
+- Wired runtime browser-task evidence into the wide federation verdict, so
+  missing browser execution, zero direct manipulation, zero instrument use,
+  browser errors, or backend HTTP 5xx responses cannot be hidden by a later
+  static human-workflow or local-authoring success marker.
+- Strengthened the shared native-workflow browser contract so editors must be
+  real multi-control instruments and upload/photo/model editors must contain
+  their file chooser; relabeled text fields and submit buttons no longer pass.
+- Tightened NeoDB private tracking evidence so completion state, rating, and
+  save actions are measured through the complete catalog state control instead
+  of treating one star button as the whole tracking workflow.
+- Tightened BookWyrm and NeoDB review workflows so star selection, review text,
+  and publication are measured through the complete review form rather than
+  counting only text entry after the rating was already chosen.
+- Tightened the Pixelfed browser workflow so image selection, description,
+  title, caption, and publication are measured through the complete photo
+  editor instead of treating one description field as the whole workflow.
+- Tightened the Flohmarkt browser workflow so photo upload, listing mode,
+  description, price, location, tags, marketplace consent, and publication are
+  tracked as one real marketplace editor instead of counting only the submit
+  button as native interaction.
+- Added explicit per-platform human-task contracts to the specialized
+  federation release gate, so a lane cannot keep passing after its defining
+  shelf, board, calendar, upload, issue, map, or interaction workflow drifts
+  out of its browser harness.
+- Made PeerTube unlike, dislike, and undo-dislike browser tasks explicit
+  contracts instead of deriving their acceptance names at runtime.
+- Fixed the Owncast local-video browser contract so its shared upload editor
+  and publish action are recognized as an Owncast workflow, with regression
+  coverage preventing source-only audits from hiding the runtime mismatch.
+- Tightened the Manyfold browser workflow so model creation only passes after
+  a user operates the complete upload editor and publishes the downloadable
+  model; interacting with a preview canvas alone is no longer sufficient.
+- Strengthened the Castling browser workflow gate so a waiting player's board
+  must receive the opponent's authoritative move in a relevant authenticated
+  WebSocket frame without navigating or reloading before the chess lane passes.
+- Fixed the wide federation matrix so it records and enforces specialized
+  local-origination evidence alongside the four remote-workflow layers;
+  missing, duplicate, failed, or untested stock-state and lifecycle results can
+  no longer disappear behind a successful adapter exit.
+- Extended the stock Owncast lane with browser-driven local channel creation,
+  video upload, playback-state verification, and deletion, while separately
+  requiring Owncast's documented featured-stream server API to reject and not
+  retain Unfathomably rather than confusing local video support with Owncast
+  native ingestion.
+- Extended the stock Bonfire lane so browser-authored offers must become one
+  native Proposal, ProposedIntent, and provider-owned Intent in Bonfire, and
+  authoritative deletion must remove that proposal from active stock state
+  before local-origination lifecycle evidence is promoted.
+- Fixed coordination authoring so plain-language offers and requests federate
+  as stock Bonfire proposals with stable ProposedIntent and Intent records,
+  ownership semantics, and native summary text instead of an incomplete flat
+  ValueFlows relationship.
+- Kept marketplace coordinates out of ordinary authoring controls, reduced
+  explicitly shared locations to an approximate area at the backend boundary,
+  and discarded coordinates when cross-marketplace delivery is not enabled.
+### Added
+- Added a browser-enforced local software-project workflow to the ForgeFed
+  compatibility lane, covering project creation, issue filing, resolve/reopen
+  state, exact status creation, and cleanup without disguising stock Forgejo's
+  current peer-software allowlist rejection as successful federation.
+- Extended the specialized-workflow release gate to local-authoring claims, so
+  a lane cannot report that users can create its native object unless the
+  current frontend builds and a browser manipulates its registered domain
+  instrument before the result is emitted.
+- Made the specialized browser-workflow standard require familiar domain
+  instruments rather than protocol notation, including drag-or-click chess
+  moves whose SAN serialization remains an internal Castling adapter detail.
+- Closed a native-workflow gate loophole so every defining action named by a
+  browser lane must carry interaction evidence from its own domain control;
+  one unrelated click can no longer make text-driven tasks look complete.
+- Extended the stock Gancio lane so a real browser creates an Event through
+  Unfathomably's calendar editor, Gancio must store and expose it as native
+  Event state, and a subsequent local Delete must remove that remote state.
+- Strengthened specialized-platform browser release gates so a workflow only
+  passes after an ordinary user manipulates its visible domain instrument;
+  protocol-shaped text fields and decorative controls no longer count as
+  chess boards, maps, media controls, ratings, libraries, or conversations.
+- Made direct manipulation a release requirement for specialized federation
+  workflows: browser lanes must now prove a visible, platform-appropriate
+  instrument such as a chessboard, map, calendar, media player, model viewport,
+  rating control, or project discussion before reporting a human-workflow pass.
+- Added an executable native-workflow contract self-test so hidden, mismatched,
+  or unregistered controls cannot satisfy a direct-workflow assertion.
+- Strengthened that contract so a specialized browser task must produce a real
+  click, input, change, drop, pointer, or keyboard interaction inside its
+  visible domain instrument, and rejects protocol/storage notation exposed as
+  a primary control instead of accepting a decorative workflow surface.
+- Added an explicit-click STL/OBJ viewer for Manyfold-style model resources,
+  including a local 3D canvas with rotate, zoom, and reset controls, bounded
+  downloads, safe URL checks, and deferred geometry loading. The browser lane
+  now proves that direct-manipulation workflow while continuing to fail the
+  separate stock-peer layer until Manyfold imports a locally authored model.
+- Added a browser-driven ActivityPods Project workflow that opens a native
+  Project from Worlds by its human title, discusses it without linked-data or
+  ActivityPub vocabulary, and requires the stock Project replies collection
+  to retain and later remove the resulting local reply.
+- Extended the Development browser gate through the complete local project
+  workflow: create a project workspace, file an issue from that project, move
+  the issue through resolved and reopened states with ordinary controls, and
+  verify that its repository context and final state remain authoritative.
+- Repaired the Bonfire ValueFlows stock lane to activate the official GraphQL
+  and ValueFlows schema extensions at the revisions pinned by Cooperation,
+  prove native EconomicEvent Create and Update state in both applications,
+  preserve unknown agreement data, and exercise tracking and contextual
+  discussion through the visible Coordination workflow. The lane remains red
+  for Bonfire's measured stock EconomicEvent Delete failure.
+- Replaced the generic numeric Worlds rating contract with a direct five-star
+  interaction and optional half-star refinement, matching the native NeoDB
+  browser gate while retaining the interoperable 1-10 stored rating.
+- Tightened specialized browser acceptance so every passing run must complete
+  a defining, per-ecosystem allowlisted direct-manipulation action that is also
+  required by that run. Finding a card, loading a page, opening a source link,
+  or submitting protocol vocabulary can no longer stand in for using a board,
+  shelf, player, calendar, gallery, map, listing,
+  library state, or coordination control. The release gate also inspects each
+  referenced browser driver so an uncontracted script cannot claim a human
+  workflow pass.
+- Made the specialized federation release contract cover ActivityPods and
+  classify its missing ordinary-user Project workflow as a required failure,
+  instead of treating linked-data transport and read-only presentation as a
+  complete native workflow.
+- Tightened specialized-platform federation acceptance so native workflow
+  lanes require ordinary-user direct manipulation, stock-peer application
+  state, and lifecycle proof instead of accepting protocol-form submissions;
+  this includes board-driven chess, guarded media playback, native event and
+  marketplace actions, and unambiguous per-platform matrix results.
+- Corrected Bonfire ValueFlows matrix reporting so a stock Cooperation build
+  that commits but cannot serialize a native EconomicEvent is an explicit
+  interoperability failure rather than a passing generic-ActivityPub lane.
+- Made Bonfire ValueFlows and ForgeFed native failures return nonzero process
+  status after their diagnostic reports, keeping direct harness execution
+  consistent with strict wide-matrix classification.
+- Clarified federation testing documentation so a four-layer result marker is
+  a measured outcome rather than an implicit pass, and recorded the exact
+  stock Bonfire serializer boundary that keeps ValueFlows support failed.
+- Added a release-gate native-workflow contract audit that rejects missing or
+  duplicate four-layer results, unexpected status drift, and contradictory
+  success summaries before starting the expensive stock federation matrix;
+  human and lifecycle passes must also follow current-FE browser execution and
+  final application log checks.
+- Added final crash-log checks to the Castling native workflow lane so its
+  board-driven browser and stock-game lifecycle cannot report success while
+  either application has emitted an unhandled runtime failure.
+- Added a privacy-preserving native Owncast player handoff: the backend derives
+  the official HTTPS embed endpoint from an approved directory origin, while
+  the frontend loads the non-autoplay player only after an explicit Play action.
+- Added explicit local PeerTube playback to received-video cards, with both
+  backend and frontend same-origin validation for remote embed URLs and no
+  iframe request until the viewer chooses Play.
+- Tightened native chess workflow acceptance so Castling coverage requires a
+  visible 8-by-8 board, visible pieces and legal destinations, click-to-move,
+  direct challenge submission, and a streamed authoritative board update;
+  notation fields and generic message-composer substitutes now fail the lane.
+- Added a browser-driven Mutual Aid coordination contract that requires plain
+  offer/request language, silent saving, contextual responses, and stock
+  ActivityPods reply retention. The test deliberately rejects ValueFlows and
+  ActivityPub vocabulary in the ordinary-user path.
+- Added browser-driven Mobilizon and Gancio event task contracts covering
+  title-based discovery, visible schedules and venues, calendar export,
+  attendance, leave, discussion, and visible reaction controls. Stock-peer
+  assertions now surround those browser actions so an API-only event test can
+  no longer stand in for the ordinary-user workflow.
+- Added a four-layer native federation acceptance contract covering wire
+  transport, stock-peer application state, ordinary-user browser workflows,
+  and lifecycle behavior. Specialized matrix lanes now fail unless all four
+  are proven, and the completed chess, books, cultural catalogue, 3D model,
+  marketplace, and route drivers exercise natural visual controls instead of
+  treating protocol URLs, coordinates, or notation fields as a usable UI.
+- Added a partial local-Create statistics index and hourly cache cadence so
+  compatibility and exact peer counts do not repeatedly compete with request
+  traffic on federation-heavy databases.
+- Added a concurrent partial activity index for Announce parent rendering so
+  Create and Update fallbacks do not repeatedly probe the multi-gigabyte
+  general object-reference index during timeline and notification requests.
+- Added a pinned stock Takahe federation lane covering asynchronous Person and
+  Group follows, group posting, posts, replies, images, favourites, boosts,
+  edits, polls, votes, deletes, and unfollows in both directions while reporting
+  its HTML-only advertised follower and following collection limitation.
+- Added a stock Loops federation lane using the official source and its native
+  MySQL, Redis, MinIO, Horizon, video-upload, and social APIs, covering
+  bidirectional follows, MP4 video posts, comments, nested replies, likes,
+  unlikes, repost delivery, deletes, and unfollow cleanup while explicitly
+  reporting current stock repost-route and reply-flattening limitations.
+- Added a stock Ghost 6 federation lane using Ghost's official ActivityPub
+  sidecar and native publication/social APIs, covering Articles, Notes,
+  bidirectional follows, replies, likes, reposts, deletes, and Group behavior
+  without registering disposable peers with public discovery services.
+- Added a stock Hollo/Fedify Docker federation lane covering supported setup,
+  OAuth, discovery, bidirectional follows, posts, replies, reactions, deletes,
+  unfollows, and Group actor behavior through the shared account-peer matrix.
 - Added private native-object workspace state for books, culture, audio, video,
   live streams, events, software projects, 3D models, marketplace listings,
   games, routes, and coordination records. Users can keep bounded progress,
@@ -17,6 +1160,180 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   counts now include those opted-in records.
 
 ### Fixed
+- Fixed locally authored ValueFlows proposals and commitments being presented
+  as sensitive posts by keeping their semantic `summary` wire-only, so ordinary
+  clients show the description and native lifecycle controls without a false
+  content-warning overlay while Bonfire peers still receive the proposal note.
+- Fixed the native workflow contract audit so conservatively runtime-gated
+  Bonfire result markers are validated in their measured form instead of being
+  rejected before the runtime-gate checks run.
+- Repaired the pinned stock Bonfire ValueFlows test build's stale
+  `Utils.maybe_to_map/1` calls using Bonfire Common's current `Enums` helper,
+  allowing delivered Proposal and Intent graphs to reach application state.
+- Updated the pinned stock Bonfire ValueFlows receiver for ProcessTree 0.3's
+  keyword-default API, preventing correctly parsed nested Proposal graphs from
+  crashing before application-state materialization.
+- Stopped the pinned ValueFlows remapper from treating ActivityStreams audience
+  fields as nested economic resources, preserving normal public/followers
+  addressing without sending collection wrappers into business-object checks.
+- Improved the Bonfire ValueFlows lane's failure diagnostics so missing remote
+  proposal state includes recent publisher jobs and bounded logs from both
+  applications instead of an unattributed polling timeout.
+- Preserved recent stock Bonfire receiver logs outside failed disposable smoke
+  stacks and selected diagnostics by the authored proposal title, preventing
+  high-volume UI warnings from hiding the actual federation exception.
+- Hardened custom-object validation for ActivityStreams type arrays by
+  bounding the array, validating every member, and preserving specialist
+  vocabulary alongside standard fallback types.
+- Fixed ActivityStreams type-array classification so multi-typed specialist
+  objects such as ValueFlows proposals reach the custom-object validator
+  instead of failing local creation with `validator_not_set`.
+- Preserved safe generic native-object API errors while logging bounded
+  pipeline diagnostics server-side, and made the Bonfire ValueFlows browser
+  lane capture those diagnostics when ordinary coordination authoring fails.
+- Improved coordination browser failures to include the backend's structured
+  response body, making native-object validation defects actionable instead of
+  reducing them to an unexplained HTTP status.
+- Fixed a race in the shared specialist browser contract so lazy-loaded Worlds
+  controls are allowed to render before the harness requires one visible,
+  enabled control, preventing false workflow failures on slower clean builds.
+- Kept the stock Bonfire ValueFlows lane running after an outbound native-object
+  limitation so supported Unfathomably authoring, stock application state,
+  browser lifecycle, and cleanup are still tested, while unavailable stock
+  EconomicEvent ActivityPub representation and the missing Cooperation
+  GraphQL aggregate used by Proposal publication are reported instead of being
+  mislabeled as successful interoperability.
+- Extended the Mutual Aid local-origination lane so a stock installed Pod
+  follows the browser author, requires a dual-typed ValueFlows and native
+  `maid:Offer` record, retains its Create and Delete through the real inbox,
+  and keeps the registered Mutual Aid application channels online before
+  dynamically promoting stock state or lifecycle evidence.
+- Made the native-origination contract audit recognize conservative runtime
+  stock gates for Funkwhale, Mobilizon, and PeerTube, require each gate to
+  begin as `not_tested` before promotion, and report runtime-gated lanes
+  separately from completed or genuinely missing evidence.
+- Strengthened specialized World workflow browser gates so a narrow action
+  control cannot hide visible FEN, move-coordinate, actor URI, raw location,
+  repository identity, or other protocol-shaped fields elsewhere in the
+  primary task UI; read-only diagnostics remain available in advanced
+  disclosures.
+- Replaced protocol-shaped audio publication with owned local music libraries:
+  users now create or choose a named library, while the backend manages the
+  Funkwhale-compatible Library actor, collection, attribution, follower
+  delivery, vocabulary context, Link-shaped audio resources, and Track
+  metadata without exposing actor URLs in the form.
+- Strengthened the stock Funkwhale lane so local origination passes only after
+  a browser creates/selects a library and stock Funkwhale follows it, persists
+  the authored Audio as Upload/Track state, and observes author deletion.
+- Reworked local event authoring around an ordinary Hosted by selector so users
+  can schedule events for groups they manage without entering ActivityPub
+  identifiers, while preserving organizer context through edits, enforcing
+  manager authority server-side, and emitting Mobilizon-compatible Group
+  attribution. The stock Mobilizon lane now requires browser-authored group
+  events to enter and leave Mobilizon's own calendar state.
+- Replaced free-text video channel metadata with managed local channel actors,
+  enforced owner/moderator publishing authority, restored PeerTube's native
+  channel-plus-author attribution on the wire, and extended the stock PeerTube
+  lane to prove imported local videos and author-originated deletion when its
+  server-follow workflow accepts the channel.
+- Split specialized federation reporting into interaction and origination
+  evidence, so playback or discovery success cannot conceal an untested local
+  authoring, stock-peer ingestion, or author-originated lifecycle path.
+- Added browser-driven PeerTube-world video authoring coverage using a real
+  MP4 upload, visible title, description, and channel controls, retained media
+  rendering, and local deletion while keeping stock channel ingestion marked
+  untested until native channel-actor semantics are implemented.
+- Added browser-driven Funkwhale-world audio authoring coverage using a real
+  MP3 upload, visible artist and album metadata, retained playable media, and
+  local deletion while keeping stock library ingestion explicitly untested.
+- Added browser-driven Mobilizon-world event authoring coverage through the
+  normal calendar editor and local deletion while keeping stock ingestion
+  untested until local organizer Group actors can be exercised honestly.
+- Added browser-driven mutual-aid authoring coverage through plain “I can
+  help” and “Give something” controls, exact single-status accounting, native
+  content retention, and local deletion without exposing ValueFlows jargon.
+- Added the same plain-language browser authoring proof to the Bonfire
+  ValueFlows lane while keeping stock acceptance distinct from its existing
+  Bonfire-originated EconomicEvent coverage.
+- Made newly created Worlds objects invalidate their specialized discovery
+  cache immediately, so projects, issues, listings, routes, and other native
+  records appear in their working view without a forced browser reload.
+- Expanded the development workflow gate to create a local project, file an
+  issue against it, and resolve and reopen that issue through visible owner
+  controls while preserving the project relationship in the native Ticket.
+- Fixed marketplace seller contact so a direct message remains a reply to the
+  listing status, allowing stock Flohmarkt to materialize it as native
+  Conversation state instead of receiving an unrelated direct post that only
+  happens to contain the listing URL.
+- Extended the Castling browser lane to keep the first player's board open
+  while a second authenticated browser plays the opponent move, requiring the
+  waiting board to update through authenticated streaming without a reload or
+  typed notation and verifying both moves in stock Castling application state.
+- Fixed the ForgeFed issue workflow so choosing `File issue` from a project
+  carries visible project context into the issue form and keeps the project URI
+  as internal submission metadata instead of asking users to retype it.
+- Clarified the generic game publisher as an announcement and finished-record
+  workflow, keeping live chess exclusively on the click-to-move board rather
+  than exposing FEN or notation as ordinary-user input.
+- Fixed strict frontend compilation for the mixed eager/lazy modal registry by
+  accepting both React component forms without weakening the modal map.
+- Upgraded the Pixelfed lane from API-only local mutations to visible
+  photographer follow, described-photo creation, gallery discovery, standard
+  lightbox viewing, favourite, reply, unfavourite, and unfollow workflows,
+  while stock Pixelfed continues to prove the resulting media and lifecycle
+  state.
+- Made the route-persistent audio player retain local status identity and emit
+  one federated Listen only after meaningful user-initiated playback, and
+  upgraded the Funkwhale lane to prove visible follow, search, playback,
+  favourite, unfavourite, and unfollow workflows against stock application
+  state.
+- Replaced the PeerTube lane's API-only local actions with a real frontend
+  workflow that follows the channel, finds a video by title, starts guarded
+  same-origin playback, reacts, replies, and unfollows through visible controls
+  while stock PeerTube proves each resulting application state.
+- Fixed idle status videos so the frontend does not trigger remote MP4 proxy
+  failures before playback, increased single-inbox publisher deadlines so Gun
+  connections can be returned cleanly, and completed Gun SOCKS teardown for
+  failed Tor negotiations.
+- Prevented large orphan-activity cleanup overrides from competing continuously
+  with browser and federation queries by lowering the hard batch and scan caps,
+  increasing the default continuation delay, and backing off longer after
+  expensive database pages.
+- Kept SSRF and private-address blocking intact for signed media-proxy URLs
+  while returning the local failed-image placeholder for image requests, so
+  stale private-origin avatars do not become broken browser resources.
+- Documented measured Ecto Repo pool sizing for federation-heavy source
+  installs, including PostgreSQL connection reserve and queue-pressure limits.
+- Classified ActivityPub receiver failures for blocked private-network targets
+  as terminal, preserving SSRF protections without repeatedly retrying
+  impossible incoming jobs.
+- Gave whole-activity federation fanout workers a configurable 60-second
+  deadline while preserving the 10-second single-inbox deadline, preventing
+  large recipient sets from being mistaken for stuck publisher deliveries.
+- Fixed rapid remote refollows from worker-driven peers such as Takahe that
+  reuse a Follow activity URI after Undo. Unfathomably now reruns only the
+  matching Follow side effects when the same actor has persisted that Undo and
+  no relationship remains, without weakening ordinary replay protection.
+- Added a one-time delayed delivery recovery for local ActivityPub follows that
+  remain pending after an asynchronous peer acknowledges the request while it
+  is still purging a previous relationship.
+- Fixed the shared account-peer federation matrix so worker-driven follow APIs
+  are judged by bounded relationship settlement instead of their stale
+  immediate response, preventing false unsupported results for Takahe Person
+  and Group follows.
+- Added canonical URLs to outgoing local ActivityPub objects when they do not
+  already advertise one, allowing Loops and similar video peers to target
+  later comments at imported Unfathomably posts.
+- Gave local RSA Multikey assertion methods a distinct verification-method ID
+  so JSON-LD processors do not merge them with the legacy `#main-key` PEM node
+  and make HTTP Signature keys unavailable.
+- Tightened shared stock-peer smoke account resolution so an unrelated first
+  search result cannot create a false federation pass or failure.
+- Embedded the maintained LitePub JSON-LD vocabulary in outbound ActivityPub
+  documents so strict peers such as Fedify can resolve actors without a nested
+  fetch to an instance-specific context URL.
+- Added an exact-host private-network fetch exception for isolated federation
+  labs while keeping production's default SSRF rejection intact.
 - Reconciled required native Nostr profile-recovery and community-discovery
   schedules after ConfigDB loading so stale Oban overrides cannot silently
   disable newly added maintenance workers.
@@ -511,6 +1828,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   allowing remote objects to opt themselves into ordinary timelines.
 
 ### Changed
+- Updated the ForgeFed compatibility boundary to stock Forgejo 16.0.3 and
+  stopped reporting its reproducible software-allowlist rejection as a
+  federation success. The lane now emits an explicit failed native-workflow
+  result until repositories and issues can cross into both applications.
 
 - Reduced federation delivery-health write pressure by persisting successful
   inbox health only when a host or endpoint actually transitions to healthy,

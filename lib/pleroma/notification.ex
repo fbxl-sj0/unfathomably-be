@@ -65,7 +65,7 @@ defmodule Pleroma.Notification do
     |> Repo.aggregate(:count, :id)
   end
 
-  @groupable_notification_types ~w{favourite follow reblog}
+  @groupable_notification_types ~w{favourite follow group_follow reblog}
   @group_bucket_seconds 12 * 60 * 60
 
   def groupable_notification_types, do: @groupable_notification_types
@@ -145,7 +145,8 @@ defmodule Pleroma.Notification do
     end
   end
 
-  defp group_target_id("follow", %{data: %{"object" => ap_id}}) do
+  defp group_target_id(type, %{data: %{"object" => ap_id}})
+       when type in ["follow", "group_follow"] do
     case User.get_cached_by_ap_id(ap_id) do
       %User{id: id} -> to_string(id)
       _ -> nil
@@ -162,6 +163,8 @@ defmodule Pleroma.Notification do
     favourite
     follow
     follow_request
+    group_follow
+    group_follow_request
     mention
     move
     pleroma:chat_mention
@@ -170,6 +173,7 @@ defmodule Pleroma.Notification do
     reblog
     poll
     status
+    update
     pleroma:participation_accepted
     pleroma:participation_request
     pleroma:event_reminder
@@ -208,7 +212,7 @@ defmodule Pleroma.Notification do
     {exclude_blocked_opts, exclude_notification_muted_opts}
   end
 
-  @objectless_notification_types ~w(follow follow_request)
+  @objectless_notification_types ~w(follow follow_request group_follow group_follow_request)
 
   def for_user_query(user, opts \\ %{}) do
     {exclude_blocked_opts, exclude_notification_muted_opts} =

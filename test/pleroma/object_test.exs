@@ -76,6 +76,7 @@ defmodule Pleroma.ObjectTest do
       assert object == cached_object
 
       Cachex.put(:web_resp_cache, URI.parse(object.data["id"]).path, "cofe")
+      Cachex.del(:object_cache, "object:#{object.data["id"]}")
 
       Object.delete(cached_object)
 

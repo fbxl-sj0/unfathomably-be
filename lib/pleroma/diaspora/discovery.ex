@@ -48,17 +48,20 @@ defmodule Pleroma.Diaspora.Discovery do
   end
 
   defp hcard_link(%{"links" => links}) when is_list(links) do
-    Enum.find_value(links, fn
-      %{"rel" => rel, "href" => href}
-      when rel in [
-             "http://microformats.org/profile/hcard",
-             "http://webfinger.net/rel/profile-page"
-           ] ->
-        if URL.public_https_url?(href), do: href
+    # Link order is not preference order. The ordinary profile page often
+    # comes first and may be a JavaScript shell without any hCard or key.
+    Enum.find_value(
+      ["http://microformats.org/profile/hcard", "http://webfinger.net/rel/profile-page"],
+      fn preferred ->
+        Enum.find_value(links, fn
+          %{"rel" => ^preferred, "href" => href} ->
+            safe_url(href)
 
-      _ ->
-        nil
-    end)
+          _ ->
+            nil
+        end)
+      end
+    )
   end
 
   defp hcard_link(_webfinger), do: nil

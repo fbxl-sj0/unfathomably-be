@@ -21,6 +21,7 @@ defmodule Pleroma.Web.ActivityPub.CustomObject do
 
   require Pleroma.Constants
 
+  alias Pleroma.Web.ActivityPub.CoordinationResponse
   alias Pleroma.Web.ActivityPub.CustomActivity
 
   @known_object_types ~w[
@@ -202,6 +203,7 @@ defmodule Pleroma.Web.ActivityPub.CustomObject do
     "release_date" => :release_date,
     "release_year" => :release_year,
     "repository" => :repository,
+    "remote_ticket" => :remote_ticket,
     "resource" => :resource,
     "route_kind" => :route_kind,
     "scale" => :scale,
@@ -210,6 +212,7 @@ defmodule Pleroma.Web.ActivityPub.CustomObject do
     "start_time" => :start_time,
     "state" => :state,
     "status" => :status,
+    "submission_state" => :submission_state,
     "subject" => :subject,
     "subtitle" => :subtitle,
     "tags" => :tags,
@@ -225,6 +228,7 @@ defmodule Pleroma.Web.ActivityPub.CustomObject do
     "hashAfter" => :hash_after,
     "hashBefore" => :hash_before,
     "latestVersion" => :latest_version,
+    "name" => :title,
     "postingRestrictedToMods" => :posting_restricted_to_mods,
     "protected" => :protected,
     "rating" => :rating,
@@ -244,6 +248,7 @@ defmodule Pleroma.Web.ActivityPub.CustomObject do
     "gpxUrl" => :gpx_url,
     "inReplyToBook" => :in_reply_to_book,
     "managedBy" => :managed_by,
+    "modelActor" => :model_actor,
     "resourceUrl" => :resource_url,
     "result" => :result,
     "target" => :target,
@@ -261,6 +266,19 @@ defmodule Pleroma.Web.ActivityPub.CustomObject do
 
   @spec internal_field() :: String.t()
   def internal_field, do: @internal_field
+
+  @doc "Returns true for a marked native-world object, including standard ActivityStreams types."
+  @spec native_object?(map()) :: boolean()
+  def native_object?(%{
+        "id" => id,
+        "type" => type,
+        @native_family_field => family,
+        @internal_field => %{"canonicalId" => id, "type" => type}
+      })
+      when is_binary(id) and is_binary(type) and family in @native_families,
+      do: true
+
+  def native_object?(_object), do: false
 
   @doc "Returns true when an object has a meaningful specialized presentation."
   @spec discoverable?(map()) :: boolean()
@@ -310,6 +328,8 @@ defmodule Pleroma.Web.ActivityPub.CustomObject do
   def custom_object?(_object), do: false
 
   @spec custom_type?(term()) :: boolean()
+  def custom_type?(types) when is_list(types), do: Enum.any?(types, &custom_type?/1)
+
   def custom_type?(type) when is_binary(type) do
     type != "" and
       type not in Pleroma.Constants.activity_types() and
@@ -495,12 +515,25 @@ defmodule Pleroma.Web.ActivityPub.CustomObject do
         context: reference_id(object["context"]),
         controls: presentation_controls(object, fields),
         fields: fields,
-        type: object["type"]
+        revision: object["updated"] || object["published"],
+        type: presentation_type(object)
       }
     end
   end
 
   def presentation(_object), do: nil
+
+  # ActivityPub permits type arrays when one object participates in several
+  # vocabularies. The bounded Mastodon extension deliberately exposes one
+  # primary string so existing clients do not have to understand JSON-LD type
+  # precedence. ValueFlows is selected explicitly because mutual-aid objects
+  # also carry a secondary maid type.
+  defp presentation_type(object) do
+    case valueflows_name(object) do
+      name when is_binary(name) -> "ValueFlows:#{name}"
+      _name -> Enum.find(List.wrap(object["type"]), &is_binary/1)
+    end
+  end
 
   defp presentation_controls(object, fields) do
     type = short_type(object["type"])
@@ -600,6 +633,7 @@ defmodule Pleroma.Web.ActivityPub.CustomObject do
     |> put_activitypods_presentation_fields(object)
     |> put_mutual_aid_presentation_fields(object)
     |> put_valueflows_presentation_fields(object)
+    |> put_coordination_response_fields(object)
     |> put_zenpub_presentation_fields(object)
     |> put_neodb_presentation_fields(object)
     |> put_audio_presentation_fields(object)
@@ -1040,6 +1074,33 @@ defmodule Pleroma.Web.ActivityPub.CustomObject do
   end
 
   defp put_valueflows_presentation_fields(fields, _object), do: fields
+
+  # Participation eligibility must match the publisher's interpretation of
+  # nested terms. These fields are derived from the object, not its NodeInfo.
+  defp put_coordination_response_fields(fields, object) do
+    proposal? =
+      valueflows_name(object) == "Proposal" or
+        Enum.any?(List.wrap(object["type"]), &Map.has_key?(@mutual_aid_types, &1))
+
+    if proposal? do
+      case CoordinationResponse.terms(object) do
+        {:ok, terms} ->
+          quantity = terms.quantity || %{}
+
+          fields
+          |> Map.put(:response_supported, true)
+          |> put_presentation_scalar(:response_quantity, quantity["hasNumericalValue"])
+          |> put_presentation_reference(:response_quantity_unit, quantity["hasUnit"])
+
+        {:error, reason} ->
+          fields
+          |> Map.put(:response_supported, false)
+          |> Map.put(:response_error, reason)
+      end
+    else
+      fields
+    end
+  end
 
   defp put_zenpub_presentation_fields(fields, object) do
     if zenpub_document?(object) do

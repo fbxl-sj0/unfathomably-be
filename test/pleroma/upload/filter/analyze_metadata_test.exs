@@ -44,4 +44,19 @@ defmodule Pleroma.Upload.Filter.AnalyzeMetadataTest do
 
     assert {:ok, :filtered, %{width: 480, height: 480}} = AnalyzeMetadata.filter(upload)
   end
+
+  test "adds stock audio publication metadata" do
+    upload = %Pleroma.Upload{
+      name: "recording.mp3",
+      content_type: "audio/mpeg",
+      path: Path.absname("test/fixtures/video.mp4"),
+      tempfile: Path.absname("test/fixtures/video.mp4")
+    }
+
+    assert {:ok, :filtered, metadata} = AnalyzeMetadata.filter(upload)
+    assert metadata.size > 0
+    assert metadata.bitrate > 0
+    assert String.starts_with?(metadata.duration, "PT")
+    assert String.ends_with?(metadata.duration, "S")
+  end
 end

@@ -23,7 +23,7 @@
 -export([handle/5]).
 -export([closing/4]).
 -export([close/4]).
-%% @todo down
+-export([down/1]).
 
 -record(socks_state, {
 	ref :: undefined | gun:stream_ref(),
@@ -205,3 +205,8 @@ closing(_, _, _, EvHandlerState) ->
 
 close(_, _, _, EvHandlerState) ->
 	EvHandlerState.
+
+%% SOCKS negotiation has no application streams to report when the transport
+%% closes. Gun still calls down/1 while disconnecting every protocol handler.
+down(_) ->
+	[].

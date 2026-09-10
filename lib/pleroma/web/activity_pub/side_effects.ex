@@ -26,6 +26,7 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
   alias Pleroma.Web.ActivityPub.ActorExtensions
   alias Pleroma.Web.ActivityPub.Builder
   alias Pleroma.Web.ActivityPub.CustomObject
+  alias Pleroma.Web.ActivityPub.ForgeFedOffer
   alias Pleroma.Web.ActivityPub.Pipeline
   alias Pleroma.Web.ActivityPub.Utils
   alias Pleroma.Web.Federator
@@ -67,7 +68,13 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
           QuoteAuthorization.accept_from_activity(activity, actor, object.data["result"])
 
         "Offer" ->
-          :ok
+          case ForgeFedOffer.accept(activity, actor, object.data["result"]) do
+            {:error, reason} ->
+              @logger.error("Could not apply ForgeFed Offer accept: #{inspect(reason)}")
+
+            _result ->
+              :ok
+          end
 
         _ ->
           handle_accepted(activity, actor)
@@ -106,7 +113,13 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
           QuoteAuthorization.reject_from_activity(activity, actor)
 
         "Offer" ->
-          :ok
+          case ForgeFedOffer.reject(activity, actor) do
+            {:error, reason} ->
+              @logger.error("Could not apply ForgeFed Offer reject: #{inspect(reason)}")
+
+            _result ->
+              :ok
+          end
 
         _type ->
           handle_rejected(activity, actor)
@@ -154,13 +167,13 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
            {_, {:ok, _, _}, _, _} <-
              {:following, follow_with_group_membership(follower, followed), follower, followed} do
         if followed.local && !followed.is_locked do
-          ensure_accept_or_reject(followed, object, "Accept")
+          ensure_accept_or_reject(follow_response_actor(followed), object, "Accept")
         else
           :ok
         end
       else
         {:following, {:error, _}, _follower, %User{} = followed} ->
-          ensure_accept_or_reject(followed, object, "Reject")
+          ensure_accept_or_reject(follow_response_actor(followed), object, "Reject")
 
         _ ->
           :ok
@@ -367,6 +380,7 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
         meta
       ) do
     Activity.delete_all_by_object_ap_id(deleted_ap_id)
+    maybe_stream_tombstone_delete(object)
     {:ok, object, meta}
   end
 
@@ -557,6 +571,21 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
     end
   end
 
+  # Funkwhale models a Library as a collection owned by an actor. Follow
+  # responses therefore come from attributedTo so stock peers can authenticate
+  # the signer through their ordinary Person/Application actor path.
+  defp follow_response_actor(
+         %User{
+           actor_type: "Library",
+           attributed_to_address: owner_ap_id
+         } = library
+       )
+       when is_binary(owner_ap_id) do
+    User.get_cached_by_ap_id(owner_ap_id) || library
+  end
+
+  defp follow_response_actor(%User{} = user), do: user
+
   defp insert_or_recover_response(response_data) do
     case Pipeline.common_pipeline(response_data, local: true) do
       {:ok, %Activity{} = response_activity, _meta} ->
@@ -628,12 +657,13 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
   end
 
   # Custom resources and process objects do not participate in status counts,
-  # pins, conversations, or timeline streams. Their authority can be expressed
-  # through owner or attributedTo without an actor field, so cleanup must stop
-  # after replacing the object with a Tombstone and removing linked activities.
+  # pins, or conversations. Their authority can be expressed through owner or
+  # attributedTo without an actor field. When the API exposed one as a status,
+  # however, its trusted status ID must still leave connected clients.
   defp delete_custom_resource(deleted_object, delete_activity) do
     case Object.delete(deleted_object) do
       {:ok, _tombstone, _activity} ->
+        maybe_stream_tombstone_delete(delete_activity)
         :ok
 
       _error ->
@@ -797,9 +827,15 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
       # ChatMessages are special, as they get streamed in handle_object_creation/3.
       # Other Create activities stream here so clients see Articles, Events,
       # Questions, and future object types without needing a release for each one.
-      if surface_as_new? && object.data["type"] != "ChatMessage" do
-        ap_streamer().stream_out(activity)
-      end
+      meta =
+        if surface_as_new? && object.data["type"] != "ChatMessage" do
+          # The surrounding pipeline transaction has not committed yet. Keep
+          # the loaded object in the deferred activity so rendering does not
+          # need another lookup, then fan it out from handle_after_transaction/1.
+          add_activitypub_streamable(meta, Map.put(activity, :object, object))
+        else
+          meta
+        end
 
       {:ok, activity, meta}
     else
@@ -1331,47 +1367,55 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
       end
 
     case orig_object do
-      %Object{data: %{"type" => type}} = orig_object
-      when type in Pleroma.Constants.updatable_object_types() ->
-        {:ok, _, updated} =
-          Object.Updater.do_update_and_invalidate_cache(orig_object, updated_object)
+      %Object{data: %{"type" => type}} = orig_object ->
+        cond do
+          # Native worlds intentionally use standard ActivityStreams types such
+          # as Audio and Video. Their internal marker must take precedence over
+          # the status updater or extension fields will be silently discarded.
+          CustomObject.native_object?(orig_object.data) or
+              CustomObject.custom_object?(orig_object.data) ->
+            handle_custom_update_object(
+              orig_object,
+              updated_object,
+              object,
+              meta,
+              orig_object_ap_id
+            )
 
-        if updated do
-          if meta[:local] != true do
-            QuoteAuthorization.reconcile_implicit_update(orig_object, updated_object)
-          end
+          type in Pleroma.Constants.updatable_object_types() ->
+            {:ok, _, updated} =
+              Object.Updater.do_update_and_invalidate_cache(
+                orig_object,
+                updated_object,
+                false,
+                allow_inherited_timestamp_order: meta[:inherited_known_update_timestamp] == true
+              )
 
-          object
-          |> update_activity_for_streaming(updated_object, meta)
-          |> ActivityPub.notify_and_stream()
+            if updated do
+              if meta[:local] != true do
+                QuoteAuthorization.reconcile_implicit_update(orig_object, updated_object)
+              end
+
+              object
+              |> update_activity_for_streaming(updated_object, meta)
+              |> ActivityPub.notify_and_stream()
+            end
+
+            {:ok, object, meta}
+
+          true ->
+            {:ok, object, meta}
         end
-
-        {:ok, object, meta}
 
       %Object{} = orig_object ->
         if CustomObject.custom_object?(orig_object.data) do
-          {:ok, _, updated} =
-            Object.Updater.do_custom_update_and_invalidate_cache(
-              orig_object,
-              updated_object,
-              allow_untimestamped: meta[:allow_untimestamped_update] == true,
-              allow_unversioned: meta[:allow_unversioned_custom_update] == true
-            )
-
-          if updated and CustomObject.timeline_object?(orig_object.data) do
-            object
-            |> update_activity_for_streaming(updated_object, meta)
-            |> ActivityPub.notify_and_stream()
-          end
-
-          meta =
-            if updated do
-              add_object_cache_refresh(meta, orig_object_ap_id)
-            else
-              meta
-            end
-
-          {:ok, object, meta}
+          handle_custom_update_object(
+            orig_object,
+            updated_object,
+            object,
+            meta,
+            orig_object_ap_id
+          )
         else
           {:ok, object, meta}
         end
@@ -1399,6 +1443,38 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
       _ ->
         {:ok, object, meta}
     end
+  end
+
+  defp handle_custom_update_object(
+         orig_object,
+         updated_object,
+         update_activity,
+         meta,
+         orig_object_ap_id
+       ) do
+    {:ok, _, updated} =
+      Object.Updater.do_custom_update_and_invalidate_cache(
+        orig_object,
+        updated_object,
+        allow_untimestamped: meta[:allow_untimestamped_update] == true,
+        allow_unversioned: meta[:allow_unversioned_custom_update] == true,
+        allow_inherited_timestamp_order: meta[:inherited_known_update_timestamp] == true
+      )
+
+    if updated and CustomObject.timeline_object?(orig_object.data) do
+      update_activity
+      |> update_activity_for_streaming(updated_object, meta)
+      |> ActivityPub.notify_and_stream()
+    end
+
+    meta =
+      if updated do
+        add_object_cache_refresh(meta, orig_object_ap_id)
+      else
+        meta
+      end
+
+    {:ok, update_activity, meta}
   end
 
   @doc false
@@ -1506,6 +1582,19 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
 
   # Nothing to do
   def handle_object_creation(object, _activity, meta), do: {:ok, object, meta}
+
+  # ObjectValidator only preserves deleted_activity_id after resolving the
+  # deleted object to a known activity. Embedded Tombstones therefore stream
+  # when an exact client-visible status can be removed, but opaque remote
+  # Tombstones remain silent rather than publishing a guessed identifier.
+  defp maybe_stream_tombstone_delete(
+         %Activity{data: %{"deleted_activity_id" => deleted_activity_id}} = delete
+       )
+       when is_binary(deleted_activity_id) do
+    ap_streamer().stream_out(delete)
+  end
+
+  defp maybe_stream_tombstone_delete(_delete), do: :ok
 
   defp chat_message_streamables(object, meta) do
     with %User{} = actor <- User.get_cached_by_ap_id(object.data["actor"]),
@@ -1650,6 +1739,19 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
     meta
   end
 
+  defp send_activitypub_streamables(meta) do
+    meta
+    |> Keyword.get(:activitypub_streamables, [])
+    |> Enum.each(fn activity -> ap_streamer().stream_out(activity) end)
+
+    meta
+  end
+
+  defp add_activitypub_streamable(meta, activity) do
+    existing = Keyword.get(meta, :activitypub_streamables, [])
+    Keyword.put(meta, :activitypub_streamables, [activity | existing])
+  end
+
   defp add_streamables(meta, streamables) do
     existing = Keyword.get(meta, :streamables, [])
 
@@ -1702,6 +1804,7 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
   def handle_after_transaction(meta) do
     meta
     |> refresh_object_caches()
+    |> send_activitypub_streamables()
     |> send_notifications()
     |> send_streamables()
   end

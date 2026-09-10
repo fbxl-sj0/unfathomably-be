@@ -199,6 +199,9 @@ defmodule Pleroma.Nostr.Identity do
         {:ok, user}
       end
     else
+      {:error, %Ecto.Changeset{}} -> {:error, :profile_update_validation_failed}
+      {:error, reason} when is_atom(reason) -> {:error, reason}
+      {:error, _reason} -> {:error, :profile_update_failed}
       _ -> {:error, :invalid_metadata}
     end
   end
@@ -713,13 +716,16 @@ defmodule Pleroma.Nostr.Identity do
         with {:ok, _candidate} <-
                Repo.insert(user, on_conflict: :nothing, conflict_target: :ap_id),
              %User{} = user <- Repo.get_by(User, ap_id: ap_id),
-             {:ok, entity} <-
+             {:ok, _entity_candidate} <-
                %Entity{}
                |> Entity.changeset(Map.put(entity_attrs, :user_id, user.id))
-               |> Repo.insert() do
+               |> Repo.insert(on_conflict: :nothing),
+             %Entity{user_id: entity_user_id} = entity <- mirror_entity(entity_attrs),
+             true <- entity_user_id == user.id do
           {user, entity}
         else
           nil -> Repo.rollback(:user_conflict)
+          false -> Repo.rollback(:identity_conflict)
           {:error, error} -> Repo.rollback(error)
         end
       end)
@@ -794,6 +800,14 @@ defmodule Pleroma.Nostr.Identity do
       %Entity{user: %User{} = user} -> {:ok, user}
       _ -> {:error, :could_not_create_identity}
     end
+  end
+
+  defp mirror_entity(%{group_id: group_id, relay_url: relay_url}) when is_binary(group_id) do
+    Repo.get_by(Entity, group_id: group_id, relay_url: relay_url)
+  end
+
+  defp mirror_entity(%{pubkey: pubkey}) do
+    Repo.one(from(entity in Entity, where: entity.pubkey == ^pubkey and is_nil(entity.group_id)))
   end
 
   defp update_user(user, attrs) do

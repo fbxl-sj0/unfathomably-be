@@ -97,6 +97,19 @@ defmodule Pleroma.Web.MastodonAPI.SubscriptionControllerTest do
       assert subscription.data == %{"alerts" => %{}}
     end
 
+    test "rejects non-HTTPS and private push destinations", %{conn: conn} do
+      for endpoint <- ["http://example.com/push", "https://127.0.0.1/private"] do
+        response =
+          conn
+          |> post("/api/v1/push/subscription", %{
+            "subscription" => Map.put(@sub, "endpoint", endpoint)
+          })
+          |> json_response(422)
+
+        assert response["error"]
+      end
+    end
+
     test "ignores unsupported types", %{conn: conn} do
       result =
         conn
@@ -150,6 +163,34 @@ defmodule Pleroma.Web.MastodonAPI.SubscriptionControllerTest do
                "id" => to_string(subscription.id),
                "server_key" => @server_key
              } == result
+    end
+
+    test "atomically replaces an existing subscription", %{conn: conn} do
+      params = %{
+        "data" => %{"alerts" => %{"mention" => true}},
+        "subscription" => @sub
+      }
+
+      conn
+      |> post("/api/v1/push/subscription", params)
+      |> json_response_and_validate_schema(200)
+
+      replacement_endpoint = "https://example.com/example/replacement"
+
+      result =
+        build_conn()
+        |> assign(:user, conn.assigns.user)
+        |> assign(:token, conn.assigns.token)
+        |> put_req_header("content-type", "application/json")
+        |> post("/api/v1/push/subscription", %{
+          params
+          | "subscription" => Map.put(@sub, "endpoint", replacement_endpoint)
+        })
+        |> json_response_and_validate_schema(200)
+
+      assert result["endpoint"] == replacement_endpoint
+      assert [subscription] = Pleroma.Repo.all(Subscription)
+      assert subscription.endpoint == replacement_endpoint
     end
   end
 

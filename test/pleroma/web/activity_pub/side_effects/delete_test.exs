@@ -22,6 +22,53 @@ defmodule Pleroma.Web.ActivityPub.SideEffects.DeleteTest do
   import Mox
   import Pleroma.Factory
 
+  test "streams embedded Tombstone deletes with an authoritative status id" do
+    delete = %Activity{
+      data: %{
+        "type" => "Delete",
+        "object" => %{
+          "id" => "https://remote.example/objects/native-object",
+          "type" => "Tombstone"
+        },
+        "deleted_activity_id" => "client-visible-status-id"
+      }
+    }
+
+    ActivityPubMock
+    |> expect(:stream_out, fn ^delete -> nil end)
+
+    assert {:ok, ^delete, _meta} = SideEffects.handle(delete)
+  end
+
+  test "streams a deleted direct resource when it had a client-visible status" do
+    author = insert(:user)
+    object_id = "#{author.ap_id}/objects/streamed-ticket"
+
+    assert {:ok, object} =
+             Object.create(%{
+               "attributedTo" => author.ap_id,
+               "content" => "A native issue exposed through the status API.",
+               "id" => object_id,
+               "name" => "Streamed native issue",
+               "type" => "Ticket"
+             })
+
+    delete = %Activity{
+      data: %{
+        "actor" => author.ap_id,
+        "deleted_activity_id" => "client-visible-ticket-status",
+        "object" => object_id,
+        "type" => "Delete"
+      }
+    }
+
+    ActivityPubMock
+    |> expect(:stream_out, fn ^delete -> nil end)
+
+    assert {:ok, ^delete, _meta} = SideEffects.handle(delete)
+    assert Object.get_by_id(object.id).data["type"] == "Tombstone"
+  end
+
   describe "user deletion" do
     setup do
       user = insert(:user)

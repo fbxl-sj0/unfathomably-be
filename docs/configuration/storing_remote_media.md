@@ -12,12 +12,12 @@ as soon as the post is received by your instance.
 
     location ~ ^/(media|proxy) {
         proxy_cache        pleroma_media_cache;
-        slice              1m;
-        proxy_cache_key    $host$uri$is_args$args$slice_range;
-        proxy_set_header   Range $slice_range;
+        proxy_cache_key    $host$uri$is_args$args;
         proxy_http_version 1.1;
-        proxy_cache_valid  206 301 302 304 1h;
+        proxy_cache_valid  301 302 304 1h;
         proxy_cache_valid  200 1y;
+        proxy_cache_bypass $http_authorization $http_range;
+        proxy_no_cache     $http_authorization $http_range;
         proxy_cache_use_stale error timeout invalid_header updating;
         proxy_ignore_client_abort on;
         proxy_buffering    on;
@@ -27,6 +27,12 @@ as soon as the post is received by your instance.
         proxy_pass         http://127.0.0.1:4000;
     }
 ```
+
+Byte-range requests intentionally bypass this cache. Remote servers do not
+all return fixed-size range responses, so nginx slicing can reject otherwise
+valid images or videos with `invalid range in slice response`. Passing the
+browser's range through also prevents a partial response from being cached as
+the complete object.
 
 ## Pleroma
 

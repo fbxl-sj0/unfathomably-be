@@ -848,6 +848,7 @@ defmodule Pleroma.Web.Router do
 
     get("/discovery/native-communities", NativeCommunityCatalogController, :index)
     get("/discovery/native/workflows", NativeDiscoveryController, :workflows)
+    get("/discovery/native-objects/:id/route-preview", NativeObjectController, :route_preview)
 
     get(
       "/discovery/native-objects/states/account/:id",
@@ -921,17 +922,21 @@ defmodule Pleroma.Web.Router do
     post("/groups", FederatedGroupController, :create)
     put("/groups/:id", FederatedGroupController, :update)
     delete("/groups/:id", FederatedGroupController, :delete)
+    get("/audio_libraries", AudioLibraryController, :index)
+    post("/audio_libraries", AudioLibraryController, :create)
     get("/groups/search", FederatedGroupController, :search)
     get("/discovery/targets", FederatedTargetController, :search)
     get("/discovery/native", NativeDiscoveryController, :index)
     get("/discovery/native-objects/catalog", NativeObjectController, :catalog)
     get("/discovery/native-objects/connectors", NativeObjectController, :connectors)
+    get("/discovery/native-objects/model-preview", NativeObjectController, :model_preview)
     get("/discovery/native-objects/resolve", NativeObjectController, :resolve)
     get("/discovery/native-objects/state", NativeObjectController, :workspace_state)
     get("/discovery/native-objects/states", NativeObjectController, :workspace_states)
     put("/discovery/native-objects/state", NativeObjectController, :put_workspace_state)
     delete("/discovery/native-objects/state", NativeObjectController, :delete_workspace_state)
     post("/discovery/native-objects", NativeObjectController, :create)
+    put("/discovery/native-objects/:id", NativeObjectController, :update)
     patch("/discovery/native-objects/:id/state", NativeObjectController, :transition)
     get("/groups/:id/membership_requests", FederatedGroupController, :membership_requests)
 
@@ -1199,6 +1204,7 @@ defmodule Pleroma.Web.Router do
     pipe_through([:accepts_html_json, :http_signature, :static_fe])
 
     get("/objects/:uuid", OStatus.OStatusController, :object)
+    get("/api/v1/trail/:uuid", ActivityPub.ActivityPubController, :object)
     get("/activities/:uuid", OStatus.OStatusController, :activity)
     get("/notice/:id", OStatus.OStatusController, :notice)
 
@@ -1289,6 +1295,7 @@ defmodule Pleroma.Web.Router do
     get("/users/:nickname/inbox", ActivityPubController, :read_inbox)
 
     get("/users/:nickname/outbox", ActivityPubController, :outbox)
+    get("/users/:nickname/library", ActivityPubController, :audio_library)
     get("/users/:nickname/books/:shelf", BookShelfController, :show)
     post("/users/:nickname/outbox", ActivityPubController, :update_outbox)
     post("/api/ap/upload_media", ActivityPubController, :upload_media)
@@ -1299,6 +1306,9 @@ defmodule Pleroma.Web.Router do
     get("/users/:nickname/collections/wall", AppendableCollectionController, :show)
     get("/users/:nickname/collections/featured", ActivityPubController, :pinned)
     get("/users/:nickname/collections/moderators", ActivityPubController, :moderators)
+    get("/objects/:uuid/music/:entity", ActivityPubController, :audio_entity)
+    get("/objects/:uuid/likes", ActivityPubController, :object_likes)
+    get("/objects/:uuid/dislikes", ActivityPubController, :object_dislikes)
     get("/objects/:uuid/replies", ActivityPubController, :object_replies)
     get("/contexts/:uuid", ActivityPubController, :context)
     get("/contexts/:uuid/items", ActivityPubController, :context_items)
@@ -1308,6 +1318,8 @@ defmodule Pleroma.Web.Router do
 
   scope "/", Pleroma.Web.ActivityPub do
     pipe_through(:activitypub)
+
+    get("/objects/:uuid/emojiReactions", ActivityPubController, :object_emoji_reactions)
 
     get(
       "/users/:nickname/followers_synchronization",

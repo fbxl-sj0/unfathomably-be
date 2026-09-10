@@ -397,6 +397,72 @@ defmodule Pleroma.Web.CommonAPITest do
       end
     end
 
+    test "it federates a delete when an executing delivery has an uncertain outcome" do
+      clear_config([:instance, :federating], true)
+
+      user = insert(:user)
+      {:ok, post} = CommonAPI.post(user, %{status: "delivery may already be remote"})
+      ap_id = post.data["id"]
+      job = enqueue_publish_one_job(ap_id)
+
+      Oban.Job
+      |> where([j], j.id == ^job.id)
+      |> Repo.update_all(set: [state: "executing"])
+
+      with_mock Pleroma.Web.Federator,
+        publish: fn _ -> :ok end do
+        assert {:ok, delete} = CommonAPI.delete(post.id, user)
+        assert delete.local
+        assert called(Pleroma.Web.Federator.publish(delete))
+      end
+
+      assert Repo.get!(Oban.Job, job.id).state == "cancelled"
+    end
+
+    test "it federates a delete after an attempted delivery despite a stale source marker" do
+      clear_config([:instance, :federating], true)
+
+      user = insert(:user)
+      {:ok, post} = CommonAPI.post(user, %{status: "delivery completed before its marker"})
+      ap_id = post.data["id"]
+      job = enqueue_publish_one_job(ap_id)
+
+      Oban.Job
+      |> where([j], j.id == ^job.id)
+      |> Repo.update_all(set: [attempt: 1, state: "completed"])
+
+      refute Activity.get_by_id(post.id).federated
+
+      with_mock Pleroma.Web.Federator,
+        publish: fn _ -> :ok end do
+        assert {:ok, delete} = CommonAPI.delete(post.id, user)
+        assert delete.local
+        assert called(Pleroma.Web.Federator.publish(delete))
+      end
+    end
+
+    test "it preserves trusted blind delivery routes when deleting a post" do
+      clear_config([:instance, :federating], true)
+
+      user = insert(:user)
+      connector = "https://market.example/inbox"
+      {:ok, post} = CommonAPI.post(user, %{status: "connector listing"})
+
+      post =
+        post
+        |> Ecto.Changeset.change(data: Map.put(post.data, "bcc", [connector]))
+        |> Repo.update!()
+
+      with_mock Pleroma.Web.Federator,
+        publish: fn _ -> :ok end do
+        assert {:ok, delete} = CommonAPI.delete(post.id, user)
+        assert delete.data["bcc"] == [connector]
+        refute connector in List.wrap(delete.data["to"])
+        refute connector in List.wrap(delete.data["cc"])
+        assert called(Pleroma.Web.Federator.publish(delete))
+      end
+    end
+
     test "it does not allow a user to delete posts from another user" do
       user = insert(:user)
       other_user = insert(:user)
@@ -1238,7 +1304,7 @@ defmodule Pleroma.Web.CommonAPITest do
       other_user = insert(:user)
       {:ok, activity} = CommonAPI.post(other_user, %{status: "bounded reactions"})
 
-      oversized = ":" <> String.duplicate("a", 100) <> ":"
+      oversized = ":" <> String.duplicate("a", 256) <> ":"
 
       assert {:error, _} = CommonAPI.react_with_emoji(activity.id, user, oversized)
       assert {:error, _} = CommonAPI.unreact_with_emoji(activity.id, user, oversized)

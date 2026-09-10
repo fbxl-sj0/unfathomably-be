@@ -10,7 +10,7 @@
 #   - subscribe only to mapped profiles and NIP-29 groups
 #   - enqueue verified-size relay events for normal bridge ingestion
 #   - publish bridge-signed events to the selected relay
-#   - reconnect after transport loss without affecting ActivityPub
+#   - keep idle connections alive and reconnect with bounded backoff
 #
 # This file intentionally does NOT decide which relays are approved, translate
 # events, or expose a local relay endpoint.
@@ -21,8 +21,8 @@ defmodule Pleroma.Nostr.RelayConnection do
   require Logger
 
   alias Pleroma.Config
-  alias Pleroma.Nostr.Bridge
   alias Pleroma.Nostr.RelayHub
+  alias Pleroma.Nostr.RelayManager
   alias Pleroma.Workers.NostrIngestWorker
 
   def child_spec(relay_url) do
@@ -37,14 +37,23 @@ defmodule Pleroma.Nostr.RelayConnection do
     WebSockex.start_link(
       relay_url,
       __MODULE__,
-      %{relay_url: relay_url, subscription_count: 0, requests: %{}},
+      %{
+        relay_url: relay_url,
+        keepalive_timer: nil,
+        subscription_count: 0,
+        subscription_filters: nil,
+        requests: %{}
+      },
       name: via(relay_url),
-      async: true
+      async: true,
+      handle_initial_conn_failure: true
     )
   end
 
   def publish(relay_url, event), do: WebSockex.cast(via(relay_url), {:publish, event})
-  def refresh(relay_url), do: WebSockex.cast(via(relay_url), :refresh)
+
+  def refresh(relay_url, filters) when is_list(filters),
+    do: WebSockex.cast(via(relay_url), {:refresh, Enum.filter(filters, &is_map/1)})
 
   def request(relay_url, subscription_id, filters, recipient, timeout_ms)
       when is_binary(subscription_id) and is_list(filters) and is_pid(recipient) and
@@ -70,88 +79,27 @@ defmodule Pleroma.Nostr.RelayConnection do
 
   @impl true
   def handle_connect(_connection_status, state) do
-    Logger.info("Nostr relay connected to #{state.relay_url}", relay: state.relay_url)
-    send(self(), :subscribe)
+    Logger.info("Nostr relay connected to #{state.relay_url} as #{inspect(self())}",
+      relay: state.relay_url
+    )
 
-    {:ok, %{state | subscription_count: 0, requests: %{}}}
+    RelayManager.refresh_connection(state.relay_url)
+
+    state =
+      state
+      |> cancel_keepalive()
+      |> Map.merge(%{subscription_count: 0, subscription_filters: nil, requests: %{}})
+      |> schedule_keepalive()
+
+    {:ok, state}
   end
 
   @impl true
   def handle_frame({:text, payload}, state) when is_binary(payload) do
     if byte_size(payload) <= max_event_bytes() do
       case Jason.decode(payload) do
-        {:ok, ["EVENT", subscription_id, event]}
-        when is_binary(subscription_id) and is_map(event) ->
-          case Map.get(state.requests, subscription_id) do
-            %{recipient: recipient} ->
-              send(
-                recipient,
-                {:nostr_relay_event, state.relay_url, subscription_id, event}
-              )
-
-            nil ->
-              NostrIngestWorker.enqueue_event(event, state.relay_url)
-          end
-
-        {:ok, ["EOSE", subscription_id]} when is_binary(subscription_id) ->
-          case Map.get(state.requests, subscription_id) do
-            %{recipient: recipient} ->
-              send(
-                recipient,
-                {:nostr_relay_eose, state.relay_url, subscription_id, :complete}
-              )
-
-              send(self(), {:close_request, subscription_id, :complete})
-
-            nil ->
-              :ok
-          end
-
-        {:ok, ["CLOSED", subscription_id, reason]}
-        when is_binary(subscription_id) and is_binary(reason) ->
-          case Map.get(state.requests, subscription_id) do
-            %{recipient: recipient} ->
-              send(
-                recipient,
-                {:nostr_relay_eose, state.relay_url, subscription_id, {:closed, reason}}
-              )
-
-              send(self(), {:drop_request, subscription_id})
-
-            nil ->
-              Logger.debug("Nostr relay subscription closed",
-                relay: state.relay_url,
-                subscription: subscription_id,
-                reason: reason
-              )
-          end
-
-        {:ok, ["OK", event_id, true, message]}
-        when is_binary(event_id) and is_binary(message) ->
-          Logger.debug("Nostr relay accepted event",
-            relay: state.relay_url,
-            event_id: event_id,
-            reason: message
-          )
-
-        {:ok, ["OK", event_id, false, message]}
-        when is_binary(event_id) and is_binary(message) ->
-          Logger.warning("Nostr relay rejected event",
-            relay: state.relay_url,
-            event_id: event_id,
-            reason: message
-          )
-
-        {:ok, ["AUTH", challenge]} when is_binary(challenge) ->
-          Logger.debug("Nostr relay offered optional client authentication",
-            relay: state.relay_url
-          )
-
-        {:ok, ["NOTICE", message]} when is_binary(message) ->
-          Logger.debug("Nostr relay notice", relay: state.relay_url, reason: message)
-
-        _other ->
-          :ok
+        {:ok, message} -> handle_message(message, state)
+        _error -> :ok
       end
     end
 
@@ -159,6 +107,76 @@ defmodule Pleroma.Nostr.RelayConnection do
   end
 
   def handle_frame(_frame, state), do: {:ok, state}
+
+  defp handle_message(["EVENT", subscription_id, event], state)
+       when is_binary(subscription_id) and is_map(event) do
+    case Map.get(state.requests, subscription_id) do
+      %{recipient: recipient} ->
+        send(recipient, {:nostr_relay_event, state.relay_url, subscription_id, event})
+
+      nil ->
+        NostrIngestWorker.enqueue_event(event, state.relay_url)
+    end
+  end
+
+  defp handle_message(["EOSE", subscription_id], state) when is_binary(subscription_id) do
+    case Map.get(state.requests, subscription_id) do
+      %{recipient: recipient} ->
+        send(recipient, {:nostr_relay_eose, state.relay_url, subscription_id, :complete})
+        send(self(), {:close_request, subscription_id, :complete})
+
+      nil ->
+        :ok
+    end
+  end
+
+  defp handle_message(["CLOSED", subscription_id, reason], state)
+       when is_binary(subscription_id) and is_binary(reason) do
+    case Map.get(state.requests, subscription_id) do
+      %{recipient: recipient} ->
+        send(
+          recipient,
+          {:nostr_relay_eose, state.relay_url, subscription_id, {:closed, reason}}
+        )
+
+        send(self(), {:drop_request, subscription_id})
+
+      nil ->
+        Logger.debug("Nostr relay subscription closed",
+          relay: state.relay_url,
+          subscription: subscription_id,
+          reason: reason
+        )
+    end
+  end
+
+  defp handle_message(["OK", event_id, true, message], state)
+       when is_binary(event_id) and is_binary(message) do
+    Logger.debug("Nostr relay accepted event",
+      relay: state.relay_url,
+      event_id: event_id,
+      reason: message
+    )
+  end
+
+  defp handle_message(["OK", event_id, false, message], state)
+       when is_binary(event_id) and is_binary(message) do
+    Logger.warning("Nostr relay rejected event",
+      relay: state.relay_url,
+      event_id: event_id,
+      reason: message
+    )
+  end
+
+  defp handle_message(["AUTH", challenge], state) when is_binary(challenge) do
+    Logger.debug("Nostr relay offered optional client authentication", relay: state.relay_url)
+  end
+
+  defp handle_message(["NOTICE", message], state) when is_binary(message) do
+    Logger.debug("Nostr relay notice", relay: state.relay_url, reason: message)
+  end
+
+  defp handle_message(_message, _state), do: :ok
 
   @impl true
   def handle_cast({:publish, event}, state) do
@@ -177,13 +195,17 @@ defmodule Pleroma.Nostr.RelayConnection do
     {:reply, {:text, frame}, %{state | requests: requests}}
   end
 
-  def handle_cast(:refresh, state) do
-    {:ok, schedule_subscriptions(state)}
+  def handle_cast({:refresh, filters}, state) when is_list(filters) do
+    if state.subscription_filters == filters do
+      {:ok, state}
+    else
+      {:ok, schedule_subscriptions(state, filters)}
+    end
   end
 
   @impl true
-  def handle_info(:subscribe, state) do
-    {:ok, schedule_subscriptions(state)}
+  def handle_info(:keepalive_ping, state) do
+    {:reply, :ping, schedule_keepalive(state)}
   end
 
   def handle_info({:close_subscription, subscription_id}, state) do
@@ -220,6 +242,8 @@ defmodule Pleroma.Nostr.RelayConnection do
 
   @impl true
   def handle_disconnect(status, state) do
+    state = cancel_keepalive(state)
+
     Enum.each(state.requests, fn {subscription_id, %{recipient: recipient, timer: timer}} ->
       Process.cancel_timer(timer)
 
@@ -229,22 +253,33 @@ defmodule Pleroma.Nostr.RelayConnection do
       )
     end)
 
-    Logger.debug("Nostr relay disconnected from #{state.relay_url}: #{inspect(status)}",
+    reconnect_delay = reconnect_delay_ms(status)
+
+    Logger.info(
+      "Nostr relay #{inspect(self())} disconnected; reconnecting in #{reconnect_delay}ms",
       relay: state.relay_url,
-      reason: inspect(status)
+      reason: inspect(Map.get(status, :reason), limit: 20, printable_limit: 500)
     )
 
-    {:reconnect, %{state | requests: %{}}}
+    Process.sleep(reconnect_delay)
+
+    {:reconnect, %{state | subscription_count: 0, subscription_filters: nil, requests: %{}}}
   end
 
-  defp schedule_subscriptions(state) do
+  @impl true
+  def terminate(reason, state) do
+    Logger.info("Nostr relay process #{inspect(self())} terminating",
+      relay: state.relay_url,
+      reason: inspect(reason, limit: 20, printable_limit: 500)
+    )
+  end
+
+  defp schedule_subscriptions(state, filters) do
     if state.subscription_count > 0 do
       Enum.each(0..(state.subscription_count - 1), fn index ->
         send(self(), {:close_subscription, subscription_id(index)})
       end)
     end
-
-    filters = Bridge.filters_for_relay(state.relay_url)
 
     filters
     |> Enum.with_index()
@@ -252,7 +287,11 @@ defmodule Pleroma.Nostr.RelayConnection do
       send(self(), {:subscribe_filter, subscription_id(index), filter})
     end)
 
-    %{state | subscription_count: length(filters)}
+    %{
+      state
+      | subscription_count: length(filters),
+        subscription_filters: filters
+    }
   end
 
   defp subscription_id(index), do: "unfathomably-#{index}"
@@ -265,6 +304,40 @@ defmodule Pleroma.Nostr.RelayConnection do
       {%{timer: timer}, requests} ->
         Process.cancel_timer(timer)
         %{state | requests: requests}
+    end
+  end
+
+  defp schedule_keepalive(state) do
+    state = cancel_keepalive(state)
+    timer = Process.send_after(self(), :keepalive_ping, keepalive_interval_ms())
+    %{state | keepalive_timer: timer}
+  end
+
+  defp cancel_keepalive(%{keepalive_timer: timer} = state) when is_reference(timer) do
+    Process.cancel_timer(timer)
+    %{state | keepalive_timer: nil}
+  end
+
+  defp cancel_keepalive(state), do: Map.put(state, :keepalive_timer, nil)
+
+  defp reconnect_delay_ms(status) do
+    attempt = status |> Map.get(:attempt_number, 1) |> max(1) |> min(7)
+    base = bounded_config(:relay_reconnect_base_ms, 500, 100, 5_000)
+    maximum = bounded_config(:relay_reconnect_max_ms, 30_000, base, 60_000)
+    delay = min(base * Integer.pow(2, attempt - 1), maximum)
+    jitter = :rand.uniform(max(div(delay, 5), 1)) - 1
+
+    min(delay + jitter, maximum)
+  end
+
+  defp keepalive_interval_ms do
+    bounded_config(:relay_keepalive_interval_ms, 25_000, 5_000, 60_000)
+  end
+
+  defp bounded_config(key, default, minimum, maximum) do
+    case Config.get([Pleroma.Nostr, key], default) do
+      value when is_integer(value) and value >= minimum and value <= maximum -> value
+      _other -> default
     end
   end
 

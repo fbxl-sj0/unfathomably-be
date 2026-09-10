@@ -61,6 +61,48 @@ defmodule Pleroma.Web.ActivityPub.GroupActivityVerifierTest do
              )
   end
 
+  test "rejects a wrapper-owned ID claiming a foreign actor before fetching" do
+    for type <- ~w(Create Update Delete Undo Like Add Remove Lock Flag) do
+      activity =
+        embedded_activity(
+          "https://group.example/activities/forged",
+          "https://victim.example/u/alice"
+        )
+        |> Map.put("type", type)
+
+      assert {:error, {:reject, :group_activity_origin_mismatch}} =
+               GroupActivityVerifier.canonicalize(group_announce(activity), activity, fn _ ->
+                 flunk("an inconsistent authority must not trigger a fetch")
+               end)
+    end
+  end
+
+  test "rejects a canonical response that changes its actor" do
+    activity =
+      embedded_activity("https://author.example/activities/1", "https://author.example/u/a")
+
+    canonical = Map.put(activity, "actor", "https://victim.example/u/a")
+
+    assert {:error, {:reject, :group_activity_origin_mismatch}} =
+             GroupActivityVerifier.canonicalize(group_announce(activity), activity, fn _ ->
+               {:ok, canonical}
+             end)
+  end
+
+  test "keeps group-owned moderation of remote objects available to normal validators" do
+    activity = %{
+      "id" => "https://group.example/activities/delete/1",
+      "actor" => @group,
+      "type" => "Delete",
+      "object" => "https://author.example/post/1"
+    }
+
+    assert {:ok, ^activity} =
+             GroupActivityVerifier.canonicalize(group_announce(activity), activity, fn _ ->
+               flunk("group moderation should not be fetched from the target author")
+             end)
+  end
+
   defp group_announce(activity) do
     %{
       "id" => @announce_id,

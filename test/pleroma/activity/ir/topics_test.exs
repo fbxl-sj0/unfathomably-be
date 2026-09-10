@@ -167,6 +167,25 @@ defmodule Pleroma.Activity.Ir.TopicsTest do
       assert "public:remote:media:audio.example" in topics
       assert "hashtag:music" in topics
     end
+
+    test "preserve public topics while a referenced Track is unavailable" do
+      activity = %Activity{
+        actor: "https://audio.example/users/listener",
+        local: false,
+        data: %{
+          "object" => "https://audio.example/tracks/not-hydrated-yet",
+          "to" => [Pleroma.Constants.as_public()],
+          "type" => "Listen"
+        }
+      }
+
+      topics = Topics.get_activity_topics(activity)
+
+      assert "public" in topics
+      assert "public:remote:audio.example" in topics
+      refute Enum.any?(topics, &String.starts_with?(&1, "hashtag:"))
+      refute Enum.any?(topics, &String.contains?(&1, ":media"))
+    end
   end
 
   describe "public visibility Announces" do

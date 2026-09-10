@@ -51,6 +51,99 @@ defmodule Pleroma.Web.PleromaAPI.EventControllerTest do
              } = json_response_and_validate_schema(conn, 200)
     end
 
+    test "creates a group-hosted event with Mobilizon organizer attribution", %{
+      conn: conn,
+      user: user
+    } do
+      group = insert(:user, actor_type: "Group", local: true)
+      assert {:ok, _membership} = Pleroma.GroupMembership.ensure_owner(group, user)
+
+      conn =
+        conn
+        |> put_req_header("content-type", "application/json")
+        |> post("/api/v1/pleroma/events", %{
+          "name" => "Community calendar event",
+          "start_time" => "2026-09-01T17:00:00.000Z",
+          "join_mode" => "free",
+          "group_id" => group.id
+        })
+
+      response = json_response_and_validate_schema(conn, 200)
+      activity = Pleroma.Activity.get_by_id_with_object(response["id"])
+
+      assert [group.ap_id] ==
+               Pleroma.Web.ActivityPub.Addressing.addressed_group_ap_ids(activity.object.data)
+
+      outgoing = Pleroma.Web.ActivityPub.Transmogrifier.prepare_object(activity.object.data)
+      assert outgoing["actor"] == user.ap_id
+      assert outgoing["attributedTo"] == group.ap_id
+      refute Map.has_key?(outgoing, "pleroma_internal")
+    end
+
+    test "keeps the group organizer when an event edit omits group_id", %{
+      conn: conn,
+      user: user
+    } do
+      group = insert(:user, actor_type: "Group", local: true)
+      assert {:ok, _membership} = Pleroma.GroupMembership.ensure_owner(group, user)
+
+      create_conn =
+        conn
+        |> put_req_header("content-type", "application/json")
+        |> post("/api/v1/pleroma/events", %{
+          "name" => "Community calendar event",
+          "start_time" => "2026-09-01T17:00:00.000Z",
+          "join_mode" => "free",
+          "group_id" => group.id
+        })
+
+      response = json_response_and_validate_schema(create_conn, 200)
+
+      create_conn
+      |> recycle()
+      |> put_req_header("content-type", "application/json")
+      |> put("/api/v1/pleroma/events/#{response["id"]}", %{
+        "name" => "Revised community calendar event",
+        "start_time" => "2026-09-01T18:00:00.000Z",
+        "join_mode" => "free"
+      })
+      |> json_response_and_validate_schema(200)
+
+      activity = Activity.get_by_id_with_object(response["id"])
+
+      assert activity.object.data["name"] == "Revised community calendar event"
+      assert group.ap_id in activity.object.data["to"]
+
+      assert [group.ap_id] ==
+               Pleroma.Web.ActivityPub.Addressing.addressed_group_ap_ids(activity.object.data)
+
+      outgoing = Pleroma.Web.ActivityPub.Transmogrifier.prepare_object(activity.object.data)
+      assert outgoing["attributedTo"] == group.ap_id
+    end
+
+    test "does not let an ordinary group member host an event", %{conn: conn, user: user} do
+      owner = insert(:user)
+      group = insert(:user, actor_type: "Group", local: true)
+      assert {:ok, _membership} = Pleroma.GroupMembership.ensure_owner(group, owner)
+
+      assert {:ok, _membership} =
+               Pleroma.GroupMembership.sync_directory_member(group, user, "user")
+
+      conn =
+        conn
+        |> put_req_header("content-type", "application/json")
+        |> post("/api/v1/pleroma/events", %{
+          "name" => "Unauthorized group event",
+          "start_time" => "2026-09-01T17:00:00.000Z",
+          "join_mode" => "free",
+          "group_id" => group.id
+        })
+
+      assert json_response_and_validate_schema(conn, 422) == %{
+               "error" => "Only group managers can host an event"
+             }
+    end
+
     test "can't create event that ends before its start", %{conn: conn} do
       conn =
         conn

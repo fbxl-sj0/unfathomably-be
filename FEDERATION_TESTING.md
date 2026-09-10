@@ -3,7 +3,153 @@
 This backend test regime borrows the useful habits from larger federated
 projects without copying their tooling wholesale.
 
+The dated runtime evidence ledger for the current specialized-object matrix is
+[`docs/NATIVE_WORKFLOW_RUNTIME_AUDIT_2026-08-29.md`](docs/NATIVE_WORKFLOW_RUNTIME_AUDIT_2026-08-29.md).
+It records the human workflow, stock application state, wire, and lifecycle
+result separately so protocol acceptance cannot stand in for a usable feature.
+
 ## Lanes
+
+Specialized federation has four separate acceptance layers. A lane only proves
+a complete native workflow when all four pass:
+
+1. Wire compatibility: the expected ActivityPub activities and objects cross
+   the network without being flattened or rejected.
+2. Stock-peer application state: the other platform shows the result in its
+   own database and ordinary interface, not merely in an inbox log.
+3. Ordinary-user workflow: Unfathomably users complete the task with the
+   domain's natural controls. Chess uses a board, routes use a map and GPX,
+   events use dates, places and attendance controls, and media uses players or
+   galleries. Protocol identifiers, URLs, coordinates, FEN, SAN, and similar
+   notation may exist as advanced fallbacks but cannot be the primary path.
+4. Lifecycle: the workflow covers the meaningful follow-up operations such as
+   updates, replies, reactions, retries, cancellation, deletion, or concurrent
+   state changes.
+
+The source contract names every defining human task for every specialized
+lane. Browser evidence must come from interaction inside the matching domain
+instrument, and every claimed task must remain in the lane's browser sources.
+An editor must contain multiple visible controls; photo, audio, video, and
+model editors must also contain the file chooser. Renaming a text field or
+submit button to sound native is not sufficient. The Castling lane additionally
+requires a complete board, legal click or drag movement, and a relevant
+authenticated stream frame that updates the opponent's already-open board
+without navigation or reload.
+
+The wide matrix parses every runtime `BROWSER_WORKFLOW_RESULT`, not just the
+adapter's final summary. Any specialized lane claiming a human workflow or
+local authoring must emit browser evidence with at least one completed task,
+direct action, natural instrument, and measured interaction. Missing evidence,
+browser errors, backend HTTP 5xx responses, or a zero-count result changes the
+adapter's effective result to failed even if a later static marker says passed.
+Each browser result also reports its authenticated WebSocket connections and
+received status update frames. Every run requires a connection, and a platform
+cannot report lifecycle success unless its browser runs received at least one
+`update` or `status.update` frame. Platform-specific lanes should add stronger
+causal checks where possible, as the Castling lane does for the exact opponent
+position.
+Drivers use a checkpoint immediately before the defining mutation and require
+a later streamed status update without a main-frame navigation. This prevents
+an earlier unrelated frame, polling response, or automatic page reload from
+being presented as live lifecycle behavior.
+The wide matrix requires at least one valid `NATIVE_WORKFLOW_STREAM` checkpoint
+for every platform reporting lifecycle success and rejects zero update events,
+non-zero navigation counts, malformed fields, or missing checkpoint evidence.
+
+The aggregate lifecycle result is being replaced with a dimensioned result as
+each stock lane gains deliberate evidence. A promoted lane emits exactly one
+`NATIVE_LIFECYCLE_RESULT` covering streaming, edits, understandable errors,
+retries, deletes, and concurrency. A dimension may be `not_supported` only
+after the harness measures the stock boundary; missing or merely untested
+behavior fails the adapter. Castling requires live board updates, stale-turn
+rejection, four concurrent signed move redeliveries, and explicit immutable-
+game edit and delete limitations. Wanderer requires browser-authored route
+creation and editing, no-reload streamed updates, invalid-GPX recovery, four
+concurrent signed Update redeliveries, singular stock Trail state, and deletion
+from both applications.
+
+The wide matrix also consumes the separate local-origination ledger. For every
+specialized lane it requires exactly one result for local authoring, stock-peer
+application state, and author-originated lifecycle. Missing, duplicate,
+`failed`, or `not_tested` evidence changes the adapter's effective result; it
+cannot be hidden by a zero process exit or by a successful reverse-direction
+workflow.
+
+The Ghost lane now covers the ordinary long-form publishing instrument rather
+than treating generic Note exchange as article support. A browser must enter a
+headline and complete article body in the Worlds editor, publish exactly one
+native `Article`, receive its authenticated stream update without a reload,
+and reopen that Article in an owner-only headline/body editor. The edit must
+preserve the canonical identity, audience, and exact editable source while
+streaming an authenticated update without a reload. Stock Ghost ActivityPub
+1.2.8 retains the original Article because its inbound `Update` handler accepts
+actor objects only and ignores Article/Note object updates; the lane records
+that peer behavior as `not_supported` rather than mistaking it for a delivery
+failure. Visible deletion still removes the retained Article from both
+applications. Four concurrent signed Create retries must retain one active
+Article, and four concurrent signed Delete retries must retain one terminally
+deleted Article without resurrection. Remote Article Update concurrency remains
+an explicit stock limitation rather than an untested lifecycle claim.
+
+Each specialized local adapter emits exactly one machine-readable
+`NATIVE_WORKFLOW_RESULT` after its measured work and final log checks. A lane
+is complete only when all four fields are `passed`; explicit `failed`,
+`not_tested`, and `not_supported` values keep diagnostic boundaries honest.
+The wide matrix fails specialized adapters that omit or weaken that result.
+`--allow-wire-only` is available for diagnostic runs, but it is not a
+release-quality result.
+
+Direct manipulation must be real rather than nominal. The chess browser lane
+requires 64 visible board squares, a visible piece, a visibly marked legal
+destination, click-to-move, an ordinary opponent chooser, and a streamed
+authoritative board update. A source-square field, destination-square field,
+SAN/FEN field, or generic message composer cannot substitute for those tasks.
+Apply the same standard to maps, calendars, shelves, media players, galleries,
+project boards, and offer/request actions: the test must operate the interface
+people normally use for that object type.
+
+The `forgefed` lane remains a monitored Forgejo incompatibility. It runs the
+supported stock Forgejo release, proves its software-name allowlist rejection,
+and emits an explicitly failed native result rather than spoofing NodeInfo.
+WebFinger, NodeInfo, and repository actor routes alone do not prove a usable
+project or issue workflow.
+
+The separate `vervis` lane runs the official stock Vervis release. Against an
+initialized stock tracker it proves resource discovery, the visible File issue
+workflow, a causal authenticated stream update, the singular Ticket Offer,
+matching Accept.result, incremented native Vervis ticket state, and the
+authoritative accepted ticket in both browser interfaces. A clean Vervis 0.1
+peer currently verifies a new Person without publishing the Create-self record
+that its own Factory grant requires. The lane reports that measured stock
+provisioning limitation explicitly and is therefore opt-in rather than part of
+the default local adapter list. It must not manufacture the missing Vervis row
+or report a clean-peer pass. Forgejo's lane likewise remains failed until its
+unmodified stock peer accepts the full repository and issue lifecycle.
+
+Bonfire ValueFlows now activates the official `bonfire_api_graphql` and
+`bonfire_valueflows_api_schema` extensions at the exact revisions recorded in
+the pinned Cooperation lockfile. The lane requires a native EconomicEvent to
+exist in Bonfire, retain its ValueFlows fields in Unfathomably, appear as a
+plain-language recorded activity, survive an authoritative update, and accept
+a browser-authored contextual discussion that Bonfire records against the
+same event. It remains red only at the measured stock EconomicEvent Delete
+boundary: the pinned Bonfire `APActivities` API cannot complete that deletion.
+Generic Notes, follows, replies, and Likes still do not substitute for the
+native checks.
+
+The reverse Bonfire path begins conservatively as `not_tested`. A browser must
+publish an offer with the ordinary offer/request editor. Bonfire must then
+retain exactly one native `Proposal`, one linking `ProposedIntent`, and one
+provider-owned `Intent`, including their canonical fragment identifiers. The
+author's Delete must leave no active Bonfire proposal before the lane promotes
+stock application state or lifecycle. An accepted inbox delivery is not
+enough.
+
+`python3 build_scripts/unfathomably-pinned-mix-lock-test.py`
+
+Protects the reproducible Bonfire extension bootstrap. Missing, ambiguous, or
+conflicting lockfile revisions fail instead of silently testing a moving
+branch.
 
 `mix strict`
 
@@ -17,17 +163,61 @@ classification, source item normalization, and local group creation.
 
 `build_scripts/unfathomably-wide-federation-smoke.sh`
 
-Runs the broad compatibility lane across 25 disposable peer adapters: Discourse,
-FediGroups, Friendica, Funkwhale, Gancio, GoToSocial, Hubzilla, Iceshrimp,
-Lemmy, Mastodon, Mbin, Misskey, Mitra, Mobilizon, NodeBB, Owncast, PeerTube,
-PieFed, Pixelfed, Postmarks, Sharkey, snac, wafrn, WordPress, and WriteFreely.
-The default local list is the 11 newest adapters; set
+Runs the broad compatibility lane across 47 selectable disposable peer
+adapters. The default local list is a 29-peer high-signal set that now includes
+stock Hollo/Fedify, Ghost, Loops, and Takahe alongside the established social, group, event, media,
+publishing, marketplace, and native-object peers. Set
 `FEDERATION_WIDE_LOCAL_PLATFORMS` or use `--local-platforms` to select any
 combination from the complete set. The runner builds the checked-in
 `unfathomably-elixir-smoke:otp28` image automatically before local peers run,
 so a separate unpublished image-preparation step is not required. A custom
 prebuilt image can still be selected with `UNFATHOMABLY_SMOKE_IMAGE` or
 `SMOKE_IMAGE`.
+
+`build_scripts/unfathomably-hollo-smoke.sh`
+
+Runs the official stock Hollo image against a disposable Unfathomably instance
+through Hollo's supported setup, account, and OAuth flows. It covers discovery,
+follows, posts, replies, favourites, unfavourites, deletes, unfollows, and Group
+actor behavior in both supported directions while exercising Fedify's modern
+signature, integrity-proof, collection, and visibility stack.
+
+`build_scripts/unfathomably-ghost-smoke.sh`
+
+Runs stock Ghost 6 with its official ActivityPub service, migration image, and
+MySQL topology. It uses Ghost's normal owner setup, publication API, and signed
+identity-token API to cover Articles, native Notes, bidirectional follows,
+replies, likes, reposts, deletes, and Unfathomably Group participation. Public
+Explore, IndexNow, and update calls are disabled for the disposable peer.
+The browser-driven Article lane also proves local owner editing, exact source
+recovery, identity preservation, and no-reload streaming. Ghost ActivityPub
+1.2.8's actor-only inbound `Update` handler is reported as an explicit stock
+limitation for remote Article revisions. Concurrent signed Create and Delete
+redelivery must converge on one stock Article row, proving retry idempotence and
+terminal deletion without claiming unsupported remote edit concurrency.
+
+`build_scripts/unfathomably-loops-smoke.sh`
+
+Builds the pinned official Loops source when necessary and runs its normal
+MySQL, Redis, MinIO, Horizon, and HTTPS topology on an isolated public-looking
+Docker subnet. The lane covers bidirectional account follows, native MP4 video
+posts, comments, nested replies, likes, unlikes, repost delivery, deletes, and
+unfollow cleanup. It verifies asynchronous state in both databases and reports
+the current stock limitations: native repost routes refer to controller methods
+that do not exist, and a remote nested reply on an imported remote video is
+stored as a top-level Loops comment instead of a reply.
+
+`build_scripts/unfathomably-takahe-smoke.sh`
+
+Builds the pinned final official Takahe source revision and runs its normal
+PostgreSQL, stator, shared-media, and verified-HTTPS topology. The lane covers
+Person and Group discovery and follows, top-level group mention posting,
+posts, replies, images, favourites, boosts, edits, polls, votes, deletes, and
+unfollows in both directions. Takahe returns a pre-worker relationship snapshot
+from follow endpoints, so the shared matrix waits for its bounded stator state
+transition rather than misclassifying queued work as unsupported. The lane also
+records that stock Takahe advertises follower and following collection URLs but
+returns HTML for them even when ActivityPub JSON is requested.
 
 Each peer records its supported and explicitly unsupported behavior in the
 same capability matrix. Public-target checks can prove local discovery,
@@ -183,6 +373,13 @@ capability probe because stock upload deletion can leave the ActivityPub track
 object visible. Funkwhale's stock behavior around generic account follows and
 forum-style `Group` actors is reported explicitly instead of being treated as
 silent group coverage.
+
+The local-origination side uses the ordinary Worlds controls rather than wire
+notation. A browser creates and selects a named music library, uploads and
+describes a track, and publishes it. Stock Funkwhale must fetch and follow the
+Library through its own API, persist the resulting Audio as real Upload/Track
+application state, and remove playable state after the local author deletes it.
+The lane cannot report local origination success from inbox delivery alone.
 
 ## What this is meant to catch
 
@@ -409,7 +606,7 @@ explicit adapter results rather than being hidden as generic success.
 | Mitra | Subscription/payment metadata layered onto microblog ActivityPub | Keep payment and chain-specific state out of the generic status model until a stable portable consumer exists. Test profiles, posts, reactions, moderation, and lifecycle without inventing wallet UX. |
 | Mobilizon | Groups, Events, Places, event comments, and RSVP `Join`/`Leave` | Reuse the existing event card and RSVP controls. Test Join, Accept, Leave, event comments, deletes, group follows, and reports across the boundary. |
 | NodeBB | Forum category actors, topics, and NodeBB profile fields | Treat categories as groups and topics as threaded status roots. Keep NodeBB-only administration outside the product UI. |
-| Owncast | `Service` actor and live-stream lifecycle/preview metadata | Render a native live-stream preview and retain Service actor identity. Treat transient `Offer`, `View`, and `Leave` receipts as lifecycle signals, not posts. |
+| Owncast | `Service` actor and live-stream lifecycle/preview metadata | Render a native live-stream preview and retain Service actor identity. Prove local channel video upload and deletion separately, then use Owncast's stock featured-server API to measure that Unfathomably is not an Owncast broadcaster instead of leaving local authoring untested. Treat transient `Offer`, `View`, and `Leave` receipts as lifecycle signals, not posts. |
 | PeerTube | Channel groups, `Video`, comments, and video `Dislike` | Reuse media cards and status dislikes. Test Unfathomably `Dislike`/`Undo Dislike`, comments, comment deletes, video delete, and channel follow behavior. Stock PeerTube exposes local-user rates on local videos through aggregate ActivityPub collections and broadcasts a `Video` update rather than sending an individual `Dislike`/`Undo Dislike`, so the reverse per-user action is explicitly unsupported. |
 | PieFed | Community actors, threaded content, and signed vote activities | Promote native downvotes as status dislikes. Test group posts, comments, deletes, votes, downvotes, and undo in both directions. Current PieFed main stores new downvotes with zero effect. It removes Unfathomably's voter row after `Undo Dislike` but leaves its aggregate counter stale; for its own downvote, `score: 0` cannot reverse the row and queues another `Dislike` instead of `Undo`. The adapter proves row removal in the first direction and duplicate idempotency in the second while reporting both stock-peer defects explicitly. |
 | Pixelfed | Photo-first posts and media-centric profiles | Reuse the attachment/gallery UI and verify real image attachment federation in both directions. Keep Pixelfed collections outside scope until they have portable wire semantics. |

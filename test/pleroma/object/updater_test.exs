@@ -149,5 +149,66 @@ defmodule Pleroma.Object.UpdaterTest do
 
       assert Object.get_by_id(original.id).data["content"] == "newer edit"
     end
+
+    test "orders inherited whole-second updates inside the object lock" do
+      original = insert(:note)
+      {:ok, published, _offset} = DateTime.from_iso8601(original.data["published"])
+      timestamp = published |> DateTime.add(1, :second) |> DateTime.to_iso8601()
+
+      first_update =
+        original.data
+        |> Map.put("content", "first same-second edit")
+        |> Map.put("updated", timestamp)
+
+      second_update = Map.put(first_update, "content", "second same-second edit")
+
+      assert {:ok, _object, true} =
+               Updater.do_update_and_invalidate_cache(original, first_update)
+
+      assert {:ok, updated_object, true} =
+               Updater.do_update_and_invalidate_cache(
+                 original,
+                 second_update,
+                 false,
+                 allow_inherited_timestamp_order: true
+               )
+
+      assert updated_object.data["content"] == "second same-second edit"
+      assert {:ok, updated_at, _offset} = DateTime.from_iso8601(updated_object.data["updated"])
+      assert {:ok, first_at, _offset} = DateTime.from_iso8601(timestamp)
+      assert DateTime.compare(updated_at, first_at) == :gt
+    end
+  end
+
+  describe "do_custom_update_and_invalidate_cache/3" do
+    test "orders inherited whole-second native updates after serialization" do
+      original = insert(:note)
+      {:ok, published, _offset} = DateTime.from_iso8601(original.data["published"])
+      timestamp = published |> DateTime.add(1, :second) |> DateTime.to_iso8601()
+
+      first_update =
+        original.data
+        |> Map.put("content", "first native edit")
+        |> Map.put("updated", timestamp)
+
+      second_update = Map.put(first_update, "content", "second native edit")
+
+      assert {:ok, first_object, true} =
+               Updater.do_custom_update_and_invalidate_cache(original, first_update)
+
+      assert {:ok, updated_object, true} =
+               Updater.do_custom_update_and_invalidate_cache(
+                 first_object,
+                 second_update,
+                 allow_inherited_timestamp_order: true
+               )
+
+      assert updated_object.data["content"] == "second native edit"
+      assert {:ok, updated_at, _offset} = DateTime.from_iso8601(updated_object.data["updated"])
+      assert {:ok, first_at, _offset} = DateTime.from_iso8601(timestamp)
+      assert DateTime.compare(updated_at, first_at) == :gt
+    end
   end
 end
+
+# end of updater_test.exs

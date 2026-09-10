@@ -43,6 +43,20 @@ defmodule Pleroma.User.DeleteRecipientTest do
     quote = insert(:note, user: quote_actor, data: %{"quoteUrl" => parent.data["id"]})
     insert(:note_activity, user: quote_actor, note: quote)
 
+    quote_uri_actor = insert(:user, local: false)
+    quote_uri = insert(:note, user: quote_uri_actor, data: %{"quoteUri" => parent.data["id"]})
+    insert(:note_activity, user: quote_uri_actor, note: quote_uri)
+
+    misskey_quote_actor = insert(:user, local: false)
+
+    misskey_quote =
+      insert(:note,
+        user: misskey_quote_actor,
+        data: %{"_misskey_quote" => parent.data["id"]}
+      )
+
+    insert(:note_activity, user: misskey_quote_actor, note: misskey_quote)
+
     local_actor = insert(:user)
 
     insert(:activity,
@@ -57,7 +71,14 @@ defmodule Pleroma.User.DeleteRecipientTest do
       |> MapSet.new()
 
     assert actor_ids ==
-             MapSet.new([reply_actor.id, boost_actor.id, reaction_actor.id, quote_actor.id])
+             MapSet.new([
+               reply_actor.id,
+               boost_actor.id,
+               reaction_actor.id,
+               quote_actor.id,
+               quote_uri_actor.id,
+               misskey_quote_actor.id
+             ])
   end
 
   test "rejects malformed object identifiers without querying" do

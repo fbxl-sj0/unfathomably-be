@@ -192,6 +192,7 @@ defmodule Pleroma.Application do
       build_cachex("nostr_relay_info", default_ttl: :timer.hours(6), limit: 128),
       build_cachex("nostr_search", default_ttl: :timer.minutes(5), limit: 500),
       build_cachex("http_signature_format", default_ttl: :timer.hours(24), limit: 5_000),
+      build_cachex("shared_signature_key", default_ttl: :timer.seconds(30), limit: 5_000),
       build_cachex("host_meta", default_ttl: :timer.minutes(120), limit: 5000)
     ]
   end

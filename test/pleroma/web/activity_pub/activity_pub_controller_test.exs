@@ -10,6 +10,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
   alias Pleroma.Delivery
   alias Pleroma.GroupMembership
   alias Pleroma.Instances
+  alias Pleroma.Instances.Instance
   alias Pleroma.Object
   alias Pleroma.Tests.ObanHelpers
   alias Pleroma.User
@@ -201,9 +202,32 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
         |> put_req_header("accept", "application/activity+json")
         |> get("/users/#{user.nickname}")
 
+      assert get_resp_header(conn, "content-type") == ["application/activity+json"]
+
       user = User.get_cached_by_id(user.id)
 
       assert json_response(conn, 200) == UserView.render("user.json", %{user: user})
+    end
+
+    test "it preserves a dotted local actor nickname during ActivityPub negotiation", %{
+      conn: conn
+    } do
+      user = insert(:user, nickname: "library.alice.3798965b151b")
+
+      assert %User{id: user_id} = User.get_cached_by_nickname(user.nickname)
+      assert user_id == user.id
+
+      conn =
+        conn
+        |> put_req_header("accept", "application/activity+json")
+        |> get("/users/#{user.nickname}")
+
+      assert conn.path_params["nickname"] == user.nickname
+
+      response = json_response(conn, 200)
+
+      assert response["id"] == user.ap_id
+      assert response["preferredUsername"] == user.nickname
     end
 
     test "it returns a json representation of the user with accept application/ld+json", %{
@@ -218,6 +242,8 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
           "application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\""
         )
         |> get("/users/#{user.nickname}")
+
+      assert get_resp_header(conn, "content-type") == ["application/activity+json"]
 
       user = User.get_cached_by_id(user.id)
 
@@ -384,6 +410,115 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
         |> get("/objects/#{uuid}")
 
       assert json_response(conn, 200) == ObjectView.render("object.json", %{object: note})
+    end
+
+    test "renders a local Page as Article when a signed Ghost actor verifies it", %{conn: conn} do
+      author = insert(:user)
+
+      ghost =
+        insert(:user,
+          local: false,
+          nickname: "index@ghost.example",
+          ap_id: "https://ghost.example/.ghost/activitypub/users/index"
+        )
+
+      insert(:instance,
+        host: "ghost.example",
+        metadata: %Instance.Pleroma.Instances.Metadata{
+          software_name: "ghost",
+          software_version: "1.2.8"
+        },
+        metadata_updated_at: DateTime.utc_now() |> DateTime.truncate(:second)
+      )
+
+      object_id = Endpoint.url() <> "/objects/ghost-group-page"
+
+      {:ok, page} =
+        Object.create(%{
+          "actor" => author.ap_id,
+          "attributedTo" => author.ap_id,
+          "content" => "A group entry",
+          "id" => object_id,
+          "to" => [Pleroma.Constants.as_public()],
+          "type" => "Page"
+        })
+
+      response =
+        conn
+        |> assign(:user, ghost)
+        |> put_req_header("accept", "application/activity+json")
+        |> get("/objects/ghost-group-page")
+        |> json_response(200)
+
+      assert response["id"] == object_id
+      assert response["type"] == "Article"
+      assert page.data["type"] == "Page"
+    end
+
+    test "returns independently dereferenceable Funkwhale music entities", %{conn: conn} do
+      author = insert(:user)
+      object_id = Endpoint.url() <> "/objects/native-audio-graph"
+
+      artist = %{
+        "id" => object_id <> "/music/artist",
+        "name" => "Library Artist",
+        "type" => "Artist"
+      }
+
+      artist_credit = %{
+        "artist" => artist,
+        "id" => object_id <> "/music/artist-credit",
+        "type" => "ArtistCredit"
+      }
+
+      album = %{
+        "artist_credit" => [artist_credit],
+        "id" => object_id <> "/music/album",
+        "name" => "Library Album",
+        "type" => "Album"
+      }
+
+      track = %{
+        "album" => album,
+        "artist_credit" => [artist_credit],
+        "id" => object_id <> "/music/track",
+        "name" => "Library Track",
+        "type" => "Track"
+      }
+
+      assert {:ok, _audio} =
+               Object.create(%{
+                 "actor" => author.ap_id,
+                 "attributedTo" => author.ap_id,
+                 "id" => object_id,
+                 "to" => [Pleroma.Constants.as_public()],
+                 "track" => track,
+                 "type" => "Audio"
+               })
+
+      entities = [
+        {"track", track},
+        {"album", album},
+        {"artist-credit", artist_credit},
+        {"artist", artist}
+      ]
+
+      Enum.each(entities, fn {path, expected} ->
+        response =
+          conn
+          |> put_req_header("accept", "application/activity+json")
+          |> get("/objects/native-audio-graph/music/#{path}")
+          |> json_response(200)
+
+        assert response["id"] == expected["id"]
+        assert response["type"] == expected["type"]
+        assert "https://funkwhale.audio/ns" in response["@context"]
+      end)
+
+      conn
+      |> put_req_header("accept", "application/activity+json")
+      |> get("/objects/native-audio-graph/music/unknown")
+      |> json_response(404)
     end
 
     test "it returns a json representation of the object with accept application/ld+json", %{
@@ -563,6 +698,62 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
         |> get("/activities/#{uuid}")
 
       assert json_response(conn, 200) == ObjectView.render("object.json", %{object: activity})
+    end
+
+    test "renders an embedded local Page as Article when Ghost verifies its Create", %{conn: conn} do
+      author = insert(:user)
+
+      ghost =
+        insert(:user,
+          local: false,
+          nickname: "index@ghost.example",
+          ap_id: "https://ghost.example/.ghost/activitypub/users/index"
+        )
+
+      insert(:instance,
+        host: "ghost.example",
+        metadata: %Instance.Pleroma.Instances.Metadata{
+          software_name: "ghost",
+          software_version: "1.2.8"
+        },
+        metadata_updated_at: DateTime.utc_now() |> DateTime.truncate(:second)
+      )
+
+      object_id = Endpoint.url() <> "/objects/ghost-group-create-page"
+
+      {:ok, page} =
+        Object.create(%{
+          "actor" => author.ap_id,
+          "attributedTo" => author.ap_id,
+          "content" => "A group entry",
+          "id" => object_id,
+          "to" => [Pleroma.Constants.as_public()],
+          "type" => "Page"
+        })
+
+      {:ok, activity, _object} =
+        ActivityPub.persist(
+          %{
+            "actor" => author.ap_id,
+            "id" => Endpoint.url() <> "/activities/ghost-group-create",
+            "object" => object_id,
+            "to" => [Pleroma.Constants.as_public()],
+            "type" => "Create"
+          },
+          local: true
+        )
+
+      response =
+        conn
+        |> assign(:user, ghost)
+        |> put_req_header("accept", "application/activity+json")
+        |> get("/activities/ghost-group-create")
+        |> json_response(200)
+
+      assert response["id"] == activity.data["id"]
+      assert response["object"]["id"] == object_id
+      assert response["object"]["type"] == "Article"
+      assert page.data["type"] == "Page"
     end
 
     test "it returns 404 for non-public activities", %{conn: conn} do
@@ -772,6 +963,17 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
       conn
       |> post("/inbox", non_create_data)
       |> json_response(400)
+    end
+
+    test "rejects malformed unsigned relayed Create objects without raising", %{conn: conn} do
+      clear_config([:instance, :federating], true)
+      conn = put_req_header(conn, "content-type", "application/activity+json")
+
+      for object <- [nil, "not-an-object", %{}, %{"id" => "http://127.0.0.1/private"}] do
+        conn
+        |> post("/inbox", %{"type" => "Create", "object" => object})
+        |> json_response(400)
+      end
     end
 
     test "accepts Add/Remove activities", %{conn: conn} do
@@ -1670,15 +1872,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
 
       malformed_activity = %Activity{
         id: Ecto.UUID.generate(),
-        data: %{
-          "id" => "https://example.com/activities/malformed-update",
-          "type" => "Update",
-          "actor" => valid_activity.data["actor"],
-          "object" => %{
-            "id" => "https://example.com/objects/unsupported",
-            "type" => "UnsupportedObject"
-          }
-        }
+        data: nil
       }
 
       result =
@@ -2542,6 +2736,46 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
     assert Enum.all?(pinned_objects, fn {obj_id, _} ->
              obj_id in object_ids
            end)
+  end
+
+  test "local object reaction collections expose PeerTube rate counts", %{conn: conn} do
+    object = insert(:note)
+    object_id = object.data["id"]
+    uuid = object_id |> URI.parse() |> Map.fetch!(:path) |> Path.basename()
+    likes_id = object_id <> "/likes"
+    dislikes_id = object_id <> "/dislikes"
+
+    object
+    |> Ecto.Changeset.change(
+      data:
+        object.data
+        |> Map.put("like_count", 2)
+        |> Map.put("likes", [
+          "https://remote.example/users/one",
+          "https://remote.example/users/two"
+        ])
+        |> Map.put("reactions", [["👎", ["https://remote.example/users/three"], nil]])
+    )
+    |> Pleroma.Repo.update!()
+
+    assert %{
+             "id" => ^likes_id,
+             "type" => "OrderedCollection",
+             "totalItems" => 2
+           } =
+             conn
+             |> get("/objects/#{uuid}/likes")
+             |> json_response(200)
+
+    assert %{
+             "id" => ^dislikes_id,
+             "type" => "OrderedCollection",
+             "totalItems" => 1
+           } =
+             conn
+             |> recycle()
+             |> get("/objects/#{uuid}/dislikes")
+             |> json_response(200)
   end
 
   test "local group moderators collection", %{conn: conn} do

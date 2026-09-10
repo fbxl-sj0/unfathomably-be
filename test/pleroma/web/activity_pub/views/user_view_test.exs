@@ -6,6 +6,7 @@ defmodule Pleroma.Web.ActivityPub.UserViewTest do
   use Pleroma.DataCase, async: true
   import Pleroma.Factory
 
+  alias Pleroma.GroupMembership
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.Marketplace
   alias Pleroma.Web.ActivityPub.UserView
@@ -129,6 +130,34 @@ defmodule Pleroma.Web.ActivityPub.UserViewTest do
     user = insert(:user, local: false, actor_type: "Repository", actor_types: actor_types)
 
     assert %{"type" => ^actor_types} = UserView.render("user.json", %{user: user})
+  end
+
+  test "local groups attribute both their moderator collection and a channel owner" do
+    owner = insert(:user)
+    group = insert(:user, actor_type: "Group", local: true)
+    assert {:ok, _membership} = GroupMembership.ensure_owner(group, owner)
+    assert GroupMembership.local_group?(group)
+    assert GroupMembership.local_group_moderator_ap_ids(group) == [owner.ap_id]
+
+    result = UserView.render("user.json", %{user: group})
+
+    assert result["attributedTo"] == [
+             "#{group.ap_id}/collections/moderators",
+             owner.ap_id
+           ]
+  end
+
+  test "remote groups preserve their published moderator collection attribution" do
+    moderators = "https://community.example/groups/main/collections/moderators"
+
+    group =
+      insert(:user,
+        actor_type: "Group",
+        attributed_to_address: moderators,
+        local: false
+      )
+
+    assert %{"attributedTo" => ^moderators} = UserView.render("user.json", %{user: group})
   end
 
   test "round trips Manyfold actor extensions without replacing normalized fields" do

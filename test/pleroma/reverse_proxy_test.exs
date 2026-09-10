@@ -342,8 +342,10 @@ defmodule Pleroma.ReverseProxyTest do
       assert Cachex.get(:failed_proxy_url_cache, {:failed_proxy_request, "GET", url}) ==
                {:ok, %{status: 400, body: "Request failed: Bad Request"}}
 
-      assert Cachex.ttl(:failed_proxy_url_cache, {:failed_proxy_request, "GET", url}) ==
-               {:ok, nil}
+      assert {:ok, ttl} =
+               Cachex.ttl(:failed_proxy_url_cache, {:failed_proxy_request, "GET", url})
+
+      assert is_integer(ttl) and ttl > 0 and ttl <= 60_000
     end
 
     test "403", %{conn: conn} do
@@ -383,8 +385,10 @@ defmodule Pleroma.ReverseProxyTest do
       assert Cachex.get(:failed_proxy_url_cache, {:failed_proxy_request, "GET", url}) ==
                {:ok, %{status: 204, body: "Request failed: No Content"}}
 
-      assert Cachex.ttl(:failed_proxy_url_cache, {:failed_proxy_request, "GET", url}) ==
-               {:ok, nil}
+      assert {:ok, ttl} =
+               Cachex.ttl(:failed_proxy_url_cache, {:failed_proxy_request, "GET", url})
+
+      assert is_integer(ttl) and ttl > 0 and ttl <= 60_000
     end
   end
 

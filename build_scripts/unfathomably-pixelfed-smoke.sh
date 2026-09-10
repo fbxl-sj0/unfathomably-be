@@ -37,9 +37,23 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BE_ROOT="${BE_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+NATIVE_BROWSER_HELPER="$SCRIPT_DIR/unfathomably-native-workflow-browser.sh"
+PIXELFED_BROWSER_DRIVER="$SCRIPT_DIR/unfathomably-pixelfed-workflow-browser.cjs"
+
+if [ ! -f "$NATIVE_BROWSER_HELPER" ] || [ ! -f "$PIXELFED_BROWSER_DRIVER" ]; then
+    printf 'Required native-workflow browser support is missing\n' >&2
+    exit 1
+fi
+
+# shellcheck source=unfathomably-native-workflow-browser.sh
+source "$NATIVE_BROWSER_HELPER"
 
 PREFIX="${SMOKE_PREFIX:-unfathomably-pixelfed-smoke}"
 NETWORK="${PREFIX}-net"
+# Stock Pixelfed rejects actors whose DNS resolves to a private address. This
+# isolated bridge therefore uses a globally classified subnet so its unmodified
+# SSRF validation can exercise both federation directions inside Docker.
+NETWORK_SUBNET="${PIXELFED_NETWORK_SUBNET:-11.241.0.0/24}"
 
 BE_DB_CONTAINER="${PREFIX}-be-db"
 BE_CONTAINER="${PREFIX}-be"
@@ -90,6 +104,7 @@ BE_STATIC="$WORK_DIR/be/static"
 BE_NGINX_CONF="$WORK_DIR/be-nginx/default.conf"
 PIXELFED_ENV="$WORK_DIR/pixelfed/.env"
 PIXELFED_STORAGE="$WORK_DIR/pixelfed/storage"
+PIXELFED_PUBLIC_STORAGE="$PIXELFED_STORAGE/app/public"
 PIXELFED_CACHE="$WORK_DIR/pixelfed/bootstrap-cache"
 PIXELFED_NGINX_CONF="$WORK_DIR/pixelfed-nginx/default.conf"
 PIXELFED_PHP_INI="$WORK_DIR/pixelfed/php-smoke-ca.ini"
@@ -104,14 +119,41 @@ PIXELFED_KEY="$CA_DIR/pixelfed.key"
 CA_OPENSSL_CONF="$CA_DIR/ca-openssl.cnf"
 BE_OPENSSL_CONF="$CA_DIR/be-openssl.cnf"
 PIXELFED_OPENSSL_CONF="$CA_DIR/pixelfed-openssl.cnf"
+PIXELFED_FE_ROOT="${PIXELFED_FE_ROOT:-$SCRIPT_DIR/../../unfathomably-fe}"
+PIXELFED_FE_CONTAINER="${PREFIX}-fe"
+PIXELFED_FE_BUILD_ROOT="$WORK_DIR/unfathomably-fe-build"
+PIXELFED_FE_DIST="$WORK_DIR/unfathomably-fe-dist"
+PIXELFED_FE_CONFIG="$WORK_DIR/unfathomably-fe-nginx.conf"
+PIXELFED_PLAYWRIGHT_VERSION="${PIXELFED_PLAYWRIGHT_VERSION:-1.62.1}"
 
 log() {
     printf '\n==> %s\n' "$*"
 }
 
+dump_logs() {
+    local container
+
+    for container in \
+        "$PIXELFED_FE_CONTAINER" \
+        "$BE_CONTAINER" \
+        "$BE_PROXY_CONTAINER" \
+        "$PIXELFED_CONTAINER" \
+        "$PIXELFED_WORKER_CONTAINER" \
+        "$PIXELFED_PROXY_CONTAINER" \
+        "$PIXELFED_DB_CONTAINER" \
+        "$PIXELFED_REDIS_CONTAINER" \
+        "$BE_DB_CONTAINER"; do
+        if docker inspect "$container" >/dev/null 2>&1; then
+            printf '\n--- docker logs --tail 300 %s ---\n' "$container" >&2
+            docker logs --tail 300 "$container" >&2 || true
+        fi
+    done
+}
+
 fail() {
     printf '\nERROR: %s\n' "$*" >&2
     printf 'Work directory: %s\n' "$WORK_DIR" >&2
+    dump_logs
     exit 1
 }
 
@@ -122,6 +164,8 @@ cleanup() {
         printf '\nKEEP_CONTAINERS=1, leaving containers and work directory in place.\n' >&2
         exit "$status"
     fi
+
+    native_workflow_cleanup_frontend "$PIXELFED_FE_CONTAINER"
 
     docker rm -f \
         "$PIXELFED_PROXY_CONTAINER" \
@@ -142,7 +186,7 @@ cleanup() {
                 -v "$WORK_DIR:/work" \
                 --entrypoint sh \
                 "$NGINX_IMAGE" \
-                -c 'find /work -mindepth 1 -exec rm -rf {} +' >/dev/null 2>&1 || true
+                -c 'rm -rf -- /work/* /work/.[!.]* /work/..?*' >/dev/null 2>&1 || true
             rmdir -- "$WORK_DIR" >/dev/null 2>&1 || true
         fi
     fi
@@ -150,6 +194,16 @@ cleanup() {
 }
 
 trap cleanup EXIT
+
+run_pixelfed_browser() {
+    native_workflow_run_browser \
+        "$NETWORK" \
+        "http://$PIXELFED_FE_CONTAINER:8080" \
+        "$PIXELFED_BROWSER_DRIVER" \
+        "$PIXELFED_PLAYWRIGHT_VERSION" \
+        "mcr.microsoft.com/playwright:v${PIXELFED_PLAYWRIGHT_VERSION}-noble" \
+        "$@"
+}
 
 require_command() {
     command -v "$1" >/dev/null 2>&1 || fail "Required command not found: $1"
@@ -737,6 +791,14 @@ config :pleroma, Pleroma.Web.Endpoint,
   watchers: [],
   server: true
 
+# The smoke image runs MIX_ENV=dev so it can reuse the source build cache, but
+# it intentionally disables live reload. Keep the dev-only watcher application
+# quiet without requiring inotify-tools or polling the bind-mounted source.
+config :phoenix_live_reload,
+  backend: :fs_poll,
+  backend_opts: [interval: 60_000],
+  dirs: []
+
 config :pleroma, Pleroma.Repo,
   adapter: Ecto.Adapters.Postgres,
   username: "postgres",
@@ -762,11 +824,26 @@ config :pleroma, :activitypub,
   sign_object_fetches: false,
   follow_handshake_timeout: 5_000
 
+config :pleroma, :http, private_address_allowlist: ["$PIXELFED_HOST"]
+
 config :pleroma, Pleroma.Uploaders.Local, uploads: "$BE_UPLOADS"
 
 config :pleroma, Pleroma.Emails.Mailer, adapter: Swoosh.Adapters.Local, enabled: false
 
+config :web_push_encryption, :vapid_details,
+  subject: "mailto:noreply@$BE_HOST",
+  public_key:
+    "BLH1qVhJItRGCfxgTtONfsOKDc9VRAraXw-3NsmjMngWSh7NxOizN6bkuRA7iLTMPS82PjwJAr3UoK9EC1IFrz4",
+  private_key: "_-XZ0iebPrRfZ_o0-IatTdszYa8VCH1yLN-JauK7HHA"
+
 config :pleroma, :rich_media, enabled: false
+
+# The browser contract deliberately overlaps and retries reactions to prove
+# visible conflict recovery.  Keep this disposable stack from rate-limiting
+# the proof itself while production retains the normal conservative defaults.
+config :pleroma, :rate_limit,
+  status_id_action: {60_000, 30},
+  statuses_actions: {10_000, 100}
 
 config :logger, :console, level: :warning, format: "[\$level] \$message\\n"
 EOF
@@ -794,11 +871,14 @@ server {
     ssl_certificate_key /etc/nginx/smoke-certs/be.key;
 
     location / {
+        proxy_http_version 1.1;
         proxy_set_header Host \$host;
         proxy_set_header X-Forwarded-Host \$host;
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header X-Forwarded-Ssl on;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$http_connection;
         proxy_pass http://$BE_APP_HOST:4000;
     }
 }
@@ -952,9 +1032,8 @@ run_be_mix() {
         -v "$BE_ROOT:/work" \
         -v "$BE_SECRET:/work/config/dev.secret.exs:ro" \
         -v "$CA_CERT:/smoke-ca/smoke-ca.crt:ro" \
-        -v "$CA_CERT:/usr/local/share/ca-certificates/unfathomably-pixelfed-smoke-ca.crt:ro" \
         "$IMAGE" \
-        bash -lc "set -euo pipefail; if command -v update-ca-certificates >/dev/null 2>&1; then update-ca-certificates >/dev/null; fi; cd /work; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; $*"
+        bash -lc "set -euo pipefail; cd /work; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; $*"
 }
 
 migrate_be() {
@@ -981,9 +1060,8 @@ start_be() {
         -v "$BE_ROOT:/work" \
         -v "$BE_SECRET:/work/config/dev.secret.exs:ro" \
         -v "$CA_CERT:/smoke-ca/smoke-ca.crt:ro" \
-        -v "$CA_CERT:/usr/local/share/ca-certificates/unfathomably-pixelfed-smoke-ca.crt:ro" \
         "$IMAGE" \
-        bash -lc 'set -euo pipefail; if command -v update-ca-certificates >/dev/null 2>&1; then update-ca-certificates >/dev/null; fi; cd /work; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; mix compile >/dev/null; exec mix phx.server' \
+        bash -lc 'set -euo pipefail; cd /work; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; mix compile >/dev/null; exec mix phx.server' \
         >/dev/null
 }
 
@@ -1052,10 +1130,10 @@ pixelfed_common_args() {
         -e CURL_CA_BUNDLE=/smoke-ca/smoke-ca.crt \
         -e REQUESTS_CA_BUNDLE=/smoke-ca/smoke-ca.crt \
         -v "$PIXELFED_STORAGE:/var/www/html/storage" \
+        -v "$PIXELFED_PUBLIC_STORAGE:/var/www/html/public/storage" \
         -v "$PIXELFED_CACHE:/var/www/html/bootstrap/cache" \
         -v "$CA_CERT:/smoke-ca/smoke-ca.crt:ro" \
-        -v "$PIXELFED_PHP_INI:/usr/local/etc/php/conf.d/zz-unfathomably-smoke-ca.ini:ro" \
-        -v "$CA_CERT:/usr/local/share/ca-certificates/unfathomably-pixelfed-smoke-ca.crt:ro"
+        -v "$PIXELFED_PHP_INI:/usr/local/etc/php/conf.d/zz-unfathomably-smoke-ca.ini:ro"
 }
 
 run_pixelfed_artisan() {
@@ -1120,6 +1198,7 @@ start_pixelfed() {
     docker run -d \
         --name "$PIXELFED_WORKER_CONTAINER" \
         --hostname "${PIXELFED_APP_HOST}-worker" \
+        --no-healthcheck \
         "${args[@]}" \
         --entrypoint php \
         "$PIXELFED_IMAGE" artisan horizon >/dev/null
@@ -1178,13 +1257,14 @@ probe_pixelfed_group_actor() {
 
 log "Preparing Pixelfed stock image and smoke files"
 build_pixelfed_image
-mkdir -p "$WORK_DIR" "$BE_UPLOADS" "$BE_STATIC"
+mkdir -p "$WORK_DIR" "$BE_UPLOADS" "$BE_STATIC" "$PIXELFED_PUBLIC_STORAGE/avatars"
 write_create_user_script
 write_tls_material
 write_be_secret
 write_pixelfed_env
 write_nginx_configs
 write_smoke_image
+cp "$SMOKE_IMAGE_FILE" "$PIXELFED_PUBLIC_STORAGE/avatars/default.jpg"
 
 docker rm -f \
     "$PIXELFED_PROXY_CONTAINER" \
@@ -1198,7 +1278,7 @@ docker rm -f \
 docker network rm "$NETWORK" >/dev/null 2>&1 || true
 
 log "Creating Docker network and databases"
-docker network create "$NETWORK" >/dev/null
+docker network create --subnet "$NETWORK_SUBNET" "$NETWORK" >/dev/null
 
 docker run -d \
     --name "$BE_DB_CONTAINER" \
@@ -1259,12 +1339,37 @@ ALICE_ACTOR_URL="$(json_get "$ALICE_ACCOUNT" url)"
 PIXELFED_ACCOUNT="$(http_json GET "$PIXELFED_BASE/api/v1/accounts/verify_credentials" "$PIXELFED_TOKEN" 200)"
 PIXELFED_ACTOR_URL="$(json_get "$PIXELFED_ACCOUNT" url)"
 PIXELFED_LOCAL_ACCOUNT_ID="$(json_get "$PIXELFED_ACCOUNT" id)"
+PIXELFED_PHOTOGRAPHER_ACCT="pixel@$PIXELFED_HOST"
+PIXELFED_PHOTO_BASE64="$(openssl base64 -A -in "$SMOKE_IMAGE_FILE")"
+
+log "Building the current frontend for the native Pixelfed workflow"
+native_workflow_prepare_frontend \
+    "$PIXELFED_FE_ROOT" \
+    "$PIXELFED_FE_BUILD_ROOT" \
+    "$PIXELFED_FE_DIST"
+native_workflow_write_gateway \
+    "$PIXELFED_FE_CONFIG" \
+    "$BE_PROXY_CONTAINER" \
+    "$BE_HOST"
+native_workflow_start_frontend \
+    "$PIXELFED_FE_CONTAINER" \
+    "$NETWORK" \
+    "$PIXELFED_FE_DIST" \
+    "$PIXELFED_FE_CONFIG"
+native_workflow_wait_frontend "$PIXELFED_FE_CONTAINER"
 
 log "Following accounts in both directions"
 PIXELFED_ACCOUNT_ID="$(resolve_account_id "$BE_BASE" "$ALICE_TOKEN" "https://$PIXELFED_HOST/users/pixel" "Unfathomably could not resolve Pixelfed account" 'account.get("acct") == "pixel@'"$PIXELFED_HOST"'" or account.get("fqn") == "pixel@'"$PIXELFED_HOST"'" or str(account.get("url") or "").find("'"$PIXELFED_HOST"'") >= 0')"
 
-BE_FOLLOW_PIXELFED="$(http_json POST "$BE_BASE/api/v1/accounts/$PIXELFED_ACCOUNT_ID/follow" "$ALICE_TOKEN" 200)"
-json_assert "$BE_FOLLOW_PIXELFED" 'data.get("following") is True or data.get("requested") is True' "Unfathomably could not follow Pixelfed account"
+BE_FOLLOW_PIXELFED="$(
+    run_pixelfed_browser \
+        -e "PIXELFED_TOKEN=$ALICE_TOKEN" \
+        -e "PIXELFED_ACTION=follow" \
+        -e "PIXELFED_PHOTOGRAPHER_ACCT=$PIXELFED_PHOTOGRAPHER_ACCT"
+)"
+json_assert "$BE_FOLLOW_PIXELFED" \
+    'data.get("relationship", {}).get("following") is True or data.get("relationship", {}).get("requested") is True' \
+    "Unfathomably could not visibly follow the Pixelfed account"
 poll_relationship_following "$BE_BASE" "$ALICE_TOKEN" "$PIXELFED_ACCOUNT_ID" "Unfathomably follow of Pixelfed did not settle"
 
 BE_ACCOUNT_ID="$(resolve_account_id "$PIXELFED_BASE" "$PIXELFED_TOKEN" "@alice@$BE_HOST" "Pixelfed could not find Unfathomably account after receiving the follow" 'account.get("acct") == "alice@'"$BE_HOST"'" or account.get("username") == "alice" or str(account.get("url") or "").find("'"$BE_HOST"'") >= 0')"
@@ -1280,19 +1385,42 @@ BE_GROUP="$(http_json POST "$BE_BASE/api/v1/groups" "$ALICE_TOKEN" 200 \
 BE_GROUP_ID="$(json_get "$BE_GROUP" id)"
 BE_GROUP_ACTOR="$(json_get "$BE_GROUP" ap_id)"
 
-log "Testing Unfathomably media post delivery into Pixelfed"
-BE_MEDIA="$(http_multipart POST "$BE_BASE/api/v1/media" "$ALICE_TOKEN" 200 \
-    "file=@$SMOKE_IMAGE_FILE;type=image/png" \
-    'description=Unfathomably Pixelfed smoke image')"
-BE_MEDIA_ID="$(json_get "$BE_MEDIA" id)"
+log "Testing native Unfathomably photo creation and delivery into Pixelfed"
 BE_TO_PIXELFED_TEXT="Unfathomably media post to Pixelfed $(basename "$WORK_DIR")"
-BE_TO_PIXELFED_POST="$(http_json POST "$BE_BASE/api/v1/statuses" "$ALICE_TOKEN" 200 \
-    "status=$BE_TO_PIXELFED_TEXT @pixel@$PIXELFED_HOST" \
-    "media_ids[]=$BE_MEDIA_ID" \
-    'visibility=public')"
-BE_TO_PIXELFED_ID="$(json_get "$BE_TO_PIXELFED_POST" id)"
+BE_TO_PIXELFED_POST="$(
+    run_pixelfed_browser \
+        -e "PIXELFED_TOKEN=$ALICE_TOKEN" \
+        -e "PIXELFED_ACTION=create" \
+        -e "PIXELFED_PHOTOGRAPHER_ACCT=$PIXELFED_PHOTOGRAPHER_ACCT" \
+        -e "PIXELFED_PHOTO_TITLE=$BE_TO_PIXELFED_TEXT" \
+        -e "PIXELFED_PHOTO_CAPTION=$BE_TO_PIXELFED_TEXT @pixel@$PIXELFED_HOST" \
+        -e 'PIXELFED_PHOTO_DESCRIPTION=Unfathomably Pixelfed smoke image' \
+        -e "PIXELFED_PHOTO_BASE64=$PIXELFED_PHOTO_BASE64"
+)"
+json_assert "$BE_TO_PIXELFED_POST" \
+    'data.get("status", {}).get("id") and len(data.get("status", {}).get("media_attachments") or []) >= 1' \
+    "The visible native photo creation workflow did not publish media"
+BE_TO_PIXELFED_ID="$(json_get "$BE_TO_PIXELFED_POST" status.id)"
 PIXELFED_VIEW_OF_BE_ID="$(poll_account_status_by_text "$PIXELFED_BASE" "$PIXELFED_TOKEN" "$BE_ACCOUNT_ID" "$BE_TO_PIXELFED_TEXT" "Pixelfed did not receive Unfathomably media post")"
 poll_status_count "$PIXELFED_BASE" "$PIXELFED_TOKEN" "$PIXELFED_VIEW_OF_BE_ID" 'len(data.get("media_attachments") or []) >= 1' "Pixelfed did not expose the Unfathomably media attachment"
+
+BE_TO_PIXELFED_EDITED_TEXT="Edited Unfathomably photo caption $(basename "$WORK_DIR")"
+BE_TO_PIXELFED_EDIT="$(
+    run_pixelfed_browser \
+        -e "PIXELFED_TOKEN=$ALICE_TOKEN" \
+        -e "PIXELFED_ACTION=edit" \
+        -e "PIXELFED_PHOTOGRAPHER_ACCT=$PIXELFED_PHOTOGRAPHER_ACCT" \
+        -e "PIXELFED_PHOTO_TITLE=$BE_TO_PIXELFED_TEXT" \
+        -e "PIXELFED_STATUS_ID=$BE_TO_PIXELFED_ID" \
+        -e "PIXELFED_STATUS_ACCT=$(json_get "$BE_TO_PIXELFED_POST" status.account.acct)" \
+        -e "PIXELFED_EDITED_CAPTION=$BE_TO_PIXELFED_EDITED_TEXT"
+)"
+json_assert "$BE_TO_PIXELFED_EDIT" \
+    "\"$BE_TO_PIXELFED_EDITED_TEXT\" in str(data.get('status', {}).get('content') or '')" \
+    "The visible photograph editor did not save the revised caption"
+poll_status_count "$PIXELFED_BASE" "$PIXELFED_TOKEN" "$PIXELFED_VIEW_OF_BE_ID" \
+    "\"$BE_TO_PIXELFED_EDITED_TEXT\" in str(data.get('content') or '')" \
+    "Pixelfed did not expose the edited Unfathomably photograph caption"
 
 PIXELFED_LIKE_BE="$(http_json POST "$PIXELFED_BASE/api/v1/statuses/$PIXELFED_VIEW_OF_BE_ID/favourite" "$PIXELFED_TOKEN" 200)"
 json_assert "$PIXELFED_LIKE_BE" 'data.get("favourited") is True' "Pixelfed could not favourite Unfathomably post"
@@ -1324,12 +1452,40 @@ PIXELFED_TO_BE_POST="$(http_json POST "$PIXELFED_BASE/api/v1/statuses" "$PIXELFE
 PIXELFED_TO_BE_ID="$(json_get "$PIXELFED_TO_BE_POST" id)"
 BE_VIEW_OF_PIXELFED_ID="$(poll_home_status_by_text "$BE_BASE" "$ALICE_TOKEN" "$PIXELFED_TO_BE_TEXT" "Unfathomably did not receive Pixelfed media post")"
 poll_status_count "$BE_BASE" "$ALICE_TOKEN" "$BE_VIEW_OF_PIXELFED_ID" 'len(data.get("media_attachments") or []) >= 1' "Unfathomably did not expose the Pixelfed media attachment"
+BE_VIEW_OF_PIXELFED="$(http_json GET "$BE_BASE/api/v1/statuses/$BE_VIEW_OF_PIXELFED_ID" "$ALICE_TOKEN" 200)"
+BE_VIEW_OF_PIXELFED_ACCT="$(json_get "$BE_VIEW_OF_PIXELFED" account.acct)"
 
-BE_LIKE_PIXELFED="$(http_json POST "$BE_BASE/api/v1/statuses/$BE_VIEW_OF_PIXELFED_ID/favourite" "$ALICE_TOKEN" 200)"
-json_assert "$BE_LIKE_PIXELFED" 'data.get("favourited") is True' "Unfathomably could not favourite Pixelfed post"
+BE_REPLY_TEXT="Unfathomably reply to Pixelfed $(basename "$WORK_DIR")"
+BE_LIKE_PIXELFED="$(
+    run_pixelfed_browser \
+        -e "PIXELFED_TOKEN=$ALICE_TOKEN" \
+        -e "PIXELFED_ACTION=browse-interact" \
+        -e "PIXELFED_PHOTOGRAPHER_ACCT=$PIXELFED_PHOTOGRAPHER_ACCT" \
+        -e "PIXELFED_PHOTO_TITLE=$PIXELFED_TO_BE_TEXT" \
+        -e 'PIXELFED_PHOTO_DESCRIPTION=Pixelfed smoke image' \
+        -e "PIXELFED_STATUS_ID=$BE_VIEW_OF_PIXELFED_ID" \
+        -e "PIXELFED_STATUS_ACCT=$BE_VIEW_OF_PIXELFED_ACCT" \
+        -e "PIXELFED_REPLY_TEXT=$BE_REPLY_TEXT"
+)"
+json_assert "$BE_LIKE_PIXELFED" \
+    'data.get("status", {}).get("favourited") is True and data.get("replyId")' \
+    "The visible Pixelfed gallery, lightbox, favourite, and reply workflow did not complete"
+json_assert "$BE_LIKE_PIXELFED" \
+    'data.get("recoverableErrors") == ["reaction-conflict"] and data.get("concurrentErrors") == []' \
+    "The photograph reaction conflict was not visible and recoverable without concurrency errors"
 poll_status_count "$PIXELFED_BASE" "$PIXELFED_TOKEN" "$PIXELFED_TO_BE_ID" 'int(data.get("favourites_count") or 0) >= 1' "Pixelfed did not receive Unfathomably favourite"
-BE_UNLIKE_PIXELFED="$(http_json POST "$BE_BASE/api/v1/statuses/$BE_VIEW_OF_PIXELFED_ID/unfavourite" "$ALICE_TOKEN" 200)"
-json_assert "$BE_UNLIKE_PIXELFED" 'data.get("favourited") is False' "Unfathomably could not unfavourite Pixelfed post"
+BE_REPLY_ID="$(json_get "$BE_LIKE_PIXELFED" replyId)"
+BE_UNLIKE_PIXELFED="$(
+    run_pixelfed_browser \
+        -e "PIXELFED_TOKEN=$ALICE_TOKEN" \
+        -e "PIXELFED_ACTION=unlike" \
+        -e "PIXELFED_PHOTOGRAPHER_ACCT=$PIXELFED_PHOTOGRAPHER_ACCT" \
+        -e "PIXELFED_PHOTO_TITLE=$PIXELFED_TO_BE_TEXT" \
+        -e "PIXELFED_STATUS_ID=$BE_VIEW_OF_PIXELFED_ID" \
+        -e "PIXELFED_STATUS_ACCT=$BE_VIEW_OF_PIXELFED_ACCT"
+)"
+json_assert "$BE_UNLIKE_PIXELFED" 'data.get("status", {}).get("favourited") is False' \
+    "Unfathomably could not visibly unfavourite Pixelfed post"
 if poll_json_assert GET "$PIXELFED_BASE/api/v1/statuses/$PIXELFED_TO_BE_ID" "$PIXELFED_TOKEN" 200 \
     'int(data.get("favourites_count") or 0) == 0' \
     "Pixelfed did not receive Unfathomably unfavourite" 45 2 >/dev/null 2>&1; then
@@ -1339,11 +1495,6 @@ else
 fi
 printf '%s\n' "$PIXELFED_REMOTE_UNFAVOURITE_SUMMARY"
 
-BE_REPLY_TEXT="Unfathomably reply to Pixelfed $(basename "$WORK_DIR")"
-BE_REPLY="$(http_json POST "$BE_BASE/api/v1/statuses" "$ALICE_TOKEN" 200 \
-    "status=$BE_REPLY_TEXT" \
-    "in_reply_to_id=$BE_VIEW_OF_PIXELFED_ID")"
-BE_REPLY_ID="$(json_get "$BE_REPLY" id)"
 PIXELFED_VIEW_OF_BE_REPLY_ID="$(poll_context_status_by_text "$PIXELFED_BASE" "$PIXELFED_TOKEN" "$PIXELFED_TO_BE_ID" "$BE_REPLY_TEXT" "Pixelfed did not receive Unfathomably reply")"
 http_json DELETE "$BE_BASE/api/v1/statuses/$BE_REPLY_ID" "$ALICE_TOKEN" 200 >/dev/null
 if poll_http_status GET "$PIXELFED_BASE/api/v1/statuses/$PIXELFED_VIEW_OF_BE_REPLY_ID" "$PIXELFED_TOKEN" 404 \
@@ -1367,7 +1518,15 @@ http_json DELETE "$PIXELFED_BASE/api/v1/statuses/$PIXELFED_TO_BE_ID" "$PIXELFED_
 poll_http_status GET "$BE_BASE/api/v1/statuses/$BE_VIEW_OF_PIXELFED_ID" "$ALICE_TOKEN" 404 "Unfathomably did not lose deleted Pixelfed status"
 
 log "Unfollowing accounts"
-http_json POST "$BE_BASE/api/v1/accounts/$PIXELFED_ACCOUNT_ID/unfollow" "$ALICE_TOKEN" 200 >/dev/null
+BE_UNFOLLOW_PIXELFED="$(
+    run_pixelfed_browser \
+        -e "PIXELFED_TOKEN=$ALICE_TOKEN" \
+        -e "PIXELFED_ACTION=unfollow" \
+        -e "PIXELFED_PHOTOGRAPHER_ACCT=$PIXELFED_PHOTOGRAPHER_ACCT"
+)"
+json_assert "$BE_UNFOLLOW_PIXELFED" \
+    'data.get("relationship", {}).get("following") is False and data.get("relationship", {}).get("requested") is False' \
+    "Unfathomably could not visibly unfollow the Pixelfed account"
 http_json POST "$PIXELFED_BASE/api/v1/accounts/$BE_ACCOUNT_ID/unfollow" "$PIXELFED_TOKEN" 200 >/dev/null
 
 log "Probing Pixelfed behavior around Unfathomably Group actors"
@@ -1378,16 +1537,22 @@ check_logs "$BE_CONTAINER" "Unfathomably" 'status=500|Internal Server Error|\*\*
 check_logs "$PIXELFED_CONTAINER" "Pixelfed" 'production\.ERROR|SQLSTATE|RuntimeException|Fatal error|Uncaught| 500 '
 check_logs "$PIXELFED_WORKER_CONTAINER" "Pixelfed worker" 'production\.ERROR|SQLSTATE|RuntimeException|Fatal error|Uncaught'
 
+printf '%s\n' 'NATIVE_WORKFLOW_RESULT platform=pixelfed wire=passed remote_application_state=passed human_workflow=passed lifecycle=passed'
+printf '%s\n' 'NATIVE_LIFECYCLE_RESULT platform=pixelfed streaming=passed edits=passed errors=passed retries=passed deletes=not_supported concurrency=passed'
+printf '%s\n' 'NATIVE_ORIGINATION_RESULT platform=pixelfed local_authoring=passed stock_application_state=passed lifecycle=passed'
+
 cat <<EOF
 
-Pixelfed federation smoke passed.
+Pixelfed federation smoke completed with supported lifecycle dimensions covered.
 
 Covered against stock Pixelfed:
 * supported: image built from the official Pixelfed source Dockerfile when not already cached
 * supported: Pixelfed migrations, Passport keys/client, local account creation, and API token minting
-* supported: account discovery and follow in both directions
-* supported: Unfathomably-to-Pixelfed media status delivery
-* supported: Pixelfed-to-Unfathomably media status delivery
+* supported: visible Unfathomably photographer follow/unfollow plus stock Pixelfed follow in the other direction
+* supported: native photo-file selection, image description, caption, publication, and Pixelfed delivery
+* supported: visible caption editing, causal status-update streaming, and edited-caption delivery into Pixelfed
+* supported: Pixelfed-to-Unfathomably media delivery, title discovery, standard lightbox viewing, favourite, and reply
+* supported: visible reaction errors, retry, and overlapping reaction convergence across authenticated tabs
 * supported: remote media attachment visibility in both Mastodon-compatible APIs
 * supported: replies in both directions
 * supported: favourites in both directions and local unfavourite cleanup

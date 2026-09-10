@@ -41,8 +41,14 @@ defmodule Pleroma.Workers.DiasporaPublishWorker do
   @impl Oban.Worker
   def perform(%Job{args: %{"id" => id}}) do
     case Activity.get_by_id(id) do
-      %Activity{} = activity -> Publisher.publish(activity)
-      nil -> {:cancel, :not_found}
+      %Activity{} = activity ->
+        with :ok <- Publisher.publish(activity) do
+          maybe_backfill_follow(activity)
+          :ok
+        end
+
+      nil ->
+        {:cancel, :not_found}
     end
   end
 
@@ -64,6 +70,15 @@ defmodule Pleroma.Workers.DiasporaPublishWorker do
   end
 
   def perform(%Job{}), do: {:cancel, :bad_request}
+
+  defp maybe_backfill_follow(%Activity{data: %{"type" => "Follow", "object" => target}})
+       when is_binary(target) do
+    target
+    |> Pleroma.User.get_cached_by_ap_id()
+    |> Pleroma.Workers.DiasporaHistoryWorker.enqueue_for_user()
+  end
+
+  defp maybe_backfill_follow(_activity), do: :ok
 end
 
 # end of workers/diaspora_publish_worker.ex

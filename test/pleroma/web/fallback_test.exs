@@ -93,6 +93,8 @@ defmodule Pleroma.Web.FallbackTest do
 
   test "GET executable web probes returns not found instead of the frontend shell" do
     for path <- [
+          "/__debug__/sql_profile/",
+          "/actuator/env",
           "/wp-config.php",
           "/wp-admin/includes/about.php",
           "/index.php/status",

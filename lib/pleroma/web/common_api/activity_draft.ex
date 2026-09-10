@@ -5,6 +5,7 @@
 defmodule Pleroma.Web.CommonAPI.ActivityDraft do
   alias Pleroma.Activity
   alias Pleroma.Conversation.Participation
+  alias Pleroma.GroupMembership
   alias Pleroma.Language.LanguageDetector
   alias Pleroma.Object
   alias Pleroma.Repo
@@ -151,6 +152,7 @@ defmodule Pleroma.Web.CommonAPI.ActivityDraft do
     |> status()
     |> visibility()
     |> content()
+    |> with_valid(&event_organizer/1)
     |> to_and_cc()
     |> context()
     |> with_valid(&language/1)
@@ -169,6 +171,7 @@ defmodule Pleroma.Web.CommonAPI.ActivityDraft do
 
     object =
       event_data
+      |> Addressing.put_addressed_groups(draft.addressed_groups)
       |> Map.put("emoji", emoji)
       |> Map.put("source", source_representation(draft))
       |> Map.put("generator", draft.params[:generator])
@@ -176,6 +179,28 @@ defmodule Pleroma.Web.CommonAPI.ActivityDraft do
       |> Map.put("language", draft.language)
 
     %__MODULE__{draft | object: object}
+  end
+
+  defp event_organizer(%__MODULE__{addressed_groups: []} = draft), do: draft
+
+  defp event_organizer(%__MODULE__{addressed_groups: [group_ap_id]} = draft) do
+    case User.get_cached_by_ap_id(group_ap_id) do
+      %User{actor_type: "Group", local: true} = group ->
+        case GroupMembership.require_manager(draft.user, group) do
+          :ok -> draft
+          _ -> add_error(draft, dgettext("errors", "Only group managers can host an event"))
+        end
+
+      %User{actor_type: "Group"} ->
+        draft
+
+      _ ->
+        add_error(draft, dgettext("errors", "The selected event organizer is unavailable"))
+    end
+  end
+
+  defp event_organizer(%__MODULE__{} = draft) do
+    add_error(draft, dgettext("errors", "An event can have only one organizer"))
   end
 
   defp put_params(%__MODULE__{} = draft, params) do
@@ -382,6 +407,10 @@ defmodule Pleroma.Web.CommonAPI.ActivityDraft do
   end
 
   defp quote_mentions(%__MODULE__{}), do: []
+
+  # A private reply may retain its parent without addressing the parent's group.
+  # Explicit group targets still go through the ordinary permission checks.
+  defp replied_to_group_ap_ids(%__MODULE__{visibility: "direct"}), do: []
 
   defp replied_to_group_ap_ids(%__MODULE__{in_reply_to: %Activity{} = activity}) do
     with %Object{data: data} <- Object.normalize(activity, fetch: false) do

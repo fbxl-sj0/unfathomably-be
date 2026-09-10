@@ -55,6 +55,12 @@ Unfathomably uses selective AT Protocol interoperability. It resolves linked
 identities, followed handles, explicit links, replies, and requested records.
 It does not ingest the Bluesky firehose or mirror the global network.
 
+Followed-feed refreshes also repair replies whose parents are missing locally.
+Keep the `atproto` and `remote_fetcher` Oban queues enabled: repairs fetch at most
+six ancestors, do not expand descendants, and update the original status rather
+than reposting it. Unavailable ancestry is retried on a daily cooldown; a failed
+lookup does not delete the retained reply.
+
 ### Backend configuration
 
 Production builds enable the integration by default. An explicit configuration
@@ -204,12 +210,32 @@ The public reverse proxy must preserve these routes:
 | --- | --- |
 | `/.well-known/webfinger` | Account discovery |
 | `/hcard/users/:nickname` | Diaspora profile document |
-| `/receive/users/:nickname` | User delivery endpoint |
+| `/receive/users/:guid` | Encrypted contact delivery endpoint |
 | `/receive/public` | Public delivery endpoint |
+| `/fetch/:type/:guid` | Signed public entity retrieval (`post` includes status messages and reshares) |
 
 Confirm that a local account's WebFinger response includes Diaspora links and
 that h-card URLs use the public HTTPS host. Do not cache POST requests to the
 receive endpoints.
+
+Follow a diaspora* account by searching for `diaspora:name@pod.example`
+and using the normal Follow button. This follows a person, not every person on
+the pod. A locally accepted follow is not proof that the pod received the
+encrypted contact; inspect `DiasporaDeliveryWorker` outcomes separately.
+
+Following a person, or opening a followed person's profile while logged in,
+enqueues bounded public history loading on the `diaspora` queue. One job
+examines at most ten entries from the person's public stream, then fetches and
+verifies each native magic envelope. Unsigned stream JSON is never imported.
+Duplicate jobs, including completed ones, are coalesced for ten minutes.
+Current follow relevance is checked again before import; there is no pod-wide
+crawl, background firehose, or recurring polling schedule.
+
+A public reshare can fetch its missing original from the discovered original
+author's pod. Both the GUID and author signature must match, and the original
+must be public. Private aspect posts and private conversations remain unsupported
+and are not converted into public posts. Signed fetches remain available only for
+locally authored public objects; GUID collisions cannot overwrite another author.
 
 ## Tor
 

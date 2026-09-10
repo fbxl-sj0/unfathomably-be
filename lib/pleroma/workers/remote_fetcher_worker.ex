@@ -34,7 +34,7 @@ defmodule Pleroma.Workers.RemoteFetcherWorker do
     ]
 
   @default_timeout_ms 30_000
-  @terminal_http_statuses [400, 401, 403, 404, 405, 406, 410, 501]
+  @terminal_http_statuses [400, 401, 403, 404, 405, 406, 410, 421, 501]
   @retry_limited_transport_errors [
     :closed,
     :connect_timeout,
@@ -141,7 +141,9 @@ defmodule Pleroma.Workers.RemoteFetcherWorker do
              :not_found,
              :object_identifier_mismatch,
              :object_origin_mismatch,
+             :invalid_address,
              :private_network_address,
+             :unresolvable_address,
              "Object has been deleted"
            ] ->
         {:cancel, reason}
@@ -151,12 +153,20 @@ defmodule Pleroma.Workers.RemoteFetcherWorker do
         {:cancel, reason}
 
       {:error, {:transmogrifier, {:error, {:validate, {:error, %Ecto.Changeset{} = changeset}}}}} ->
-        Logger.warning(
-          "Remote ActivityPub object validation failed for #{get_in(job.args, ["id"])}: " <>
-            inspect(changeset.errors)
-        )
+        id = get_in(job.args, ["id"])
+        duplicate? = duplicate_object_validation?(changeset)
 
-        {:cancel, :remote_object_validation_failed}
+        if duplicate? and match?(%Object{}, Object.get_cached_by_ap_id(id)) do
+          Logger.debug("Remote ActivityPub fetch found concurrently stored object #{id}")
+          :ok
+        else
+          Logger.warning(
+            "Remote ActivityPub object validation failed for #{id}: " <>
+              inspect(changeset.errors)
+          )
+
+          {:cancel, :remote_object_validation_failed}
+        end
 
       {:error, reason} ->
         {:error, reason}
@@ -164,6 +174,13 @@ defmodule Pleroma.Workers.RemoteFetcherWorker do
       result ->
         {:error, result}
     end
+  end
+
+  defp duplicate_object_validation?(%Ecto.Changeset{errors: errors}) do
+    Enum.any?(errors, fn
+      {:object, {"The object to create already exists", _opts}} -> true
+      _error -> false
+    end)
   end
 
   @impl Oban.Worker
@@ -247,5 +264,6 @@ defmodule Pleroma.Workers.RemoteFetcherWorker do
   defp http_cancel_reason(code) when code in [404, 410], do: :not_found
   defp http_cancel_reason(405), do: :method_not_allowed
   defp http_cancel_reason(406), do: :not_acceptable
+  defp http_cancel_reason(421), do: :misdirected_request
   defp http_cancel_reason(501), do: :not_implemented
 end

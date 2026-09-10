@@ -144,7 +144,7 @@ defmodule Pleroma.Nostr.Store do
         :desc
       )
     else
-      Enum.sort_by(events, & &1.created_at, {:desc, DateTime})
+      Enum.sort_by(events, &{-DateTime.to_unix(&1.created_at, :microsecond), &1.id})
     end
   end
 
@@ -209,6 +209,10 @@ defmodule Pleroma.Nostr.Store do
     end
   end
 
+  # NIP-01 limit zero suppresses history, not the live subscription. Avoid
+  # querying storage at all; RelaySocket still sends EOSE and keeps the filter.
+  defp query_filter(%{"limit" => 0}), do: []
+
   defp query_filter(filter) do
     limit =
       filter
@@ -227,7 +231,7 @@ defmodule Pleroma.Nostr.Store do
       |> maybe_filter_kinds(filter["kinds"])
       |> maybe_filter_since(filter["since"])
       |> maybe_filter_until(filter["until"])
-      |> order_by(desc: :created_at)
+      |> order_by(desc: :created_at, asc: :id)
       |> limit(^candidate_limit)
       |> Repo.all()
 

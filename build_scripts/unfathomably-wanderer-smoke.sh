@@ -17,22 +17,25 @@
 #   * create all test state through Wanderer's native HTTP API
 #   * exercise account and Group follows, Trails, comments, Likes, and Deletes
 #   * verify native route metadata, collection bounds, privacy, and cleanup
+#   * drive the visible map, GPX, route-library, and publishing workflow
+#   * prove route edits and concurrent signed retries remain idempotent
 #   * report stock Wanderer limitations without synthetic ActivityPub traffic
 #
 # This file intentionally does NOT contain:
 #
 #   * patched Wanderer source or images
 #   * hand-authored Wanderer ActivityPub activities
-#   * browser automation or production credentials
+#   * production credentials
 #
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FAMILY_HARNESS="$SCRIPT_DIR/unfathomably-gotosocial-smoke.sh"
+NATIVE_BROWSER_HELPER="$SCRIPT_DIR/unfathomably-native-workflow-browser.sh"
 
-if [ ! -f "$FAMILY_HARNESS" ]; then
-    printf 'Required account-federation harness not found: %s\n' "$FAMILY_HARNESS" >&2
+if [ ! -f "$FAMILY_HARNESS" ] || [ ! -f "$NATIVE_BROWSER_HELPER" ]; then
+    printf 'Required account-federation harness or native browser helper is missing\n' >&2
     exit 1
 fi
 
@@ -54,6 +57,9 @@ export BE_FEDERATION_PORT=443
 # shellcheck source=unfathomably-gotosocial-smoke.sh
 source "$FAMILY_HARNESS"
 
+# shellcheck source=unfathomably-native-workflow-browser.sh
+source "$NATIVE_BROWSER_HELPER"
+
 WANDERER_VERSION="${WANDERER_VERSION:-v0.20.0}"
 WANDERER_DB_IMAGE="${WANDERER_DB_IMAGE:-flomp/wanderer-db:$WANDERER_VERSION}"
 WANDERER_WEB_IMAGE="${WANDERER_WEB_IMAGE:-flomp/wanderer-web:$WANDERER_VERSION}"
@@ -70,6 +76,13 @@ WANDERER_PASSWORD="${WANDERER_PASSWORD:-Wanderer-smoke-password-12345}"
 WANDERER_MEILI_KEY="${WANDERER_MEILI_KEY:-wanderer-smoke-meilisearch-key}"
 WANDERER_ENCRYPTION_KEY="${WANDERER_ENCRYPTION_KEY:-0123456789abcdef0123456789abcdef}"
 WANDERER_NETWORK_SUBNET="${WANDERER_NETWORK_SUBNET:-198.18.0.0/24}"
+WANDERER_FE_ROOT="${WANDERER_FE_ROOT:-$SCRIPT_DIR/../../unfathomably-fe}"
+WANDERER_FE_CONTAINER="${SMOKE_PREFIX}-fe"
+WANDERER_FE_BUILD_ROOT="$WORK_DIR/unfathomably-fe-build"
+WANDERER_FE_DIST="$WORK_DIR/unfathomably-fe-dist"
+WANDERER_FE_CONFIG="$WORK_DIR/unfathomably-fe-nginx.conf"
+WANDERER_BROWSER_DRIVER="$WORK_DIR/wanderer-browser.cjs"
+WANDERER_PLAYWRIGHT_VERSION="${WANDERER_PLAYWRIGHT_VERSION:-1.62.1}"
 
 cleanup_wanderer_smoke() {
     local incoming_status="$?"
@@ -80,11 +93,340 @@ cleanup_wanderer_smoke() {
     fi
 
     docker rm -f \
+        "$WANDERER_FE_CONTAINER" \
         "$WANDERER_WEB_CONTAINER" \
         "$WANDERER_DB_CONTAINER" \
         "$WANDERER_SEARCH_CONTAINER" >/dev/null 2>&1 || true
     docker volume rm "$WANDERER_UPLOADS_VOLUME" >/dev/null 2>&1 || true
     cleanup "$status"
+}
+
+write_wanderer_browser_driver() {
+    cat >"$WANDERER_BROWSER_DRIVER" <<'EOF'
+/*
+ * Wanderer human-workflow browser driver
+ * ---------------------------------------
+ *
+ * This disposable driver proves that a person can inspect a received route,
+ * use its map and GPX controls, track it without posting, and publish a new
+ * route by uploading a GPX file. Protocol checks remain in the shell harness.
+ */
+
+const { chromium } = require('playwright');
+const { createNativeWorkflowAudit } = require(process.env.NATIVE_WORKFLOW_CONTRACT);
+
+const site = process.env.NATIVE_WORKFLOW_SITE;
+const token = process.env.WANDERER_TOKEN;
+const receivedTitle = process.env.WANDERER_RECEIVED_TITLE;
+const createdTitle = process.env.WANDERER_CREATED_TITLE;
+
+const asJson = async response => {
+  const body = await response.text();
+  if (!response.ok) throw new Error(`${response.request().method()} ${response.url()} returned ${response.status()}: ${body.slice(0, 500)}`);
+  return JSON.parse(body);
+};
+
+const main = async () => {
+  if (!site || !token || !receivedTitle || !createdTitle) throw new Error('Wanderer browser workflow environment is incomplete');
+
+  const headers = { authorization: `Bearer ${token}` };
+  const verifyResponse = await fetch(`${site}/api/v1/accounts/verify_credentials`, { headers });
+  if (!verifyResponse.ok) throw new Error(`Credential verification returned ${verifyResponse.status}`);
+  const account = await verifyResponse.json();
+  const authToken = {
+    access_token: token,
+    token_type: 'Bearer',
+    scope: 'read write follow push admin',
+    created_at: Math.floor(Date.now() / 1000),
+    me: account.url,
+  };
+  const auth = {
+    tokens: { [token]: authToken },
+    users: { [account.url]: { id: String(account.id), url: account.url, access_token: token } },
+    me: account.url,
+  };
+
+  const accountStatuses = async () => {
+    const response = await fetch(`${site}/api/v1/accounts/${account.id}/statuses?limit=80&exclude_reblogs=true`, { headers });
+    if (!response.ok) throw new Error(`Account statuses returned ${response.status}`);
+    return response.json();
+  };
+
+  const stateUrl = new URL('/api/v1/discovery/native-objects/state', site);
+  const routeGpx = `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="Unfathomably browser workflow" xmlns="http://www.topografix.com/GPX/1/1">
+  <trk><name>${createdTitle}</name><trkseg>
+    <trkpt lat="45.4300" lon="-75.6900"><ele>75</ele></trkpt>
+    <trkpt lat="45.4350" lon="-75.6800"><ele>115</ele></trkpt>
+  </trkseg></trk>
+</gpx>`;
+
+  const browser = await chromium.launch({ headless: true });
+  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  await context.addInitScript(({ serializedAuth, me }) => {
+    localStorage.setItem('soapbox:auth', serializedAuth);
+    sessionStorage.setItem('soapbox:auth:me', me);
+  }, { serializedAuth: JSON.stringify(auth), me: account.url });
+
+  const page = await context.newPage();
+  const audit = createNativeWorkflowAudit(page, 'wanderer');
+  const browserErrors = [];
+  const httpErrors = [];
+  const serverErrors = [];
+  const webSockets = [];
+  page.on('console', message => {
+    if (message.type() === 'error') browserErrors.push(message.text());
+  });
+  page.on('pageerror', error => browserErrors.push(String(error)));
+  page.on('response', response => {
+    if (response.status() >= 400) httpErrors.push(`${response.status()} ${response.url()}`);
+    if (response.status() >= 500) serverErrors.push(`${response.status()} ${response.url()}`);
+  });
+  page.on('websocket', socket => {
+    webSockets.push(socket.url());
+    socket.on('socketerror', error => browserErrors.push(`WebSocket ${socket.url()}: ${error}`));
+  });
+
+  try {
+    const statusesBefore = await accountStatuses();
+    await page.goto(`${site}/worlds/routes?view=search`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    const moreWays = page.getByText('More ways to find things', { exact: true });
+    if (await moreWays.isVisible().catch(() => false)) await moreWays.click();
+
+    const routeCard = page.locator('article')
+      .filter({ hasText: receivedTitle })
+      .filter({ has: page.getByRole('link', { name: /Download GPX/ }) })
+      .last();
+    await routeCard.waitFor({ timeout: 60000 });
+    const routeText = await routeCard.innerText();
+    for (const fact of ['1.9 km', 'difficult', 'Ottawa ridge']) {
+      if (!routeText.includes(fact)) throw new Error(`Received route card did not expose ${fact}`);
+    }
+
+    const routeStartLink = routeCard.getByRole('link', { name: 'Open route start' });
+    const mapLink = await routeStartLink.count() > 0
+      ? routeStartLink
+      : routeCard.getByRole('link', { name: 'Open trail' });
+    const mapHref = await mapLink.getAttribute('href');
+    const gpxLink = routeCard.getByRole('link', { name: /Download GPX/ });
+    await audit.requireVisibleControl('Download GPX', gpxLink);
+    const gpxHref = await gpxLink.getAttribute('href');
+    if (!mapHref?.startsWith('https://')) throw new Error('Received route did not expose a map-capable trail handoff');
+    if (!gpxHref) throw new Error('Received route did not expose its GPX download');
+    await audit.requireNaturalInstrument('route download', gpxLink);
+    const gpxRequest = context.waitForEvent('request', {
+      predicate: request => request.url() === new URL(gpxHref, site).toString(),
+      timeout: 30000,
+    });
+    await gpxLink.click({ modifiers: ['Control'] });
+    await gpxRequest;
+    await audit.directPass('download-gpx');
+
+    const localRoute = routeCard.getByRole('link', { name: 'Open here' });
+    await audit.requireVisibleControl('Open route locally', localRoute);
+    const localRouteHref = await localRoute.getAttribute('href');
+    if (!localRouteHref) throw new Error('Received route did not expose its local page');
+    await page.goto(new URL(localRouteHref, site).toString(), { waitUntil: 'domcontentloaded', timeout: 60000 });
+    const routeMap = page.getByTestId('native-route-map');
+    await routeMap.waitFor({ timeout: 60000 });
+    await audit.requireNaturalInstrument('route map', routeMap);
+    const mapBounds = await routeMap.boundingBox();
+    if (!mapBounds) throw new Error('The local route map had no interactive bounds');
+    const mapX = mapBounds.x + (mapBounds.width / 2);
+    const mapY = mapBounds.y + (mapBounds.height / 2);
+    await page.mouse.move(mapX, mapY);
+    await page.mouse.down();
+    await page.mouse.move(mapX + 24, mapY + 12, { steps: 4 });
+    await page.mouse.up();
+
+    const gpxResponse = await context.request.get(gpxHref);
+    const gpxBody = await gpxResponse.text();
+    if (!gpxResponse.ok() || !/<gpx\b/i.test(gpxBody)) {
+      throw new Error(`Route GPX download was not usable: ${gpxResponse.status()}`);
+    }
+    await audit.directPass('inspect-local-map');
+
+    await page.goto(`${site}/worlds/routes?view=search`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await routeCard.waitFor({ timeout: 60000 });
+
+    const firstStateResponse = page.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
+        && response.request().method() === 'PUT',
+      { timeout: 30000 },
+    );
+    await routeCard.locator('button').filter({ hasText: /Save|Add/ }).first().click();
+    const firstState = await asJson(await firstStateResponse);
+    const statusesAfterSave = await accountStatuses();
+    if (statusesAfterSave.length !== statusesBefore.length) throw new Error('Saving a route unexpectedly published a status');
+
+    await routeCard.getByRole('button', { name: 'Update' }).click();
+    const routeState = routeCard
+      .getByTestId('world-object-state-control')
+      .getByRole('combobox')
+      .first();
+    await routeState.selectOption('completed');
+    const updateStateResponse = page.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
+        && response.request().method() === 'PUT',
+      { timeout: 30000 },
+    );
+    const saveRouteProgress = page.getByRole('button', { name: 'Save', exact: true });
+    await audit.requireNaturalInstrument('route tracker', saveRouteProgress);
+    await saveRouteProgress.click();
+    const savedState = await asJson(await updateStateResponse);
+    if (savedState.state?.state !== 'completed') throw new Error('Route library did not retain completed state');
+    const statusesAfterUpdate = await accountStatuses();
+    if (statusesAfterUpdate.length !== statusesBefore.length) throw new Error('Changing route progress unexpectedly published a status');
+    await audit.directPass('track-route-without-posting');
+
+    await page.goto(`${site}/worlds/routes?view=library`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.locator('article').filter({ hasText: receivedTitle }).first().waitFor({ timeout: 30000 });
+    audit.pass('revisit-route-in-library');
+
+    await page.goto(`${site}/worlds/routes?view=create`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    const fileInput = page.getByLabel('Files and images');
+    await fileInput.waitFor({ state: 'attached', timeout: 30000 });
+    const routeImport = fileInput.locator('xpath=ancestor::form[1]');
+    let routeUploadRequests = 0;
+    page.on('request', (request) => {
+      const pathname = new URL(request.url()).pathname;
+      if (/^\/api\/v[12]\/media$/.test(pathname) && request.method() === 'POST') routeUploadRequests += 1;
+    });
+    await fileInput.setInputFiles({
+      name: 'broken-browser-route.gpx',
+      mimeType: 'application/gpx+xml',
+      buffer: Buffer.from('<gpx><trk><trkseg><trkpt lat="43.65" lon="-79.38"/></trkseg></trk></gpx>'),
+    });
+    const invalidRouteMessage = page.getByRole('alert').getByText(
+      'This route file could not be read. Choose a valid GPX, TCX, or KML file and try again.',
+      { exact: true },
+    );
+    await invalidRouteMessage.waitFor({ timeout: 30000 });
+    if (routeUploadRequests !== 0) throw new Error('The invalid GPX file was uploaded before validation');
+    const statusesAfterInvalidRoute = await accountStatuses();
+    if (statusesAfterInvalidRoute.length !== statusesBefore.length) throw new Error('Rejecting an invalid GPX unexpectedly published a status');
+
+    await fileInput.setInputFiles({
+      name: 'browser-route.gpx',
+      mimeType: 'application/gpx+xml',
+      buffer: Buffer.from(routeGpx),
+    });
+    await invalidRouteMessage.waitFor({ state: 'detached', timeout: 30000 });
+
+    const titleInput = page.getByLabel('Route name');
+    await titleInput.waitFor({ timeout: 30000 });
+    await audit.requireNaturalInstrument('route import', routeImport);
+    const derivedFacts = routeImport
+      .getByText('Read from the route file', { exact: true })
+      .locator('xpath=..');
+    await derivedFacts.waitFor({ state: 'visible', timeout: 30000 });
+    const derivedFactsText = await derivedFacts.innerText();
+    if (!/\b\d+(?:\.\d+)?\s*(?:m|km|mi)\b/i.test(derivedFactsText) ||
+        !/\+\s*\d+(?:\.\d+)?\s*m\b/i.test(derivedFactsText)) {
+      throw new Error(`Route import did not display derived distance and elevation: ${derivedFactsText}`);
+    }
+    await audit.requireAbsentPrimaryField('Latitude', page.getByLabel('Latitude', { exact: true }));
+    await audit.requireAbsentPrimaryField('Longitude', page.getByLabel('Longitude', { exact: true }));
+    await titleInput.fill(createdTitle);
+    await audit.directPass('reject-invalid-route-file-and-retry');
+    await page.getByLabel('Route notes').fill('BROWSER-WANDERER-ROUTE with a public trailhead and GPX track.');
+    await page.getByLabel('Activity').selectOption('trail');
+    await page.getByLabel('Difficulty').selectOption('hard');
+    await page.getByLabel('Trailhead or region').fill('Ottawa greenbelt');
+
+    const publishButton = page.getByRole('button', { name: 'Publish route' });
+    await publishButton.waitFor({ state: 'visible', timeout: 30000 });
+    for (let attempt = 0; attempt < 60 && !(await publishButton.isEnabled()); attempt += 1) {
+      await page.waitForTimeout(500);
+    }
+    if (!(await publishButton.isEnabled())) throw new Error('Route remained unpublishable after GPX upload');
+
+    const createResponsePromise = page.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects'
+        && response.request().method() === 'POST',
+      { timeout: 30000 },
+    );
+    const routeStreamCheckpoint = audit.streamCheckpoint();
+    await publishButton.click();
+    const created = await asJson(await createResponsePromise);
+    const statusesAfterCreate = await accountStatuses();
+    if (statusesAfterCreate.length !== statusesBefore.length + 1) throw new Error('Publishing one route did not create exactly one status');
+    await audit.requireStreamUpdate(routeStreamCheckpoint, 'published route');
+    await audit.directPass('import-and-publish-gpx-route');
+
+    const viewRoute = page.getByRole('link', { name: 'View route', exact: true });
+    await viewRoute.waitFor({ state: 'visible', timeout: 30000 });
+    await viewRoute.click();
+    const editRoute = page.getByRole('button', { name: 'Edit route' }).first();
+    await editRoute.waitFor({ state: 'visible', timeout: 60000 });
+    await editRoute.click();
+    const editRouteName = page.getByLabel('Route name', { exact: true });
+    const routeEditor = editRouteName.locator('xpath=ancestor::form[1]');
+    await editRouteName.waitFor({ state: 'visible', timeout: 30000 });
+    await audit.requireNaturalInstrument('route editor', routeEditor);
+    await editRouteName.fill(`${createdTitle} revised`);
+    await page.getByLabel('Route notes', { exact: true }).fill('BROWSER-WANDERER-ROUTE-UPDATED with clearer trailhead notes.');
+    await page.getByLabel('Difficulty', { exact: true }).selectOption('moderate');
+    await page.getByLabel('Trailhead or region', { exact: true }).fill('Ottawa greenbelt north gate');
+    const editResponsePromise = page.waitForResponse(
+      response => new URL(response.url()).pathname === `/api/v1/discovery/native-objects/${created.id}`
+        && response.request().method() === 'PUT',
+      { timeout: 30000 },
+    );
+    const editStreamCheckpoint = audit.streamCheckpoint();
+    await page.getByRole('button', { name: 'Save route changes' }).click();
+    const edited = await asJson(await editResponsePromise);
+    if (edited.id !== created.id || edited.uri !== created.uri) throw new Error('Route editing changed the published route identity');
+    await audit.requireStreamUpdate(editStreamCheckpoint, 'edited route');
+    await audit.directPass('edit-published-route');
+
+    await page.goto(`${site}/worlds/routes?view=library`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    const libraryCard = page.locator('article').filter({ hasText: receivedTitle }).first();
+    await libraryCard.getByRole('button', { name: 'Update' }).click();
+    const removeStateResponse = page.waitForResponse(
+      response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
+        && response.request().method() === 'DELETE',
+      { timeout: 30000 },
+    );
+    const removeRoute = libraryCard.getByRole('button', { name: 'Remove' });
+    await audit.requireVisibleControl('Remove route from library', removeRoute);
+    await audit.requireNaturalInstrument('route library control', removeRoute);
+    await removeRoute.click();
+    await asJson(await removeStateResponse);
+
+    stateUrl.searchParams.set('family', 'routes');
+    stateUrl.searchParams.set('object_uri', firstState.state.object_uri);
+    const removedStateResponse = await fetch(stateUrl, { headers });
+    if (!removedStateResponse.ok) throw new Error(`Removed route state lookup returned ${removedStateResponse.status}`);
+    const removedState = await removedStateResponse.json();
+    if (removedState.state !== null) throw new Error('Removed route remained in the Worlds library');
+
+    await audit.directPass('remove-route-from-library');
+    audit.finish([
+      'download-gpx',
+      'inspect-local-map',
+      'track-route-without-posting',
+      'revisit-route-in-library',
+      'reject-invalid-route-file-and-retry',
+      'import-and-publish-gpx-route',
+      'edit-published-route',
+      'remove-route-from-library',
+    ]);
+    process.stdout.write(JSON.stringify({ browserErrors, created, edited, gpxHref, httpErrors, mapHref, savedState, serverErrors, webSockets }));
+  } catch (error) {
+    const bodyText = await page.locator('body').innerText().catch(() => '');
+    console.error(JSON.stringify({ wandererBrowserFailure: { bodyText: bodyText.slice(0, 5000), browserErrors, error: String(error), httpErrors, serverErrors, webSockets } }));
+    throw error;
+  } finally {
+    await browser.close();
+  }
+};
+
+main().catch(error => {
+  console.error(error);
+  process.exit(1);
+});
+EOF
 }
 
 trap cleanup_wanderer_smoke EXIT
@@ -385,14 +727,105 @@ PY
     done
 }
 
+wanderer_be_rpc() {
+    local code="$1"
+    local encoded
+
+    encoded="$(printf '%s' "$code" | base64 | tr -d '\r\n')"
+    # The shared account-federation harness runs BE from source rather than a
+    # release image. Start a second application process for Repo and Publisher
+    # access, but explicitly suppress its Endpoint listener so the primary
+    # phx.server process keeps exclusive ownership of the smoke port.
+    docker exec "$BE_CONTAINER" bash -lc \
+        "cd /work && mix run --no-start -e 'Application.put_env(:phoenix, :serve_endpoints, false); endpoint_config = Application.get_env(:pleroma, Pleroma.Web.Endpoint, []); Application.put_env(:pleroma, Pleroma.Web.Endpoint, Keyword.put(endpoint_config, :server, false)); {:ok, _started} = Application.ensure_all_started(:pleroma); Code.eval_string(Base.decode64!(\"$encoded\"))'"
+}
+
+wanderer_redeliver_latest_update() {
+    local object_uri="$1"
+    local inbox="$2"
+    local delivery_count="${3:-4}"
+    local code
+
+    [[ "$delivery_count" =~ ^[1-9][0-9]*$ ]] || \
+        fail "Wanderer redelivery count must be a positive integer"
+
+    code="
+import Ecto.Query
+object_uri = \"$object_uri\"
+
+activity =
+  Pleroma.Repo.one(
+    from a in Pleroma.Activity,
+      where: fragment(\"?->>'type' = 'Update'\", a.data),
+      where: fragment(\"?->'object'->>'id' = ?\", a.data, ^object_uri),
+      order_by: [desc: a.inserted_at, desc: a.id],
+      limit: 1
+  ) || raise \"Route Update activity not found\"
+
+actor = Pleroma.User.get_cached_by_ap_id(activity.data[\"actor\"]) || raise \"Actor not found\"
+{:ok, data} = Pleroma.Web.ActivityPub.Transmogrifier.prepare_outgoing(activity.data)
+json = data |> Map.put_new(\"cc\", []) |> Jason.encode!()
+params = %{inbox: \"$inbox\", json: json, actor: actor, id: activity.data[\"id\"]}
+
+results =
+  1..$delivery_count
+  |> Task.async_stream(
+    fn _attempt -> Pleroma.Web.ActivityPub.Publisher.publish_one(params) end,
+    max_concurrency: $delivery_count,
+    ordered: false,
+    timeout: 60_000
+  )
+  |> Enum.to_list()
+
+statuses =
+  Enum.map(results, fn
+    {:ok, {:ok, %{status: status}}} -> status
+    other -> inspect(other)
+  end)
+
+delivery_ok = Enum.all?(statuses, &(is_integer(&1) and &1 in 200..299))
+IO.puts(Jason.encode!(%{deliveries: length(results), delivery_ok: delivery_ok, statuses: statuses}))
+"
+
+    wanderer_be_rpc "$code" | tail -n 1
+}
+
+wanderer_inbox_request_count() {
+    local inbox_path="$1"
+
+    docker logs "$GTS_PROXY_CONTAINER" 2>&1 | \
+        grep -Fc "POST $inbox_path HTTP/" || true
+}
+
+poll_wanderer_inbox_requests() {
+    local inbox_path="$1"
+    local expected="$2"
+    local message="$3"
+    local current
+
+    for _ in $(seq 1 30); do
+        current="$(wanderer_inbox_request_count "$inbox_path")"
+        if [ "$current" -ge "$expected" ]; then
+            printf '%s\n' "$current"
+            return 0
+        fi
+        sleep 1
+    done
+
+    fail "$message"
+}
+
 run_wanderer_smoke() {
-    local register login local_actor actor_doc webfinger
+    local register login local_actor actor_doc webfinger wanderer_inbox wanderer_inbox_path
     local be_actor follow follow_filter follow_record_id
     local group group_actor_id group_follow group_follow_id
     local trail trail_id trail_iri trail_ap trail_status_id trail_status
     local private_trail private_id private_status
     local updated gpx_result comment_filter remote_comment_id
     local reply blocked_trail blocked_text blocked_id
+    local browser_result browser_created browser_created_id browser_created_uri
+    local browser_trail_filter browser_remote_trail_id
+    local inbox_requests_before redelivery_result
 
     prepare_smoke_tls
     prepare_wanderer_files
@@ -401,6 +834,7 @@ run_wanderer_smoke() {
 
     log "Creating isolated Wanderer federation network"
     docker rm -f \
+        "$WANDERER_FE_CONTAINER" \
         "$GTS_PROXY_CONTAINER" \
         "$WANDERER_WEB_CONTAINER" \
         "$WANDERER_DB_CONTAINER" \
@@ -442,8 +876,12 @@ run_wanderer_smoke() {
     actor_doc="$(curl -fsS -H 'Accept: application/activity+json' \
         "$GTS_BASE/api/v1/activitypub/user/$GTS_USERNAME")"
     json_assert "$actor_doc" \
-        'data.get("type") == "Person" and data.get("id") == "https://wanderer-ref.example.com/api/v1/activitypub/user/walker" and data.get("publicKey", {}).get("publicKeyPem")' \
+        'data.get("type") == "Person" and data.get("id") == "https://wanderer-ref.example.com/api/v1/activitypub/user/walker" and data.get("publicKey", {}).get("publicKeyPem") and data.get("inbox", "").startswith("https://wanderer-ref.example.com/")' \
         "Wanderer actor discovery lost its canonical Person or public key"
+    wanderer_inbox="$(json_get "$actor_doc" inbox)"
+    wanderer_inbox_path="${wanderer_inbox#https://$GTS_HOST}"
+    [ "$wanderer_inbox_path" != "$wanderer_inbox" ] && [[ "$wanderer_inbox_path" == /* ]] || \
+        fail "Wanderer advertised an unusable inbox URL"
 
     local_actor="$(poll_wanderer_actor_id "$GTS_USERNAME" \
         "https://$GTS_HOST/api/v1/activitypub/user/$GTS_USERNAME" \
@@ -554,6 +992,80 @@ run_wanderer_smoke() {
         '"WANDERER-TRAIL-UPDATED" in (data.get("content") or "") and data.get("pleroma", {}).get("native", {}).get("fields", {}).get("difficulty") == "difficult" and data.get("pleroma", {}).get("native", {}).get("fields", {}).get("gpx_url")' \
         "Unfathomably did not apply the Wanderer Trail Update and GPX metadata" >/dev/null
 
+    log "Building the current Unfathomably FE for the native route workflow"
+    write_wanderer_browser_driver
+    native_workflow_prepare_frontend \
+        "$WANDERER_FE_ROOT" \
+        "$WANDERER_FE_BUILD_ROOT" \
+        "$WANDERER_FE_DIST"
+    native_workflow_write_gateway \
+        "$WANDERER_FE_CONFIG" \
+        "$BE_PROXY_CONTAINER" \
+        "$BE_HOST"
+    native_workflow_start_frontend \
+        "$WANDERER_FE_CONTAINER" \
+        "$NETWORK" \
+        "$WANDERER_FE_DIST" \
+        "$WANDERER_FE_CONFIG"
+    native_workflow_wait_frontend "$WANDERER_FE_CONTAINER"
+
+    log "Inspecting, tracking, uploading, publishing, and removing routes through the visible workflow"
+    browser_result="$(native_workflow_run_browser \
+        "$NETWORK" \
+        "http://$WANDERER_FE_CONTAINER:8080" \
+        "$WANDERER_BROWSER_DRIVER" \
+        "$WANDERER_PLAYWRIGHT_VERSION" \
+        "mcr.microsoft.com/playwright:v${WANDERER_PLAYWRIGHT_VERSION}-noble" \
+        -e "WANDERER_TOKEN=$ALICE_TOKEN" \
+        -e 'WANDERER_RECEIVED_TITLE=Alien federation ridge revised' \
+        -e 'WANDERER_CREATED_TITLE=Browser greenbelt loop')"
+    json_assert "$browser_result" \
+        'data.get("created", {}).get("id") and data.get("created", {}).get("uri") and data.get("edited", {}).get("id") == data.get("created", {}).get("id") and data.get("edited", {}).get("uri") == data.get("created", {}).get("uri") and data.get("savedState", {}).get("state", {}).get("state") == "completed" and data.get("mapHref", "").startswith("https://") and data.get("gpxHref") and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+        "The Wanderer route workflow did not complete cleanly in the browser"
+    browser_created="$(json_get "$browser_result" created)"
+    browser_created_id="$(json_get "$browser_created" id)"
+    browser_created_uri="$(json_get "$browser_created" uri)"
+    browser_created_path="${browser_created_uri#https://$BE_HOST}"
+    poll_json_assert \
+        "http_form GET '$BE_BASE/api/v1/statuses/$browser_created_id' '$ALICE_TOKEN' 200" \
+        'data.get("uri") == "'$browser_created_uri'" and "BROWSER-WANDERER-ROUTE-UPDATED" in (data.get("content") or "") and data.get("pleroma", {}).get("native", {}).get("fields", {}).get("route_kind") == "trail" and data.get("pleroma", {}).get("native", {}).get("fields", {}).get("difficulty") == "moderate" and data.get("pleroma", {}).get("native", {}).get("fields", {}).get("gpx_url")' \
+        "The browser-published route lost its native route or GPX metadata" >/dev/null
+    browser_created_ap="$(curl -fsS \
+        -H 'Accept: application/activity+json' \
+        "$BE_BASE$browser_created_path")"
+    json_assert "$browser_created_ap" \
+        'data.get("id") == "'$browser_created_uri'" and "/api/v1/trail/" in data.get("id", "") and data.get("name") == "Browser greenbelt loop revised" and data.get("difficulty") == "moderate" and data.get("location", {}).get("latitude") and data.get("location", {}).get("longitude") and any(attachment.get("type") == "Document" and attachment.get("mediaType") == "application/xml+gpx" and attachment.get("url", "").endswith(".gpx") for attachment in data.get("attachment", []))' \
+        "The browser-published route was not exposed as a Wanderer-compatible GPX Trail"
+    browser_trail_filter="$(urlencode "author='$be_actor'&&name='Browser greenbelt loop revised'")"
+    if ! browser_remote_trail_id="$(poll_wanderer_item_id "/api/v1/trail?filter=$browser_trail_filter" \
+        '"BROWSER-WANDERER-ROUTE-UPDATED" in (item.get("description") or "") and item.get("difficulty") == "moderate" and item.get("gpx")' \
+        "Wanderer did not materialize the browser-published route as native Trail state")"; then
+        printf 'Browser route result: %s\n' "$browser_result" >&2
+        docker logs --tail 200 "$WANDERER_WEB_CONTAINER" >&2 || true
+        docker logs --tail 200 "$WANDERER_DB_CONTAINER" >&2 || true
+        docker logs --tail 200 "$BE_CONTAINER" >&2 || true
+        docker exec "$BE_DB_CONTAINER" psql -U postgres -d "$BE_DB_NAME" -P pager=off -c \
+            "SELECT id, state, worker, args, errors FROM oban_jobs WHERE worker LIKE '%PublisherWorker%' ORDER BY id DESC LIMIT 10;" >&2 || true
+        fail "Wanderer did not materialize the browser-published route as native Trail state"
+    fi
+
+    log "Redelivering the signed route Update concurrently to prove retry idempotence"
+    inbox_requests_before="$(wanderer_inbox_request_count "$wanderer_inbox_path")"
+    redelivery_result="$(wanderer_redeliver_latest_update "$browser_created_uri" "$wanderer_inbox" 4)"
+    json_assert "$redelivery_result" \
+        'data.get("deliveries") == 4 and data.get("delivery_ok") is True and len(data.get("statuses") or []) == 4 and all(isinstance(status, int) and 200 <= status < 300 for status in data.get("statuses"))' \
+        "Unfathomably could not concurrently redeliver the same signed route Update"
+    poll_wanderer_inbox_requests "$wanderer_inbox_path" $((inbox_requests_before + 4)) \
+        "Wanderer did not receive all four deliberate route Update redeliveries" >/dev/null
+    poll_wanderer_json "/api/v1/trail?filter=$browser_trail_filter" \
+        'data.get("totalItems", 0) == 1 and len(data.get("items") or []) == 1 and data.get("items", [])[0].get("id") == "'$browser_remote_trail_id'" and "BROWSER-WANDERER-ROUTE-UPDATED" in (data.get("items", [])[0].get("description") or "")' \
+        "Wanderer duplicated or regressed the Trail during concurrent Update redelivery" >/dev/null
+
+    http_form DELETE "$BE_BASE/api/v1/statuses/$browser_created_id" "$ALICE_TOKEN" 200 >/dev/null
+    poll_wanderer_json "/api/v1/trail?filter=$browser_trail_filter" \
+        'data.get("totalItems", 0) == 0' \
+        "Wanderer retained the browser-published Trail after deletion" >/dev/null
+
     log "Proving the stock Wanderer OrderedCollection page"
     poll_wanderer_json "/api/v1/activitypub/user/$GTS_USERNAME/outbox?page=1&perPage=2" \
         'data.get("type") == "OrderedCollectionPage" and data.get("partOf", "").endswith("/outbox") and len(data.get("orderedItems") or []) <= 2 and data.get("totalItems", 0) >= 1' \
@@ -613,6 +1125,7 @@ run_wanderer_smoke() {
     wanderer_request DELETE "/api/v1/trail/$private_id" 200 >/dev/null
 
     check_logs "$BE_CONTAINER" "Unfathomably"
+    check_logs "$WANDERER_FE_CONTAINER" "Unfathomably FE"
     check_logs "$WANDERER_WEB_CONTAINER" "Wanderer web"
     check_logs "$WANDERER_DB_CONTAINER" "Wanderer PocketBase"
 
@@ -626,7 +1139,9 @@ Covered against stock Wanderer $WANDERER_VERSION:
 * supported: Wanderer follows and unfollows an Unfathomably Group actor through native Follow state
 * supported: native public Trail Create, Update, GPX attachment, Delete, and Unfathomably cleanup
 * supported: Trail Place, start time, difficulty, distance, duration, elevation, and unknown route tags survive ingestion
-* supported: the native route presentation exposes only the honest open control
+* supported: a real browser shows received route distance, elevation, place, map, and GPX controls; tracks completion without posting; and publishes a GPX-backed route
+* supported: a browser-published route can be edited with route-shaped controls, becomes revised native Wanderer Trail state, and deletes cleanly from both applications
+* supported: four concurrent signed Update redeliveries leave one revised native Trail
 * supported: private Wanderer Trails are not publicly retrievable and do not enter Unfathomably timelines
 * supported: the Wanderer outbox is a bounded OrderedCollectionPage with orderedItems
 * supported: Unfathomably Like and Undo Like round-trip into native Wanderer trail_like state
@@ -639,6 +1154,9 @@ Covered against stock Wanderer $WANDERER_VERSION:
 * stock_limitation: Wanderer cannot originate a Like for an arbitrary non-Trail Unfathomably status
 * stock_limitation: stock Wanderer has no Block, Undo Block, Flag, federated moderation, or domain-defederation handler
 * stock_limitation: stock Wanderer exposes no conditional stale-update API for native Trail edits
+NATIVE_WORKFLOW_RESULT platform=wanderer wire=passed remote_application_state=passed human_workflow=passed lifecycle=passed
+NATIVE_ORIGINATION_RESULT platform=wanderer local_authoring=passed stock_application_state=passed lifecycle=passed
+NATIVE_LIFECYCLE_RESULT platform=wanderer streaming=passed edits=passed errors=passed retries=passed deletes=passed concurrency=passed
 EOF
 }
 

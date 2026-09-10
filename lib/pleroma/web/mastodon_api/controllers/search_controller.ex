@@ -20,8 +20,21 @@ defmodule Pleroma.Web.MastodonAPI.SearchController do
 
   plug(Pleroma.Web.ApiSpec.CastAndValidate)
 
-  # Note: Mastodon doesn't allow unauthenticated access (requires read:accounts / read:search)
-  plug(OAuthScopesPlug, %{scopes: ["read:search"], fallback: :proceed_unauthenticated})
+  # Mastodon clients authorize account lookup with read:accounts and the
+  # combined search endpoints with read:search. Keep the public-instance
+  # fallback, but do not accidentally demote a valid read:accounts request to
+  # anonymous access because that also hides cached remote actors.
+  plug(
+    OAuthScopesPlug,
+    %{scopes: ["read:accounts"], fallback: :proceed_unauthenticated}
+    when action == :account_search
+  )
+
+  plug(
+    OAuthScopesPlug,
+    %{scopes: ["read:search"], fallback: :proceed_unauthenticated}
+    when action in [:search, :search2]
+  )
 
   # Note: on private instances auth is required (EnsurePublicOrAuthenticatedPlug is not skipped)
 

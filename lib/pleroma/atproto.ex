@@ -22,6 +22,10 @@ defmodule Pleroma.ATProto do
 
   def enabled?, do: Config.get([__MODULE__, :enabled], false) == true
 
+  def auto_provision_local_accounts? do
+    enabled?() and Config.get([__MODULE__, :auto_provision_local_accounts], true) == true
+  end
+
   def instance_metadata do
     if enabled?() do
       %{

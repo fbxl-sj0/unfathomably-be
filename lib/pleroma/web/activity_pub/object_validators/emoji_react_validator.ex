@@ -14,8 +14,10 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.EmojiReactValidator do
   alias Pleroma.Web.ActivityPub.ObjectValidators.CommonValidations
 
   @primary_key false
-  @max_reaction_length 100
-  @max_reaction_bytes 400
+  # Descriptive remote custom-emoji shortcodes can exceed 100 characters.
+  # Bound both characters and UTF-8 bytes without rejecting those real names.
+  @max_reaction_length 256
+  @max_reaction_bytes 1_024
   @numeric_emoji_entity ~r/\A&#(?:[0-9]{1,7}|[xX][0-9A-Fa-f]{1,6});\z/
 
   embedded_schema do

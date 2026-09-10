@@ -2,7 +2,17 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: reverse_proxy.ex
+# Purpose: Proxy constrained remote media and preserve honest HTTP responses.
+# Owns upstream streaming, size limits, and opt-in image failure responses.
+# Does not authorize media URLs or manage frontend rendering.
+
 defmodule Pleroma.ReverseProxy do
+  alias Phoenix.Endpoint.Cowboy2Adapter
+  alias Pleroma.Web.Endpoint
+  alias Pleroma.Web.MediaProxy
+  alias Plug.Conn.Status
+
   @range_headers ~w(range if-range)
   @keep_req_headers ~w(accept accept-encoding cache-control if-modified-since) ++
                       ~w(if-unmodified-since if-none-match) ++ @range_headers
@@ -16,6 +26,9 @@ defmodule Pleroma.ReverseProxy do
   @max_body_length :infinity
   @failed_request_ttl :timer.seconds(60)
   @sniff_bytes 8 * 1024
+  # Hold small images until EOF so a failed body can still use the placeholder.
+  # Larger images resume streaming after this bound plus one upstream chunk.
+  @image_prefetch_bytes 64 * 1024
   @origin_concurrency_default 2
   @origin_concurrency_max 8
   @origin_retry_after_default 60
@@ -164,13 +177,7 @@ defmodule Pleroma.ReverseProxy do
       :ok ->
         result =
           :global.trans(origin_lock(url), fn ->
-            case origin_cooldown(url) do
-              {:throttled, retry_after} ->
-                origin_throttled_response(conn, url, retry_after, opts)
-
-              :ok ->
-                call(conn, url, opts)
-            end
+            call_when_origin_ready(conn, url, opts)
           end)
 
         case result do
@@ -187,6 +194,16 @@ defmodule Pleroma.ReverseProxy do
     end
   end
 
+  defp call_when_origin_ready(conn, url, opts) do
+    case origin_cooldown(url) do
+      {:throttled, retry_after} ->
+        origin_throttled_response(conn, url, retry_after, opts)
+
+      :ok ->
+        call(conn, url, opts)
+    end
+  end
+
   @spec call(Plug.Conn.t(), url :: String.t(), [option()]) :: Plug.Conn.t()
   def call(_conn, _url, _opts \\ [])
 
@@ -196,7 +213,7 @@ defmodule Pleroma.ReverseProxy do
     req_headers = build_req_headers(conn.req_headers, opts)
 
     opts =
-      if filename = Pleroma.Web.MediaProxy.filename(url) do
+      if filename = MediaProxy.filename(url) do
         Keyword.put_new(opts, :attachment_name, filename)
       else
         opts
@@ -207,8 +224,12 @@ defmodule Pleroma.ReverseProxy do
     # playback of the same URL. URL-only entries from older code are ignored:
     # carrying them into a hot upgrade would preserve the very cross-method
     # failure this key prevents.
-    failure_cache_key = failed_request_cache_key(method, url)
-    opts = Keyword.put(opts, :request_method, method)
+    failure_cache_key = failed_request_cache_key(method, url, req_headers)
+
+    opts =
+      opts
+      |> Keyword.put(:request_method, method)
+      |> Keyword.put(:failure_cache_key, failure_cache_key)
 
     with {:ok, nil} <- @cachex.get(:failed_proxy_url_cache, failure_cache_key),
          {:ok, code, headers, client} <-
@@ -253,7 +274,7 @@ defmodule Pleroma.ReverseProxy do
 
   def call(conn, _, _) do
     conn
-    |> send_resp(400, Plug.Conn.Status.reason_phrase(400))
+    |> send_resp(400, Status.reason_phrase(400))
     |> halt()
   end
 
@@ -281,9 +302,16 @@ defmodule Pleroma.ReverseProxy do
   end
 
   defp request_with_constraints(method, url, headers, client_opts, opts) do
+    # HEAD describes the full representation but transfers no body. Its
+    # Content-Length must remain valid, not fit a GET response's byte budget.
+    limit =
+      if method == "HEAD",
+        do: :infinity,
+        else: Keyword.get(opts, :max_body_length, @max_body_length)
+
     method
     |> request(url, headers, client_opts)
-    |> constrain_response(Keyword.get(opts, :max_body_length, @max_body_length))
+    |> constrain_response(limit)
   end
 
   defp constrain_response({:ok, code, headers, client}, limit) do
@@ -309,7 +337,7 @@ defmodule Pleroma.ReverseProxy do
   defp response(conn, client, url, status, headers, opts) do
     Logger.debug("#{__MODULE__} #{status} #{url} #{inspect(headers)}")
 
-    case maybe_prefetch_for_content_type(headers, client, opts) do
+    case maybe_prefetch_response(conn, url, status, headers, client, opts) do
       {_headers, client, {:error, {:upstream, error}}} ->
         Logger.warning(
           "#{__MODULE__} request to #{url} failed before streaming: #{inspect(error)}"
@@ -321,6 +349,12 @@ defmodule Pleroma.ReverseProxy do
 
         conn
         |> error_or_redirect(url, response_code, response_body, opts)
+        |> halt()
+
+      {headers, _client, {:complete, data}} ->
+        conn
+        |> put_resp_headers(build_resp_headers(headers, opts))
+        |> send_resp(status, data)
         |> halt()
 
       {headers, client, prefetched} ->
@@ -420,6 +454,84 @@ defmodule Pleroma.ReverseProxy do
     end
   end
 
+  defp maybe_prefetch_response(conn, url, status, headers, client, opts) do
+    if prefetch_image?(conn, url, status, opts) do
+      {client, result} = prefetch_image(headers, client, opts, [], 0, 0)
+      {headers, prefetched} = prepare_image_prefetch(headers, opts, result)
+      {headers, client, prefetched}
+    else
+      maybe_prefetch_for_content_type(headers, client, opts)
+    end
+  end
+
+  defp prefetch_image?(%{method: "GET"} = conn, url, 200, opts) do
+    Keyword.get(opts, :image_fallback_on_failure, false) and image_request?(conn, url, opts)
+  end
+
+  defp prefetch_image?(_conn, _url, _status, _opts), do: false
+
+  defp prepare_image_prefetch(headers, opts, {:ok, data, duration, complete?}) do
+    headers =
+      if Keyword.get(opts, :sniff_content_type, false) and generic_content_type?(headers),
+        do: maybe_put_image_content_type(headers, data),
+        else: headers
+
+    prefetched = if complete?, do: {:complete, data}, else: {:ok, data, duration}
+    {headers, prefetched}
+  end
+
+  defp prepare_image_prefetch(headers, _opts, error), do: {headers, error}
+
+  # Do not commit a cacheable 200 and its Content-Length before a small image
+  # has arrived. Once headers are sent, an upstream timeout can only truncate
+  # the HTTP response. Keep the existing byte/time budgets and stream larger
+  # bodies without retaining the entire file. Empty chunks do not grow the list.
+  defp prefetch_image(headers, client, opts, chunks, size, duration) do
+    case read_chunk(client, duration, opts) do
+      {:ok, _data, _client, _duration} = chunk ->
+        buffer_image_chunk(headers, opts, chunks, size, chunk)
+
+      :done ->
+        complete_image_prefetch(headers, client, chunks, size, duration)
+
+      {:error, error} ->
+        {client, {:error, error}}
+    end
+  end
+
+  defp buffer_image_chunk(headers, opts, chunks, size, {:ok, data, client, duration}) do
+    size = size + byte_size(data)
+
+    case body_size_constraint(size, Keyword.get(opts, :max_body_length, @max_body_length)) do
+      :ok ->
+        chunks = if data == "", do: chunks, else: [data | chunks]
+
+        if size > @image_prefetch_bytes do
+          {client, {:ok, IO.iodata_to_binary(Enum.reverse(chunks)), duration, false}}
+        else
+          prefetch_image(headers, client, opts, chunks, size, duration)
+        end
+
+      {:error, error} ->
+        {client, {:error, {:upstream, error}}}
+    end
+  end
+
+  defp complete_image_prefetch(headers, client, chunks, size, duration) do
+    if buffered_image_length_matches?(headers, size) do
+      {client, {:ok, IO.iodata_to_binary(Enum.reverse(chunks)), duration, true}}
+    else
+      {client, {:error, {:upstream, :invalid_content_length}}}
+    end
+  end
+
+  defp buffered_image_length_matches?(headers, size) do
+    case List.keyfind(headers, "content-length", 0) do
+      {_, length} -> parse_content_length(length) == size
+      nil -> true
+    end
+  end
+
   defp maybe_prefetch_for_content_type(headers, client, opts) do
     if Keyword.get(opts, :sniff_content_type, false) and generic_content_type?(headers) do
       case read_chunk(client, 0, opts) do
@@ -471,9 +583,18 @@ defmodule Pleroma.ReverseProxy do
   defp head_response(conn, url, code, headers, opts) do
     Logger.debug("#{__MODULE__} #{code} #{url} #{inspect(headers)}")
 
-    conn
-    |> put_resp_headers(build_resp_headers(headers, opts))
-    |> send_resp(code, "")
+    conn = put_resp_headers(conn, build_resp_headers(headers, opts))
+
+    case conn.adapter do
+      {Plug.Cowboy.Conn, _} ->
+        # Cowboy.reply computes Content-Length from the empty HEAD body,
+        # replacing the origin's representation size with zero. Its header
+        # response preserves that metadata; HEAD still transfers no body.
+        send_chunked(conn, code)
+
+      _ ->
+        send_resp(conn, code, "")
+    end
   end
 
   defp error_or_redirect(conn, url, code, body, opts) do
@@ -497,7 +618,7 @@ defmodule Pleroma.ReverseProxy do
     image_filename? =
       [
         Keyword.get(opts, :attachment_name),
-        Pleroma.Web.MediaProxy.filename(url),
+        MediaProxy.filename(url),
         image_query_filename(url)
       ]
       |> Enum.any?(&image_filename?/1)
@@ -583,8 +704,56 @@ defmodule Pleroma.ReverseProxy do
     |> build_req_range_or_encoding_header(opts)
     |> build_req_user_agent_header(opts)
     |> merge_headers(Keyword.get(opts, :req_headers, []))
+    |> bound_req_range_header(opts)
     |> maybe_force_identity_encoding(opts)
   end
+
+  # RFC 9110 section 15.3.7 permits serving a subset of a requested range.
+  # Browsers commonly request bytes=0- for progressive playback. Ask the
+  # origin for a bounded part, preserving Content-Range so they can request
+  # the remainder. An origin that ignores Range still faces the body limit.
+  defp bound_req_range_header(headers, opts) do
+    limit = Keyword.get(opts, :max_body_length, @max_body_length)
+    ranges = for {"range", value} <- headers, do: value
+
+    case {ranges, limit} do
+      {[range], limit} when is_binary(range) and is_integer(limit) and limit > 0 ->
+        replace_header(headers, "range", bound_byte_range(range, limit))
+
+      _ ->
+        headers
+    end
+  end
+
+  # Only rewrite an unambiguous single byte range. Keep malformed, multipart,
+  # and unknown-unit requests for the origin to reject or interpret, and bound
+  # integer parsing independently of the server's HTTP header-size limit.
+  defp bound_byte_range(range, limit) when byte_size(range) <= 128 do
+    case Regex.run(~r/\Abytes=([0-9]*)-([0-9]*)\z/, range) do
+      [_, "", ""] ->
+        range
+
+      [_, "", suffix] ->
+        "bytes=-#{min(String.to_integer(suffix), limit)}"
+
+      [_, first, ""] ->
+        start = String.to_integer(first)
+        "bytes=#{start}-#{start + limit - 1}"
+
+      [_, first, last] ->
+        start = String.to_integer(first)
+        finish = String.to_integer(last)
+
+        if finish >= start,
+          do: "bytes=#{start}-#{min(finish, start + limit - 1)}",
+          else: range
+
+      _ ->
+        range
+    end
+  end
+
+  defp bound_byte_range(range, _limit), do: range
 
   defp merge_headers(headers, extra_headers) do
     Enum.reduce(extra_headers, headers, fn {key, value}, headers ->
@@ -646,27 +815,12 @@ defmodule Pleroma.ReverseProxy do
   end
 
   defp build_resp_cache_headers(headers, _opts) do
-    has_cache? = Enum.any?(headers, fn {k, _} -> k in @resp_cache_headers end)
-
-    cond do
-      has_cache? ->
-        # There's caching header present but no cache-control -- we need to set our own
-        # as Plug defaults to "max-age=0, private, must-revalidate"
-        List.keystore(
-          headers,
-          "cache-control",
-          0,
-          {"cache-control", @default_cache_control_header}
-        )
-
-      true ->
-        List.keystore(
-          headers,
-          "cache-control",
-          0,
-          {"cache-control", @default_cache_control_header}
-        )
-    end
+    List.keystore(
+      headers,
+      "cache-control",
+      0,
+      {"cache-control", @default_cache_control_header}
+    )
   end
 
   defp build_resp_content_disposition_header(headers, opts) do
@@ -697,9 +851,8 @@ defmodule Pleroma.ReverseProxy do
   end
 
   defp content_disposition_filename(headers) do
-    with {_, content_disposition} <- List.keyfind(headers, "content-disposition", 0) do
-      parse_content_disposition_filename(content_disposition)
-    else
+    case List.keyfind(headers, "content-disposition", 0) do
+      {_, content_disposition} -> parse_content_disposition_filename(content_disposition)
       _ -> nil
     end
   end
@@ -811,7 +964,10 @@ defmodule Pleroma.ReverseProxy do
          error
        ) do
     if Plug.Conn.get_http_protocol(conn) in [:"HTTP/1.0", :"HTTP/1.1"] do
-      Process.exit(connection_pid, :kill)
+      # A normal shutdown still prevents Cowboy from writing the terminating
+      # chunk, but Ranch no longer reports the intentionally closed request as
+      # a crashed connection process.
+      Process.exit(connection_pid, :shutdown)
     end
 
     raise StreamError, url: url, reason: error
@@ -846,12 +1002,12 @@ defmodule Pleroma.ReverseProxy do
   end
 
   defp error_response_status(code) when is_integer(code) do
-    {code, Plug.Conn.Status.reason_phrase(code)}
+    {code, Status.reason_phrase(code)}
   rescue
-    ArgumentError -> {502, Plug.Conn.Status.reason_phrase(502)}
+    ArgumentError -> {502, Status.reason_phrase(502)}
   end
 
-  defp error_response_status(_code), do: {502, Plug.Conn.Status.reason_phrase(502)}
+  defp error_response_status(_code), do: {502, Status.reason_phrase(502)}
 
   defp request_error_response(error) when error in @timeout_request_errors do
     {504, "Upstream request timed out"}
@@ -872,21 +1028,32 @@ defmodule Pleroma.ReverseProxy do
     |> halt()
   end
 
-  defp track_failed_url(url, error, {response_code, response_body}, opts) do
-    ttl =
-      unless error in [:body_too_large, 400, 204] do
-        Keyword.get(opts, :failed_request_ttl, @failed_request_ttl)
-      else
-        nil
-      end
+  defp track_failed_url(url, _error, {response_code, response_body}, opts) do
+    # A size or HTTP rejection describes this response, not an immutable fact
+    # about the URL. Apply the configured cooldown instead of caching forever.
+    ttl = Keyword.get(opts, :failed_request_ttl, @failed_request_ttl)
 
     cached_response = %{status: response_code, body: response_body}
     method = Keyword.get(opts, :request_method, "GET")
-    cache_key = failed_request_cache_key(method, url)
+
+    cache_key =
+      Keyword.get(opts, :failure_cache_key, failed_request_cache_key(method, url, []))
+
     @cachex.put(:failed_proxy_url_cache, cache_key, cached_response, expire: ttl)
   end
 
-  defp failed_request_cache_key(method, url), do: {:failed_proxy_request, method, url}
+  defp failed_request_cache_key(method, url, headers) do
+    range_headers = Enum.filter(headers, fn {name, _} -> name in @range_headers end)
+
+    if range_headers == [] do
+      {:failed_proxy_request, method, url}
+    else
+      # A failed full download or stale If-Range validator must not poison a
+      # valid seek. Hash the headers to keep variable-size input out of keys.
+      range_key = :crypto.hash(:sha256, :erlang.term_to_binary(range_headers))
+      {:failed_proxy_range_request, method, url, range_key}
+    end
+  end
 
   defp origin_lock(url) do
     origin = origin_key(url)
@@ -992,32 +1159,31 @@ defmodule Pleroma.ReverseProxy do
   end
 
   defp retry_after_date(value, default) do
-    try do
-      case :httpd_util.convert_request_date(String.to_charlist(value)) do
-        {{_, _, _}, {_, _, _}} = datetime ->
-          with {:ok, naive} <- NaiveDateTime.from_erl(datetime),
-               {:ok, retry_at} <- DateTime.from_naive(naive, "Etc/UTC") do
-            max(DateTime.diff(retry_at, DateTime.utc_now(), :second), 1)
-          else
-            _ -> default
-          end
+    case :httpd_util.convert_request_date(String.to_charlist(value)) do
+      {{_, _, _}, {_, _, _}} = datetime ->
+        with {:ok, naive} <- NaiveDateTime.from_erl(datetime),
+             {:ok, retry_at} <- DateTime.from_naive(naive, "Etc/UTC") do
+          max(DateTime.diff(retry_at, DateTime.utc_now(), :second), 1)
+        else
+          _ -> default
+        end
 
-        _ ->
-          default
-      end
-    catch
-      _, _ -> default
+      _ ->
+        default
     end
+  catch
+    _, _ -> default
   end
 
   # Cowboy streams HTTP/1.1 responses when content-length is present on a
   # chunked response. Bandit cannot do that, so keep the header only for Cowboy
   # and strip it for other adapters to avoid invalid chunked framing.
   defp streaming_compat(conn) do
-    with Phoenix.Endpoint.Cowboy2Adapter <- Pleroma.Web.Endpoint.config(:adapter) do
-      conn
-    else
+    case Endpoint.config(:adapter) do
+      Cowboy2Adapter -> conn
       _ -> delete_resp_header(conn, "content-length")
     end
   end
 end
+
+# end of reverse_proxy.ex

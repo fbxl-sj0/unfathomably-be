@@ -19,7 +19,10 @@ defmodule Pleroma.Web.ActivityPub.ReplyPolicy do
   alias Pleroma.Object
   alias Pleroma.User
 
-  @max_ancestor_depth 64
+  # Remote backfills routinely contain more than 64 cached ancestors. Keep a
+  # finite traversal budget without treating those ordinary discussions as
+  # locked; exhaustion is reported separately from an actual moderation lock.
+  @max_ancestor_depth 256
   @group_audience_fields ~w(audience to cc)
 
   @spec allowed?(
@@ -28,15 +31,24 @@ defmodule Pleroma.Web.ActivityPub.ReplyPolicy do
         ) ::
           :ok | {:error, :locked}
   def allowed?(parent, actor) do
+    case check(parent, actor) do
+      :ok -> :ok
+      {:error, _reason} -> {:error, :locked}
+    end
+  end
+
+  @doc "Checks reply permission without disguising malformed or over-budget ancestry as a lock."
+  @spec check(term(), term()) :: :ok | {:error, :locked | :cycle | :maximum_depth}
+  def check(parent, actor) do
     case locked_ancestor(parent, MapSet.new(), 0) do
       {:ok, nil} ->
         :ok
 
       {:ok, %Object{} = locked_object} ->
-        if manager_override?(actor, locked_object), do: :ok, else: {:error, :locked}
+        if authority_override?(actor, locked_object), do: :ok, else: {:error, :locked}
 
-      {:error, _reason} ->
-        {:error, :locked}
+      {:error, _reason} = error ->
+        error
     end
   end
 
@@ -84,25 +96,37 @@ defmodule Pleroma.Web.ActivityPub.ReplyPolicy do
     end
   end
 
-  defp manager_override?(actor_reference, %Object{} = locked_object) do
+  defp authority_override?(actor_reference, %Object{} = locked_object) do
     with %User{} = actor <- normalize_actor(actor_reference) do
-      locked_object
-      |> group_candidate_ids()
-      |> Enum.any?(fn group_id ->
-        case User.get_cached_by_ap_id(group_id) do
-          %User{actor_type: "Group", local: true} = group ->
-            actor.ap_id == group.ap_id or GroupMembership.manager?(actor, group)
-
-          %User{actor_type: "Group"} = group ->
-            actor.ap_id == group.ap_id
-
-          _ ->
-            false
-        end
-      end)
+      object_author?(actor, locked_object) or group_manager?(actor, locked_object)
     else
       _ -> false
     end
+  end
+
+  defp object_author?(%User{ap_id: actor_id}, %Object{data: data}) do
+    data
+    |> Map.take(["actor", "attributedTo"])
+    |> Map.values()
+    |> Enum.flat_map(&reference_ids/1)
+    |> Enum.member?(actor_id)
+  end
+
+  defp group_manager?(actor, locked_object) do
+    locked_object
+    |> group_candidate_ids()
+    |> Enum.any?(fn group_id ->
+      case User.get_cached_by_ap_id(group_id) do
+        %User{actor_type: "Group", local: true} = group ->
+          actor.ap_id == group.ap_id or GroupMembership.manager?(actor, group)
+
+        %User{actor_type: "Group"} = group ->
+          actor.ap_id == group.ap_id
+
+        _ ->
+          false
+      end
+    end)
   end
 
   defp normalize_actor(%User{} = actor), do: actor

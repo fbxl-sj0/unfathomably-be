@@ -64,7 +64,18 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.QuestionValidator do
     data
     |> fix_interaction_counts()
     |> ArticleNotePageValidator.fix()
+    |> fix_options("oneOf")
+    |> fix_options("anyOf")
     |> fix_closed()
+  end
+
+  # JSON-LD compaction may represent a single choice as an object. Normalize
+  # that shape before embeds_many casting; malformed scalars still fail validation.
+  defp fix_options(data, field) do
+    case data[field] do
+      %{} = option -> Map.put(data, field, [option])
+      _ -> data
+    end
   end
 
   defp fix_interaction_counts(data) do

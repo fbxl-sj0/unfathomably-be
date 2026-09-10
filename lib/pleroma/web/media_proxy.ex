@@ -12,6 +12,8 @@ defmodule Pleroma.Web.MediaProxy do
 
   @base64_opts [padding: false]
   @cache_table :banned_urls_cache
+  @max_nested_proxy_url_bytes 4_096
+  @nested_image_proxy_paths ["/api/v3/image_proxy"]
 
   @cachex Pleroma.Config.get([:cachex, :provider], Cachex)
 
@@ -44,6 +46,8 @@ defmodule Pleroma.Web.MediaProxy do
   def url("/" <> _ = url), do: url
 
   def url(url) do
+    url = unwrap_remote_image_proxy_url(url)
+
     if enabled?() and url_proxiable?(url) do
       encode_url(url)
     else
@@ -63,6 +67,8 @@ defmodule Pleroma.Web.MediaProxy do
   def internal_url("/" <> _ = url), do: url
 
   def internal_url(url) do
+    url = unwrap_remote_image_proxy_url(url)
+
     if enabled?() and url_proxiable?(url) do
       encode_url(url, internal_base_url())
     else
@@ -82,6 +88,8 @@ defmodule Pleroma.Web.MediaProxy do
   def browser_url("/" <> _ = url), do: url
 
   def browser_url(url) do
+    url = unwrap_remote_image_proxy_url(url)
+
     if enabled?() and remote_http_url?(url) and not local?(url) do
       encode_url(url)
     else
@@ -132,6 +140,8 @@ defmodule Pleroma.Web.MediaProxy do
   end
 
   def preview_url(url, preview_params \\ []) do
+    url = unwrap_remote_image_proxy_url(url)
+
     if preview_enabled?() and url_proxiable?(url) do
       encode_preview_url(url, preview_params)
     else
@@ -291,6 +301,41 @@ defmodule Pleroma.Web.MediaProxy do
   end
 
   def verify_request_path_and_url(_, _), do: :ok
+
+  # Lemmy-compatible servers commonly federate their own image-proxy URL.
+  # Fetching one proxy through another adds a fragile upstream dependency and
+  # can hide an otherwise healthy original image behind a remote 400 or 500.
+  # Only the standard endpoint and an absolute HTTPS target are accepted. The
+  # decoded target still passes this server's normal public-address check when
+  # the signed local proxy request is handled.
+  defp unwrap_remote_image_proxy_url(url) when is_binary(url) do
+    with {:ok, %URI{scheme: "https", path: path, query: query}} <- URI.new(url),
+         true <- path in @nested_image_proxy_paths,
+         %{"url" => target} <- URI.decode_query(query || ""),
+         true <- valid_nested_proxy_target?(target) do
+      target
+    else
+      _ -> url
+    end
+  rescue
+    _ -> url
+  end
+
+  defp unwrap_remote_image_proxy_url(url), do: url
+
+  defp valid_nested_proxy_target?(target)
+       when is_binary(target) and byte_size(target) <= @max_nested_proxy_url_bytes do
+    case URI.new(target) do
+      {:ok, %URI{scheme: "https", host: host, userinfo: nil}}
+      when is_binary(host) and host != "" ->
+        remote_http_url?(target)
+
+      _ ->
+        false
+    end
+  end
+
+  defp valid_nested_proxy_target?(_target), do: false
 
   defp basename_matches?(path, filename) do
     basename = Path.basename(path)

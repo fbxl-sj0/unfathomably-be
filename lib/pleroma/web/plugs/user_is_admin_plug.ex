@@ -12,7 +12,7 @@ defmodule Pleroma.Web.Plugs.UserIsAdminPlug do
     options
   end
 
-  def call(%{assigns: %{user: %User{is_admin: true}}} = conn, _) do
+  def call(%{assigns: %{user: %User{is_admin: true, is_active: true}}} = conn, _) do
     conn
   end
 

@@ -696,6 +696,36 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
   def handle_incoming(%{"type" => type}, _options) when type in ~w{View Read},
     do: {:ok, :ignored}
 
+  # PeerTube sends ApproveReply after its channel moderation path accepts a
+  # federated comment. The approval is useful state: it tells the local author
+  # that the comment is now part of the authoritative remote discussion. Only
+  # the parent Video actor or an owner advertised by that actor may attach the
+  # authorization to an existing local reply.
+  def handle_incoming(
+        %{
+          "type" => "ApproveReply",
+          "id" => approval_id,
+          "actor" => approver_id,
+          "object" => reply_id,
+          "inReplyTo" => parent_id
+        },
+        _options
+      ) do
+    with true <- valid_reply_approval_uri?(approval_id),
+         true <- valid_reply_approval_uri?(approver_id),
+         true <- valid_reply_approval_uri?(reply_id),
+         true <- valid_reply_approval_uri?(parent_id),
+         %Object{} = reply <- Object.get_by_ap_id(reply_id),
+         true <- local_reply_to_parent?(reply, parent_id),
+         %Object{} = parent <- Object.get_by_ap_id(parent_id),
+         true <- authorized_reply_approver?(approver_id, parent),
+         {:ok, _reply} <- persist_reply_approval(reply, approval_id) do
+      {:ok, :ignored}
+    else
+      _error -> {:reject, "Invalid reply approval"}
+    end
+  end
+
   def handle_incoming(%{"type" => "Offer"} = data, _options) do
     if owncast_stream_lifecycle?(data), do: {:ok, :ignored}, else: handle_actor_activity(data)
   end
@@ -787,6 +817,33 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
     |> put_in(["object", "type"], "EmojiReact")
     |> put_in(["object", "content"], "👎")
     |> handle_incoming(options)
+  end
+
+  # Hubzilla distributes conversation entries with Add(Collection, Create).
+  # Validate the container owner first, then use the same origin verification
+  # and group reconciliation as an embedded Announce. This is not a pin or a
+  # permission to apply an arbitrary collection mutation.
+  def handle_incoming(
+        %{
+          "type" => "Add",
+          "target" => %{"type" => collection_type},
+          "object" => %{"type" => "Create"} = object
+        } = data,
+        options
+      )
+      when collection_type in ["Collection", "OrderedCollection"] do
+    with {:ok, announce} <-
+           Pleroma.Web.ActivityPub.ConversationContainer.to_announce(data),
+         {:ok, object} <-
+           Pleroma.Web.ActivityPub.GroupActivityVerifier.canonicalize(announce, object),
+         {:ok, %Activity{} = activity} <- handle_incoming(object, options) do
+      maybe_preserve_group_announce(
+        announce,
+        activity,
+        embedded_ap_id(object["object"]),
+        :late_create
+      )
+    end
   end
 
   def handle_incoming(
@@ -1132,18 +1189,35 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
   def handle_incoming(
         %{
           "type" => "Undo",
-          "object" => %{"type" => "Follow", "object" => followed},
+          "object" => %{"type" => "Follow", "object" => followed} = follow,
           "actor" => follower,
           "id" => id
         } = _data,
         _options
       ) do
-    with %User{local: true} = followed <- User.get_cached_by_ap_id(followed),
-         {:ok, %User{} = follower} <- User.get_or_fetch_by_ap_id(follower),
-         {:ok, activity} <- ActivityPub.unfollow(follower, followed, id, false),
-         {:ok, _follower, _follow_activity} <- User.unfollow(follower, followed),
+    follow_actor =
+      case follow["actor"] do
+        %{"id" => actor} when is_binary(actor) -> actor
+        actor when is_binary(actor) -> actor
+        nil -> follower
+        _actor -> nil
+      end
+
+    followed_ap_id =
+      case followed do
+        %{"id" => actor} when is_binary(actor) -> actor
+        actor when is_binary(actor) -> actor
+        _actor -> nil
+      end
+
+    with true <- follow_actor == follower,
+         followed_ap_id when is_binary(followed_ap_id) <- followed_ap_id,
+         %User{local: true} = followed_user <- User.get_cached_by_ap_id(followed_ap_id),
+         {:ok, %User{} = follower_user} <- User.get_or_fetch_by_ap_id(follower),
+         {:ok, activity} <- ActivityPub.unfollow(follower_user, followed_user, id, false),
+         {:ok, _follower, _follow_activity} <- User.unfollow(follower_user, followed_user),
          {:ok, _membership} <-
-           GroupMembership.sync_federated_unfollow(followed, follower) do
+           GroupMembership.sync_federated_unfollow(followed_user, follower_user) do
       {:ok, activity}
     else
       _e -> :error
@@ -1532,6 +1606,20 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
 
   defp set_voters_count(obj), do: obj
 
+  # ActivityStreams permits an object's id to serve as its canonical link.
+  # Keep that link explicit for local objects because some video-oriented
+  # peers retain `url`, rather than `id`, as the target for later comments.
+  defp set_canonical_url(%{"id" => id} = object) when is_binary(id) do
+    if String.starts_with?(id, Pleroma.Web.Endpoint.url() <> "/") and
+         Map.get(object, "url") in [nil, ""] do
+      Map.put(object, "url", id)
+    else
+      object
+    end
+  end
+
+  defp set_canonical_url(object), do: object
+
   # Prepares the object of an outgoing create activity.
   def prepare_object(object) do
     original_object = object
@@ -1546,13 +1634,424 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
     |> set_conversation
     |> set_reply_to_uri
     |> set_quote_url
+    |> set_canonical_url
     |> set_replies
+    |> set_emoji_reactions
     |> set_voters_count
     |> strip_internal_fields
     |> strip_internal_tags
     |> set_type
     |> maybe_process_history
     |> restore_zenpub_document_license(original_object)
+    |> restore_mobilizon_event_attribution(original_object)
+    |> restore_peertube_video_attribution(original_object)
+    |> restore_funkwhale_audio_upload(original_object)
+    |> restore_wanderer_route_location(original_object)
+    |> restore_wanderer_gpx_attachment(original_object)
+    |> normalize_native_valueflows_proposal(original_object)
+  end
+
+  # FEP-c0e0 gives peers one bounded collection to discover reactions that
+  # arrived while they were offline. Keep the collection on local post-like
+  # objects only; copying a remote collection URL into an outgoing object
+  # would incorrectly make this server authoritative for another origin.
+  defp set_emoji_reactions(%{"id" => id, "type" => type} = object)
+       when is_binary(id) and type in ["Note", "Question", "Article"] do
+    if String.starts_with?(id, Pleroma.Web.Endpoint.url() <> "/objects/") do
+      context =
+        object
+        |> Map.get("@context", "https://www.w3.org/ns/activitystreams")
+        |> List.wrap()
+        |> Kernel.++([
+          %{"emojiReactions" => "https://w3id.org/fep/c0e0#emojiReactions"}
+        ])
+        |> Enum.uniq()
+
+      object
+      |> Map.put("@context", context)
+      |> Map.put("emojiReactions", id <> "/emojiReactions")
+    else
+      object
+    end
+  end
+
+  defp set_emoji_reactions(object), do: object
+
+  # The internal media validator separates a playable representation from an
+  # Audio object's browser page. Funkwhale's Upload serializer instead expects
+  # that playable Link in the top-level url array. It also expands the compact
+  # Library, Track, Album, and ArtistCredit terms through its own JSON-LD
+  # vocabulary. Preserve both pieces only for complete Funkwhale-style Audio
+  # objects so unrelated native object families keep their existing terms.
+  defp restore_funkwhale_audio_upload(
+         prepared_object,
+         %{"type" => "Audio", "library" => library, "track" => track}
+       )
+       when is_binary(library) and is_map(track) do
+    prepared_object = put_funkwhale_audio_context(prepared_object)
+
+    case first_prepared_audio_link(prepared_object) do
+      %{} = link -> Map.put(prepared_object, "url", [link])
+      nil -> prepared_object
+    end
+  end
+
+  defp restore_funkwhale_audio_upload(prepared_object, _original_object),
+    do: prepared_object
+
+  defp put_funkwhale_audio_context(object) do
+    context =
+      object
+      |> Map.get("@context", "https://www.w3.org/ns/activitystreams")
+      |> List.wrap()
+      |> Kernel.++(["https://funkwhale.audio/ns"])
+      |> Enum.uniq()
+
+    Map.put(object, "@context", context)
+  end
+
+  defp first_prepared_audio_link(%{"attachment" => attachments}) do
+    attachments
+    |> List.wrap()
+    |> Enum.find_value(&prepared_audio_link/1)
+  end
+
+  defp first_prepared_audio_link(_object), do: nil
+
+  defp prepared_audio_link(%{"url" => url, "mediaType" => media_type})
+       when is_binary(url) and is_binary(media_type) do
+    make_prepared_audio_link(url, media_type)
+  end
+
+  defp prepared_audio_link(%{"url" => urls}) when is_list(urls) do
+    Enum.find_value(urls, fn
+      %{"href" => href, "mediaType" => media_type}
+      when is_binary(href) and is_binary(media_type) ->
+        make_prepared_audio_link(href, media_type)
+
+      _candidate ->
+        nil
+    end)
+  end
+
+  defp prepared_audio_link(_attachment), do: nil
+
+  defp make_prepared_audio_link(href, "audio/" <> _subtype = media_type) do
+    case URI.parse(href) do
+      %URI{scheme: scheme, host: host, userinfo: nil}
+      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+        %{"type" => "Link", "href" => href, "mediaType" => media_type}
+
+      _uri ->
+        nil
+    end
+  rescue
+    _exception -> nil
+  end
+
+  defp make_prepared_audio_link(_href, _media_type), do: nil
+
+  defp normalize_native_valueflows_proposal(prepared_object, original_object) do
+    prepared_object =
+      if native_top_level_valueflows_proposal?(original_object) do
+        # ValueFlows uses ActivityPub's object-level context as inScopeOf. The
+        # ordinary post pipeline creates a local conversation context even when a
+        # coordination proposal has no economic scope. Keep that context on the
+        # stored local object, but do not make a peer resolve the synthetic
+        # conversation and replies collection as economic objects.
+        Map.drop(prepared_object, ["context", "conversation", "replies"])
+      else
+        prepared_object
+      end
+
+    put_native_valueflows_wire_summary(prepared_object, original_object)
+  end
+
+  # ActivityStreams clients conventionally present summary as a content
+  # warning, while ValueFlows peers use it as the Proposal or Commitment note.
+  # Keep the local object free of a false spoiler and reconstruct the semantic
+  # note only in the outgoing representation.
+  defp put_native_valueflows_wire_summary(prepared_object, original_object) do
+    if native_coordination_valueflows_object?(original_object) and
+         is_binary(original_object["content"]) and original_object["content"] != "" do
+      Map.put(prepared_object, "summary", original_object["content"])
+    else
+      prepared_object
+    end
+  end
+
+  defp native_coordination_valueflows_object?(object) do
+    Enum.any?(List.wrap(object["type"]), fn
+      "ValueFlows:" <> _name -> true
+      _type -> false
+    end) and object["https://unfathomably.social/ns#family"] == "coordination"
+  end
+
+  defp normalize_native_valueflows_activity(data, object) do
+    if native_top_level_valueflows_proposal?(object) do
+      # Some ActivityPub transformers copy the Create activity's context back
+      # onto its object. ValueFlows then interprets that value as inScopeOf, so
+      # the enclosing synthetic thread context must stay local as well.
+      Map.drop(data, ["context", "conversation"])
+    else
+      data
+    end
+  end
+
+  defp native_top_level_valueflows_proposal?(object) do
+    "ValueFlows:Proposal" in List.wrap(object["type"]) and
+      object["https://unfathomably.social/ns#family"] == "coordination" and
+      is_nil(object["inReplyTo"])
+  end
+
+  # Native routes retain bounded scalar coordinate copies for discovery and
+  # editing. Rebuild the public Place from those copies when an older or partial
+  # cache entry contains only its human-readable name. Wanderer consumes the
+  # numeric Place values when importing the GPX Trail into its route catalogue.
+  defp restore_wanderer_route_location(
+         prepared_object,
+         %{"https://unfathomably.social/ns#family" => "routes"} = original_object
+       ) do
+    location =
+      case prepared_object["location"] do
+        %{} = location -> location
+        _location -> %{}
+      end
+
+    name = location["name"] || original_object["https://unfathomably.social/ns#location"]
+
+    with name when is_binary(name) and name != "" <- name,
+         {:ok, latitude} <-
+           bounded_wanderer_coordinate(
+             location["latitude"] ||
+               original_object["https://unfathomably.social/ns#latitude"],
+             -90.0,
+             90.0
+           ),
+         {:ok, longitude} <-
+           bounded_wanderer_coordinate(
+             location["longitude"] ||
+               original_object["https://unfathomably.social/ns#longitude"],
+             -180.0,
+             180.0
+           ) do
+      location =
+        location
+        |> Map.put("type", "Place")
+        |> Map.put("name", name)
+        |> Map.put("latitude", latitude)
+        |> Map.put("longitude", longitude)
+
+      Map.put(prepared_object, "location", location)
+    else
+      _incomplete_location -> prepared_object
+    end
+  end
+
+  defp restore_wanderer_route_location(prepared_object, _original_object),
+    do: prepared_object
+
+  # Upload validation records XML files with their detected generic media
+  # type. Stock Wanderer only imports a Trail's GPX attachment when the public
+  # ActivityPub Document uses its historical application/xml+gpx type. Restore
+  # that wire-level type from the trusted native route URL after the ordinary
+  # attachment normalization has finished.
+  defp restore_wanderer_gpx_attachment(
+         prepared_object,
+         %{"https://unfathomably.social/ns#family" => "routes"} = original_object
+       ) do
+    gpx_url = original_object["gpxUrl"] || prepared_object["gpxUrl"]
+
+    if is_binary(gpx_url) and gpx_url != "" do
+      attachments = List.wrap(prepared_object["attachment"])
+
+      matching_attachment? =
+        Enum.any?(attachments, fn attachment -> wanderer_attachment_url(attachment) == gpx_url end)
+
+      attachments =
+        Enum.map(attachments, fn
+          %{} = attachment ->
+            if wanderer_attachment_url(attachment) == gpx_url do
+              attachment
+              |> Map.put("type", "Document")
+              |> Map.put("mediaType", "application/xml+gpx")
+            else
+              attachment
+            end
+
+          attachment ->
+            attachment
+        end)
+
+      attachments =
+        if matching_attachment? do
+          attachments
+        else
+          attachments ++
+            [
+              %{
+                "type" => "Document",
+                "mediaType" => "application/xml+gpx",
+                "url" => gpx_url
+              }
+            ]
+        end
+
+      Map.put(prepared_object, "attachment", attachments)
+    else
+      prepared_object
+    end
+  end
+
+  defp restore_wanderer_gpx_attachment(prepared_object, _original_object),
+    do: prepared_object
+
+  defp wanderer_attachment_url(%{"url" => url}) when is_binary(url), do: url
+  defp wanderer_attachment_url(%{"url" => url}), do: wanderer_attachment_url(url)
+  defp wanderer_attachment_url(%{"href" => href}) when is_binary(href), do: href
+
+  defp wanderer_attachment_url(values) when is_list(values),
+    do: Enum.find_value(values, &wanderer_attachment_url/1)
+
+  defp wanderer_attachment_url(_attachment), do: nil
+
+  defp bounded_wanderer_coordinate(value, minimum, maximum) when is_number(value) do
+    value = value * 1.0
+
+    if value >= minimum and value <= maximum,
+      do: {:ok, value},
+      else: :error
+  end
+
+  defp bounded_wanderer_coordinate(value, minimum, maximum) when is_binary(value) do
+    case Float.parse(String.trim(value)) do
+      {coordinate, ""} -> bounded_wanderer_coordinate(coordinate, minimum, maximum)
+      _invalid_coordinate -> :error
+    end
+  end
+
+  defp bounded_wanderer_coordinate(_value, _minimum, _maximum), do: :error
+
+  # Mobilizon authorizes an Event through its Person actor while attributing
+  # the calendar entry to the organizer Group. Internal authorization remains
+  # scalar and user-owned; the native organizer is reconstructed only for the
+  # outgoing representation from verified local Group addressing.
+  defp restore_mobilizon_event_attribution(
+         %{"type" => "Event", "actor" => actor_ap_id} = prepared_object,
+         original_object
+       )
+       when is_binary(actor_ap_id) and is_map(original_object) do
+    with %User{} = author <- User.get_cached_by_ap_id(actor_ap_id),
+         %User{} = organizer <- managed_local_group(original_object, author) do
+      Map.put(prepared_object, "attributedTo", organizer.ap_id)
+    else
+      _ -> prepared_object
+    end
+  end
+
+  defp restore_mobilizon_event_attribution(prepared_object, _original_object),
+    do: prepared_object
+
+  # PeerTube authorizes a Video through its Person actor but associates it with
+  # a channel by serializing attributedTo as [Group, Person]. Internally we keep
+  # attributedTo scalar so object authorization cannot be confused by a Group
+  # entry. A locally managed addressed Group is authoritative evidence that the
+  # author selected a channel, so reconstruct the native wire shape only after
+  # internal addressing metadata has been stripped.
+  defp restore_peertube_video_attribution(
+         %{"type" => "Video", "actor" => actor_ap_id} = prepared_object,
+         original_object
+       )
+       when is_binary(actor_ap_id) and is_map(original_object) do
+    with %User{} = author <- User.get_cached_by_ap_id(actor_ap_id),
+         %User{} = channel <- managed_local_group(original_object, author) do
+      prepared_object
+      |> Map.put("attributedTo", [
+        %{"id" => channel.ap_id, "type" => "Group"},
+        %{"id" => author.ap_id, "type" => author.actor_type || "Person"}
+      ])
+      # ActivityStreams permits one or many audience values. PeerTube's Video
+      # validator accepts only the scalar channel URL, so narrow it here after
+      # internal addressing and stream fanout have consumed the stored list.
+      |> Map.put("audience", channel.ap_id)
+      # Ordinary ActivityStreams objects use their canonical page as `url`.
+      # PeerTube instead requires a top-level array of playable Link objects,
+      # even though the same media is also present in `attachment`.
+      |> restore_peertube_video_link()
+      # PeerTube requires an updated timestamp even on an initial Video Create.
+      # Keep it off the stored object so local streamers do not misclassify the
+      # new status as an edit before clients have received its first update.
+      |> Map.put_new("updated", prepared_object["published"])
+    else
+      _ -> prepared_object
+    end
+  end
+
+  defp restore_peertube_video_attribution(prepared_object, _original_object),
+    do: prepared_object
+
+  defp restore_peertube_video_link(%{"attachment" => attachments} = prepared_object) do
+    case Enum.find_value(List.wrap(attachments), &prepared_peertube_video_link/1) do
+      %{} = link ->
+        prepared_object
+        |> Map.put("url", [link])
+        |> put_peertube_rate_collections()
+
+      nil ->
+        prepared_object
+    end
+  end
+
+  defp restore_peertube_video_link(prepared_object), do: prepared_object
+
+  defp put_peertube_rate_collections(%{"id" => object_id} = object)
+       when is_binary(object_id) do
+    object
+    |> Map.put("likes", object_id <> "/likes")
+    |> Map.put("dislikes", object_id <> "/dislikes")
+  end
+
+  defp put_peertube_rate_collections(object), do: object
+
+  defp prepared_peertube_video_link(
+         %{"url" => href, "mediaType" => "video/" <> _subtype = media_type} = attachment
+       )
+       when is_binary(href) do
+    case URI.parse(href) do
+      %URI{scheme: scheme, host: host, userinfo: nil}
+      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+        %{
+          "type" => "Link",
+          "href" => href,
+          "mediaType" => media_type,
+          "height" => non_negative_integer(attachment["height"]),
+          "size" => non_negative_integer(attachment["size"])
+        }
+
+      _uri ->
+        nil
+    end
+  rescue
+    _exception -> nil
+  end
+
+  defp prepared_peertube_video_link(_attachment), do: nil
+
+  defp non_negative_integer(value) when is_integer(value) and value >= 0, do: value
+  defp non_negative_integer(_value), do: 0
+
+  defp managed_local_group(original_object, %User{} = author) do
+    original_object
+    |> Addressing.addressed_group_ap_ids()
+    |> Enum.find_value(fn ap_id ->
+      case User.get_cached_by_ap_id(ap_id) do
+        %User{actor_type: "Group", local: true} = group ->
+          if GroupMembership.manager?(author, group), do: group
+
+        _ ->
+          nil
+      end
+    end)
   end
 
   # ZenPub's licence is a scalar `tag`, not a social hashtag. Validation records
@@ -1570,11 +2069,15 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
   end
 
   defp maybe_process_history(%{"formerRepresentations" => %{"orderedItems" => history}} = object) do
+    # A former representation describes content history, not current action
+    # authorization. Keeping a nested interactionPolicy here is misleading and
+    # also exceeds the shallow JSON depth accepted by otherwise compatible
+    # Pixelfed inbox workers once media metadata is present.
     processed_history =
       Enum.map(
         history,
         fn
-          item when is_map(item) -> prepare_object(item)
+          item when is_map(item) -> item |> prepare_object() |> Map.delete("interactionPolicy")
           item -> item
         end
       )
@@ -1620,6 +2123,7 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
     data =
       data
       |> Map.put("object", object)
+      |> normalize_native_valueflows_activity(object)
       |> Map.merge(Utils.make_json_ld_header(data))
       |> Map.delete("bcc")
 
@@ -1658,8 +2162,21 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
     {:ok, data}
   end
 
-  def prepare_outgoing(%{"type" => "Update", "object" => %{"type" => objtype}}) do
-    raise "refusing to serve Update activity for non-updateable object type #{inspect(objtype)}"
+  def prepare_outgoing(%{"type" => "Update", "object" => %{"type" => objtype} = object} = data) do
+    if CustomObject.custom_object?(object) do
+      object = prepare_object(object)
+
+      data =
+        data
+        |> Map.put("object", object)
+        |> normalize_native_valueflows_activity(object)
+        |> Map.merge(Utils.make_json_ld_header(data))
+        |> Map.delete("bcc")
+
+      {:ok, data}
+    else
+      raise "refusing to serve Update activity for non-updateable object type #{inspect(objtype)}"
+    end
   end
 
   def prepare_outgoing(%{"type" => "Announce", "actor" => ap_id, "object" => _object_id} = data) do
@@ -1946,6 +2463,70 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
   defp object_author(%{"attributedTo" => author}) when is_binary(author), do: author
   defp object_author(%{"actor" => author}) when is_binary(author), do: author
   defp object_author(_), do: nil
+
+  defp valid_reply_approval_uri?(uri) when is_binary(uri) and byte_size(uri) <= 2048 do
+    case URI.parse(uri) do
+      %URI{scheme: scheme, host: host, userinfo: nil}
+      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+        true
+
+      _uri ->
+        false
+    end
+  end
+
+  defp valid_reply_approval_uri?(_uri), do: false
+
+  defp local_reply_to_parent?(%Object{data: data}, parent_id) do
+    with ^parent_id <- data["inReplyTo"],
+         actor_id when is_binary(actor_id) <- object_author(data),
+         %User{local: true} <- User.get_cached_by_ap_id(actor_id) do
+      true
+    else
+      _error -> false
+    end
+  end
+
+  defp authorized_reply_approver?(approver_id, %Object{data: data}) do
+    case object_author(data) do
+      ^approver_id ->
+        true
+
+      channel_id when is_binary(channel_id) ->
+        channel_id
+        |> User.get_cached_by_ap_id()
+        |> actor_advertises_attribution?(approver_id)
+
+      _actor ->
+        false
+    end
+  end
+
+  defp actor_advertises_attribution?(%User{actor_extensions: extensions}, approver_id)
+       when is_map(extensions) do
+    extensions
+    |> Map.get("attributedTo", [])
+    |> List.wrap()
+    |> Enum.any?(fn
+      ^approver_id -> true
+      %{"id" => ^approver_id} -> true
+      _attribution -> false
+    end)
+  end
+
+  defp actor_advertises_attribution?(_user, _approver_id), do: false
+
+  defp persist_reply_approval(
+         %Object{data: %{"replyAuthorization" => approval_id}} = reply,
+         approval_id
+       ),
+       do: {:ok, reply}
+
+  defp persist_reply_approval(%Object{} = reply, approval_id) do
+    reply
+    |> Object.change(%{data: Map.put(reply.data, "replyAuthorization", approval_id)})
+    |> Object.update_and_set_cache()
+  end
 
   defp group_root_create_activity(object_data, author, %User{} = group) do
     %{
@@ -2276,6 +2857,7 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
       |> Maps.put_if_present("mediaType", media_type)
       |> Maps.put_if_present("width", url["width"])
       |> Maps.put_if_present("height", url["height"])
+      |> Maps.put_if_present("size", url["size"] || data["size"])
       |> Maps.put_if_present("blurhash", data["blurhash"])
     end
   end

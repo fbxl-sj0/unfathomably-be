@@ -26,6 +26,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusController do
   alias Pleroma.Web.Plugs.OAuthScopesPlug
   alias Pleroma.Web.Plugs.RateLimiter
   alias Pleroma.Web.RichMedia.Card
+  alias Pleroma.Web.Streamer
   alias Pleroma.Workers.NostrThreadFetchWorker
   alias Pleroma.Workers.NostrThreadRepairWorker
   alias Pleroma.Workers.RemoteRepliesFetcherWorker
@@ -356,6 +357,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusController do
   def favourite(%{assigns: %{user: user}} = conn, %{id: activity_id}) do
     with {:ok, _fav} <- CommonAPI.favorite(user, activity_id),
          %Activity{} = activity <- Activity.get_by_id(activity_id) do
+      Streamer.stream_status_update(user, activity)
       try_render(conn, "show.json", activity: activity, for: user, as: :activity)
     end
   end
@@ -364,6 +366,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusController do
   def unfavourite(%{assigns: %{user: user}} = conn, %{id: activity_id}) do
     with {:ok, _unfav} <- CommonAPI.unfavorite(activity_id, user),
          %Activity{} = activity <- Activity.get_by_id(activity_id) do
+      Streamer.stream_status_update(user, activity)
       try_render(conn, "show.json", activity: activity, for: user, as: :activity)
     end
   end
@@ -622,7 +625,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusController do
 
   @doc "GET /api/v1/statuses/:id/context"
   def context(%{assigns: %{user: user}} = conn, %{id: id}) do
-    with %Activity{} = activity <- Activity.get_by_id(id) do
+    with %Activity{} = activity <- Activity.get_by_id_with_object(id) do
       conn =
         case Object.normalize(activity, fetch: false) do
           %Object{} = object ->

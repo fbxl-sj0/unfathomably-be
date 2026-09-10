@@ -11,6 +11,31 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.QuestionValidatorTest do
 
   require Pleroma.Constants
 
+  test "accepts compacted single choices while rejecting scalar options" do
+    actor = insert(:user)
+
+    for field <- ["oneOf", "anyOf"] do
+      data = %{
+        "id" => actor.ap_id <> "/questions/compacted",
+        "type" => "Question",
+        "actor" => actor.ap_id,
+        "attributedTo" => actor.ap_id,
+        "context" => actor.ap_id <> "/contexts/compacted",
+        "to" => [Pleroma.Constants.as_public()],
+        "cc" => [],
+        field => %{"name" => "Yes", "replies" => %{"type" => "Collection", "totalItems" => 3}}
+      }
+
+      changeset = QuestionValidator.cast_and_validate(data)
+      assert changeset.valid?
+
+      assert [%{name: "Yes"}] =
+               Ecto.Changeset.get_field(changeset, String.to_existing_atom(field))
+
+      refute QuestionValidator.cast_and_validate(Map.put(data, field, "invalid")).valid?
+    end
+  end
+
   test "it accepts Mastodon-style interaction collections on poll updates" do
     actor =
       insert(:user,

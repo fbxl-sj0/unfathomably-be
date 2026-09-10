@@ -97,7 +97,7 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.EmojiReactHandlingTest do
 
   test "it unwraps Mbin group announces around Dislike activities" do
     user = insert(:user)
-    other_user = insert(:user, local: false)
+    other_user = insert(:user, local: false, ap_id: "https://mbin.example/u/voter")
 
     group =
       insert(:user,
@@ -144,7 +144,7 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.EmojiReactHandlingTest do
 
   test "it unwraps group announces around EmojiReact activities" do
     user = insert(:user)
-    other_user = insert(:user, local: false)
+    other_user = insert(:user, local: false, ap_id: "https://mbin.example/u/voter")
 
     group =
       insert(:user,

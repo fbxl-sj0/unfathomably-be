@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 defmodule Pleroma.HTTPTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
   use Pleroma.Tests.Helpers
   import Tesla.Mock
   alias Pleroma.HTTP
@@ -28,6 +28,30 @@ defmodule Pleroma.HTTPTest do
     end)
 
     :ok
+  end
+
+  test "Gun requests return a normal error when HTTP pool supervision is absent" do
+    missing = make_ref()
+    original_adapter = Application.get_env(:tesla, :adapter, missing)
+    limiter_key = Module.concat(ConcurrentLimiter, :"Pleroma.Gun.ConnectionPool.federation")
+    original_limiter = :persistent_term.get(limiter_key, missing)
+
+    on_exit(fn ->
+      case original_adapter do
+        ^missing -> Application.delete_env(:tesla, :adapter)
+        adapter -> Application.put_env(:tesla, :adapter, adapter)
+      end
+
+      case original_limiter do
+        ^missing -> :persistent_term.erase(limiter_key)
+        limiter -> :persistent_term.put(limiter_key, limiter)
+      end
+    end)
+
+    Application.put_env(:tesla, :adapter, Tesla.Adapter.Gun)
+    :persistent_term.erase(limiter_key)
+
+    assert {:error, :http_pool_not_started} = HTTP.get("http://example.com/hello")
   end
 
   describe "head/1" do

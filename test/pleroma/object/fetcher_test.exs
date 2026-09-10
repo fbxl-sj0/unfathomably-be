@@ -223,6 +223,60 @@ defmodule Pleroma.Object.FetcherTest do
       refute log =~ "Error while fetching #{id}"
     end
 
+    test "short-caches remote server failures instead of repeating the fetch" do
+      id = "https://fetch-health.example/objects/server-error"
+      cache_key = {:remote_object_fetch, id, []}
+      {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+      on_exit(fn -> Cachex.del(:object_cache, cache_key) end)
+
+      mock(fn
+        %{method: :get, url: ^id} ->
+          Agent.update(counter, &(&1 + 1))
+          %Tesla.Env{status: 500}
+
+        env ->
+          apply(HttpRequestMock, :request, [env])
+      end)
+
+      assert {:error, {:http, 500}} = Fetcher.fetch_object_from_id(id)
+      assert {:error, {:http, 500}} = Fetcher.fetch_object_from_id(id)
+      assert Agent.get(counter, & &1) == 1
+    end
+
+    test "caches deterministic containment failures instead of probing repeatedly" do
+      id = "https://fetch-health.example/objects/wrong-origin"
+      cache_key = {:remote_object_fetch, id, []}
+      {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+      on_exit(fn -> Cachex.del(:object_cache, cache_key) end)
+
+      mock(fn
+        %{method: :get, url: ^id} ->
+          Agent.update(counter, &(&1 + 1))
+
+          %Tesla.Env{
+            status: 200,
+            headers: HttpRequestMock.activitypub_object_headers(),
+            body:
+              Jason.encode!(%{
+                "id" => id,
+                "type" => "Note",
+                "actor" => "https://wrong-origin.example/users/alice",
+                "attributedTo" => "https://wrong-origin.example/users/alice",
+                "content" => "wrong origin"
+              })
+          }
+
+        env ->
+          apply(HttpRequestMock, :request, [env])
+      end)
+
+      assert {:error, "Object containment failed."} = Fetcher.fetch_object_from_id(id)
+      assert {:error, "Object containment failed."} = Fetcher.fetch_object_from_id(id)
+      assert Agent.get(counter, & &1) == 1
+    end
+
     test "it fetches remote activity URLs without wrapping them in Create" do
       user = insert(:user)
       actor = insert(:user, ap_id: "https://lemmy.example/u/admin", local: false)
@@ -362,6 +416,52 @@ defmodule Pleroma.Object.FetcherTest do
       end)
 
       assert {:error, _reason} =
+               Fetcher.fetch_and_contain_remote_object_from_id(requested_id)
+    end
+
+    test "it accepts an actor identifier that differs by one trailing slash" do
+      requested_id = "https://bookwyrm-fetch.example/user/reader/"
+      canonical_id = "https://bookwyrm-fetch.example/user/reader"
+
+      mock(fn
+        %{method: :get, url: ^requested_id} ->
+          %Tesla.Env{
+            url: requested_id,
+            status: 200,
+            headers: HttpRequestMock.activitypub_object_headers(),
+            body:
+              Jason.encode!(%{
+                "id" => canonical_id,
+                "type" => "Person",
+                "inbox" => canonical_id <> "/inbox"
+              })
+          }
+      end)
+
+      assert {:ok, %{"id" => ^canonical_id}} =
+               Fetcher.fetch_and_contain_remote_object_from_id(requested_id)
+    end
+
+    test "it rejects a trailing-slash alias when its query changes" do
+      requested_id = "https://bookwyrm-fetch.example/user/reader/?view=public"
+      canonical_id = "https://bookwyrm-fetch.example/user/reader?view=private"
+
+      mock(fn
+        %{method: :get, url: ^requested_id} ->
+          %Tesla.Env{
+            url: requested_id,
+            status: 200,
+            headers: HttpRequestMock.activitypub_object_headers(),
+            body:
+              Jason.encode!(%{
+                "id" => canonical_id,
+                "type" => "Person",
+                "inbox" => "https://bookwyrm-fetch.example/user/reader/inbox"
+              })
+          }
+      end)
+
+      assert {:error, :object_identifier_mismatch} =
                Fetcher.fetch_and_contain_remote_object_from_id(requested_id)
     end
 

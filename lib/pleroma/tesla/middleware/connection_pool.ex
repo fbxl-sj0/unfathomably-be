@@ -20,7 +20,7 @@ defmodule Pleroma.Tesla.Middleware.ConnectionPool do
     end
   end
 
-  defp do_call(%Tesla.Env{url: url, opts: opts} = env, next, _) do
+  defp do_call(%Tesla.Env{url: url, opts: opts} = env, next, middleware_opts) do
     uri = URI.parse(url)
 
     # Avoid leaking connections when the middleware is called twice
@@ -51,6 +51,9 @@ defmodule Pleroma.Tesla.Middleware.ConnectionPool do
               {:ok, env}
             end
 
+          {:error, {:gun_stream_error, {:stream_closed, _detail} = reason}} ->
+            maybe_retry_closed_stream(env, next, middleware_opts, reason)
+
           {:error, {:gun_stream_error, reason}} ->
             {:error, reason}
 
@@ -61,6 +64,22 @@ defmodule Pleroma.Tesla.Middleware.ConnectionPool do
 
       err ->
         err
+    end
+  end
+
+  # The adapter has already cancelled this stream and released its checkout.
+  # No body has escaped to a streaming caller yet. Retry one empty GET/HEAD on
+  # a new stream, not the entire connection: unrelated HTTP/2 streams may still
+  # be healthy. Never replay writes, partial streamed bodies, or HTTP failures.
+  defp maybe_retry_closed_stream(env, next, middleware_opts, reason) do
+    if env.method in [:get, :head] and env.body in [nil, ""] and
+         Keyword.get(middleware_opts, :retry_closed_stream, true) do
+      adapter_opts = Keyword.drop(env.opts[:adapter], [:conn, :stream, :tunnel])
+      retry_env = %{env | opts: Keyword.put(env.opts, :adapter, adapter_opts)}
+      retry_opts = Keyword.put(middleware_opts, :retry_closed_stream, false)
+      do_call(retry_env, next, retry_opts)
+    else
+      {:error, reason}
     end
   end
 

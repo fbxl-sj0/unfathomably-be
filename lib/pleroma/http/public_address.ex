@@ -19,33 +19,75 @@ defmodule Pleroma.HTTP.PublicAddress do
 
   import Bitwise
 
+  alias Pleroma.Config
+
   @type address :: :inet.ip_address()
 
   @spec public_url?(String.t()) :: boolean()
-  def public_url?(url) when is_binary(url) do
+  def public_url?(url), do: match?(:ok, check_public_url(url))
+
+  @doc "Validates an outbound HTTP URL while preserving the rejection reason."
+  @spec check_public_url(String.t()) :: :ok | {:error, atom()}
+  def check_public_url(url) when is_binary(url) do
     case URI.new(url) do
       {:ok, %URI{scheme: scheme, host: host, userinfo: nil}}
       when scheme in ["http", "https"] and is_binary(host) and host != "" ->
-        test_reserved_host?(host) or onion_host?(host) or
-          match?({:ok, _address}, resolve_public_address(host))
+        cond do
+          test_reserved_host?(host) or onion_host?(host) ->
+            :ok
+
+          true ->
+            case resolve_public_address(host) do
+              {:ok, _address} -> :ok
+              {:error, reason} -> {:error, reason}
+            end
+        end
 
       _ ->
-        false
+        {:error, :invalid_address}
     end
   rescue
-    URI.Error -> false
+    URI.Error -> {:error, :invalid_address}
   end
 
-  def public_url?(_), do: false
+  def check_public_url(_), do: {:error, :invalid_address}
+
+  @doc """
+  Reports whether a federation host is safe to contact.
+
+  Onion services and exact operator allowlist entries are intentional
+  federation destinations. Local hostnames and private addresses remain
+  blocked by default, including in tests where reserved fixture names are
+  otherwise treated as routable.
+  """
+  @spec federation_host_allowed?(String.t()) :: boolean()
+  def federation_host_allowed?(host) when is_binary(host) do
+    host = normalize_host(host)
+
+    cond do
+      host == "" -> false
+      private_address_allowed_host?(host) -> true
+      local_name?(host) -> false
+      onion_host?(host) -> true
+      true -> match?({:ok, _address}, resolve_public_address(host))
+    end
+  end
+
+  def federation_host_allowed?(_), do: false
 
   @spec resolve_public_address(String.t()) :: {:ok, address()} | {:error, atom()}
   def resolve_public_address(host) when is_binary(host) do
     host = host |> String.trim() |> String.trim_leading("[") |> String.trim_trailing("]")
 
-    if test_reserved_host?(host) do
-      {:ok, {192, 0, 2, 1}}
-    else
-      resolve_public_host(host)
+    cond do
+      test_reserved_host?(host) ->
+        {:ok, {192, 0, 2, 1}}
+
+      private_address_allowed_host?(host) ->
+        resolve_allowed_host(host)
+
+      true ->
+        resolve_public_host(host)
     end
   end
 
@@ -61,6 +103,39 @@ defmodule Pleroma.HTTP.PublicAddress do
       false -> {:error, :private_network_address}
       {:error, _reason} -> {:error, :unresolvable_address}
     end
+  end
+
+  defp resolve_allowed_host(host) do
+    case resolve_addresses(host) do
+      {:ok, [address | _]} -> {:ok, address}
+      {:error, _reason} -> {:error, :unresolvable_address}
+    end
+  end
+
+  # Private destinations remain denied unless an operator names the exact
+  # host in source configuration.  This supports isolated federation labs and
+  # deliberate private peers without introducing wildcard or suffix matching.
+  defp private_address_allowed_host?(host) do
+    normalized_host = normalize_host(host)
+
+    Config.get([:http, :private_address_allowlist], [])
+    |> List.wrap()
+    |> Enum.any?(fn
+      configured_host when is_binary(configured_host) ->
+        normalize_host(configured_host) == normalized_host
+
+      _other ->
+        false
+    end)
+  end
+
+  defp normalize_host(host) do
+    host
+    |> String.trim()
+    |> String.trim_leading("[")
+    |> String.trim_trailing("]")
+    |> String.trim_trailing(".")
+    |> String.downcase()
   end
 
   @spec onion_host?(String.t()) :: boolean()

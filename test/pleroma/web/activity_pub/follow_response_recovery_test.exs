@@ -14,6 +14,8 @@ defmodule Pleroma.Web.ActivityPub.FollowResponseRecoveryTest do
   alias Pleroma.Web.ActivityPub.ActivityPub
   alias Pleroma.Web.ActivityPub.Builder
   alias Pleroma.Web.ActivityPub.SideEffects
+  alias Pleroma.Web.ActivityPub.Transmogrifier
+  alias Pleroma.Web.Federator
 
   test "reprocessing an incoming Follow reuses one stable Accept activity" do
     follower = insert(:user, local: false)
@@ -49,6 +51,45 @@ defmodule Pleroma.Web.ActivityPub.FollowResponseRecoveryTest do
              Activity.get_by_ap_id(accept_data["id"])
 
     assert object_id == follow.data["id"]
+  end
+
+  test "an exact Follow URI can be reused after its matching Undo" do
+    follower = insert(:user, local: false)
+    followed = insert(:user, local: true, is_locked: false)
+
+    {:ok, follow_data, _meta} = Builder.follow(follower, followed)
+
+    follow_data =
+      Map.put(
+        follow_data,
+        "id",
+        follower.ap_id <> "/activities/reused-follow"
+      )
+
+    assert {:ok, %Activity{}} = Transmogrifier.handle_incoming(follow_data)
+
+    assert %FollowingRelationship{state: :follow_accept} =
+             FollowingRelationship.get(follower, followed)
+
+    undo_data = %{
+      "actor" => follower.ap_id,
+      "id" => "https://remote.example/activities/reused-follow/undo",
+      "object" => follow_data,
+      "type" => "Undo"
+    }
+
+    assert {:ok, %Activity{data: %{"type" => "Undo"}}} =
+             Transmogrifier.handle_incoming(undo_data)
+
+    refute FollowingRelationship.get(follower, followed)
+
+    assert {:ok, %Activity{data: %{"id" => follow_id}}} =
+             Federator.perform(:incoming_ap_doc, follow_data)
+
+    assert follow_id == follow_data["id"]
+
+    assert %FollowingRelationship{state: :follow_accept} =
+             FollowingRelationship.get(follower, followed)
   end
 end
 

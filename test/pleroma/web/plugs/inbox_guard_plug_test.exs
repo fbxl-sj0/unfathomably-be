@@ -52,6 +52,22 @@ defmodule Pleroma.Web.Plugs.InboxGuardPlugTest do
     assert conn.resp_body == "Unsupported activity acknowledged"
   end
 
+  test "passes a signed PeerTube reply approval to the receiver" do
+    conn =
+      build_conn(:post, "/inbox", %{
+        "actor" => "https://peertube.example/accounts/root",
+        "id" => "https://peertube.example/videos/watch/example/comments/1/approve-reply",
+        "inReplyTo" => "https://peertube.example/videos/watch/example",
+        "object" => "https://social.example/objects/reply",
+        "type" => "ApproveReply"
+      })
+      |> assign(:valid_signature, true)
+      |> InboxGuardPlug.call([])
+
+    refute conn.halted
+    refute conn.status
+  end
+
   test "acknowledges an unsupported activity from an already-known actor" do
     actor = "https://remote.example/users/alice"
     insert(:user, local: false, ap_id: actor, nickname: "alice@remote.example")

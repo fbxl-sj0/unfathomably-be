@@ -195,6 +195,54 @@ defmodule Pleroma.Web.ActivityPub.BuilderTest do
     end
   end
 
+  describe "event/1" do
+    test "omits absent optional properties from a sparse Event" do
+      user = insert(:user)
+
+      draft = %ActivityDraft{
+        user: user,
+        params: %{name: "Community picnic"},
+        content_html: "Bring lunch",
+        context: "picnic-context",
+        to: [Pleroma.Constants.as_public()],
+        cc: []
+      }
+
+      assert {:ok, data, []} = Builder.event(draft)
+      assert data["type"] == "Event"
+      assert data["name"] == "Community picnic"
+      assert data["to"] == [Pleroma.Constants.as_public()]
+      assert data["cc"] == []
+      refute Map.has_key?(data, "location")
+      refute Map.has_key?(data, "location_id")
+      refute Map.has_key?(data, "location_provider")
+      refute Map.has_key?(data, "startTime")
+      refute Map.has_key?(data, "endTime")
+    end
+
+    test "retains supplied Event location and schedule properties" do
+      user = insert(:user)
+      location = %{"type" => "Place", "name" => "Riverside Park"}
+
+      draft = %ActivityDraft{
+        user: user,
+        params: %{name: "Community picnic"},
+        location: location,
+        location_id: "place-7",
+        location_provider: "openstreetmap",
+        start_time: "2026-08-28T16:00:00Z",
+        end_time: "2026-08-28T18:00:00Z"
+      }
+
+      assert {:ok, data, []} = Builder.event(draft)
+      assert data["location"] == location
+      assert data["location_id"] == "place-7"
+      assert data["location_provider"] == "openstreetmap"
+      assert data["startTime"] == "2026-08-28T16:00:00Z"
+      assert data["endTime"] == "2026-08-28T18:00:00Z"
+    end
+  end
+
   describe "delete/2" do
     test "event joins explicitly address a remote organizer" do
       attendee = insert(:user)

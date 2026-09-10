@@ -138,9 +138,8 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
     else
       object_status_records =
         object_ids
-        |> Activity.create_by_object_ap_id()
+        |> Activity.create_by_object_ap_id_with_object()
         |> Repo.all()
-        |> Repo.preload(:object)
         |> Enum.filter(&Pleroma.Web.ActivityPub.Visibility.visible_for_user?(&1, reading_user))
         |> Enum.sort_by(&local_status_sort_key/1, :asc)
         |> Enum.reduce(%{}, fn activity, status_records ->
@@ -290,6 +289,16 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
   defp maybe_put_discovery_value(item, _key, nil), do: item
   defp maybe_put_discovery_value(item, key, value), do: Map.put(item, key, value)
   @spec search(map()) :: result()
+  @spec search(map(), User.t() | nil) :: result()
+  def search(params, %User{} = viewing_user) when is_map(params) do
+    params
+    |> Map.put(:reading_user, viewing_user)
+    |> search()
+  end
+
+  def search(params, nil) when is_map(params), do: search(params)
+  def search(_params, _viewing_user), do: empty_result()
+
   def search(%{"family" => "mobilizon_event"} = params) do
     Pleroma.Web.ActivityPub.MobilizonSearchDiscovery.search(params, :events)
   end
@@ -399,7 +408,7 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
             [fn -> Pleroma.Web.ActivityPub.EventObjectDiscovery.search(params) end]
 
         "game" ->
-          CastlingDiscovery.searches(query, limit, offset)
+          CastlingDiscovery.searches(query, limit, offset, Map.get(params, :reading_user))
 
         "development" ->
           ForgeDiscovery.searches(query, limit, offset) ++
@@ -1005,9 +1014,9 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
   end
 
   # Owncast's official directory publishes an opt-in IPTV playlist. We only
-  # retain HTTPS stream origins from operator-approved directory endpoints and
-  # direct people to the originating Owncast page, never to an embedded HLS
-  # player or a server-wide scan.
+  # retain HTTPS stream origins from operator-approved directory endpoints.
+  # The player URL is derived from that validated origin rather than trusting
+  # arbitrary embed markup or an HLS path supplied by the directory.
   defp search_owncast(index, query, limit, offset) do
     with {:ok, playlist} <- cached_owncast_playlist(index) do
       matching_streams =
@@ -1066,9 +1075,17 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
       }
       |> maybe_put_funkwhale_search(query)
 
-    index
-    |> endpoint("/api/v1/tracks/", params)
-    |> get_json()
+    case index
+         |> endpoint("/api/v2/tracks/", params)
+         |> get_json() do
+      {:ok, _payload} = result ->
+        result
+
+      _error ->
+        index
+        |> endpoint("/api/v1/tracks/", params)
+        |> get_json()
+    end
   end
 
   defp fetch_neodb_catalog(index, category, query, offset) do
@@ -1231,6 +1248,7 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
         title: name,
         summary: nil,
         url: source_url,
+        embed_url: owncast_embed_url(source_url),
         thumbnail_url: owncast_thumbnail_url(stream["logo"]),
         published_at: nil,
         duration: 0,
@@ -1248,6 +1266,25 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
   end
 
   defp normalize_owncast_stream(_stream, _directory), do: nil
+
+  defp owncast_embed_url(source_url) when is_binary(source_url) do
+    case URI.parse(source_url) do
+      %URI{scheme: "https", host: host} = uri when is_binary(host) ->
+        uri
+        |> Map.merge(%{
+          fragment: nil,
+          path: "/embed/video",
+          query: "initiallyMuted=true",
+          userinfo: nil
+        })
+        |> URI.to_string()
+
+      _ ->
+        nil
+    end
+  end
+
+  defp owncast_embed_url(_source_url), do: nil
 
   defp owncast_thumbnail_url(value) do
     case safe_url(value) do
@@ -1867,6 +1904,7 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
     artist = if is_map(track["artist"]), do: track["artist"], else: %{}
     album = if is_map(track["album"]), do: track["album"], else: %{}
     actor = if is_map(track["attributed_to"]), do: track["attributed_to"], else: %{}
+    upload = funkwhale_playable_upload(track["uploads"])
 
     if (is_integer(identifier) and title) && host do
       %{
@@ -1876,6 +1914,12 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
         title: title,
         summary: nil,
         url: absolute_provider_url(index, "/library/tracks/" <> Integer.to_string(identifier)),
+        activitypub_url:
+          funkwhale_upload_activitypub_url(index, upload) || safe_url(track["fid"]),
+        actor_url: safe_url(actor["fid"]),
+        track_url: safe_url(track["fid"]),
+        media_url: funkwhale_upload_media_url(index, upload),
+        media_type: funkwhale_upload_media_type(upload),
         image_url:
           (track["cover"] || album["cover"])
           |> funkwhale_cover_url()
@@ -1898,6 +1942,36 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
   end
 
   defp normalize_funkwhale_track(_track, _index), do: nil
+
+  defp funkwhale_playable_upload(uploads) when is_list(uploads) do
+    Enum.find(uploads, fn
+      %{"listen_url" => listen_url, "mimetype" => media_type, "uuid" => uuid}
+      when is_binary(listen_url) and is_binary(media_type) and is_binary(uuid) ->
+        String.starts_with?(listen_url, "/") and
+          String.starts_with?(String.downcase(media_type), "audio/") and
+          match?({:ok, _uuid}, Ecto.UUID.cast(uuid))
+
+      _upload ->
+        false
+    end)
+  end
+
+  defp funkwhale_playable_upload(_uploads), do: nil
+
+  defp funkwhale_upload_activitypub_url(index, %{"uuid" => uuid}) do
+    absolute_provider_url(index, "/federation/music/uploads/" <> uuid)
+  end
+
+  defp funkwhale_upload_activitypub_url(_index, _upload), do: nil
+
+  defp funkwhale_upload_media_url(index, %{"listen_url" => listen_url}) do
+    absolute_provider_url(index, listen_url)
+  end
+
+  defp funkwhale_upload_media_url(_index, _upload), do: nil
+
+  defp funkwhale_upload_media_type(%{"mimetype" => media_type}), do: text(media_type, 100)
+  defp funkwhale_upload_media_type(_upload), do: nil
 
   defp safe_neodb_item?(item, category) when is_map(item) do
     is_binary(item["uuid"]) and is_binary(item["display_title"] || item["title"]) and

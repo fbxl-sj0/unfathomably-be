@@ -342,6 +342,10 @@ defmodule Pleroma.Web.MastodonAPI.AccountController do
         |> maybe_put_native_family()
         |> maybe_put_unauthenticated_web_visibility(user, reading_user)
 
+      if reading_user do
+        Pleroma.Workers.DiasporaHistoryWorker.enqueue_for_user(user, reading_user)
+      end
+
       activities = ActivityPub.fetch_user_activities(user, reading_user, params)
 
       conn

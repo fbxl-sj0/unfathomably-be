@@ -4,18 +4,20 @@
 # File: chess_object_discovery.ex
 #
 # Purpose:
-#   Find public Castling-compatible chess positions already received through
-#   ActivityPub and present the latest known move for each game.
+#   Find Castling-compatible chess positions already received through
+#   ActivityPub and visible to the current viewer, then present the latest
+#   known move for each game.
 #
 # Responsibilities:
 #   - identify chess notes from their game, SAN, and FEN fields
-#   - require a public remote Create or Update before cataloguing a position
+#   - require a public or viewer-addressed remote Create or Update before
+#     cataloguing a position
 #   - collapse move-note chains into one latest-position card per game
 #   - retain a bounded chronological trail of already-received SAN moves
 #   - validate all notation, actor, media, and URL fields returned to the UI
 #
-# This file intentionally does not expose direct game traffic, infer games from
-# hostnames or prose, fetch remote histories, or submit chess moves.
+# This file intentionally does not expose direct game traffic to nonparticipants,
+# infer games from hostnames or prose, fetch remote histories, or submit moves.
 
 defmodule Pleroma.Web.ActivityPub.ChessObjectDiscovery do
   import Ecto.Query
@@ -23,13 +25,14 @@ defmodule Pleroma.Web.ActivityPub.ChessObjectDiscovery do
   alias Pleroma.Config
   alias Pleroma.Object
   alias Pleroma.Repo
+  alias Pleroma.User
   alias Pleroma.Web.ActivityPub.CastlingDiscovery
 
   @public "https://www.w3.org/ns/activitystreams#Public"
   @maximum_candidates 240
   @maximum_offset 200
 
-  def search(query, limit, offset) do
+  def search(query, limit, offset, viewing_user \\ nil) do
     query = normalize_query(query)
     limit = normalize_integer(limit, 18, 1, 30)
     offset = normalize_integer(offset, 0, 0, @maximum_offset)
@@ -37,7 +40,7 @@ defmodule Pleroma.Web.ActivityPub.ChessObjectDiscovery do
 
     items =
       query
-      |> candidate_query(candidate_limit)
+      |> candidate_query(candidate_limit, viewing_user)
       |> Repo.all()
       |> Enum.map(&normalize_object/1)
       |> Enum.reject(&is_nil/1)
@@ -56,7 +59,15 @@ defmodule Pleroma.Web.ActivityPub.ChessObjectDiscovery do
     }
   end
 
-  defp candidate_query(query, candidate_limit) do
+  defp candidate_query(query, candidate_limit, viewing_user) do
+    visibility =
+      viewing_user
+      |> visibility_audiences()
+      |> Enum.map(&audience_visibility/1)
+      |> Enum.reduce(fn audience, accumulated ->
+        dynamic([object], ^accumulated or ^audience)
+      end)
+
     Object
     |> where(
       [object],
@@ -64,7 +75,19 @@ defmodule Pleroma.Web.ActivityPub.ChessObjectDiscovery do
         fragment("jsonb_typeof(?->'game') = 'string'", object.data) and
         fragment("jsonb_typeof(?->'fen') = 'string'", object.data)
     )
-    |> where(
+    |> where(^visibility)
+    |> maybe_search(query)
+    |> order_by([object], desc: object.inserted_at, desc: object.id)
+    |> limit(^candidate_limit)
+  end
+
+  defp visibility_audiences(%User{ap_id: ap_id}) when is_binary(ap_id),
+    do: [@public, ap_id]
+
+  defp visibility_audiences(_viewing_user), do: [@public]
+
+  defp audience_visibility(audience) do
+    dynamic(
       [object],
       fragment(
         """
@@ -87,16 +110,13 @@ defmodule Pleroma.Web.ActivityPub.ChessObjectDiscovery do
         """,
         object.data,
         object.data,
-        ^@public,
+        ^audience,
         object.data,
-        ^@public,
-        ^@public,
-        ^@public
+        ^audience,
+        ^audience,
+        ^audience
       )
     )
-    |> maybe_search(query)
-    |> order_by([object], desc: object.inserted_at, desc: object.id)
-    |> limit(^candidate_limit)
   end
 
   defp maybe_search(query, ""), do: query
@@ -148,6 +168,7 @@ defmodule Pleroma.Web.ActivityPub.ChessObjectDiscovery do
         kind: "received_chess_game",
         title: game_title(white, black),
         url: game_url,
+        object_url: move_url,
         latest_move_url: move_url,
         source_host: source_host,
         fen: fen,

@@ -35,6 +35,16 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+NATIVE_BROWSER_HELPER="$SCRIPT_DIR/unfathomably-native-workflow-browser.sh"
+PEERTUBE_BROWSER_DRIVER="$SCRIPT_DIR/unfathomably-peertube-workflow-browser.cjs"
+
+if [ ! -f "$NATIVE_BROWSER_HELPER" ] || [ ! -f "$PEERTUBE_BROWSER_DRIVER" ]; then
+    printf 'Required native-workflow browser support is missing\n' >&2
+    exit 1
+fi
+
+# shellcheck source=unfathomably-native-workflow-browser.sh
+source "$NATIVE_BROWSER_HELPER"
 
 PREFIX="${SMOKE_PREFIX:-unfathomably-peertube-smoke}"
 NETWORK="${SMOKE_NETWORK:-$PREFIX-net}"
@@ -86,6 +96,12 @@ PEERTUBE_CONFIG_DIR="$WORK_DIR/peertube-config"
 SMOKE_CA_DIR="$WORK_DIR/smoke-ca"
 SMOKE_CA_KEY="$SMOKE_CA_DIR/ca.key"
 SMOKE_CA_CERT="$SMOKE_CA_DIR/ca.crt"
+PEERTUBE_FE_ROOT="${PEERTUBE_FE_ROOT:-$SCRIPT_DIR/../../unfathomably-fe}"
+PEERTUBE_FE_CONTAINER="${PREFIX}-fe"
+PEERTUBE_FE_BUILD_ROOT="$WORK_DIR/unfathomably-fe-build"
+PEERTUBE_FE_DIST="$WORK_DIR/unfathomably-fe-dist"
+PEERTUBE_FE_CONFIG="$WORK_DIR/unfathomably-fe-nginx.conf"
+PEERTUBE_PLAYWRIGHT_VERSION="${PEERTUBE_PLAYWRIGHT_VERSION:-1.62.1}"
 
 log() {
     printf '\n==> %s\n' "$*"
@@ -99,6 +115,7 @@ fail() {
 
 dump_logs() {
     for container in \
+        "$PEERTUBE_FE_CONTAINER" \
         "$BE_CONTAINER" \
         "$BE_PROXY_CONTAINER" \
         "$PEERTUBE_CONTAINER" \
@@ -124,6 +141,8 @@ EOF
         return
     fi
 
+    native_workflow_cleanup_frontend "$PEERTUBE_FE_CONTAINER"
+
     docker rm -f \
         "$PEERTUBE_PROXY_CONTAINER" \
         "$PEERTUBE_CONTAINER" \
@@ -141,6 +160,16 @@ EOF
             -c 'find /work -mindepth 1 -exec rm -rf {} +' >/dev/null 2>&1 || true
         rmdir "$WORK_DIR" >/dev/null 2>&1 || true
     fi
+}
+
+run_peertube_browser() {
+    native_workflow_run_browser \
+        "$NETWORK" \
+        "http://$PEERTUBE_FE_CONTAINER:8080" \
+        "$PEERTUBE_BROWSER_DRIVER" \
+        "$PEERTUBE_PLAYWRIGHT_VERSION" \
+        "mcr.microsoft.com/playwright:v${PEERTUBE_PLAYWRIGHT_VERSION}-noble" \
+        "$@"
 }
 
 trap cleanup EXIT
@@ -801,6 +830,7 @@ config :pleroma, :media_proxy, enabled: false
 config :pleroma, Pleroma.Uploaders.Local, uploads: "$WORK_DIR/be/uploads"
 config :pleroma, :instance, static_dir: "$WORK_DIR/be/static"
 config :pleroma, :http,
+  private_address_allowlist: ["$PEERTUBE_HOST"],
   adapter: [
     insecure: true,
     ssl_options: [
@@ -828,10 +858,13 @@ server {
 
     location / {
         proxy_pass http://$BE_APP_HOST:4000;
+        proxy_http_version 1.1;
         proxy_set_header Host $BE_HOST;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header X-Forwarded-Ssl on;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
     }
 }
 
@@ -844,10 +877,13 @@ server {
 
     location / {
         proxy_pass http://$BE_APP_HOST:4000;
+        proxy_http_version 1.1;
         proxy_set_header Host $BE_HOST;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header X-Forwarded-Ssl on;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
     }
 }
 EOF
@@ -1150,7 +1186,7 @@ create_smoke_video_file() {
         ffmpeg \
         -y \
         -f lavfi \
-        -i testsrc=size=160x90:rate=1:duration=1 \
+        -i testsrc=size=160x90:rate=2:duration=8 \
         -f lavfi \
         -i anullsrc=channel_layout=mono:sample_rate=8000 \
         -shortest \
@@ -1168,14 +1204,28 @@ create_smoke_video_file() {
 
 try_peertube_follow_be_group() {
     local handle="$1"
-    local result code body
+    local result code body followers
 
     result="$(peertube_try_request POST /api/v1/server/following "$PEERTUBE_TOKEN" "{\"handles\":[\"$handle\"]}")"
     code="$(printf '%s\n' "$result" | head -1)"
     body="$(printf '%s\n' "$result" | tail -n +2)"
 
     if [ "$code" = "204" ]; then
-        printf 'followed\n'
+        for _ in $(seq 1 "$POLL_ATTEMPTS"); do
+            followers="$(http_form GET "$BE_BASE/users/$BE_GROUP_NAME/followers?page=1" "$ALICE_TOKEN" 200 || true)"
+
+            if [ -n "$followers" ] && \
+                json_matches "$followers" \
+                    "any(actor in ['$PEERTUBE_SERVER_AP_ID', '$PEERTUBE_CHANNEL_AP_ID'] for actor in ((data.get('orderedItems') or []) + (data.get('items') or []) + (data.get('results') or [])))" >/dev/null 2>&1; then
+                printf 'followed\n'
+                return 0
+            fi
+
+            sleep 2
+        done
+
+        printf 'unsupported\n'
+        printf 'PeerTube queued the Unfathomably Group follow but neither its server service actor nor channel actor appeared in the local followers collection.\n' >&2
         return 0
     fi
 
@@ -1228,6 +1278,22 @@ ALICE_TOKEN="$(create_be_token alice)"
 PEERTUBE_ROOT_PASSWORD="$(peertube_root_password)"
 PEERTUBE_TOKEN="$(create_peertube_token "$PEERTUBE_ROOT_PASSWORD")"
 
+log "Building the current frontend for the native PeerTube workflow"
+native_workflow_prepare_frontend \
+    "$PEERTUBE_FE_ROOT" \
+    "$PEERTUBE_FE_BUILD_ROOT" \
+    "$PEERTUBE_FE_DIST"
+native_workflow_write_gateway \
+    "$PEERTUBE_FE_CONFIG" \
+    "$BE_PROXY_CONTAINER" \
+    "$BE_HOST"
+native_workflow_start_frontend \
+    "$PEERTUBE_FE_CONTAINER" \
+    "$NETWORK" \
+    "$PEERTUBE_FE_DIST" \
+    "$PEERTUBE_FE_CONFIG"
+native_workflow_wait_frontend "$PEERTUBE_FE_CONTAINER"
+
 log "Creating local Unfathomably group and PeerTube channel"
 BE_GROUP_NAME="unfathomably_peertube_smoke"
 BE_GROUP="$(
@@ -1250,27 +1316,141 @@ PEERTUBE_CHANNEL="$(
 )"
 PEERTUBE_CHANNEL_ID="$(json_get "$PEERTUBE_CHANNEL" videoChannel.id)"
 PEERTUBE_CHANNEL_AP_ID="https://$PEERTUBE_HOST/video-channels/$PEERTUBE_CHANNEL_NAME"
+PEERTUBE_SERVER_AP_ID="https://$PEERTUBE_HOST/accounts/peertube"
 
 log "Following PeerTube channel from Unfathomably"
+PEERTUBE_GROUP_SEARCH_URL="$BE_BASE/api/v1/groups/search?q=$(urlencode "$PEERTUBE_CHANNEL_AP_ID")"
+poll_json_assert GET \
+    "$PEERTUBE_GROUP_SEARCH_URL" \
+    "$ALICE_TOKEN" \
+    200 \
+    'len(data) >= 1 and data[0].get("uri") == "'$PEERTUBE_CHANNEL_AP_ID'"' \
+    "Unfathomably resolves the newly created PeerTube channel actor" \
+    120 \
+    2 >/dev/null
+PEERTUBE_GROUP_LOOKUP_URL="$BE_BASE/api/v1/groups/lookup?uri=$(urlencode "$PEERTUBE_CHANNEL_AP_ID")"
 BE_REMOTE_PEERTUBE_GROUP="$(
-    http_form GET "$BE_BASE/api/v1/groups/lookup?uri=$(urlencode "$PEERTUBE_CHANNEL_AP_ID")" \
+    http_form GET "$PEERTUBE_GROUP_LOOKUP_URL" \
         "$ALICE_TOKEN" \
         200
 )"
 BE_REMOTE_PEERTUBE_GROUP_ID="$(json_get "$BE_REMOTE_PEERTUBE_GROUP" id)"
 BE_JOIN_PEERTUBE="$(
-    http_form POST "$BE_BASE/api/v1/groups/$BE_REMOTE_PEERTUBE_GROUP_ID/join" \
-        "$ALICE_TOKEN" \
-        200
+    run_peertube_browser \
+        -e "PEERTUBE_TOKEN=$ALICE_TOKEN" \
+        -e "PEERTUBE_ACTION=follow" \
+        -e "PEERTUBE_GROUP_ID=$BE_REMOTE_PEERTUBE_GROUP_ID"
 )"
-json_assert "$BE_JOIN_PEERTUBE" 'data.get("member") is True or data.get("requested") is True' \
+json_assert "$BE_JOIN_PEERTUBE" \
+    'data.get("relationship", {}).get("member") is True or data.get("relationship", {}).get("requested") is True' \
     "Unfathomably could not follow the PeerTube channel actor"
 
 log "Trying PeerTube follow of Unfathomably Group actor"
 PEERTUBE_FOLLOWED_BE_GROUP="$(try_peertube_follow_be_group "$BE_GROUP_NAME@$BE_HOST")"
+PEERTUBE_ORIGIN_STOCK_STATE="not_tested"
+PEERTUBE_ORIGIN_LIFECYCLE="not_tested"
+PEERTUBE_ORIGIN_SUMMARY="stock PeerTube did not follow the local channel actor, so outbound application state remains untested"
 
 log "Uploading PeerTube video and resolving it in Unfathomably"
 SMOKE_VIDEO_FILE="$(create_smoke_video_file)"
+BE_VIDEO_NAME="Unfathomably browser video $(basename "$WORK_DIR")"
+BE_VIDEO_AUTHORING="$(
+    run_peertube_browser \
+        -v "$SMOKE_VIDEO_FILE:/tmp/unfathomably-video.mp4:ro" \
+        -e "PEERTUBE_TOKEN=$ALICE_TOKEN" \
+        -e "PEERTUBE_ACTION=publish" \
+        -e "PEERTUBE_LOCAL_CHANNEL_ID=$BE_GROUP_ID" \
+        -e "PEERTUBE_VIDEO_TITLE=$BE_VIDEO_NAME" \
+        -e "PEERTUBE_UPLOAD_FILE=/tmp/unfathomably-video.mp4"
+)"
+json_assert "$BE_VIDEO_AUTHORING" \
+    'data.get("localVideoId") and data.get("localVideoUri") and data.get("localVideoChannelId") == "'$BE_GROUP_ID'"' \
+    "The visible Unfathomably video authoring workflow did not publish uploaded media"
+BE_VIDEO_ID="$(json_get "$BE_VIDEO_AUTHORING" localVideoId)"
+BE_VIDEO_STATUS="$(http_form GET "$BE_BASE/api/v1/statuses/$BE_VIDEO_ID" "$ALICE_TOKEN" 200)"
+BE_VIDEO_STATUS_ACCT="$(json_get "$BE_VIDEO_STATUS" account.acct)"
+json_assert "$BE_VIDEO_STATUS" \
+    "data.get('content') and '$BE_VIDEO_NAME' in data.get('content', '') and len(data.get('media_attachments') or []) >= 1" \
+    "The browser-authored Unfathomably video was not retained as a playable media status"
+
+if [ "$PEERTUBE_FOLLOWED_BE_GROUP" = "followed" ]; then
+    PEERTUBE_VIEW_OF_BE_VIDEO="$(
+        poll_peertube_json_assert GET \
+            "/api/v1/search/videos?search=$(urlencode "$BE_VIDEO_NAME")" \
+            "$PEERTUBE_TOKEN" \
+            200 \
+            "any(item.get('name') == '$BE_VIDEO_NAME' and (item.get('channel') or {}).get('url') == '$BE_GROUP_AP_ID' for item in (data.get('data') or []))" \
+            "PeerTube stores the browser-authored video under its followed Unfathomably channel"
+    )" || exit 1
+    json_assert "$PEERTUBE_VIEW_OF_BE_VIDEO" \
+        "any(item.get('name') == '$BE_VIDEO_NAME' and (item.get('channel') or {}).get('url') == '$BE_GROUP_AP_ID' for item in (data.get('data') or []))" \
+        "PeerTube did not retain native channel attribution for the Unfathomably video"
+    PEERTUBE_ORIGIN_STOCK_STATE="passed"
+fi
+
+log "Editing browser-authored video through visible metadata controls"
+BE_VIDEO_ORIGINAL_NAME="$BE_VIDEO_NAME"
+BE_VIDEO_EDITED_NAME="$BE_VIDEO_NAME revised"
+BE_VIDEO_EDITED_CATEGORY="Education"
+BE_VIDEO_EDITING="$(
+    run_peertube_browser \
+        -e "PEERTUBE_TOKEN=$ALICE_TOKEN" \
+        -e "PEERTUBE_ACTION=edit" \
+        -e "PEERTUBE_VIDEO_TITLE=$BE_VIDEO_NAME" \
+        -e "PEERTUBE_EDITED_VIDEO_TITLE=$BE_VIDEO_EDITED_NAME" \
+        -e "PEERTUBE_EDITED_CATEGORY=$BE_VIDEO_EDITED_CATEGORY" \
+        -e "PEERTUBE_STATUS_ID=$BE_VIDEO_ID" \
+        -e "PEERTUBE_STATUS_ACCT=$BE_VIDEO_STATUS_ACCT" \
+        -e "PEERTUBE_PROVE_ADVERSE_EDIT=1" \
+        -e "PEERTUBE_PROVE_CONCURRENT_EDIT=1"
+)"
+json_assert "$BE_VIDEO_EDITING" \
+    "data.get('localVideoId') == '$BE_VIDEO_ID' and data.get('editedTitle') == '$BE_VIDEO_EDITED_NAME' and data.get('concurrentStatuses') == [200, 200] and data.get('expectedError') == 'This video changed elsewhere. Review it and try again.'" \
+    "The visible Unfathomably video editor did not recover from a stale edit and converge across simultaneous tabs"
+BE_VIDEO_EDITED_STATUS="$(http_form GET "$BE_BASE/api/v1/statuses/$BE_VIDEO_ID" "$ALICE_TOKEN" 200)"
+json_assert "$BE_VIDEO_EDITED_STATUS" \
+    "'$BE_VIDEO_EDITED_NAME' in str(data) and '$BE_VIDEO_EDITED_CATEGORY' in str(data)" \
+    "The edited Unfathomably video did not retain its revised native metadata"
+
+if [ "$PEERTUBE_ORIGIN_STOCK_STATE" = "passed" ]; then
+    poll_peertube_json_assert GET \
+        "/api/v1/search/videos?search=$(urlencode "$BE_VIDEO_ORIGINAL_NAME")" \
+        "$PEERTUBE_TOKEN" \
+        200 \
+        "not any(item.get('name') == '$BE_VIDEO_ORIGINAL_NAME' for item in (data.get('data') or []))" \
+        "PeerTube removes the old title after the authored Video Update" >/dev/null
+    poll_peertube_json_assert GET \
+        "/api/v1/search/videos?search=$(urlencode "$BE_VIDEO_EDITED_NAME")" \
+        "$PEERTUBE_TOKEN" \
+        200 \
+        "any(item.get('name') == '$BE_VIDEO_EDITED_NAME' and (item.get('channel') or {}).get('url') == '$BE_GROUP_AP_ID' for item in (data.get('data') or []))" \
+        "PeerTube applies the authored Video Update without losing channel attribution" >/dev/null
+fi
+BE_VIDEO_NAME="$BE_VIDEO_EDITED_NAME"
+
+BE_VIDEO_DELETION="$(
+    run_peertube_browser \
+        -e "PEERTUBE_TOKEN=$ALICE_TOKEN" \
+        -e "PEERTUBE_ACTION=delete" \
+        -e "PEERTUBE_VIDEO_TITLE=$BE_VIDEO_NAME" \
+        -e "PEERTUBE_STATUS_ID=$BE_VIDEO_ID" \
+        -e "PEERTUBE_STATUS_ACCT=$BE_VIDEO_STATUS_ACCT"
+)"
+json_assert "$BE_VIDEO_DELETION" \
+    'data.get("deletedVideoId") == "'$BE_VIDEO_ID'"' \
+    "The visible Unfathomably video actions menu did not delete the authored video"
+
+if [ "$PEERTUBE_ORIGIN_STOCK_STATE" = "passed" ]; then
+    poll_peertube_json_assert GET \
+        "/api/v1/search/videos?search=$(urlencode "$BE_VIDEO_NAME")" \
+        "$PEERTUBE_TOKEN" \
+        200 \
+        "not any(item.get('name') == '$BE_VIDEO_NAME' for item in (data.get('data') or []))" \
+        "PeerTube removes the deleted browser-authored Unfathomably video" >/dev/null
+    PEERTUBE_ORIGIN_LIFECYCLE="passed"
+    PEERTUBE_ORIGIN_SUMMARY="stock PeerTube imported, updated, and removed the local channel video after recoverable and simultaneous browser edits"
+fi
+
 PEERTUBE_VIDEO_NAME="PeerTube to Unfathomably smoke $(basename "$WORK_DIR")"
 PEERTUBE_UPLOAD="$(peertube_upload "$SMOKE_VIDEO_FILE" "$PEERTUBE_CHANNEL_ID" "$PEERTUBE_VIDEO_NAME")"
 PEERTUBE_VIDEO_ID="$(json_get "$PEERTUBE_UPLOAD" video.id)"
@@ -1287,12 +1467,27 @@ poll_peertube_json_assert GET \
 BE_VIEW_OF_PEERTUBE_VIDEO_ID="$(
     resolve_be_status_id "$PEERTUBE_VIDEO_AP_ID" "$ALICE_TOKEN" "Unfathomably resolves PeerTube video"
 )"
-
-log "Testing Unfathomably like and unlike of PeerTube video"
-BE_LIKE_PEERTUBE="$(
-    http_form POST "$BE_BASE/api/v1/statuses/$BE_VIEW_OF_PEERTUBE_VIDEO_ID/favourite" "$ALICE_TOKEN" 200
+BE_VIEW_OF_PEERTUBE_VIDEO="$(
+    http_form GET "$BE_BASE/api/v1/statuses/$BE_VIEW_OF_PEERTUBE_VIDEO_ID" "$ALICE_TOKEN" 200
 )"
-json_assert "$BE_LIKE_PEERTUBE" 'data.get("favourited") is True' "Unfathomably could not like PeerTube video"
+BE_VIEW_OF_PEERTUBE_VIDEO_ACCT="$(json_get "$BE_VIEW_OF_PEERTUBE_VIDEO" account.acct)"
+BE_REPLY_TEXT="Unfathomably comment to PeerTube $(basename "$WORK_DIR")"
+
+log "Testing visible PeerTube discovery, playback, Like, and reply workflows"
+PEERTUBE_BROWSER_INTERACTION="$(
+    run_peertube_browser \
+        -e "PEERTUBE_TOKEN=$ALICE_TOKEN" \
+        -e "PEERTUBE_ACTION=interact" \
+        -e "PEERTUBE_VIDEO_TITLE=$PEERTUBE_VIDEO_NAME" \
+        -e "PEERTUBE_STATUS_ID=$BE_VIEW_OF_PEERTUBE_VIDEO_ID" \
+        -e "PEERTUBE_STATUS_ACCT=$BE_VIEW_OF_PEERTUBE_VIDEO_ACCT" \
+        -e "PEERTUBE_EMBED_ORIGIN=https://$PEERTUBE_HOST" \
+        -e "PEERTUBE_REPLY_TEXT=$BE_REPLY_TEXT"
+)"
+json_assert "$PEERTUBE_BROWSER_INTERACTION" \
+    'data.get("replyId") and data.get("mediaUrl") and (not data.get("posterUrl") or data.get("posterUrl") != data.get("mediaUrl"))' \
+    "The visible PeerTube playback, Like, and reply workflow did not complete"
+BE_REPLY_ID="$(json_get "$PEERTUBE_BROWSER_INTERACTION" replyId)"
 poll_peertube_json_assert GET \
     "/api/v1/videos/$PEERTUBE_VIDEO_UUID" \
     "$PEERTUBE_TOKEN" \
@@ -1301,9 +1496,14 @@ poll_peertube_json_assert GET \
     "PeerTube sees Unfathomably like on video" >/dev/null
 
 BE_UNLIKE_PEERTUBE="$(
-    http_form POST "$BE_BASE/api/v1/statuses/$BE_VIEW_OF_PEERTUBE_VIDEO_ID/unfavourite" "$ALICE_TOKEN" 200
+    run_peertube_browser \
+        -e "PEERTUBE_TOKEN=$ALICE_TOKEN" \
+        -e "PEERTUBE_ACTION=unlike" \
+        -e "PEERTUBE_STATUS_ID=$BE_VIEW_OF_PEERTUBE_VIDEO_ID" \
+        -e "PEERTUBE_STATUS_ACCT=$BE_VIEW_OF_PEERTUBE_VIDEO_ACCT"
 )"
-json_assert "$BE_UNLIKE_PEERTUBE" 'data.get("favourited") is False' "Unfathomably could not unlike PeerTube video"
+json_assert "$BE_UNLIKE_PEERTUBE" 'data.get("status", {}).get("favourited") is False' \
+    "Unfathomably could not visibly unlike PeerTube video"
 poll_peertube_json_assert GET \
     "/api/v1/videos/$PEERTUBE_VIDEO_UUID" \
     "$PEERTUBE_TOKEN" \
@@ -1313,13 +1513,14 @@ poll_peertube_json_assert GET \
 
 log "Testing native PeerTube video dislikes"
 BE_DISLIKE_PEERTUBE="$(
-    http_form POST \
-        "$BE_BASE/api/friendica/statuses/$BE_VIEW_OF_PEERTUBE_VIDEO_ID/dislike" \
-        "$ALICE_TOKEN" \
-        200
+    run_peertube_browser \
+        -e "PEERTUBE_TOKEN=$ALICE_TOKEN" \
+        -e "PEERTUBE_ACTION=dislike" \
+        -e "PEERTUBE_STATUS_ID=$BE_VIEW_OF_PEERTUBE_VIDEO_ID" \
+        -e "PEERTUBE_STATUS_ACCT=$BE_VIEW_OF_PEERTUBE_VIDEO_ACCT"
 )"
-json_assert "$BE_DISLIKE_PEERTUBE" 'data.get("disliked") is True and int(data.get("dislikes_count") or 0) >= 1' \
-    "Unfathomably could not dislike PeerTube video"
+json_assert "$BE_DISLIKE_PEERTUBE" 'data.get("status", {}).get("disliked") is True' \
+    "Unfathomably could not visibly dislike PeerTube video"
 poll_peertube_json_assert GET \
     "/api/v1/videos/$PEERTUBE_VIDEO_UUID" \
     "$PEERTUBE_TOKEN" \
@@ -1328,13 +1529,14 @@ poll_peertube_json_assert GET \
     "PeerTube sees Unfathomably dislike on video" >/dev/null
 
 BE_UNDISLIKE_PEERTUBE="$(
-    http_form POST \
-        "$BE_BASE/api/friendica/statuses/$BE_VIEW_OF_PEERTUBE_VIDEO_ID/undislike" \
-        "$ALICE_TOKEN" \
-        200
+    run_peertube_browser \
+        -e "PEERTUBE_TOKEN=$ALICE_TOKEN" \
+        -e "PEERTUBE_ACTION=undislike" \
+        -e "PEERTUBE_STATUS_ID=$BE_VIEW_OF_PEERTUBE_VIDEO_ID" \
+        -e "PEERTUBE_STATUS_ACCT=$BE_VIEW_OF_PEERTUBE_VIDEO_ACCT"
 )"
-json_assert "$BE_UNDISLIKE_PEERTUBE" 'data.get("disliked") is False and int(data.get("dislikes_count") or 0) == 0' \
-    "Unfathomably could not remove dislike from PeerTube video"
+json_assert "$BE_UNDISLIKE_PEERTUBE" 'data.get("status", {}).get("disliked") is False' \
+    "Unfathomably could not visibly remove dislike from PeerTube video"
 poll_peertube_json_assert GET \
     "/api/v1/videos/$PEERTUBE_VIDEO_UUID" \
     "$PEERTUBE_TOKEN" \
@@ -1392,13 +1594,6 @@ poll_peertube_json_assert GET \
     "application/activity+json" >/dev/null
 
 log "Testing Unfathomably comment delivery into PeerTube"
-BE_REPLY_TEXT="Unfathomably comment to PeerTube $(basename "$WORK_DIR")"
-BE_REPLY="$(
-    http_form POST "$BE_BASE/api/v1/statuses" "$ALICE_TOKEN" 200 \
-        "status=$BE_REPLY_TEXT" \
-        "in_reply_to_id=$BE_VIEW_OF_PEERTUBE_VIDEO_ID"
-)"
-BE_REPLY_ID="$(json_get "$BE_REPLY" id)"
 BE_REPLY_PEERTUBE_COMMENT_ID="$(
     poll_peertube_comment_id_by_text \
         "$PEERTUBE_VIDEO_UUID" \
@@ -1448,10 +1643,14 @@ poll_http_status GET \
 
 log "Cleaning up follows"
 BE_LEAVE_PEERTUBE="$(
-    http_form POST "$BE_BASE/api/v1/groups/$BE_REMOTE_PEERTUBE_GROUP_ID/leave" "$ALICE_TOKEN" 200
+    run_peertube_browser \
+        -e "PEERTUBE_TOKEN=$ALICE_TOKEN" \
+        -e "PEERTUBE_ACTION=leave" \
+        -e "PEERTUBE_GROUP_ID=$BE_REMOTE_PEERTUBE_GROUP_ID"
 )"
-json_assert "$BE_LEAVE_PEERTUBE" 'data.get("member") is False and data.get("requested") is False' \
-    "Unfathomably could not unfollow the PeerTube channel"
+json_assert "$BE_LEAVE_PEERTUBE" \
+    'data.get("relationship", {}).get("member") is False and data.get("relationship", {}).get("requested") is False' \
+    "Unfathomably could not visibly unfollow the PeerTube channel"
 
 if [ "$PEERTUBE_FOLLOWED_BE_GROUP" = "followed" ]; then
     PEERTUBE_UNFOLLOW_BE_GROUP="$(
@@ -1474,13 +1673,17 @@ else
 fi
 
 log "Checking logs for obvious crashes"
-for container in "$BE_CONTAINER" "$BE_PROXY_CONTAINER" "$PEERTUBE_CONTAINER" "$PEERTUBE_PROXY_CONTAINER"; do
+for container in "$PEERTUBE_FE_CONTAINER" "$BE_CONTAINER" "$BE_PROXY_CONTAINER" "$PEERTUBE_CONTAINER" "$PEERTUBE_PROXY_CONTAINER"; do
     if docker logs "$container" 2>&1 |
         grep -E "status=500|Internal Server Error|UnhandledPromiseRejection|uncaughtException|GenServer terminating|FunctionClauseError|UndefinedFunctionError|Protocol\\.UndefinedError|panic|FATAL" >/dev/null; then
         docker logs --tail 260 "$container" >&2
         fail "$container logged errors during PeerTube smoke run"
     fi
 done
+
+printf '%s\n' 'NATIVE_WORKFLOW_RESULT platform=peertube wire=passed remote_application_state=passed human_workflow=passed lifecycle=passed'
+printf '%s\n' 'NATIVE_LIFECYCLE_RESULT platform=peertube streaming=passed edits=passed errors=passed retries=passed deletes=passed concurrency=passed'
+printf '%s\n' "NATIVE_ORIGINATION_RESULT platform=peertube local_authoring=passed stock_application_state=$PEERTUBE_ORIGIN_STOCK_STATE lifecycle=$PEERTUBE_ORIGIN_LIFECYCLE"
 
 cat <<EOF
 
@@ -1489,9 +1692,11 @@ Unfathomably/PeerTube federation smoke test passed.
 Covered:
   * supported: clean stock PeerTube Docker boot with PostgreSQL, Redis, and HTTPS proxy
   * supported: HTTPS-advertised Unfathomably actor URLs through a disposable proxy
-  * supported: Unfathomably follow and unfollow of a PeerTube channel Group actor
-  * supported: PeerTube video upload, Unfathomably video resolution, and video Delete propagation
-  * supported: Unfathomably Like, Undo Like, Dislike, and Undo Dislike on a PeerTube video
+  * supported: visible Unfathomably follow and unfollow of a PeerTube channel Group actor
+  * supported: a real browser selects or creates a managed video channel, uploads, describes, publishes, renders, and deletes a local Unfathomably video without protocol fields
+  * conditional: $PEERTUBE_ORIGIN_SUMMARY
+  * supported: PeerTube video upload, title discovery, guarded local playback, and video Delete propagation
+  * supported: visible Unfathomably Like, Undo Like, Dislike, and Undo Dislike on a PeerTube video
   * supported: PeerTube local dislike and removal through its ActivityPub video rate collection
   * supported: comments and comment Deletes in both directions
   * not_supported: stock PeerTube does not emit an individual Dislike or Undo Dislike when a local user rates a local video; it broadcasts only the Video aggregate

@@ -29,6 +29,63 @@ defmodule Pleroma.Web.ActivityPub.TransmogrifierTest do
   setup do: clear_config([:instance, :max_remote_account_fields])
 
   describe "handle_incoming" do
+    test "it accepts an idless Follow Undo with an embedded local actor" do
+      local_user = insert(:user)
+      remote_user = insert(:user, local: false)
+
+      follow_data = %{
+        "type" => "Follow",
+        "id" => "https://remote.example/activities/follow",
+        "actor" => remote_user.ap_id,
+        "object" => local_user.ap_id
+      }
+
+      assert {:ok, _activity} = Transmogrifier.handle_incoming(follow_data)
+      assert User.following?(remote_user, local_user)
+
+      undo_data = %{
+        "type" => "Undo",
+        "id" => "https://remote.example/activities/undo-follow",
+        "actor" => remote_user.ap_id,
+        "object" => %{
+          "type" => "Follow",
+          "actor" => remote_user.ap_id,
+          "object" => %{"id" => local_user.ap_id, "type" => "Person"}
+        }
+      }
+
+      assert {:ok, _activity} = Transmogrifier.handle_incoming(undo_data)
+      refute User.following?(remote_user, local_user)
+    end
+
+    test "it rejects a Follow Undo whose embedded actor disagrees with the Undo actor" do
+      local_user = insert(:user)
+      remote_user = insert(:user, local: false)
+
+      follow_data = %{
+        "type" => "Follow",
+        "id" => "https://remote.example/activities/follow",
+        "actor" => remote_user.ap_id,
+        "object" => local_user.ap_id
+      }
+
+      assert {:ok, _activity} = Transmogrifier.handle_incoming(follow_data)
+
+      undo_data = %{
+        "type" => "Undo",
+        "id" => "https://remote.example/activities/undo-follow",
+        "actor" => remote_user.ap_id,
+        "object" => %{
+          "type" => "Follow",
+          "actor" => "https://attacker.example/users/attacker",
+          "object" => %{"id" => local_user.ap_id, "type" => "Person"}
+        }
+      }
+
+      assert :error = Transmogrifier.handle_incoming(undo_data)
+      assert User.following?(remote_user, local_user)
+    end
+
     test "it works for incoming unfollows with an existing follow" do
       user = insert(:user)
 
@@ -235,6 +292,114 @@ defmodule Pleroma.Web.ActivityPub.TransmogrifierTest do
         assert {:ok, :ignored} = Transmogrifier.handle_incoming(message)
         refute Activity.get_by_ap_id(message["id"])
       end
+    end
+
+    test "it records a PeerTube reply approval from the channel's advertised owner" do
+      owner =
+        insert(:user,
+          local: false,
+          ap_id: "https://peertube.example/accounts/root",
+          nickname: "root@peertube.example"
+        )
+
+      channel =
+        insert(:user,
+          local: false,
+          actor_type: "Group",
+          ap_id: "https://peertube.example/video-channels/example",
+          nickname: "example@peertube.example",
+          actor_extensions: %{"attributedTo" => [owner.ap_id]}
+        )
+
+      parent =
+        insert(:note,
+          user: channel,
+          data: %{
+            "actor" => channel.ap_id,
+            "attributedTo" => channel.ap_id,
+            "id" => "https://peertube.example/videos/watch/example",
+            "type" => "Video"
+          }
+        )
+
+      author = insert(:user)
+
+      reply =
+        insert(:note,
+          user: author,
+          data: %{
+            "actor" => author.ap_id,
+            "attributedTo" => author.ap_id,
+            "id" => "#{author.ap_id}/statuses/approved-reply",
+            "inReplyTo" => parent.data["id"]
+          }
+        )
+
+      approval = %{
+        "actor" => owner.ap_id,
+        "id" => "#{parent.data["id"]}/comments/1/approve-reply",
+        "inReplyTo" => parent.data["id"],
+        "object" => reply.data["id"],
+        "type" => "ApproveReply"
+      }
+
+      assert {:ok, :ignored} = Transmogrifier.handle_incoming(approval)
+      assert {:ok, :ignored} = Transmogrifier.handle_incoming(approval)
+
+      assert Object.get_by_ap_id(reply.data["id"]).data["replyAuthorization"] ==
+               approval["id"]
+    end
+
+    test "it rejects a reply approval from an unrelated actor" do
+      channel =
+        insert(:user,
+          local: false,
+          actor_type: "Group",
+          ap_id: "https://peertube.example/video-channels/example",
+          nickname: "example@peertube.example"
+        )
+
+      unrelated =
+        insert(:user,
+          local: false,
+          ap_id: "https://other.example/users/moderator",
+          nickname: "moderator@other.example"
+        )
+
+      parent =
+        insert(:note,
+          user: channel,
+          data: %{
+            "actor" => channel.ap_id,
+            "id" => "https://peertube.example/videos/watch/example",
+            "type" => "Video"
+          }
+        )
+
+      author = insert(:user)
+
+      reply =
+        insert(:note,
+          user: author,
+          data: %{
+            "actor" => author.ap_id,
+            "id" => "#{author.ap_id}/statuses/unapproved-reply",
+            "inReplyTo" => parent.data["id"]
+          }
+        )
+
+      approval = %{
+        "actor" => unrelated.ap_id,
+        "id" => "https://other.example/activities/approve-reply",
+        "inReplyTo" => parent.data["id"],
+        "object" => reply.data["id"],
+        "type" => "ApproveReply"
+      }
+
+      assert {:reject, "Invalid reply approval"} =
+               Transmogrifier.handle_incoming(approval)
+
+      refute Object.get_by_ap_id(reply.data["id"]).data["replyAuthorization"]
     end
 
     test "it accepts Move activities" do
@@ -656,10 +821,9 @@ defmodule Pleroma.Web.ActivityPub.TransmogrifierTest do
       assert prepared["object"]["content"] == "compatibility content"
       refute Map.has_key?(prepared["object"], "contentMap")
 
-      assert prepared["@context"] == [
-               "https://www.w3.org/ns/activitystreams",
-               "http://localhost:4001/schemas/litepub-0.1.jsonld"
-             ]
+      assert hd(prepared["@context"]) == "https://www.w3.org/ns/activitystreams"
+      assert "https://w3id.org/security/v1" in prepared["@context"]
+      assert Enum.any?(prepared["@context"], &is_map/1)
     end
 
     test "it retargets a Manyfold compatibility Note Like to its native model actor" do
@@ -1158,6 +1322,36 @@ defmodule Pleroma.Web.ActivityPub.TransmogrifierTest do
   end
 
   describe "prepare_object/1" do
+    test "it adds the object id as a missing canonical URL for local objects" do
+      id = Pleroma.Web.Endpoint.url() <> "/objects/local-video"
+
+      assert %{"url" => ^id} =
+               Transmogrifier.prepare_object(%{
+                 "id" => id,
+                 "type" => "Note",
+                 "content" => "A local video"
+               })
+    end
+
+    test "it preserves existing URLs and does not add URLs to remote objects" do
+      local_id = Pleroma.Web.Endpoint.url() <> "/objects/local-video"
+
+      assert %{"url" => "https://example.test/watch/local-video"} =
+               Transmogrifier.prepare_object(%{
+                 "id" => local_id,
+                 "url" => "https://example.test/watch/local-video",
+                 "type" => "Note"
+               })
+
+      remote =
+        Transmogrifier.prepare_object(%{
+          "id" => "https://remote.example/objects/video",
+          "type" => "Note"
+        })
+
+      refute Map.has_key?(remote, "url")
+    end
+
     test "it keeps actor and attributedTo synchronized for refetched objects" do
       original = %{
         "id" => "https://example.test/objects/announced",
@@ -1174,11 +1368,17 @@ defmodule Pleroma.Web.ActivityPub.TransmogrifierTest do
 
     test "it processes history" do
       original = %{
+        "interactionPolicy" => %{
+          "canQuote" => %{"automaticApproval" => [Pleroma.Constants.as_public()]}
+        },
         "formerRepresentations" => %{
           "orderedItems" => [
             %{
               "generator" => %{},
-              "emoji" => %{"blobcat" => "http://localhost:4001/emoji/blobcat.png"}
+              "emoji" => %{"blobcat" => "http://localhost:4001/emoji/blobcat.png"},
+              "interactionPolicy" => %{
+                "canQuote" => %{"automaticApproval" => [Pleroma.Constants.as_public()]}
+              }
             }
           ]
         }
@@ -1189,8 +1389,10 @@ defmodule Pleroma.Web.ActivityPub.TransmogrifierTest do
       history_item = Enum.at(processed["formerRepresentations"]["orderedItems"], 0)
 
       refute Map.has_key?(history_item, "generator")
+      refute Map.has_key?(history_item, "interactionPolicy")
 
       assert [%{"name" => ":blobcat:"}] = history_item["tag"]
+      assert processed["interactionPolicy"] == original["interactionPolicy"]
     end
 
     test "it works when there is no or bad history" do

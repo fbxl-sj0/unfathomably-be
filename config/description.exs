@@ -610,7 +610,7 @@ config :pleroma, :config_description, [
         description:
           "Milliseconds between expensive cached instance statistics refreshes. This updates peer/domain counts used by instance metadata endpoints.",
         suggestions: [
-          300_000
+          3_600_000
         ]
       },
       %{
@@ -2264,7 +2264,7 @@ config :pleroma, :config_description, [
         key: :orphan_activity_batch_size,
         type: :integer,
         description: "Maximum orphaned remote activities deleted in one transaction.",
-        suggestions: [500, 1_000, 2_500]
+        suggestions: [500, 1_000, 2_000]
       },
       %{
         key: :orphan_activity_scan_limit,
@@ -2292,7 +2292,7 @@ config :pleroma, :config_description, [
         type: :integer,
         description:
           "Minimum delay between bounded orphan-activity cleanup pages. Expensive pages automatically wait longer so backlog cleanup does not starve live requests.",
-        suggestions: [5, 15, 60]
+        suggestions: [30, 60, 300]
       },
       %{
         key: :remote_cache_continuation_enabled,
@@ -2939,6 +2939,13 @@ config :pleroma, :config_description, [
         key: :clean_expired_tokens,
         type: :boolean,
         description: "Enable a background job to clean expired OAuth tokens. Default: disabled."
+      },
+      %{
+        key: :max_active_tokens_per_user,
+        type: :integer,
+        description:
+          "Maximum active OAuth sessions retained for one user. The app cleanup worker removes the oldest sessions above this limit.",
+        suggestions: [100]
       }
     ]
   },

@@ -34,17 +34,60 @@
 
 set -euo pipefail
 
+FW_LOCAL_STOCK_STATE="not_tested"
+FW_LOCAL_LIFECYCLE="not_tested"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BE_ROOT="${BE_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+NATIVE_BROWSER_HELPER="$SCRIPT_DIR/unfathomably-native-workflow-browser.sh"
+FUNKWHALE_BROWSER_DRIVER="$SCRIPT_DIR/unfathomably-funkwhale-workflow-browser.cjs"
+
+if [ ! -f "$NATIVE_BROWSER_HELPER" ] || [ ! -f "$FUNKWHALE_BROWSER_DRIVER" ]; then
+    printf 'Required native-workflow browser support is missing\n' >&2
+    exit 1
+fi
+
+# shellcheck source=unfathomably-native-workflow-browser.sh
+source "$NATIVE_BROWSER_HELPER"
+
 PREFIX="${SMOKE_PREFIX:-unfathomably-funkwhale-smoke}"
 NETWORK="${PREFIX}-net"
+
+select_smoke_port() {
+    python3 - "$1" "${2:-0}" <<'PY'
+import socket
+import sys
+
+preferred = int(sys.argv[1])
+avoid = int(sys.argv[2])
+
+def available(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+        return True
+
+if preferred != avoid and available(preferred):
+    print(preferred)
+else:
+    while True:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            selected = probe.getsockname()[1]
+        if selected != avoid:
+            print(selected)
+            break
+PY
+}
 
 BE_DB_CONTAINER="${PREFIX}-be-db"
 BE_CONTAINER="${PREFIX}-be"
 BE_PROXY_CONTAINER="${PREFIX}-be-proxy"
 BE_APP_HOST="${PREFIX}-be-app"
 BE_HOST="${BE_HOST:-unfathomably-funkwhale.test}"
-BE_PORT="${BE_PORT:-4985}"
+BE_PORT="${BE_PORT:-$(select_smoke_port 4985)}"
 BE_BASE="http://127.0.0.1:$BE_PORT"
 BE_DB_NAME="${BE_DB_NAME:-unfathomably_funkwhale_smoke_be}"
 BE_DB_PASSWORD="${BE_DB_PASSWORD:-postgres}"
@@ -56,7 +99,7 @@ FW_WORKER_CONTAINER="${PREFIX}-fw-worker"
 FW_PROXY_CONTAINER="${PREFIX}-fw-proxy"
 FW_APP_HOST="${PREFIX}-fw-app"
 FW_HOST="${FW_HOST:-funkwhale-ref.test}"
-FW_PORT="${FW_PORT:-4986}"
+FW_PORT="${FW_PORT:-$(select_smoke_port 4986 "$BE_PORT")}"
 FW_BASE="http://127.0.0.1:$FW_PORT"
 FW_DB_NAME="${FW_DB_NAME:-funkwhale_smoke}"
 FW_DB_PASSWORD="${FW_DB_PASSWORD:-postgres}"
@@ -75,16 +118,21 @@ POLL_ATTEMPTS="${SMOKE_POLL_ATTEMPTS:-120}"
 CAPABILITY_POLL_ATTEMPTS="${SMOKE_CAPABILITY_POLL_ATTEMPTS:-8}"
 WAIT_BE_ATTEMPTS="${SMOKE_WAIT_BE_ATTEMPTS:-600}"
 WAIT_FUNKWHALE_ATTEMPTS="${SMOKE_WAIT_FUNKWHALE_ATTEMPTS:-240}"
-MIX_BUILD_PATH="${MIX_BUILD_PATH:-/work/_build_funkwhale_smoke}"
 WORK_DIR="${SMOKE_WORK_DIR:-}"
 
 if [ -z "$WORK_DIR" ]; then
     WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/unfathomably-funkwhale-smoke.XXXXXX")"
 fi
 
+MIX_BUILD_PATH="${MIX_BUILD_PATH:-/smoke-work/be-build}"
+MIX_DEPS_PATH="${MIX_DEPS_PATH:-/smoke-work/be-deps}"
+
 BE_SECRET="$WORK_DIR/be/dev.secret.exs"
+BE_CONTAINER_HOME="$WORK_DIR/be-home"
 BE_UPLOADS="$WORK_DIR/be/uploads"
 BE_STATIC="$WORK_DIR/be/static"
+BE_CONTAINER_UPLOADS="/smoke-work/be/uploads"
+BE_CONTAINER_STATIC="/smoke-work/be/static"
 BE_NGINX_CONF="$WORK_DIR/be-nginx/default.conf"
 FW_ENV="$WORK_DIR/funkwhale/.env"
 FW_MEDIA="$WORK_DIR/funkwhale/media"
@@ -95,11 +143,18 @@ FW_NGINX_CONF="$WORK_DIR/funkwhale-nginx/default.conf"
 SMOKE_AUDIO_FILE="$WORK_DIR/smoke.mp3"
 CA_DIR="$WORK_DIR/ca"
 CA_CERT="$CA_DIR/smoke-ca.crt"
+CA_BUNDLE="$CA_DIR/combined-ca-bundle.crt"
 CA_KEY="$CA_DIR/smoke-ca.key"
 BE_CERT="$CA_DIR/be.crt"
 BE_KEY="$CA_DIR/be.key"
 FW_CERT="$CA_DIR/funkwhale.crt"
 FW_KEY="$CA_DIR/funkwhale.key"
+FUNKWHALE_FE_ROOT="${FUNKWHALE_FE_ROOT:-$SCRIPT_DIR/../../unfathomably-fe}"
+FUNKWHALE_FE_CONTAINER="${PREFIX}-fe"
+FUNKWHALE_FE_BUILD_ROOT="$WORK_DIR/unfathomably-fe-build"
+FUNKWHALE_FE_DIST="$WORK_DIR/unfathomably-fe-dist"
+FUNKWHALE_FE_CONFIG="$WORK_DIR/unfathomably-fe-nginx.conf"
+FUNKWHALE_PLAYWRIGHT_VERSION="${FUNKWHALE_PLAYWRIGHT_VERSION:-1.62.1}"
 
 log() { printf '\n==> %s\n' "$*"; }
 
@@ -112,7 +167,7 @@ fail() {
 
 dump_logs() {
     local c
-    for c in "$BE_CONTAINER" "$BE_PROXY_CONTAINER" "$FW_API_CONTAINER" "$FW_WORKER_CONTAINER" "$FW_PROXY_CONTAINER" "$BE_DB_CONTAINER" "$FW_DB_CONTAINER" "$FW_REDIS_CONTAINER"; do
+    for c in "$FUNKWHALE_FE_CONTAINER" "$BE_CONTAINER" "$BE_PROXY_CONTAINER" "$FW_API_CONTAINER" "$FW_WORKER_CONTAINER" "$FW_PROXY_CONTAINER" "$BE_DB_CONTAINER" "$FW_DB_CONTAINER" "$FW_REDIS_CONTAINER"; do
         if docker inspect "$c" >/dev/null 2>&1; then
             printf '\n--- docker logs --tail 180 %s ---\n' "$c" >&2
             docker logs --tail 180 "$c" >&2 || true
@@ -129,6 +184,7 @@ cleanup() {
         printf 'Work dir:      %s\n' "$WORK_DIR" >&2
         exit "$status"
     fi
+    native_workflow_cleanup_frontend "$FUNKWHALE_FE_CONTAINER"
     docker rm -f "$FW_PROXY_CONTAINER" "$FW_WORKER_CONTAINER" "$FW_API_CONTAINER" "$FW_REDIS_CONTAINER" "$FW_DB_CONTAINER" "$BE_PROXY_CONTAINER" "$BE_CONTAINER" "$BE_DB_CONTAINER" >/dev/null 2>&1 || true
     docker network rm "$NETWORK" >/dev/null 2>&1 || true
 
@@ -144,8 +200,18 @@ cleanup() {
 }
 trap cleanup EXIT
 
+run_funkwhale_browser() {
+    native_workflow_run_browser \
+        "$NETWORK" \
+        "http://$FUNKWHALE_FE_CONTAINER:8080" \
+        "$FUNKWHALE_BROWSER_DRIVER" \
+        "$FUNKWHALE_PLAYWRIGHT_VERSION" \
+        "mcr.microsoft.com/playwright:v${FUNKWHALE_PLAYWRIGHT_VERSION}-noble" \
+        "$@"
+}
+
 clean_previous() {
-    docker rm -f "$FW_PROXY_CONTAINER" "$FW_WORKER_CONTAINER" "$FW_API_CONTAINER" "$FW_REDIS_CONTAINER" "$FW_DB_CONTAINER" "$BE_PROXY_CONTAINER" "$BE_CONTAINER" "$BE_DB_CONTAINER" >/dev/null 2>&1 || true
+    docker rm -f "$FUNKWHALE_FE_CONTAINER" "$FW_PROXY_CONTAINER" "$FW_WORKER_CONTAINER" "$FW_API_CONTAINER" "$FW_REDIS_CONTAINER" "$FW_DB_CONTAINER" "$BE_PROXY_CONTAINER" "$BE_CONTAINER" "$BE_DB_CONTAINER" >/dev/null 2>&1 || true
     docker network rm "$NETWORK" >/dev/null 2>&1 || true
 }
 
@@ -340,6 +406,23 @@ write_tls_material() {
     write_leaf_cert "$FW_HOST" "$FW_KEY" "$FW_CERT"
 }
 
+write_funkwhale_ca_bundle() {
+    if ! docker run --rm --entrypoint sh "$FW_API_IMAGE" -c '
+for source in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt; do
+    if [ -r "$source" ]; then
+        cat "$source"
+        exit 0
+    fi
+done
+exit 1
+' >"$CA_BUNDLE"; then
+        fail "Could not read the stock Funkwhale public CA bundle"
+    fi
+
+    printf '\n' >>"$CA_BUNDLE"
+    cat "$CA_CERT" >>"$CA_BUNDLE"
+}
+
 write_be_secret() {
     local secret_key_base signing_salt
     secret_key_base="$(python3 - <<'PY'
@@ -352,7 +435,7 @@ import secrets
 print(secrets.token_urlsafe(12))
 PY
 )"
-    mkdir -p "$(dirname "$BE_SECRET")" "$BE_UPLOADS" "$BE_STATIC"
+    mkdir -p "$(dirname "$BE_SECRET")" "$BE_CONTAINER_HOME/.cache" "$BE_UPLOADS" "$BE_STATIC"
     cat >"$BE_SECRET" <<EOF
 import Config
 
@@ -382,10 +465,12 @@ config :pleroma, Pleroma.Repo,
   pool_size: 10
 
 config :pleroma, :media_proxy, enabled: false
-config :pleroma, Pleroma.Uploaders.Local, uploads: "$BE_UPLOADS"
-config :pleroma, :instance, static_dir: "$BE_STATIC"
+config :pleroma, Pleroma.Uploaders.Local, uploads: "$BE_CONTAINER_UPLOADS"
+config :pleroma, :instance, static_dir: "$BE_CONTAINER_STATIC"
 config :pleroma, :http,
+  private_address_allowlist: ["$FW_HOST"],
   adapter: [insecure: true, ssl_options: [insecure: true, verify: :verify_none]]
+config :pleroma, :native_discovery, funkwhale_indexes: ["https://$FW_HOST"]
 config :pleroma, :frontend_configurations, soapbox_fe: %{}
 config :pleroma, :database, rum_enabled: false
 config :pleroma, configurable_from_database: false
@@ -436,9 +521,9 @@ ACCOUNT_EMAIL_VERIFICATION=optional
 LOGLEVEL=info
 FUNKWHALE_SENTRY_DSN=
 TYPESENSE_API_KEY=
-SSL_CERT_FILE=/smoke-ca/smoke-ca.crt
-REQUESTS_CA_BUNDLE=/smoke-ca/smoke-ca.crt
-CURL_CA_BUNDLE=/smoke-ca/smoke-ca.crt
+SSL_CERT_FILE=/smoke-ca/combined-ca-bundle.crt
+REQUESTS_CA_BUNDLE=/smoke-ca/combined-ca-bundle.crt
+CURL_CA_BUNDLE=/smoke-ca/combined-ca-bundle.crt
 PYTHONHTTPSVERIFY=1
 EOF
 }
@@ -446,15 +531,15 @@ EOF
 write_proxy_configs() {
     mkdir -p "$(dirname "$BE_NGINX_CONF")" "$(dirname "$FW_NGINX_CONF")"
     cat >"$BE_NGINX_CONF" <<EOF
-server { listen 80; server_name _; location / { proxy_pass http://$BE_APP_HOST:4000; proxy_set_header Host $BE_HOST; proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto https; proxy_set_header X-Forwarded-Ssl on; } }
-server { listen 443 ssl; server_name _; ssl_certificate /etc/nginx/certs/be.crt; ssl_certificate_key /etc/nginx/certs/be.key; location / { proxy_pass http://$BE_APP_HOST:4000; proxy_set_header Host $BE_HOST; proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto https; proxy_set_header X-Forwarded-Ssl on; } }
+server { listen 80; server_name _; location / { proxy_pass http://$BE_APP_HOST:4000; proxy_http_version 1.1; proxy_set_header Upgrade \$http_upgrade; proxy_set_header Connection "upgrade"; proxy_set_header Host $BE_HOST; proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto https; proxy_set_header X-Forwarded-Ssl on; } }
+server { listen 443 ssl; server_name _; ssl_certificate /etc/nginx/certs/be.crt; ssl_certificate_key /etc/nginx/certs/be.key; location / { proxy_pass http://$BE_APP_HOST:4000; proxy_http_version 1.1; proxy_set_header Upgrade \$http_upgrade; proxy_set_header Connection "upgrade"; proxy_set_header Host $BE_HOST; proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto https; proxy_set_header X-Forwarded-Ssl on; } }
 EOF
     cat >"$FW_NGINX_CONF" <<EOF
 server {
     listen 80;
     server_name _;
     client_max_body_size 100m;
-    location /media/ { alias /srv/funkwhale/data/media/; }
+    location /media/ { add_header Access-Control-Allow-Origin "*" always; alias /srv/funkwhale/data/media/; }
     location = /index.html { root /srv/funkwhale/spa; }
     location /_protected/media/ { internal; alias /srv/funkwhale/data/media/; }
     location /_protected/music/ { internal; alias /music/; }
@@ -466,7 +551,7 @@ server {
     client_max_body_size 100m;
     ssl_certificate /etc/nginx/certs/funkwhale.crt;
     ssl_certificate_key /etc/nginx/certs/funkwhale.key;
-    location /media/ { alias /srv/funkwhale/data/media/; }
+    location /media/ { add_header Access-Control-Allow-Origin "*" always; alias /srv/funkwhale/data/media/; }
     location = /index.html { root /srv/funkwhale/spa; }
     location /_protected/media/ { internal; alias /srv/funkwhale/data/media/; }
     location /_protected/music/ { internal; alias /music/; }
@@ -477,14 +562,14 @@ EOF
 
 funkwhale_common_args() {
     printf '%s\0' --network "$NETWORK" --env-file "$FW_ENV" \
-        -e SSL_CERT_FILE=/smoke-ca/smoke-ca.crt \
-        -e REQUESTS_CA_BUNDLE=/smoke-ca/smoke-ca.crt \
-        -e CURL_CA_BUNDLE=/smoke-ca/smoke-ca.crt \
+        -e SSL_CERT_FILE=/smoke-ca/combined-ca-bundle.crt \
+        -e REQUESTS_CA_BUNDLE=/smoke-ca/combined-ca-bundle.crt \
+        -e CURL_CA_BUNDLE=/smoke-ca/combined-ca-bundle.crt \
         -e PATH=/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
         -v "$FW_MEDIA:/srv/funkwhale/data/media" \
         -v "$FW_STATIC:/srv/funkwhale/data/static" \
         -v "$FW_MUSIC:/music" \
-        -v "$CA_CERT:/smoke-ca/smoke-ca.crt:ro"
+        -v "$CA_BUNDLE:/smoke-ca/combined-ca-bundle.crt:ro"
 }
 
 run_funkwhale_manage() {
@@ -500,10 +585,22 @@ run_funkwhale_shell() {
     docker run --rm --name "$name" "${args[@]}" "$FW_API_IMAGE" /venv/bin/funkwhale-manage shell -c "$code"
 }
 
+normalize_be_vendor_permissions() {
+    # Path dependencies compile in their source directories rather than under
+    # MIX_DEPS_PATH. Another root-run matrix lane may therefore leave generated
+    # ebin files that this lane's non-root BE process cannot clean.
+    docker run --rm \
+        -v "$BE_ROOT/vendor:/vendor" \
+        --entrypoint sh \
+        "$POSTGRES_IMAGE" \
+        -c "chown -R $(id -u):$(id -g) /vendor/cowlib /vendor/gun" >/dev/null
+}
+
 run_be_mix() {
     local name="$1" log_file="$WORK_DIR/$1.log"
     shift
-    if ! docker run --rm --name "$name" --network "$NETWORK" -e MIX_ENV=dev -e MIX_HOME=/tmp/mix -e HEX_HOME=/tmp/hex -e MIX_BUILD_PATH="$MIX_BUILD_PATH" -e SSL_CERT_FILE=/smoke-ca/smoke-ca.crt -v "$BE_ROOT:/work" -v "$BE_SECRET:/work/config/dev.secret.exs:ro" -v "$CA_CERT:/smoke-ca/smoke-ca.crt:ro" "$IMAGE" bash -lc "set -euo pipefail; cd /work; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; $*" >"$log_file" 2>&1; then
+    normalize_be_vendor_permissions
+    if ! docker run --rm --user "$(id -u):$(id -g)" --name "$name" --network "$NETWORK" -e HOME=/smoke-work/be-home -e XDG_CACHE_HOME=/smoke-work/be-home/.cache -e MIX_ENV=dev -e MIX_HOME=/tmp/mix -e HEX_HOME=/tmp/hex -e MIX_BUILD_PATH="$MIX_BUILD_PATH" -e MIX_DEPS_PATH="$MIX_DEPS_PATH" -e SSL_CERT_FILE=/smoke-ca/smoke-ca.crt -v "$BE_ROOT:/work" -v "$WORK_DIR:/smoke-work" -v "$BE_SECRET:/work/config/dev.secret.exs:ro" -v "$CA_CERT:/smoke-ca/smoke-ca.crt:ro" "$IMAGE" bash -lc "set -euo pipefail; cd /work; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; chmod -R u+rwX \"$MIX_DEPS_PATH\" \"$MIX_BUILD_PATH\" 2>/dev/null || true; $*" >"$log_file" 2>&1; then
         cat "$log_file" >&2 || true
         fail "mix command failed in $name"
     fi
@@ -524,7 +621,7 @@ wait_postgres() {
 prepare_database() { docker exec "$1" psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $2;" >/dev/null; }
 
 start_be() {
-    docker run -d --name "$BE_CONTAINER" --hostname "$BE_APP_HOST" --network "$NETWORK" --network-alias "$BE_APP_HOST" -e MIX_ENV=dev -e MIX_HOME=/tmp/mix -e HEX_HOME=/tmp/hex -e MIX_BUILD_PATH="$MIX_BUILD_PATH" -e SSL_CERT_FILE=/smoke-ca/smoke-ca.crt -v "$BE_ROOT:/work" -v "$BE_SECRET:/work/config/dev.secret.exs:ro" -v "$CA_CERT:/smoke-ca/smoke-ca.crt:ro" "$IMAGE" bash -lc 'set -euo pipefail; cd /work; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; exec mix phx.server' >/dev/null
+    docker run -d --user "$(id -u):$(id -g)" --name "$BE_CONTAINER" --hostname "$BE_APP_HOST" --network "$NETWORK" --network-alias "$BE_APP_HOST" -e HOME=/smoke-work/be-home -e XDG_CACHE_HOME=/smoke-work/be-home/.cache -e MIX_ENV=dev -e MIX_HOME=/tmp/mix -e HEX_HOME=/tmp/hex -e MIX_BUILD_PATH="$MIX_BUILD_PATH" -e MIX_DEPS_PATH="$MIX_DEPS_PATH" -e SSL_CERT_FILE=/smoke-ca/smoke-ca.crt -v "$BE_ROOT:/work" -v "$WORK_DIR:/smoke-work" -v "$BE_SECRET:/work/config/dev.secret.exs:ro" -v "$CA_CERT:/smoke-ca/smoke-ca.crt:ro" "$IMAGE" bash -lc 'set -euo pipefail; cd /work; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; exec mix phx.server' >/dev/null
 }
 
 start_be_proxy() {
@@ -625,18 +722,19 @@ print(f"{library.uuid} {library.fid}")
 }
 
 generate_audio_file() {
-    docker run --rm -v "$WORK_DIR:/work" --entrypoint ffmpeg "$FW_API_IMAGE" -y -f lavfi -i sine=frequency=880:duration=1 -metadata title="Funkwhale Smoke Track" -metadata artist="Funkwhale Smoke Artist" -metadata album="Funkwhale Smoke Album" -c:a libmp3lame -b:a 64k /work/smoke.mp3 >/dev/null 2>&1
+    docker run --rm -v "$WORK_DIR:/work" --entrypoint ffmpeg "$FW_API_IMAGE" -y -f lavfi -i sine=frequency=880:duration=8 -metadata title="Funkwhale Smoke Track" -metadata artist="Funkwhale Smoke Artist" -metadata album="Funkwhale Smoke Album" -c:a libmp3lame -b:a 64k /work/smoke.mp3 >/dev/null 2>&1
     [ -s "$SMOKE_AUDIO_FILE" ] || fail "Could not generate Funkwhale smoke audio"
 }
 
 upload_funkwhale_track() {
-    local upload upload_uuid track_id track_fid
+    local upload upload_uuid track_id track_fid upload_fid
     upload="$(http_form POST "$FW_BASE/api/v2/uploads/" "$FW_TOKEN" 201 "audio_file=@$SMOKE_AUDIO_FILE;type=audio/mpeg" "library=$FW_LIBRARY_UUID" "import_status=pending")"
     upload_uuid="$(json_get "$upload" uuid)"
     upload="$(poll_json "http_form GET '$FW_BASE/api/v2/uploads/$upload_uuid/' '$FW_TOKEN' 200" 'data.get("import_status") == "finished" and data.get("track") and data["track"].get("fid")' "Funkwhale did not finish importing the smoke audio upload")"
     track_id="$(json_get "$upload" track.id)"
     track_fid="$(json_get "$upload" track.fid)"
-    printf '%s %s %s\n' "$upload_uuid" "$track_id" "$track_fid"
+    upload_fid="https://$FW_HOST/federation/music/uploads/$upload_uuid"
+    printf '%s %s %s %s\n' "$upload_uuid" "$track_id" "$track_fid" "$upload_fid"
 }
 
 resolve_account_id() {
@@ -683,6 +781,70 @@ poll_funkwhale_listening_count() {
         sleep 2
     done
     return 1
+}
+
+funkwhale_remote_library_uuid() {
+    local actor_uri="$1"
+    run_funkwhale_shell "${PREFIX}-fw-remote-library" "from funkwhale_api.music.models import Library; library = Library.objects.filter(fid='$actor_uri').first(); print(library.uuid if library else '')" | tail -1
+}
+
+poll_funkwhale_library_follow() {
+    local actor_uri="$1" count
+    for _ in $(seq 1 "$POLL_ATTEMPTS"); do
+        count="$(run_funkwhale_shell "${PREFIX}-fw-library-follow-count" "from funkwhale_api.federation.models import LibraryFollow; from funkwhale_api.users.models import User; user = User.objects.get(username='whale'); print(LibraryFollow.objects.filter(actor=user.actor, target__fid='$actor_uri', approved=True).count())" | awk '/^[0-9]+$/ { value = $0 } END { print value }')"
+        [ "${count:-0}" -ge 1 ] && return 0
+        sleep 2
+    done
+    return 1
+}
+
+poll_funkwhale_library_scan_finished() {
+    local actor_uri="$1" count
+    for _ in $(seq 1 "$POLL_ATTEMPTS"); do
+        count="$(run_funkwhale_shell "${PREFIX}-fw-library-scan-count" "from funkwhale_api.music.models import LibraryScan; print(LibraryScan.objects.filter(library__fid='$actor_uri', status='finished').count())" | awk '/^[0-9]+$/ { value = $0 } END { print value }')"
+        [ "${count:-0}" -ge 1 ] && return 0
+        sleep 2
+    done
+    return 1
+}
+
+follow_be_audio_library() {
+    local actor_uri="$1" library_uuid response follow_uuid
+    fetch_funkwhale_object "$actor_uri" library "Funkwhale could not fetch the browser-created Unfathomably music library" >/dev/null
+    library_uuid="$(funkwhale_remote_library_uuid "$actor_uri")"
+    [ -n "$library_uuid" ] || fail "Funkwhale fetched the local library actor but did not create application library state"
+
+    response="$(http_form POST "$FW_BASE/api/v2/federation/follows/library/" "$FW_TOKEN" 201 "target=$library_uuid")"
+    follow_uuid="$(json_get "$response" uuid)"
+    poll_funkwhale_library_follow "$actor_uri" || fail "Funkwhale did not approve its follow of the public Unfathomably music library"
+    poll_funkwhale_library_scan_finished "$actor_uri" || fail "Funkwhale did not complete its scan of the public Unfathomably music library"
+    printf '%s\n' "$follow_uuid"
+}
+
+poll_funkwhale_remote_audio_count() {
+    local expected="$1" title="${2:-$BE_AUDIO_TITLE}" count
+    for _ in $(seq 1 "$POLL_ATTEMPTS"); do
+        count="$(run_funkwhale_shell "${PREFIX}-fw-remote-audio-count" "from funkwhale_api.music.models import Upload; print(Upload.objects.filter(library__fid='$BE_LIBRARY_ACTOR', track__title='$title', import_status='finished').count())" | awk '/^[0-9]+$/ { value = $0 } END { print value }')"
+        [ "$count" = "$expected" ] && return 0
+        sleep 2
+    done
+    return 1
+}
+
+poll_funkwhale_remote_audio_metadata() {
+    local title="$1" artist="$2" album="$3" count
+    count="$(run_funkwhale_shell "${PREFIX}-fw-remote-audio-metadata" "
+import time
+from funkwhale_api.music.models import Upload
+for _attempt in range($POLL_ATTEMPTS):
+    if Upload.objects.filter(library__fid='$BE_LIBRARY_ACTOR', track__title='$title', track__album__title='$album', track__artist_credit__artist__name='$artist', import_status='finished').distinct().exists():
+        print(1)
+        break
+    time.sleep(2)
+else:
+    print(0)
+" | awk '/^[0-9]+$/ { value = $0 } END { print value }')"
+    [ "${count:-0}" -ge 1 ]
 }
 
 count_funkwhale_inbox_items() {
@@ -751,12 +913,53 @@ check_logs() {
     fi
 }
 
+check_funkwhale_worker_logs() {
+    local log_file="$WORK_DIR/funkwhale-worker.log"
+    local traceback_count raised_count actor_missing_count other_crash_count model_state
+
+    docker logs "$FW_WORKER_CONTAINER" >"$log_file" 2>&1
+
+    traceback_count="$(grep -cF 'Traceback (most recent call last)' "$log_file" || true)"
+    raised_count="$(grep -cE "Task federation\\.fetch_past_activities\\[[^]]+\\] raised unexpected: DoesNotExist\\('Actor matching query does not exist\\.'\\)" "$log_file" || true)"
+    actor_missing_count="$(grep -cF 'funkwhale_api.federation.models.Actor.DoesNotExist: Actor matching query does not exist.' "$log_file" || true)"
+    other_crash_count="$(grep -Eic 'panic:|fatal|segmentation fault|FunctionClauseError|MatchError|ArgumentError' "$log_file" || true)"
+
+    if [ "$other_crash_count" -ne 0 ]; then
+        tail -n 260 "$log_file" >&2 || true
+        fail "Funkwhale worker emitted an unrelated crash-class log line"
+    fi
+
+    if [ "$traceback_count" -eq 0 ]; then
+        FW_PAST_ACTIVITY_PROBE="supported: stock Funkwhale accepted the library follow without a past-activity worker failure"
+        return 0
+    fi
+
+    model_state="$(
+        run_funkwhale_shell "${PREFIX}-fw-library-accept-model" "
+from funkwhale_api.federation.models import Actor, LibraryFollow
+from funkwhale_api.music.models import Library
+library = Library.objects.get(fid='$BE_LIBRARY_ACTOR')
+target_model = LibraryFollow._meta.get_field('target').remote_field.model.__name__
+print(f'{target_model} {Actor.objects.filter(pk=library.pk).exists()}')
+" | tail -1
+    )"
+
+    if [ "$traceback_count" -ne 3 ] || [ "$raised_count" -ne 1 ] || \
+       [ "$actor_missing_count" -ne 3 ] || [ "$model_state" != "Library False" ]; then
+        tail -n 260 "$log_file" >&2 || true
+        fail "Funkwhale worker emitted an unrecognized past-activity failure"
+    fi
+
+    FW_PAST_ACTIVITY_PROBE="stock_limitation: Funkwhale 2.0.5 queues an actor-only past-activity fetch with a Library primary key after accepting a library follow; approved follow, scan, ingestion, and lifecycle state passed independently"
+}
+
 log "Cleaning previous Funkwhale smoke containers"
 clean_previous
 
 log "Preparing configs, TLS, and smoke fixtures"
 mkdir -p "$WORK_DIR"
 write_tls_material
+write_funkwhale_ca_bundle
 write_be_secret
 write_funkwhale_env
 write_proxy_configs
@@ -799,14 +1002,113 @@ $(funkwhale_library_info)
 EOF
 
 log "Uploading a public Funkwhale audio track"
-read -r FW_UPLOAD_UUID FW_TRACK_ID FW_TRACK_FID <<EOF
+read -r FW_UPLOAD_UUID FW_TRACK_ID FW_TRACK_FID FW_UPLOAD_FID <<EOF
 $(upload_funkwhale_track)
 EOF
 
+log "Building the current frontend for the native Funkwhale workflow"
+# Persistent diagnostic work directories retain build output after a failed
+# run. These two paths are adapter-owned and must be rebuilt from current FE
+# source before the browser lane can provide trustworthy evidence.
+rm -rf -- "$FUNKWHALE_FE_BUILD_ROOT" "$FUNKWHALE_FE_DIST"
+native_workflow_prepare_frontend \
+    "$FUNKWHALE_FE_ROOT" \
+    "$FUNKWHALE_FE_BUILD_ROOT" \
+    "$FUNKWHALE_FE_DIST"
+native_workflow_write_gateway \
+    "$FUNKWHALE_FE_CONFIG" \
+    "$BE_PROXY_CONTAINER" \
+    "$BE_HOST"
+native_workflow_start_frontend \
+    "$FUNKWHALE_FE_CONTAINER" \
+    "$NETWORK" \
+    "$FUNKWHALE_FE_DIST" \
+    "$FUNKWHALE_FE_CONFIG"
+native_workflow_wait_frontend "$FUNKWHALE_FE_CONTAINER"
+
+log "Creating a local music library through the visible Unfathomably workflow"
+BE_LIBRARY_NAME="Unfathomably smoke library $(basename "$WORK_DIR")"
+BE_LIBRARY_CREATION="$(
+    run_funkwhale_browser \
+        -e "FUNKWHALE_TOKEN=$ALICE_TOKEN" \
+        -e "FUNKWHALE_ACTION=create-library" \
+        -e "FUNKWHALE_LIBRARY_NAME=$BE_LIBRARY_NAME"
+)"
+json_assert "$BE_LIBRARY_CREATION" \
+    'data.get("localLibraryId") and data.get("localLibraryActor") and data.get("localLibraryName")' \
+    "The visible Unfathomably music-library workflow did not create a named library"
+BE_LIBRARY_ACTOR="$(json_get "$BE_LIBRARY_CREATION" localLibraryActor)"
+
+log "Following the local music library through stock Funkwhale"
+FW_BE_LIBRARY_FOLLOW_UUID="$(follow_be_audio_library "$BE_LIBRARY_ACTOR")"
+
+log "Testing visible Unfathomably audio authoring and stock application ingestion"
+BE_AUDIO_TITLE="Unfathomably browser audio $(basename "$WORK_DIR")"
+BE_AUDIO_AUTHORING="$(
+    run_funkwhale_browser \
+        -v "$SMOKE_AUDIO_FILE:/tmp/unfathomably-audio.mp3:ro" \
+        -e "FUNKWHALE_TOKEN=$ALICE_TOKEN" \
+        -e "FUNKWHALE_ACTION=publish" \
+        -e "FUNKWHALE_TRACK_TITLE=$BE_AUDIO_TITLE" \
+        -e "FUNKWHALE_UPLOAD_FILE=/tmp/unfathomably-audio.mp3"
+)"
+json_assert "$BE_AUDIO_AUTHORING" \
+    'data.get("localAudioId") and data.get("localAudioUri")' \
+    "The visible Unfathomably audio authoring workflow did not publish uploaded media"
+BE_AUDIO_ID="$(json_get "$BE_AUDIO_AUTHORING" localAudioId)"
+BE_AUDIO_STATUS="$(http_form GET "$BE_BASE/api/v1/statuses/$BE_AUDIO_ID" "$ALICE_TOKEN" 200)"
+BE_AUDIO_STATUS_ACCT="$(json_get "$BE_AUDIO_STATUS" account.acct)"
+json_assert "$BE_AUDIO_STATUS" \
+    "'$BE_AUDIO_TITLE' in str(data) and len(data.get('media_attachments') or []) >= 1" \
+    "The browser-authored Unfathomably audio was not retained as a playable media status"
+poll_funkwhale_remote_audio_count 1 || \
+    fail "Stock Funkwhale did not materialize the browser-authored Audio as a finished Upload and Track"
+FW_LOCAL_STOCK_STATE="passed"
+
+log "Editing browser-authored audio and checking stock Funkwhale application state"
+BE_AUDIO_EDITED_TITLE="$BE_AUDIO_TITLE revised"
+BE_AUDIO_EDITED_ARTIST="Unfathomably revised artist"
+BE_AUDIO_EDITED_ALBUM="Unfathomably revised album"
+BE_AUDIO_EDITING="$(
+    run_funkwhale_browser \
+        -e "FUNKWHALE_TOKEN=$ALICE_TOKEN" \
+        -e "FUNKWHALE_ACTION=edit" \
+        -e "FUNKWHALE_TRACK_TITLE=$BE_AUDIO_TITLE" \
+        -e "FUNKWHALE_EDITED_TRACK_TITLE=$BE_AUDIO_EDITED_TITLE" \
+        -e "FUNKWHALE_EDITED_ARTIST=$BE_AUDIO_EDITED_ARTIST" \
+        -e "FUNKWHALE_EDITED_ALBUM=$BE_AUDIO_EDITED_ALBUM" \
+        -e "FUNKWHALE_STATUS_ID=$BE_AUDIO_ID" \
+        -e "FUNKWHALE_STATUS_ACCT=$BE_AUDIO_STATUS_ACCT" \
+        -e "FUNKWHALE_PROVE_ADVERSE_EDIT=1" \
+        -e "FUNKWHALE_PROVE_CONCURRENT_EDIT=1"
+)"
+json_assert "$BE_AUDIO_EDITING" \
+    "data.get('localAudioId') == '$BE_AUDIO_ID' and data.get('editedTrackTitle') == '$BE_AUDIO_EDITED_TITLE' and data.get('concurrentStatuses') == [200, 200] and data.get('expectedError') == 'This track changed elsewhere. Review it and try again.'" \
+    "The visible Unfathomably audio editor did not recover from a stale edit and converge across simultaneous tabs"
+BE_AUDIO_EDITED_STATUS="$(http_form GET "$BE_BASE/api/v1/statuses/$BE_AUDIO_ID" "$ALICE_TOKEN" 200)"
+json_assert "$BE_AUDIO_EDITED_STATUS" \
+    "'$BE_AUDIO_EDITED_TITLE' in str(data) and '$BE_AUDIO_EDITED_ARTIST' in str(data) and '$BE_AUDIO_EDITED_ALBUM' in str(data)" \
+    "The edited Unfathomably audio status did not retain its revised music metadata"
+poll_funkwhale_remote_audio_count 0 "$BE_AUDIO_TITLE" || \
+    fail "Stock Funkwhale retained the old Track title after the authored audio Update"
+poll_funkwhale_remote_audio_count 1 "$BE_AUDIO_EDITED_TITLE" || \
+    fail "Stock Funkwhale did not apply the authored Audio Update to native Track state"
+poll_funkwhale_remote_audio_metadata "$BE_AUDIO_EDITED_TITLE" "$BE_AUDIO_EDITED_ARTIST" "$BE_AUDIO_EDITED_ALBUM" || \
+    fail "Stock Funkwhale did not apply the authored edit to native Track, Artist, and Album state"
+BE_AUDIO_TITLE="$BE_AUDIO_EDITED_TITLE"
+
 log "Resolving and following the Funkwhale user from Unfathomably"
 FW_ACCOUNT_ID="$(resolve_account_id "whale@$FW_HOST" "Unfathomably could not resolve Funkwhale account")"
-BE_FOLLOW_FW="$(http_form POST "$BE_BASE/api/v1/accounts/$FW_ACCOUNT_ID/follow" "$ALICE_TOKEN" 200)"
-json_assert "$BE_FOLLOW_FW" 'data.get("following") is True or data.get("requested") is True' "Unfathomably could not follow the Funkwhale account"
+FW_PUBLISHER_ACCT="whale@$FW_HOST"
+BE_FOLLOW_FW="$(
+    run_funkwhale_browser \
+        -e "FUNKWHALE_TOKEN=$ALICE_TOKEN" \
+        -e "FUNKWHALE_ACTION=follow" \
+        -e "FUNKWHALE_PUBLISHER_ACCT=$FW_PUBLISHER_ACCT"
+)"
+json_assert "$BE_FOLLOW_FW" \
+    'data.get("relationship", {}).get("following") is True or data.get("relationship", {}).get("requested") is True' \
+    "Unfathomably could not visibly follow the Funkwhale account"
 accept_funkwhale_inbound_follow
 
 #
@@ -816,33 +1118,42 @@ accept_funkwhale_inbound_follow
 #
 set_funkwhale_user_privacy followers
 
-log "Resolving the Funkwhale library and audio track from both sides"
+log "Discovering and resolving the Funkwhale library and playable audio from both sides"
 fetch_funkwhale_object "$FW_LIBRARY_FID" library "Funkwhale could not fetch its own public library through the federation fetch API" >/dev/null
-BE_VIEW_OF_FW_TRACK_ID="$(resolve_be_status_id "$FW_TRACK_FID" "Unfathomably could not resolve Funkwhale Audio track")"
+FW_DISCOVERY="$(http_form GET "$BE_BASE/api/v1/discovery/native?family=audio&q=$(urlencode 'Funkwhale Smoke Track')&limit=12&offset=0" "$ALICE_TOKEN" 200)"
+json_assert "$FW_DISCOVERY" \
+    'any(item.get("activitypub_url") == "'$FW_UPLOAD_FID'" and item.get("track_url") == "'$FW_TRACK_FID'" and item.get("media_url") for item in data.get("items", []))' \
+    "Unfathomably did not discover the stock Funkwhale v2 playable Audio upload"
+BE_VIEW_OF_FW_TRACK_ID="$(resolve_be_status_id "$FW_UPLOAD_FID" "Unfathomably could not resolve Funkwhale playable Audio upload")"
 BE_VIEW_OF_FW_TRACK="$(http_form GET "$BE_BASE/api/v1/statuses/$BE_VIEW_OF_FW_TRACK_ID" "$ALICE_TOKEN" 200)"
-json_assert "$BE_VIEW_OF_FW_TRACK" '"Funkwhale Smoke Track" in str(data) or len(data.get("media_attachments") or []) >= 1' "Unfathomably did not expose the Funkwhale audio track as visible status/media data"
+json_assert "$BE_VIEW_OF_FW_TRACK" '"Funkwhale Smoke Track" in str(data) and len(data.get("media_attachments") or []) >= 1' "Unfathomably did not expose the Funkwhale upload as playable status/media data"
+BE_VIEW_OF_FW_TRACK_ACCT="$(json_get "$BE_VIEW_OF_FW_TRACK" account.acct)"
 
-log "Testing Funkwhale Track Listen federation in both directions"
-BE_LISTEN_PAYLOAD="$(python3 - "$FW_TRACK_FID" <<'PY'
-import json
-import sys
-
-print(json.dumps({
-    "title": "Funkwhale Smoke Track",
-    "artist": "Funkwhale Smoke Artist",
-    "track_ap_id": sys.argv[1],
-}))
-PY
+log "Testing visible track discovery, playback, Listen, and favourite workflows"
+FW_SHARED_INBOX_PATTERN='POST /federation/shared/inbox HTTP/1.1" 200'
+FW_SHARED_INBOX_BEFORE_LIKE="$(count_container_log_matches "$FW_PROXY_CONTAINER" "$FW_SHARED_INBOX_PATTERN")"
+FUNKWHALE_BROWSER_PLAY="$(
+    run_funkwhale_browser \
+        -e "FUNKWHALE_TOKEN=$ALICE_TOKEN" \
+        -e "FUNKWHALE_ACTION=play-like" \
+        -e "FUNKWHALE_PUBLISHER_ACCT=$FW_PUBLISHER_ACCT" \
+        -e 'FUNKWHALE_TRACK_TITLE=Funkwhale Smoke Track' \
+        -e "FUNKWHALE_STATUS_ID=$BE_VIEW_OF_FW_TRACK_ID" \
+        -e "FUNKWHALE_STATUS_ACCT=$BE_VIEW_OF_FW_TRACK_ACCT"
 )"
-BE_LISTEN_FW="$(
-    http_json POST "$BE_BASE/api/v1/pleroma/scrobble" "$ALICE_TOKEN" 200 "$BE_LISTEN_PAYLOAD"
-)"
-json_assert "$BE_LISTEN_FW" \
-    'data.get("title") == "Funkwhale Smoke Track" and data.get("externalLink") == "'$FW_TRACK_FID'"' \
-    "Unfathomably could not publish a Funkwhale Track Listen"
+json_assert "$FUNKWHALE_BROWSER_PLAY" \
+    'data.get("listenStatus") == 200 and data.get("status", {}).get("favourited") is True' \
+    "The visible Funkwhale player, Listen, and favourite workflow did not complete"
 poll_funkwhale_listening_count 1 || \
     fail "Funkwhale did not materialize Unfathomably Track Listen"
+poll_container_log_increment "$FW_PROXY_CONTAINER" "$FW_SHARED_INBOX_PATTERN" "$FW_SHARED_INBOX_BEFORE_LIKE" "Funkwhale did not receive Unfathomably Like inbox delivery for the track"
+if poll_funkwhale_favourite_count 1 "$CAPABILITY_POLL_ATTEMPTS"; then
+    FW_FAVOURITE_PROBE="supported: stock Funkwhale materialized the remote Like as a track favorite"
+else
+    FW_FAVOURITE_PROBE="not_supported: stock Funkwhale accepted the remote Like inbox delivery but did not materialize it as a TrackFavorite"
+fi
 
+log "Testing Funkwhale Track Listen delivery into Unfathomably"
 FW_LISTEN="$(
     http_json POST "$FW_BASE/api/v2/history/listenings/" "$FW_TOKEN" 201 \
         "{\"track\":$FW_TRACK_ID}"
@@ -854,20 +1165,19 @@ poll_json \
     'any(item.get("externalLink") == "'$FW_TRACK_FID'" and item.get("title") == "Funkwhale Smoke Track" for item in data)' \
     "Unfathomably did not receive Funkwhale Track Listen" >/dev/null
 
-log "Testing Unfathomably favourite and unfavourite of Funkwhale track"
-FW_SHARED_INBOX_PATTERN='POST /federation/shared/inbox HTTP/1.1" 200'
-FW_SHARED_INBOX_BEFORE_LIKE="$(count_container_log_matches "$FW_PROXY_CONTAINER" "$FW_SHARED_INBOX_PATTERN")"
-BE_LIKE_FW="$(http_form POST "$BE_BASE/api/v1/statuses/$BE_VIEW_OF_FW_TRACK_ID/favourite" "$ALICE_TOKEN" 200)"
-json_assert "$BE_LIKE_FW" 'data.get("favourited") is True' "Unfathomably could not favourite Funkwhale track"
-poll_container_log_increment "$FW_PROXY_CONTAINER" "$FW_SHARED_INBOX_PATTERN" "$FW_SHARED_INBOX_BEFORE_LIKE" "Funkwhale did not receive Unfathomably Like inbox delivery for the track"
-if poll_funkwhale_favourite_count 1 "$CAPABILITY_POLL_ATTEMPTS"; then
-    FW_FAVOURITE_PROBE="supported: stock Funkwhale materialized the remote Like as a track favorite"
-else
-    FW_FAVOURITE_PROBE="not_supported: stock Funkwhale accepted the remote Like inbox delivery but did not materialize it as a TrackFavorite"
-fi
+log "Testing visible Unfathomably unfavourite of Funkwhale track"
 FW_SHARED_INBOX_BEFORE_UNLIKE="$(count_container_log_matches "$FW_PROXY_CONTAINER" "$FW_SHARED_INBOX_PATTERN")"
-BE_UNLIKE_FW="$(http_form POST "$BE_BASE/api/v1/statuses/$BE_VIEW_OF_FW_TRACK_ID/unfavourite" "$ALICE_TOKEN" 200)"
-json_assert "$BE_UNLIKE_FW" 'data.get("favourited") is False' "Unfathomably could not unfavourite Funkwhale track"
+BE_UNLIKE_FW="$(
+    run_funkwhale_browser \
+        -e "FUNKWHALE_TOKEN=$ALICE_TOKEN" \
+        -e "FUNKWHALE_ACTION=unlike" \
+        -e "FUNKWHALE_PUBLISHER_ACCT=$FW_PUBLISHER_ACCT" \
+        -e 'FUNKWHALE_TRACK_TITLE=Funkwhale Smoke Track' \
+        -e "FUNKWHALE_STATUS_ID=$BE_VIEW_OF_FW_TRACK_ID" \
+        -e "FUNKWHALE_STATUS_ACCT=$BE_VIEW_OF_FW_TRACK_ACCT"
+)"
+json_assert "$BE_UNLIKE_FW" 'data.get("status", {}).get("favourited") is False' \
+    "Unfathomably could not visibly unfavourite Funkwhale track"
 poll_container_log_increment "$FW_PROXY_CONTAINER" "$FW_SHARED_INBOX_PATTERN" "$FW_SHARED_INBOX_BEFORE_UNLIKE" "Funkwhale did not receive Unfathomably Undo Like inbox delivery for the track"
 if printf '%s\n' "$FW_FAVOURITE_PROBE" | grep -q '^supported:'; then
     poll_funkwhale_favourite_count 0 "$CAPABILITY_POLL_ATTEMPTS" || fail "Funkwhale did not remove the Unfathomably TrackFavorite after Undo Like"
@@ -900,8 +1210,33 @@ else
     FW_DELETE_PROBE="not_supported: stock Funkwhale upload delete returned 204 but left the ActivityPub Track object visible; Track delete returned HTTP $FW_TRACK_DELETE_STATUS"
 fi
 
+log "Deleting browser-authored audio and checking stock Funkwhale lifecycle state"
+BE_AUDIO_DELETION="$(
+    run_funkwhale_browser \
+        -e "FUNKWHALE_TOKEN=$ALICE_TOKEN" \
+        -e "FUNKWHALE_ACTION=delete" \
+        -e "FUNKWHALE_TRACK_TITLE=$BE_AUDIO_TITLE" \
+        -e "FUNKWHALE_STATUS_ID=$BE_AUDIO_ID" \
+        -e "FUNKWHALE_STATUS_ACCT=$BE_AUDIO_STATUS_ACCT"
+)"
+json_assert "$BE_AUDIO_DELETION" \
+    'data.get("deletedAudioId") == "'$BE_AUDIO_ID'"' \
+    "The visible Unfathomably audio actions menu did not delete the authored track"
+poll_funkwhale_remote_audio_count 0 || \
+    fail "Stock Funkwhale retained a playable Upload after the Unfathomably author deleted the Audio"
+FW_LOCAL_LIFECYCLE="passed"
+
 log "Cleaning up follows"
-http_form POST "$BE_BASE/api/v1/accounts/$FW_ACCOUNT_ID/unfollow" "$ALICE_TOKEN" 200 >/dev/null || true
+http_form DELETE "$FW_BASE/api/v2/federation/follows/library/$FW_BE_LIBRARY_FOLLOW_UUID/" "$FW_TOKEN" 204 >/dev/null
+BE_UNFOLLOW_FW="$(
+    run_funkwhale_browser \
+        -e "FUNKWHALE_TOKEN=$ALICE_TOKEN" \
+        -e "FUNKWHALE_ACTION=unfollow" \
+        -e "FUNKWHALE_PUBLISHER_ACCT=$FW_PUBLISHER_ACCT"
+)"
+json_assert "$BE_UNFOLLOW_FW" \
+    'data.get("relationship", {}).get("following") is False and data.get("relationship", {}).get("requested") is False' \
+    "Unfathomably could not visibly unfollow the Funkwhale account"
 if printf '%s' "$FW_FOLLOW_BE_ACCOUNT" | grep -q '^supported:'; then
     FW_FOLLOW_UUID="${FW_FOLLOW_BE_ACCOUNT#supported:}"
     http_form DELETE "$FW_BASE/api/v2/federation/follows/user/$FW_FOLLOW_UUID/" "$FW_TOKEN" 204 >/dev/null || true
@@ -910,7 +1245,14 @@ fi
 log "Checking logs for obvious crashes"
 check_logs "$BE_CONTAINER" "Unfathomably"
 check_logs "$FW_API_CONTAINER" "Funkwhale API"
-check_logs "$FW_WORKER_CONTAINER" "Funkwhale worker"
+check_funkwhale_worker_logs
+if docker logs "$FW_WORKER_CONTAINER" 2>&1 | grep -Fq "Skipped update, invalid payload"; then
+    fail "Stock Funkwhale rejected an incoming native update payload"
+fi
+
+printf '%s\n' 'NATIVE_WORKFLOW_RESULT platform=funkwhale wire=passed remote_application_state=passed human_workflow=passed lifecycle=passed'
+echo "NATIVE_LIFECYCLE_RESULT platform=funkwhale streaming=passed edits=passed errors=passed retries=passed deletes=passed concurrency=passed"
+printf '%s\n' "NATIVE_ORIGINATION_RESULT platform=funkwhale local_authoring=passed stock_application_state=$FW_LOCAL_STOCK_STATE lifecycle=$FW_LOCAL_LIFECYCLE"
 
 cat <<EOF
 
@@ -919,15 +1261,21 @@ Unfathomably/Funkwhale federation smoke passed.
 Covered against stock Funkwhale:
 * supported: clean Funkwhale 2.x API boot with PostgreSQL, Redis, Celery, and HTTPS proxy
 * supported: deterministic Funkwhale user, public library, OAuth token, and tagged audio upload
-* supported: Unfathomably account discovery and follow of the Funkwhale actor
-* supported: Unfathomably resolution and rendering of Funkwhale Audio/Track federation data
-* supported: Funkwhale Track Listen activities are created and received in both directions
-* supported: Unfathomably favourite and unfavourite API behavior plus Funkwhale inbox delivery
+* supported: a real browser creates and selects a named music library without entering an actor URL
+* supported: stock Funkwhale follows that library through its real API and materializes browser-authored Audio as application Upload/Track state
+* supported: a real browser uploads, describes, publishes, renders, and deletes local Unfathomably audio without protocol fields
+* supported: recoverable stale-edit feedback, retry, simultaneous editor tabs, causal WebSocket convergence, and stock Track/Artist/Album update application
+* supported: author deletion removes the corresponding playable stock Funkwhale Upload state
+* supported: visible Unfathomably account discovery, follow, and unfollow of the Funkwhale actor
+* supported: Unfathomably title search and route-persistent playback of Funkwhale Audio/Track data
+* supported: meaningful frontend playback creates a Funkwhale Track Listen; Listen activities are received in the other direction
+* supported: visible Unfathomably favourite and unfavourite controls plus Funkwhale inbox delivery
 * $FW_FAVOURITE_PROBE
 * $FW_UNFAVOURITE_PROBE
 * $FW_DELETE_PROBE
 * $FW_FOLLOW_BE_ACCOUNT
 * $FW_GROUP_PROBE
+* $FW_PAST_ACTIVITY_PROBE
 * supported: basic log scan for crash-class output
 EOF
 

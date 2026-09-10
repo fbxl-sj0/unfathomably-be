@@ -137,7 +137,7 @@ defmodule Pleroma.Web.ActivityPub.VideoObjectDiscovery do
         content_warning: content_warning,
         url: source_url(data["url"]) || activitypub_url,
         activitypub_url: activitypub_url,
-        embed_url: https_url(data["embedUrl"]),
+        embed_url: same_origin_https_url(data["embedUrl"], activitypub_url),
         thumbnail_url: if(sensitive, do: nil, else: thumbnail_url(data["icon"])),
         sensitive: sensitive,
         duration_seconds: duration_seconds(data["duration"]),
@@ -424,6 +424,25 @@ defmodule Pleroma.Web.ActivityPub.VideoObjectDiscovery do
   end
 
   defp https_url(_value), do: nil
+
+  # A remote object controls embedUrl. Restrict executable iframe content to
+  # the same HTTPS origin as the Video identity so an otherwise valid object
+  # cannot turn a local discovery card into an arbitrary third-party embed.
+  defp same_origin_https_url(value, origin) do
+    with url when is_binary(url) <- https_url(value),
+         origin when is_binary(origin) <- https_url(origin),
+         %URI{} = embed_uri <- URI.parse(url),
+         %URI{} = origin_uri <- URI.parse(origin),
+         true <-
+           String.downcase(embed_uri.host) == String.downcase(origin_uri.host) and
+             embed_uri.port == origin_uri.port do
+      url
+    else
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  end
 
   defp short_type(value) when is_binary(value) do
     value

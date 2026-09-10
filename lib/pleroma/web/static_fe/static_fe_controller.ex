@@ -23,8 +23,8 @@ defmodule Pleroma.Web.StaticFE.StaticFEController do
     with %Activity{local: true} = activity <-
            Activity.get_by_id_with_object(notice_id),
          true <- Visibility.is_public?(activity.object),
-         {_, true} <- {:visible?, Visibility.visible_for_user?(activity, _reading_user = nil)},
-         %User{} = user <- User.get_by_ap_id(activity.object.data["actor"]) do
+         {_, true} <- {:visible?, Visibility.visible_for_user?(activity, _reading_user = nil)} do
+      user = represent_user(activity.object.data["actor"])
       url = Helpers.url(conn) <> conn.request_path
 
       meta =

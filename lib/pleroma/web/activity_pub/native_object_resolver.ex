@@ -84,9 +84,70 @@ defmodule Pleroma.Web.ActivityPub.NativeObjectResolver do
 
       _ ->
         case Object.get_cached_by_ap_id(url) do
-          %Object{} = object -> result_for_object(user, object)
-          nil -> resolve_uncached_url(user, url)
+          %Object{} = object ->
+            result_for_object(user, object)
+
+          nil ->
+            case User.get_cached_by_ap_id(url) do
+              %User{} = actor -> result_for_actor(actor)
+              nil -> resolve_uncached_url(user, url)
+            end
         end
+    end
+  end
+
+  defp result_for_actor(%User{is_active: true} = actor) do
+    data =
+      actor.actor_extensions
+      |> actor_extensions()
+      |> put_actor_field("id", actor.ap_id)
+      |> put_actor_field("type", actor.actor_type)
+      |> put_actor_field("name", actor.name)
+      |> put_actor_field("summary", actor.bio)
+      |> put_manyfold_model_url(actor)
+
+    with {:ok, identity} <- native_identity(data),
+         true <- public_resource?(data) do
+      present_resource(data, identity)
+    else
+      _ -> {:error, :not_found}
+    end
+  end
+
+  defp result_for_actor(_actor), do: {:error, :not_found}
+
+  defp actor_extensions(extensions) when is_map(extensions), do: extensions
+  defp actor_extensions(_extensions), do: %{}
+
+  defp put_actor_field(data, key, value) when is_binary(value) and value != "" do
+    Map.put_new(data, key, value)
+  end
+
+  defp put_actor_field(data, _key, _value), do: data
+
+  defp put_manyfold_model_url(%{"f3di:concreteType" => "3DModel"} = data, actor) do
+    if safe_http_reference(data["url"]) do
+      data
+    else
+      with %URI{host: host, scheme: scheme} = uri when scheme in ["http", "https"] <-
+             URI.parse(actor.ap_id),
+           true <- is_binary(host),
+           public_id when is_binary(public_id) <- manyfold_public_id(data, actor),
+           true <- Regex.match?(~r/\A[A-Za-z0-9_-]+\z/, public_id) do
+        model_uri = %URI{scheme: scheme, host: host, port: uri.port, path: "/models/#{public_id}"}
+        Map.put(data, "url", URI.to_string(model_uri))
+      else
+        _ -> data
+      end
+    end
+  end
+
+  defp put_manyfold_model_url(data, _actor), do: data
+
+  defp manyfold_public_id(data, actor) do
+    case data["preferredUsername"] do
+      value when is_binary(value) and value != "" -> value
+      _ -> actor.nickname |> to_string() |> String.split("@", parts: 2) |> List.first()
     end
   end
 

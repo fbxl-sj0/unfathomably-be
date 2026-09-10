@@ -20,6 +20,7 @@ defmodule Pleroma.Web.MastodonAPI.BookShelfController do
 
   alias Pleroma.BookShelfEntry
   alias Pleroma.User
+  alias Pleroma.Web.MediaProxy
   alias Pleroma.Web.Plugs.OAuthScopesPlug
   alias Pleroma.WorldParticipation
 
@@ -66,17 +67,38 @@ defmodule Pleroma.Web.MastodonAPI.BookShelfController do
   end
 
   def put(%{assigns: %{user: user}, body_params: params} = conn, _) do
-    with {:ok, entry} <- BookShelfEntry.put(user, params) do
-      json(conn, render_entry(user, entry))
+    case BookShelfEntry.put(user, params) do
+      {:ok, entry} ->
+        json(conn, render_entry(user, entry))
+
+      {:error, :stale_book_shelf} ->
+        stale_shelf_response(conn)
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
   def delete(%{assigns: %{user: user}} = conn, params) do
     book_uri = params["book_uri"] || conn.body_params["book_uri"] || conn.body_params[:book_uri]
 
-    with {:ok, _entry} <- BookShelfEntry.remove(user, book_uri) do
-      json(conn, %{})
+    expected_updated_at =
+      params["expected_updated_at"] || conn.body_params["expected_updated_at"] ||
+        conn.body_params[:expected_updated_at]
+
+    case BookShelfEntry.remove(user, book_uri, expected_updated_at) do
+      {:ok, _entry} -> json(conn, %{})
+      {:error, :stale_book_shelf} -> stale_shelf_response(conn)
+      {:error, reason} -> {:error, reason}
     end
+  end
+
+  defp stale_shelf_response(conn) do
+    conn
+    |> put_status(:conflict)
+    |> json(%{
+      error: "Your reading state changed elsewhere. The latest shelf has been loaded; try again."
+    })
   end
 
   defp render_entry(user, entry) do
@@ -86,13 +108,19 @@ defmodule Pleroma.Web.MastodonAPI.BookShelfController do
       shelf: entry.shelf,
       progress: entry.progress,
       progress_mode: entry.progress_mode,
-      presentation: entry.presentation,
+      presentation: render_presentation(entry.presentation),
       collection_url: BookShelfEntry.collection_uri(user, entry.shelf),
       started_at: entry.started_at,
       finished_at: entry.finished_at,
       updated_at: entry.updated_at
     }
   end
+
+  defp render_presentation(%{"image" => image} = presentation) when is_binary(image) do
+    Map.put(presentation, "image", MediaProxy.browser_url(image))
+  end
+
+  defp render_presentation(presentation), do: presentation
 
   defp visible_user(conn, id) when is_binary(id) do
     reading_user = conn.assigns[:user]

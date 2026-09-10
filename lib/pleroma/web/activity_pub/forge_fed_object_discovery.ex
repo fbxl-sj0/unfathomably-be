@@ -39,6 +39,7 @@ defmodule Pleroma.Web.ActivityPub.ForgeFedObjectDiscovery do
     SoftwareProject Ticket TicketDependency
   ]
   @lifecycle_activity_types ~w[Apply Assign Resolve]
+  @project_actor_types ~w[Project Repository TicketTracker PatchTracker]
   @default_limit 18
   @maximum_limit 30
   @maximum_offset 1_000
@@ -50,15 +51,38 @@ defmodule Pleroma.Web.ActivityPub.ForgeFedObjectDiscovery do
     offset = bounded_integer(Map.get(params, "offset"), 0, 0, @maximum_offset)
 
     fetch_limit = offset + limit + 1
+    project_requested = Map.has_key?(params, "project")
+    project_reference = reference_url(params["project"])
+    project = if project_reference, do: project_result(project_reference)
+
+    scope =
+      cond do
+        project_requested or params["scope"] == "tickets" -> "tickets"
+        params["scope"] == "projects" -> "projects"
+        true -> "activity"
+      end
+
+    references = Enum.reject([project_reference, project && project["tracker_url"]], &is_nil/1)
 
     items =
-      if query == "" or String.length(query) >= 2 do
-        actor_results(query, fetch_limit, 0) ++
-          object_results(query, fetch_limit, 0) ++
-          push_results(query, fetch_limit, 0) ++
-          lifecycle_results(query, fetch_limit, 0)
-      else
-        []
+      cond do
+        project_requested and is_nil(project_reference) ->
+          []
+
+        query != "" and String.length(query) < 2 ->
+          []
+
+        scope == "tickets" ->
+          ticket_results(query, fetch_limit, references)
+
+        scope == "projects" ->
+          project_results(query, fetch_limit)
+
+        true ->
+          actor_results(query, fetch_limit, 0) ++
+            object_results(query, fetch_limit, 0) ++
+            push_results(query, fetch_limit, 0) ++
+            lifecycle_results(query, fetch_limit, 0)
       end
 
     items =
@@ -72,6 +96,9 @@ defmodule Pleroma.Web.ActivityPub.ForgeFedObjectDiscovery do
 
     %{
       "items" => page |> Enum.take(limit) |> Enum.map(&Map.delete(&1, "_sort_at")),
+      "scope" => scope,
+      "project_reference" => project_reference,
+      "project" => if(project, do: Map.delete(project, "_sort_at")),
       "has_more" => has_more,
       "next_offset" => if(has_more, do: offset + limit),
       "providers" => [
@@ -82,6 +109,137 @@ defmodule Pleroma.Web.ActivityPub.ForgeFedObjectDiscovery do
         }
       ]
     }
+  end
+
+  # The current object audience is authoritative. A stale public Create
+  # envelope must not expose a project or issue edited to a private audience.
+  defp public_object_query(query, limit, offset) do
+    query
+    |> object_query(limit, offset)
+    |> where(
+      [_activity, object],
+      fragment(
+        "jsonb_exists(coalesce(?->'to', '[]'::jsonb), ?) OR jsonb_exists(coalesce(?->'cc', '[]'::jsonb), ?) OR ?->>'to' = ? OR ?->>'cc' = ?",
+        object.data,
+        ^@public,
+        object.data,
+        ^@public,
+        object.data,
+        ^@public,
+        object.data,
+        ^@public
+      )
+    )
+  end
+
+  # Resolve only locally known public metadata. A project selector must not
+  # trigger a remote fetch or expose a private project through its title.
+  defp project_result(reference) do
+    actor =
+      ""
+      |> actor_query(1, 0)
+      |> where([user], user.ap_id == ^reference)
+      |> where(
+        [user],
+        user.actor_type in ^@project_actor_types
+      )
+      |> Repo.one(timeout: 10_000)
+
+    if actor do
+      normalize_actor(actor)
+    else
+      ""
+      |> public_object_query(1, 0)
+      |> where(
+        [_activity, object],
+        fragment("?->>'id' = ?", object.data, ^reference) and
+          fragment("?->>'type' = 'https://unfathomably.social/ns#SoftwareProject'", object.data)
+      )
+      |> Repo.all(timeout: 10_000)
+      |> Enum.find_value(&normalize_object/1)
+    end
+  end
+
+  defp ticket_results(query, limit, references) do
+    candidates =
+      query
+      |> public_object_query(limit, 0)
+      |> where([_activity, object], fragment("?->>'type' = 'Ticket'", object.data))
+
+    candidates =
+      if references == [] do
+        candidates
+      else
+        from([_activity, object] in candidates,
+          where:
+            fragment(
+              """
+              coalesce(?->'context'->>'id', ?->'context'->>'url',
+                ?->'context'->>'href', ?->'context'->>'@id', ?->>'context') = ANY(?::text[])
+              """,
+              object.data,
+              object.data,
+              object.data,
+              object.data,
+              object.data,
+              ^references
+            )
+        )
+      end
+
+    distinct_object_results(candidates, limit)
+  end
+
+  # A project directory must filter before paging. Filtering a mixed activity
+  # page in the browser can hide projects behind a busy repository's commits.
+  defp project_results(query, limit) do
+    actors =
+      query
+      |> actor_query(limit, 0)
+      |> where([user], user.actor_type in ^@project_actor_types)
+      |> Repo.all(timeout: 30_000)
+      |> Enum.map(&normalize_actor/1)
+
+    objects =
+      query
+      |> public_object_query(limit, 0)
+      |> where(
+        [_activity, object],
+        fragment("?->>'type' = 'https://unfathomably.social/ns#SoftwareProject'", object.data)
+      )
+      |> distinct_object_results(limit)
+
+    actors ++ objects
+  end
+
+  defp distinct_object_results(candidates, limit) do
+    candidates =
+      candidates
+      |> exclude(:limit)
+      |> exclude(:offset)
+      |> exclude(:order_by)
+      |> exclude(:select)
+
+    # Select one envelope per object before applying the page limit. Otherwise
+    # repeated Update/Create envelopes can hide the next distinct issue.
+    candidates =
+      from([activity, object] in candidates,
+        distinct: object.id,
+        order_by: [asc: object.id, desc: activity.inserted_at, desc: activity.id],
+        select: %{activity_id: activity.id, object_id: object.id}
+      )
+
+    from(candidate in subquery(candidates),
+      join: activity in Activity,
+      on: activity.id == candidate.activity_id,
+      join: object in Object,
+      on: object.id == candidate.object_id,
+      order_by: [desc: activity.inserted_at, desc: activity.id],
+      limit: ^limit,
+      select: {activity, object}
+    )
+    |> Repo.all(timeout: 30_000)
+    |> Enum.map(&normalize_object/1)
   end
 
   defp actor_results(query, limit, offset) do
@@ -127,7 +285,7 @@ defmodule Pleroma.Web.ActivityPub.ForgeFedObjectDiscovery do
 
   defp object_results(query, limit, offset) do
     query
-    |> object_query(limit, offset)
+    |> public_object_query(limit, offset)
     |> Repo.all(timeout: 30_000)
     |> Enum.map(&normalize_object/1)
   end
@@ -264,6 +422,7 @@ defmodule Pleroma.Web.ActivityPub.ForgeFedObjectDiscovery do
     component_urls = forgefed_collection_urls(extensions["components"], 8)
     subproject_urls = forgefed_collection_urls(extensions["subprojects"], 8)
     fork_urls = forgefed_collection_urls(extensions["forks"], 8)
+    tracker_url = extension_reference(extensions, ["ticketsTrackedBy"])
 
     with type when type in @actor_types <- type,
          actor_url when is_binary(actor_url) <- actor_url,
@@ -281,7 +440,7 @@ defmodule Pleroma.Web.ActivityPub.ForgeFedObjectDiscovery do
         "clone_url" => extension_reference(extensions, ["cloneUri", "cloneURI"]),
         "push_url" => extension_reference(extensions, ["pushUri", "pushURI"]),
         "context_url" => extension_reference(extensions, ["context"]),
-        "tracker_url" => extension_reference(extensions, ["ticketsTrackedBy"]),
+        "tracker_url" => tracker_url,
         "patch_tracker_url" => extension_reference(extensions, ["sendPatchesTo"]),
         "component_urls" => component_urls,
         "component_count" => forgefed_collection_count(extensions["components"], component_urls),
@@ -295,6 +454,9 @@ defmodule Pleroma.Web.ActivityPub.ForgeFedObjectDiscovery do
         "moved_to_url" => reference_url(extensions["movedTo"]),
         "topics" => extension_tags(extensions["tag"]),
         "updated_at" => iso8601(user.updated_at),
+        "can_file_locally" =>
+          (type == "TicketTracker" or is_binary(tracker_url)) and
+            extensions["isArchived"] != true and is_nil(reference_url(extensions["movedTo"])),
         "local_action" => "resolve",
         "_sort_at" => sort_datetime(user.updated_at)
       }
@@ -332,7 +494,10 @@ defmodule Pleroma.Web.ActivityPub.ForgeFedObjectDiscovery do
         "context_url" => context_url,
         "context_label" => reference_label(context_url),
         "ticket_kind" => forgefed_ticket_kind(type, ticket_offer),
-        "can_file_locally" => activity.local == true and type == "SoftwareProject",
+        "can_file_locally" =>
+          activity.local == true and type == "SoftwareProject" and
+            data["isArchived"] != true and data["projectStatus"] != "archived",
+        "is_archived" => data["isArchived"] == true or data["projectStatus"] == "archived",
         "is_wip" => type == "Ticket" and data["isWip"] == true,
         "origin_url" => forgefed_offer_reference(ticket_offer, "origin"),
         "origin_label" => forgefed_offer_label(ticket_offer, "origin"),

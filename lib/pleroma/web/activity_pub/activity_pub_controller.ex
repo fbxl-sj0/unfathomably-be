@@ -9,6 +9,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
 
   alias Pleroma.Activity
   alias Pleroma.Delivery
+  alias Pleroma.Instances.Instance
   alias Pleroma.Object
   alias Pleroma.Object.Fetcher
   alias Pleroma.User
@@ -33,6 +34,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
   action_fallback(:errors)
 
   @federating_only_actions [:internal_fetch, :relay, :relay_following, :relay_followers]
+  @emoji_reactions_page_size 40
   @object_replies_known_param_keys ["page", "min_id", "max_id", "since_id", "limit"]
   @outbox_total_cache_ttl :timer.seconds(10)
   @cachex Pleroma.Config.get([:cachex, :provider], Cachex)
@@ -89,7 +91,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
     else
       with %User{local: true} = user <- User.get_cached_by_nickname(nickname) do
         conn
-        |> put_resp_content_type("application/activity+json")
+        |> put_resp_content_type("application/activity+json", nil)
         |> put_view(UserView)
         |> render(user_document_template(conn), %{user: user})
       else
@@ -136,7 +138,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
           |> Map.put("url", actor_ap_id)
 
         conn
-        |> put_resp_content_type("application/activity+json")
+        |> put_resp_content_type("application/activity+json", nil)
         |> json(document)
 
       {:error, :not_found} ->
@@ -171,7 +173,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
          true <- Visibility.visible_for_user?(object, Map.get(assigns, :user)),
          {:ok, flohmarkt_object} <- Marketplace.flohmarkt_object(object, seller) do
       conn
-      |> put_resp_content_type("application/activity+json")
+      |> put_resp_content_type("application/activity+json", nil)
       |> json(flohmarkt_object)
     else
       _ -> {:error, :not_found}
@@ -183,13 +185,16 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
          %Object{} = object <- Object.get_cached_by_ap_id(ap_id),
          user <- Map.get(assigns, :user, nil),
          {_, true} <- {:visible?, Visibility.visible_for_user?(object, user)} do
+      object_json =
+        ObjectView.render("object.json", %{object: object})
+        |> prepare_fetched_object(user)
+
       conn
       |> maybe_skip_cache(user)
       |> assign(:tracking_fun_data, object.id)
       |> set_cache_ttl_for(object)
-      |> put_resp_content_type("application/activity+json")
-      |> put_view(ObjectView)
-      |> render("object.json", object: object)
+      |> put_resp_content_type("application/activity+json", nil)
+      |> json(object_json)
     else
       {:visible?, false} ->
         maybe_render_tombstone_object(conn, Endpoint.url() <> conn.request_path)
@@ -204,11 +209,222 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
       conn
       |> set_cache_ttl_for(object)
       |> put_status(:gone)
-      |> put_resp_content_type("application/activity+json")
+      |> put_resp_content_type("application/activity+json", nil)
       |> put_view(ObjectView)
       |> render("object.json", object: object)
     else
       _ -> {:error, :not_found}
+    end
+  end
+
+  def audio_entity(%{assigns: assigns} = conn, %{"uuid" => uuid, "entity" => entity}) do
+    outer_id = Endpoint.url() <> "/objects/" <> uuid
+    entity_id = Endpoint.url() <> conn.request_path
+    user = Map.get(assigns, :user, nil)
+
+    with %Object{} = object <- Object.get_cached_by_ap_id(outer_id),
+         {_, true} <- {:visible?, Visibility.visible_for_user?(object, user)},
+         %{"type" => "Audio"} = data <- object.data,
+         %{} = entity_data <- audio_entity_data(data, entity),
+         ^entity_id <- entity_data["id"] do
+      entity_json =
+        Map.put(entity_data, "@context", [
+          "https://www.w3.org/ns/activitystreams",
+          "https://funkwhale.audio/ns"
+        ])
+
+      conn
+      |> maybe_skip_cache(user)
+      |> assign(:tracking_fun_data, object.id)
+      |> set_cache_ttl_for(object)
+      |> put_resp_content_type("application/activity+json", nil)
+      |> json(entity_json)
+    else
+      _ -> {:error, :not_found}
+    end
+  end
+
+  defp audio_entity_data(%{"track" => %{} = track}, "track"), do: track
+
+  defp audio_entity_data(%{"track" => %{"album" => %{} = album}}, "album"), do: album
+
+  defp audio_entity_data(
+         %{"track" => %{"artist_credit" => [%{} = artist_credit | _]}},
+         "artist-credit"
+       ),
+       do: artist_credit
+
+  defp audio_entity_data(
+         %{
+           "track" => %{
+             "artist_credit" => [%{"artist" => %{} = artist} | _]
+           }
+         },
+         "artist"
+       ),
+       do: artist
+
+  defp audio_entity_data(_data, _entity), do: nil
+
+  def object_likes(conn, %{"uuid" => uuid}) do
+    object_reaction_collection(conn, uuid, "likes")
+  end
+
+  def object_dislikes(conn, %{"uuid" => uuid}) do
+    object_reaction_collection(conn, uuid, "dislikes")
+  end
+
+  def object_emoji_reactions(%{assigns: assigns} = conn, %{"uuid" => uuid} = params) do
+    object_ap_id = Endpoint.url() <> "/objects/" <> uuid
+    collection_id = object_ap_id <> "/emojiReactions"
+    user = Map.get(assigns, :user, nil)
+
+    with %Object{} = object <- Object.get_cached_by_ap_id(object_ap_id),
+         {_, true} <- {:visible?, Visibility.visible_for_user?(object, user)} do
+      items = emoji_reaction_collection_items(object, user)
+
+      body =
+        if params["page"] in ["true", true] do
+          emoji_reaction_collection_page(collection_id, object_ap_id, items, params)
+        else
+          %{
+            "id" => collection_id,
+            "type" => "OrderedCollection",
+            "totalItems" => length(items),
+            "first" => collection_id <> "?page=true"
+          }
+        end
+
+      conn
+      |> maybe_skip_cache(user)
+      |> set_cache_ttl_for(object)
+      |> put_resp_content_type("application/activity+json", nil)
+      |> json(Map.merge(Utils.make_json_ld_header(), body))
+    else
+      _ -> {:error, :not_found}
+    end
+  end
+
+  defp object_reaction_collection(%{assigns: assigns} = conn, uuid, collection) do
+    object_ap_id = Endpoint.url() <> "/objects/" <> uuid
+    collection_id = object_ap_id <> "/" <> collection
+    user = Map.get(assigns, :user, nil)
+
+    with %Object{} = object <- Object.get_cached_by_ap_id(object_ap_id),
+         {_, true} <- {:visible?, Visibility.visible_for_user?(object, user)} do
+      conn
+      |> maybe_skip_cache(user)
+      |> set_cache_ttl_for(object)
+      |> put_resp_content_type("application/activity+json", nil)
+      |> json(%{
+        "@context" => "https://www.w3.org/ns/activitystreams",
+        "id" => collection_id,
+        "type" => "OrderedCollection",
+        "totalItems" => object_reaction_count(object, collection)
+      })
+    else
+      _ -> {:error, :not_found}
+    end
+  end
+
+  defp object_reaction_count(%Object{data: data}, "likes") do
+    case data["like_count"] do
+      count when is_integer(count) and count >= 0 -> count
+      _ -> data["likes"] |> List.wrap() |> Enum.count(&is_binary/1)
+    end
+  end
+
+  defp object_reaction_count(%Object{} = object, "dislikes") do
+    object
+    |> Object.get_emoji_reactions()
+    |> Enum.find_value(0, fn
+      ["👎", users, _url] when is_list(users) -> Enum.count(users, &is_binary/1)
+      _ -> nil
+    end)
+  end
+
+  defp emoji_reaction_collection_items(%Object{} = object, user) do
+    object
+    |> Object.get_emoji_reactions()
+    |> Pleroma.Web.PleromaAPI.EmojiReactionController.filter_allowed_users(user, true)
+    |> Enum.flat_map(fn
+      {emoji, actors, url} when is_binary(emoji) and is_list(actors) ->
+        Enum.flat_map(actors, fn
+          actor when is_binary(actor) ->
+            [emoji_reaction_collection_item(object.data["id"], actor, emoji, url)]
+
+          _actor ->
+            []
+        end)
+
+      _reaction ->
+        []
+    end)
+  end
+
+  defp emoji_reaction_collection_item(object_ap_id, actor, emoji, url) do
+    item = %{
+      "type" => "EmojiReact",
+      "actor" => actor,
+      "object" => object_ap_id,
+      "content" => emoji
+    }
+
+    if is_binary(url) and valid_http_url?(url) do
+      Map.put(item, "tag", [
+        %{
+          "type" => "Emoji",
+          "name" => emoji,
+          "icon" => %{"type" => "Image", "url" => url}
+        }
+      ])
+    else
+      item
+    end
+  end
+
+  defp emoji_reaction_collection_page(collection_id, object_ap_id, items, params) do
+    offset = reaction_collection_offset(params["offset"])
+    page_items = Enum.slice(items, offset, @emoji_reactions_page_size)
+    page_id = collection_id <> "?page=true&offset=#{offset}"
+
+    page = %{
+      "id" => page_id,
+      "type" => "OrderedCollectionPage",
+      "partOf" => collection_id,
+      "orderedItems" => page_items,
+      "totalItems" => length(items)
+    }
+
+    next_offset = offset + length(page_items)
+
+    if page_items != [] and next_offset < length(items) do
+      Map.put(page, "next", collection_id <> "?page=true&offset=#{next_offset}")
+    else
+      page
+    end
+    |> Map.update!("orderedItems", fn reactions ->
+      Enum.map(reactions, &Map.put_new(&1, "object", object_ap_id))
+    end)
+  end
+
+  defp reaction_collection_offset(offset) when is_binary(offset) do
+    case Integer.parse(offset) do
+      {value, ""} when value >= 0 and value <= 1_000_000 -> value
+      _invalid -> 0
+    end
+  end
+
+  defp reaction_collection_offset(_offset), do: 0
+
+  defp valid_http_url?(url) do
+    case URI.new(url) do
+      {:ok, %URI{scheme: scheme, host: host, userinfo: nil}}
+      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+        true
+
+      _uri ->
+        false
     end
   end
 
@@ -236,7 +452,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
       conn
       |> maybe_skip_cache(user)
       |> set_cache_ttl_for(object)
-      |> put_resp_content_type("application/activity+json")
+      |> put_resp_content_type("application/activity+json", nil)
       |> put_view(ObjectView)
       |> render("object_replies.json", render_params: params)
     else
@@ -257,7 +473,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
       _ ->
         conn
         |> maybe_skip_cache(Map.get(assigns, :user))
-        |> put_resp_content_type("application/activity+json")
+        |> put_resp_content_type("application/activity+json", nil)
         |> put_view(ObjectView)
         |> render("context.json", context: context_ap_id, activities: activities)
     end
@@ -278,7 +494,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
       _ ->
         conn
         |> maybe_skip_cache(Map.get(assigns, :user))
-        |> put_resp_content_type("application/activity+json")
+        |> put_resp_content_type("application/activity+json", nil)
         |> put_view(ObjectView)
         |> render("context_items.json",
           context: context_ap_id,
@@ -312,18 +528,64 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
          {_, true} <- {:local?, activity.local},
          user <- Map.get(assigns, :user, nil),
          {_, true} <- {:visible?, Visibility.visible_for_user?(activity, user)} do
+      activity_json =
+        ObjectView.render("object.json", %{object: activity})
+        |> prepare_fetched_object(user)
+
       conn
       |> maybe_skip_cache(user)
       |> maybe_set_tracking_data(activity)
       |> set_cache_ttl_for(activity)
-      |> put_resp_content_type("application/activity+json")
-      |> put_view(ObjectView)
-      |> render("object.json", object: activity)
+      |> put_resp_content_type("application/activity+json", nil)
+      |> json(activity_json)
     else
       {:visible?, false} -> {:error, :not_found}
       {:local?, false} -> {:error, :not_found}
       nil -> {:error, :not_found}
     end
+  end
+
+  # Ghost verifies group Announces by refetching the canonical Create and its
+  # object. Its post model supports Note and Article but not Page. Keep Page as
+  # the canonical Threadiverse representation, and vary only the representation
+  # returned to an authenticated Ghost actor. The IDs and all audience fields
+  # remain unchanged, so later replies and reactions still target the canonical
+  # local object.
+  defp prepare_fetched_object(data, %User{local: false, ap_id: ap_id}) when is_map(data) do
+    if remote_software(ap_id) == "ghost" do
+      prepare_ghost_fetched_object(data)
+    else
+      data
+    end
+  end
+
+  defp prepare_fetched_object(data, _user), do: data
+
+  defp prepare_ghost_fetched_object(%{"type" => "Page"} = page) do
+    Map.put(page, "type", "Article")
+  end
+
+  defp prepare_ghost_fetched_object(
+         %{"type" => "Create", "object" => %{"type" => "Page"} = page} = create
+       ) do
+    Map.put(create, "object", Map.put(page, "type", "Article"))
+  end
+
+  defp prepare_ghost_fetched_object(data), do: data
+
+  defp remote_software(url) do
+    with %URI{host: host} = uri when is_binary(host) <- URI.parse(url),
+         metadata when is_map(metadata) <- Instance.get_or_update_metadata(uri),
+         software_name when is_binary(software_name) <-
+           Map.get(metadata, :software_name) || Map.get(metadata, "software_name") do
+      String.downcase(String.trim(software_name))
+    else
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  catch
+    _, _ -> nil
   end
 
   defp maybe_set_tracking_data(conn, %Activity{data: %{"type" => "Create"}} = activity) do
@@ -366,7 +628,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
   def relay_following(conn, _params) do
     with %{halted: false} = conn <- FederatingPlug.call(conn, []) do
       conn
-      |> put_resp_content_type("application/activity+json")
+      |> put_resp_content_type("application/activity+json", nil)
       |> put_view(UserView)
       |> render("following.json", %{user: Relay.get_actor()})
     end
@@ -379,13 +641,13 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
       {page, _} = Integer.parse(page)
 
       conn
-      |> put_resp_content_type("application/activity+json")
+      |> put_resp_content_type("application/activity+json", nil)
       |> put_view(UserView)
       |> render("following.json", %{user: user, page: page, for: for_user})
     else
       {:show_follows, _} ->
         conn
-        |> put_resp_content_type("application/activity+json")
+        |> put_resp_content_type("application/activity+json", nil)
         |> send_resp(403, "")
     end
   end
@@ -393,7 +655,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
   def following(%{assigns: %{user: for_user}} = conn, %{"nickname" => nickname}) do
     with %User{} = user <- User.get_cached_by_nickname(nickname) do
       conn
-      |> put_resp_content_type("application/activity+json")
+      |> put_resp_content_type("application/activity+json", nil)
       |> put_view(UserView)
       |> render("following.json", %{user: user, for: for_user})
     end
@@ -403,7 +665,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
   def relay_followers(conn, _params) do
     with %{halted: false} = conn <- FederatingPlug.call(conn, []) do
       conn
-      |> put_resp_content_type("application/activity+json")
+      |> put_resp_content_type("application/activity+json", nil)
       |> put_view(UserView)
       |> render("followers.json", %{user: Relay.get_actor()})
     end
@@ -416,13 +678,13 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
       {page, _} = Integer.parse(page)
 
       conn
-      |> put_resp_content_type("application/activity+json")
+      |> put_resp_content_type("application/activity+json", nil)
       |> put_view(UserView)
       |> render("followers.json", %{user: user, page: page, for: for_user})
     else
       {:show_followers, _} ->
         conn
-        |> put_resp_content_type("application/activity+json")
+        |> put_resp_content_type("application/activity+json", nil)
         |> send_resp(403, "")
     end
   end
@@ -430,7 +692,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
   def followers(%{assigns: %{user: for_user}} = conn, %{"nickname" => nickname}) do
     with %User{} = user <- User.get_cached_by_nickname(nickname) do
       conn
-      |> put_resp_content_type("application/activity+json")
+      |> put_resp_content_type("application/activity+json", nil)
       |> put_view(UserView)
       |> render("followers.json", %{user: user, for: for_user})
     end
@@ -456,7 +718,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
       activities = result[:items]
 
       conn
-      |> put_resp_content_type("application/activity+json")
+      |> put_resp_content_type("application/activity+json", nil)
       |> put_view(UserView)
       |> render("activity_collection_page.json", %{
         activities: activities,
@@ -472,11 +734,57 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
       total_items = outbox_total(user, conn.assigns[:user])
 
       conn
-      |> put_resp_content_type("application/activity+json")
+      |> put_resp_content_type("application/activity+json", nil)
       |> put_view(UserView)
       |> render("activity_collection.json", %{
         iri: "#{user.ap_id}/outbox",
         total_items: total_items
+      })
+    end
+  end
+
+  def audio_library(
+        %{assigns: %{user: reading_user}} = conn,
+        %{"nickname" => nickname, "page" => page?} = params
+      )
+      when page? in [true, "true"] do
+    with %User{} = library <- Pleroma.AudioLibrary.get_local_by_nickname(nickname) do
+      params =
+        params
+        |> Map.take(["max_id", "min_id", "since_id"])
+        |> Map.new(fn {key, value} -> {String.to_existing_atom(key), value} end)
+        |> Map.put(:limit, 20)
+
+      activities =
+        ActivityPub.fetch_audio_library_activities(library, reading_user, params)
+
+      page_iri =
+        if conn.query_string == "",
+          do: "#{library.ap_id}/library?page=true",
+          else: "#{library.ap_id}/library?#{conn.query_string}"
+
+      conn
+      |> put_resp_content_type("application/activity+json", nil)
+      |> put_view(UserView)
+      |> render("audio_library_page.json", %{
+        activities: activities,
+        library: library,
+        page_iri: page_iri,
+        pagination: ControllerHelper.get_pagination_fields(conn, Enum.reverse(activities)),
+        iri: "#{library.ap_id}/library",
+        total_items: Pleroma.AudioLibrary.item_count(library)
+      })
+    end
+  end
+
+  def audio_library(conn, %{"nickname" => nickname}) do
+    with %User{} = library <- Pleroma.AudioLibrary.get_local_by_nickname(nickname) do
+      conn
+      |> put_resp_content_type("application/activity+json", nil)
+      |> put_view(UserView)
+      |> render("activity_collection.json", %{
+        iri: "#{library.ap_id}/library",
+        total_items: Pleroma.AudioLibrary.item_count(library)
       })
     end
   end
@@ -593,19 +901,31 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
     |> json("error, missing HTTP Signature")
   end
 
-  defp post_inbox_relayed_create(conn, params) do
+  defp post_inbox_relayed_create(conn, %{"object" => %{"id" => object_id}})
+       when is_binary(object_id) do
     Logger.debug(
       "Signature missing or not from author, relayed Create message, fetching object from source"
     )
 
-    Fetcher.fetch_object_from_id(params["object"]["id"])
+    if Pleroma.HTTP.PublicAddress.public_url?(object_id) do
+      Fetcher.fetch_object_from_id(object_id)
+      json(conn, "ok")
+    else
+      conn
+      |> put_status(:bad_request)
+      |> json("error, relayed Create requires a public object id")
+    end
+  end
 
-    json(conn, "ok")
+  defp post_inbox_relayed_create(conn, _params) do
+    conn
+    |> put_status(:bad_request)
+    |> json("error, relayed Create requires an object id")
   end
 
   defp represent_service_actor(%User{} = user, conn) do
     conn
-    |> put_resp_content_type("application/activity+json")
+    |> put_resp_content_type("application/activity+json", nil)
     |> put_view(UserView)
     |> render(user_document_template(conn), %{user: user})
   end
@@ -627,7 +947,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
   @doc "Returns the authenticated user's ActivityPub User object or a 404 Not Found if non-authenticated"
   def whoami(%{assigns: %{user: %User{} = user}} = conn, _params) do
     conn
-    |> put_resp_content_type("application/activity+json")
+    |> put_resp_content_type("application/activity+json", nil)
     |> put_view(UserView)
     |> render("user.json", %{user: user})
   end
@@ -650,7 +970,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
       |> Enum.reverse()
 
     conn
-    |> put_resp_content_type("application/activity+json")
+    |> put_resp_content_type("application/activity+json", nil)
     |> put_view(UserView)
     |> render("activity_collection_page.json", %{
       activities: activities,
@@ -663,7 +983,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
         "nickname" => nickname
       }) do
     conn
-    |> put_resp_content_type("application/activity+json")
+    |> put_resp_content_type("application/activity+json", nil)
     |> put_view(UserView)
     |> render("activity_collection.json", %{iri: "#{user.ap_id}/inbox"})
   end
@@ -897,7 +1217,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
   def pinned(conn, %{"nickname" => nickname}) do
     with %User{} = user <- User.get_cached_by_nickname(nickname) do
       conn
-      |> put_resp_content_type("application/activity+json")
+      |> put_resp_content_type("application/activity+json", nil)
       |> json(UserView.render("featured.json", %{user: user}))
     end
   end
@@ -905,7 +1225,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
   def moderators(conn, %{"nickname" => nickname}) do
     with %User{} = user <- User.get_cached_by_nickname(nickname) do
       conn
-      |> put_resp_content_type("application/activity+json")
+      |> put_resp_content_type("application/activity+json", nil)
       |> json(UserView.render("moderators.json", %{user: user}))
     end
   end

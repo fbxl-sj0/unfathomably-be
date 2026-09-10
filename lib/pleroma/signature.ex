@@ -7,6 +7,7 @@ defmodule Pleroma.Signature do
 
   alias Pleroma.Config
   alias Pleroma.EctoType.ActivityPub.ObjectValidators
+  alias Pleroma.HTTP
   alias Pleroma.HTTP.MessageSignatures
   alias Pleroma.Keys
   alias Pleroma.User
@@ -14,6 +15,7 @@ defmodule Pleroma.Signature do
 
   import Plug.Conn, only: [get_req_header: 2, put_req_header: 3]
 
+  @cachex Config.get([:cachex, :provider], Cachex)
   @http_signatures_impl Application.compile_env(
                           :pleroma,
                           [__MODULE__, :http_signatures_impl],
@@ -25,6 +27,11 @@ defmodule Pleroma.Signature do
   @legacy_signature_clock_skew_seconds 300
   @legacy_payload_methods ["POST", "PUT", "PATCH"]
   @public_key_refetch_cooldown_seconds 300
+  @maximum_shared_key_document_bytes 65_536
+  @maximum_shared_public_key_bytes 16_384
+  @shared_public_key_cache :shared_signature_key_cache
+  @shared_public_key_cache_ttl :timer.seconds(30)
+  @shared_key_accept "application/activity+json, application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\""
 
   def key_id_to_actor_id(key_id) do
     uri =
@@ -58,30 +65,42 @@ defmodule Pleroma.Signature do
   defp remove_suffix(uri, []), do: uri
 
   def fetch_public_key(conn) do
-    with kid when is_binary(kid) <- key_id_for_conn(conn),
-         {:ok, actor_id} <- key_id_to_actor_id(kid),
-         {:ok, public_key} <- User.get_or_fetch_public_key_for_ap_id(actor_id) do
-      {:ok, public_key}
-    else
-      e ->
-        {:error, e}
+    case fetch_shared_public_key(conn) do
+      {:ok, public_key} -> {:ok, public_key}
+      _error -> fetch_actor_public_key(conn)
     end
   end
 
   def refetch_public_key(conn) do
+    case fetch_shared_public_key(conn) do
+      {:ok, public_key} -> {:ok, public_key}
+      _error -> refetch_actor_public_key(conn)
+    end
+  end
+
+  defp fetch_actor_public_key(conn) do
     with kid when is_binary(kid) <- key_id_for_conn(conn),
-         {:ok, actor_id} <- key_id_to_actor_id(kid),
+         {:ok, actor_id} <- actor_id_for_conn(conn, kid),
+         {:ok, public_key} <- User.get_or_fetch_public_key_for_ap_id(actor_id) do
+      {:ok, public_key}
+    else
+      _error -> {:error, :error}
+    end
+  end
+
+  defp refetch_actor_public_key(conn) do
+    with kid when is_binary(kid) <- key_id_for_conn(conn),
+         {:ok, actor_id} <- actor_id_for_conn(conn, kid),
          {:ok, public_key} <- refetch_public_key_for_actor(actor_id) do
       {:ok, public_key}
     else
-      e ->
-        {:error, e}
+      _error -> {:error, :error}
     end
   end
 
   def get_actor_id(conn) do
     with kid when is_binary(kid) <- key_id_for_conn(conn),
-         {:ok, actor_id} <- key_id_to_actor_id(kid) do
+         {:ok, actor_id} <- actor_id_for_conn(conn, kid) do
       {:ok, actor_id}
     else
       e ->
@@ -406,17 +425,25 @@ defmodule Pleroma.Signature do
     case signature_for_conn(conn) do
       signature when map_size(signature) > 0 ->
         case apply(@http_signatures_impl, :validate_conn, [conn]) do
-          true -> true
-          _ -> validate_with_actor_or_historical_keys(conn)
+          true ->
+            true
+
+          _ ->
+            validate_with_shared_public_key(conn) ||
+              validate_with_actor_or_historical_keys(conn)
         end
 
       _ ->
         false
     end
   rescue
-    _ -> validate_with_actor_or_historical_keys(conn)
+    _ ->
+      validate_with_shared_public_key(conn) ||
+        validate_with_actor_or_historical_keys(conn)
   catch
-    _, _ -> validate_with_actor_or_historical_keys(conn)
+    _, _ ->
+      validate_with_shared_public_key(conn) ||
+        validate_with_actor_or_historical_keys(conn)
   end
 
   defp validate_with_actor_or_historical_keys(conn) do
@@ -425,7 +452,7 @@ defmodule Pleroma.Signature do
 
   defp validate_with_current_actor_keys(conn) do
     with %{"keyId" => kid} <- signature_for_conn(conn),
-         {:ok, actor_id} <- key_id_to_actor_id(kid),
+         {:ok, actor_id} <- actor_id_for_conn(conn, kid),
          {:ok, public_keys} <- User.get_or_fetch_public_keys_for_ap_id(actor_id) do
       Enum.any?(public_keys, &validate_conn_with_key(conn, &1))
     else
@@ -435,7 +462,7 @@ defmodule Pleroma.Signature do
 
   defp validate_with_historical_keys(conn) do
     with %{"keyId" => kid} <- signature_for_conn(conn),
-         {:ok, actor_id} <- key_id_to_actor_id(kid),
+         {:ok, actor_id} <- actor_id_for_conn(conn, kid),
          {:ok, public_keys} <- historical_public_keys_for_ap_id(actor_id) do
       Enum.any?(public_keys, &validate_conn_with_key(conn, &1))
     else
@@ -470,7 +497,11 @@ defmodule Pleroma.Signature do
       |> Map.put("(created)", signature["created"])
       |> Map.put("(expires)", signature["expires"])
 
-    with true <- algorithm in ["hs2019", "ed25519"],
+    # The legacy Cavage draft made the algorithm parameter optional.  The
+    # parsed key already fixes this branch to Ed25519, so an omitted label
+    # cannot select a weaker verifier.  Vervis signs shared-key deliveries in
+    # this form.
+    with true <- algorithm in ["", "hs2019", "ed25519"],
          true <- "host" in signed_headers,
          true <- "(request-target)" in signed_headers or "@request-target" in signed_headers,
          true <- signed_legacy_headers_present?(headers, signed_headers),
@@ -506,6 +537,226 @@ defmodule Pleroma.Signature do
       end
     end)
   end
+
+  # Vervis and other ForgeFed implementations can use one Ed25519 key for
+  # several same-origin resource actors. The key URL is not itself an actor,
+  # so it must not pass through normal remote-user discovery. The signed actor
+  # header supplies the identity only after this key validates the request.
+  defp actor_id_for_conn(conn, kid) do
+    case shared_key_actor_id(conn, kid) do
+      {:ok, actor_id} -> {:ok, actor_id}
+      _error -> key_id_to_actor_id(kid)
+    end
+  end
+
+  defp shared_key_actor_id(conn, kid) do
+    with false <- MessageSignatures.present?(conn),
+         %{"headers" => signed_headers} when is_list(signed_headers) <- signature_for_conn(conn),
+         true <- "activitypub-actor" in Enum.map(signed_headers, &String.downcase/1),
+         [actor_id] when is_binary(actor_id) <- get_req_header(conn, "activitypub-actor"),
+         {:ok, actor_id} <- ObjectValidators.ObjectID.cast(actor_id),
+         true <- separate_shared_key_candidate?(kid, actor_id) do
+      {:ok, actor_id}
+    else
+      _error -> :error
+    end
+  end
+
+  defp separate_shared_key_candidate?(kid, actor_id) do
+    with %URI{scheme: "https", host: key_host, fragment: fragment, userinfo: nil} = key_uri <-
+           URI.parse(kid),
+         %URI{scheme: "https", host: actor_host, userinfo: nil} = actor_uri <-
+           URI.parse(actor_id),
+         true <- is_binary(key_host) and is_binary(actor_host),
+         true <- fragment in [nil, ""],
+         true <- same_https_origin?(key_uri, actor_uri) do
+      normalize_https_url(key_uri) != normalize_https_url(actor_uri)
+    else
+      _error ->
+        false
+    end
+  rescue
+    URI.Error -> false
+  end
+
+  defp fetch_shared_public_key(conn) do
+    case read_shared_public_key(conn) do
+      {:ok, public_key, _source} -> {:ok, public_key}
+      error -> error
+    end
+  end
+
+  defp read_shared_public_key(conn) do
+    with kid when is_binary(kid) <- key_id_for_conn(conn),
+         {:ok, actor_id} <- shared_key_actor_id(conn, kid) do
+      cache_key = {actor_id, kid}
+
+      case shared_key_cache_get(cache_key) do
+        {:ok, public_key} when not is_nil(public_key) ->
+          {:ok, public_key, :cached}
+
+        _error ->
+          fetch_and_cache_shared_public_key(kid, actor_id, cache_key)
+      end
+    else
+      error -> {:error, error}
+    end
+  end
+
+  defp validate_with_shared_public_key(conn) do
+    case read_shared_public_key(conn) do
+      {:ok, public_key, :cached} ->
+        if validate_conn_with_key(conn, public_key) do
+          true
+        else
+          delete_shared_public_key(conn)
+
+          case read_shared_public_key(conn) do
+            {:ok, refreshed_public_key, :fetched} ->
+              validate_conn_with_key(conn, refreshed_public_key)
+
+            _error ->
+              false
+          end
+        end
+
+      {:ok, public_key, :fetched} ->
+        validate_conn_with_key(conn, public_key)
+
+      _error ->
+        false
+    end
+  end
+
+  defp fetch_and_cache_shared_public_key(kid, actor_id, cache_key) do
+    case fetch_shared_key_document(kid, actor_id) do
+      {:ok, public_key} ->
+        cache_shared_public_key(cache_key, public_key)
+        {:ok, public_key, :fetched}
+
+      error ->
+        error
+    end
+  end
+
+  defp cache_shared_public_key(cache_key, public_key) do
+    _result =
+      @cachex.put(
+        @shared_public_key_cache,
+        cache_key,
+        public_key,
+        expire: @shared_public_key_cache_ttl
+      )
+
+    :ok
+  rescue
+    _error -> :ok
+  catch
+    _kind, _error -> :ok
+  end
+
+  defp shared_key_cache_get(cache_key) do
+    @cachex.get(@shared_public_key_cache, cache_key)
+  rescue
+    _error -> {:error, :cache_unavailable}
+  catch
+    _kind, _error -> {:error, :cache_unavailable}
+  end
+
+  defp delete_shared_public_key(conn) do
+    with kid when is_binary(kid) <- key_id_for_conn(conn),
+         {:ok, actor_id} <- shared_key_actor_id(conn, kid) do
+      _result = @cachex.del(@shared_public_key_cache, {actor_id, kid})
+    end
+
+    :ok
+  rescue
+    _error -> :ok
+  catch
+    _kind, _error -> :ok
+  end
+
+  defp fetch_shared_key_document(kid, actor_id) do
+    with {:ok, %{status: 200, body: body, headers: headers} = response} <-
+           HTTP.get(kid, [{"accept", @shared_key_accept}]),
+         body when is_binary(body) <- body,
+         true <- byte_size(body) <= @maximum_shared_key_document_bytes,
+         true <- json_content_type?(headers),
+         true <- same_final_origin?(kid, response),
+         {:ok, document} when is_map(document) <- Jason.decode(body),
+         [^kid] <- document_ids(document),
+         true <- document["isShared"] == true,
+         owner when is_binary(owner) <- reference_id(document["owner"] || document["controller"]),
+         true <- same_https_origin?(kid, actor_id),
+         true <- same_https_origin?(owner, actor_id),
+         public_key_pem when is_binary(public_key_pem) <- document["publicKeyPem"],
+         true <- byte_size(public_key_pem) <= @maximum_shared_public_key_bytes,
+         [public_key] <- Keys.public_keys_from_pem(public_key_pem) do
+      {:ok, public_key}
+    else
+      _error -> {:error, :invalid_shared_key_document}
+    end
+  end
+
+  defp document_ids(document) do
+    document
+    |> Map.take(["id", "@id"])
+    |> Map.values()
+    |> Enum.filter(&is_binary/1)
+    |> Enum.uniq()
+  end
+
+  defp json_content_type?(headers) when is_list(headers) do
+    Enum.any?(headers, fn
+      {key, value} when is_binary(key) and is_binary(value) ->
+        String.downcase(key) == "content-type" and
+          (String.starts_with?(String.downcase(value), "application/activity+json") or
+             String.starts_with?(String.downcase(value), "application/ld+json") or
+             String.starts_with?(String.downcase(value), "application/json"))
+
+      _header ->
+        false
+    end)
+  end
+
+  defp json_content_type?(_headers), do: false
+
+  defp same_final_origin?(kid, %{url: %URI{} = final_uri}),
+    do: same_https_origin?(kid, URI.to_string(final_uri))
+
+  defp same_final_origin?(kid, %{url: final_url}) when is_binary(final_url),
+    do: same_https_origin?(kid, final_url)
+
+  defp same_final_origin?(_kid, _response), do: false
+
+  defp same_https_origin?(left, right) when is_binary(left) and is_binary(right) do
+    same_https_origin?(URI.parse(left), URI.parse(right))
+  rescue
+    URI.Error -> false
+  end
+
+  defp same_https_origin?(
+         %URI{scheme: "https", host: left_host, port: left_port, userinfo: nil},
+         %URI{scheme: "https", host: right_host, port: right_port, userinfo: nil}
+       )
+       when is_binary(left_host) and is_binary(right_host) do
+    String.downcase(left_host) == String.downcase(right_host) and
+      (left_port || 443) == (right_port || 443)
+  end
+
+  defp same_https_origin?(_left, _right), do: false
+
+  defp normalize_https_url(%URI{} = uri) do
+    uri
+    |> Map.put(:host, String.downcase(uri.host))
+    |> Map.put(:port, if(uri.port == 443, do: nil, else: uri.port))
+    |> URI.to_string()
+  end
+
+  defp reference_id(value) when is_binary(value), do: value
+  defp reference_id(%{"id" => value}) when is_binary(value), do: value
+  defp reference_id(%{"@id" => value}) when is_binary(value), do: value
+  defp reference_id(_value), do: nil
 
   # Authentication parameters are unambiguous only when every name occurs once.
   # The dependency parser otherwise keeps the last value, which lets the key

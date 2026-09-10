@@ -128,7 +128,7 @@ defmodule HttpRequestMock do
         "https://osada.macgirvin.com/.well-known/webfinger?resource=acct:mike@osada.macgirvin.com",
         _,
         _,
-        [{"accept", "application/jrd+json, application/json, application/xrd+xml;q=0.9"}]
+        _headers
       ) do
     {:ok,
      %Tesla.Env{
@@ -640,7 +640,9 @@ defmodule HttpRequestMock do
      }}
   end
 
-  def get(url, _, _, [{"accept", "application/jrd+json, application/json, application/xrd+xml;q=0.9"}])
+  def get(url, _, _, [
+        {"accept", "application/jrd+json, application/json, application/xrd+xml;q=0.9"}
+      ])
       when url in [
              "https://pleroma.soykaf.com/.well-known/webfinger?resource=acct:https://pleroma.soykaf.com/users/lain",
              "https://pleroma.soykaf.com/.well-known/webfinger?resource=https://pleroma.soykaf.com/users/lain"
@@ -803,7 +805,7 @@ defmodule HttpRequestMock do
         "https://social.heldscal.la/.well-known/webfinger?resource=acct:shp@social.heldscal.la",
         _,
         _,
-        [{"accept", "application/jrd+json, application/json, application/xrd+xml;q=0.9"}]
+        _headers
       ) do
     {:ok,
      %Tesla.Env{
@@ -1226,7 +1228,7 @@ defmodule HttpRequestMock do
         "https://lm.kazv.moe/.well-known/webfinger?resource=acct:mewmew@lm.kazv.moe",
         _,
         _,
-        [{"accept", "application/jrd+json, application/json, application/xrd+xml;q=0.9"}]
+        _headers
       ) do
     {:ok,
      %Tesla.Env{

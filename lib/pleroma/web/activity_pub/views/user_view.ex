@@ -214,6 +214,7 @@ defmodule Pleroma.Web.ActivityPub.UserView do
       )
     )
     |> Map.merge(Utils.make_json_ld_header())
+    |> maybe_put_funkwhale_context(user)
     |> ActorExtensions.merge_into_actor(user.actor_extensions)
     |> maybe_keep_local_generator(user)
     |> maybe_put_finalized_fep_fields(user)
@@ -355,6 +356,36 @@ defmodule Pleroma.Web.ActivityPub.UserView do
     |> Map.merge(pagination)
   end
 
+  def render(
+        "audio_library_page.json",
+        %{
+          activities: activities,
+          iri: iri,
+          library: library,
+          page_iri: page_iri,
+          pagination: pagination,
+          total_items: total_items
+        }
+      ) do
+    collection = Enum.flat_map(activities, &prepare_audio_library_item/1)
+    total_items = max(total_items, length(collection))
+
+    %{
+      "actor" => library.attributed_to_address,
+      "attributedTo" => library.attributed_to_address,
+      "first" => iri <> "?page=true",
+      "id" => page_iri,
+      "items" => collection,
+      "last" => page_iri,
+      "name" => library.name || library.nickname,
+      "partOf" => iri,
+      "totalItems" => total_items,
+      "type" => "CollectionPage"
+    }
+    |> Map.merge(Utils.make_json_ld_header())
+    |> Map.merge(pagination)
+  end
+
   def render("featured.json", %{
         user: %{featured_address: featured_address, pinned_objects: pinned_objects}
       }) do
@@ -413,6 +444,13 @@ defmodule Pleroma.Web.ActivityPub.UserView do
       []
   end
 
+  defp prepare_audio_library_item(activity) do
+    case prepare_collection_item(activity) do
+      [%{"type" => "Create", "object" => object}] when is_map(object) -> [object]
+      _ -> []
+    end
+  end
+
   defp log_skipped_collection_item(activity, reason) do
     Logger.warning("Skipping an unrenderable ActivityPub collection item",
       activity_id: Map.get(activity, :id),
@@ -459,11 +497,11 @@ defmodule Pleroma.Web.ActivityPub.UserView do
   defp collection_results(_), do: []
 
   defp maybe_put_restricted_group_fields(data, %User{actor_type: "Group"} = user) do
-    Map.put(
-      data,
-      "attributedTo",
-      user.attributed_to_address || "#{user.ap_id}/collections/moderators"
-    )
+    Map.put(data, "attributedTo", group_attributed_to(user))
+  end
+
+  defp maybe_put_restricted_group_fields(data, %User{actor_type: "Library"} = user) do
+    Map.put(data, "attributedTo", user.attributed_to_address)
   end
 
   defp maybe_put_restricted_group_fields(data, _user), do: data
@@ -512,7 +550,7 @@ defmodule Pleroma.Web.ActivityPub.UserView do
 
   defp group_actor_fields(%User{actor_type: "Group"} = user) do
     %{
-      "attributedTo" => user.attributed_to_address || "#{user.ap_id}/collections/moderators",
+      "attributedTo" => group_attributed_to(user),
       "indexable" => user.is_indexable,
       "postingRestrictedToMods" => user.posting_restricted_to_mods
     }
@@ -520,7 +558,52 @@ defmodule Pleroma.Web.ActivityPub.UserView do
     |> Map.new()
   end
 
+  defp group_actor_fields(%User{actor_type: "Library"} = library) do
+    collection = "#{library.ap_id}/library"
+
+    %{
+      "audience" => Pleroma.Constants.as_public(),
+      "attributedTo" => library.attributed_to_address,
+      "first" => collection <> "?page=true",
+      "last" => collection <> "?page=true",
+      "totalItems" => Pleroma.AudioLibrary.item_count(library)
+    }
+  end
+
   defp group_actor_fields(_), do: %{}
+
+  # Threadiverse software treats attributedTo as the moderators collection,
+  # while PeerTube requires a same-host Person owner before it will store a
+  # Group as a video channel. ActivityStreams permits multiple attributions,
+  # so local groups retain the collection and also identify their active
+  # managers without selecting behavior from a remote software name.
+  defp group_attributed_to(%User{} = user) do
+    moderators_collection =
+      user.attributed_to_address || "#{user.ap_id}/collections/moderators"
+
+    if GroupMembership.local_group?(user) do
+      case GroupMembership.local_group_moderator_ap_ids(user) do
+        [] -> moderators_collection
+        manager_ids -> Enum.uniq([moderators_collection | manager_ids])
+      end
+    else
+      moderators_collection
+    end
+  end
+
+  defp maybe_put_funkwhale_context(%{"@context" => context} = data, %User{
+         actor_type: "Library"
+       }) do
+    context =
+      context
+      |> List.wrap()
+      |> Kernel.++(["https://funkwhale.audio/ns"])
+      |> Enum.uniq()
+
+    Map.put(data, "@context", context)
+  end
+
+  defp maybe_put_funkwhale_context(data, _user), do: data
 
   defp actor_json_ld_type(%User{actor_types: [actor_type]}), do: actor_type
 
@@ -584,7 +667,7 @@ defmodule Pleroma.Web.ActivityPub.UserView do
         data
         |> Map.put("assertionMethod", [
           %{
-            "id" => ap_id <> "#main-key",
+            "id" => ap_id <> "#multikey",
             "type" => "Multikey",
             "controller" => ap_id,
             "publicKeyMultibase" => public_key_multibase

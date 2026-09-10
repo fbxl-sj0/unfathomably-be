@@ -74,6 +74,12 @@ defmodule Pleroma.Web.ActivityPub.CustomObjectControlsTest do
     assert CustomObject.presentation(object).controls == ["open"]
   end
 
+  test "type arrays retain custom-object classification" do
+    assert CustomObject.custom_type?(["ValueFlows:Proposal", "maid:Offer"])
+    assert CustomObject.custom_object?(%{"type" => ["ValueFlows:Proposal", "Note"]})
+    refute CustomObject.custom_type?(["Note", "Article"])
+  end
+
   defp controls(family, kind) do
     family
     |> native_object(kind)

@@ -291,6 +291,38 @@ defmodule Pleroma.Web.MastodonAPI.SearchControllerTest do
       assert user_three.nickname in result_ids
     end
 
+    test "returns visible remote Application actors without exposing local service actors" do
+      %{conn: conn} = oauth_access(["read:accounts"])
+
+      remote_application =
+        insert(:user,
+          actor_type: "Application",
+          ap_id: "https://gancio.example/actors/relay",
+          local: false,
+          invisible: false,
+          nickname: "relay@gancio.example",
+          name: "Gancio events"
+        )
+
+      local_application =
+        insert(:user,
+          actor_type: "Application",
+          local: true,
+          invisible: false,
+          nickname: "gancio-internal",
+          name: "Gancio internal service"
+        )
+
+      result_ids =
+        conn
+        |> get("/api/v1/accounts/search?q=relay%40gancio.example")
+        |> json_response_and_validate_schema(200)
+        |> Enum.map(& &1["id"])
+
+      assert to_string(remote_application.id) in result_ids
+      refute to_string(local_application.id) in result_ids
+    end
+
     test "returns account if query contains a space", %{conn: conn} do
       insert(:user, %{nickname: "shp@shitposter.club"})
 

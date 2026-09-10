@@ -16,6 +16,8 @@ defmodule Pleroma.Web.ActivityPub.Addressing do
   alias Pleroma.Object
   alias Pleroma.User
 
+  require Pleroma.Constants
+
   @internal_group_key "addressed_groups"
   @html_link_href_regex ~r/\bhref\s*=\s*["']([^"']+)["']/i
   @webfinger_handle_regex ~r/(?:^|[^\p{L}\p{N}_@])@([A-Za-z0-9_][A-Za-z0-9_.-]{0,80})@([A-Za-z0-9][A-Za-z0-9.-]{0,250})/u
@@ -53,7 +55,7 @@ defmodule Pleroma.Web.ActivityPub.Addressing do
   def put_mentioned_groups(object) when is_map(object) do
     group_ap_ids = mention_group_ap_ids(object) ++ content_group_ap_ids(object)
 
-    put_addressed_groups(object, group_ap_ids)
+    put_addressed_groups(object, implicit_group_targets(object, group_ap_ids))
   end
 
   def put_mentioned_groups(object), do: object
@@ -62,13 +64,27 @@ defmodule Pleroma.Web.ActivityPub.Addressing do
     with reply_target when is_binary(reply_target) <- reply_target_id(in_reply_to),
          %Object{data: replied_to_object} <- Object.normalize(reply_target, fetch: false),
          [_ | _] = group_ap_ids <- addressed_group_ap_ids(replied_to_object) do
-      put_addressed_groups(object, group_ap_ids)
+      put_addressed_groups(object, implicit_group_targets(object, group_ap_ids))
     else
       _ -> object
     end
   end
 
   def put_replied_to_groups(object), do: object
+
+  # Public replies can inherit discussion context. Non-public messages must
+  # explicitly address a group before normalization can add that group audience.
+  # A parent link or a mention in the body does not authorize group delivery.
+  defp implicit_group_targets(object, group_ap_ids) do
+    recipients = normalize_ap_ids(object["to"]) ++ normalize_ap_ids(object["cc"])
+
+    if Enum.any?(recipients, &(&1 in [Pleroma.Constants.as_public(), "as:Public", "Public"])) do
+      group_ap_ids
+    else
+      addressed = MapSet.new(recipients ++ normalize_ap_ids(object["audience"]))
+      Enum.filter(group_ap_ids, &MapSet.member?(addressed, &1))
+    end
+  end
 
   def filter_implicit_mention_ap_ids(ap_ids, object) when is_list(ap_ids) do
     Enum.reject(ap_ids, &suppress_implicit_mention_ap_id?(&1, object))

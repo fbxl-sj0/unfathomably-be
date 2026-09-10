@@ -40,7 +40,8 @@ defmodule Pleroma.Web.ActivityPub.FinalizedFEPGapsTest do
     actor = UserView.render("user.json", %{user: user})
 
     assert [method] = actor["assertionMethod"]
-    assert method["id"] == user.ap_id <> "#main-key"
+    assert method["id"] == user.ap_id <> "#multikey"
+    refute method["id"] == actor["publicKey"]["id"]
     assert method["controller"] == user.ap_id
     assert method["type"] == "Multikey"
     assert String.starts_with?(method["publicKeyMultibase"], "z")

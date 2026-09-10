@@ -84,12 +84,13 @@ server {
 
     location ~ ^/(media|proxy) {
         proxy_cache        pleroma_media_cache;
-        slice              1m;
-        proxy_cache_key    $host$uri$is_args$args$slice_range;
-        proxy_set_header   Range $slice_range;
-        proxy_cache_valid  200 206 301 304 1h;
+        proxy_cache_key    $host$uri$is_args$args;
+        proxy_cache_valid  200 301 304 1h;
         proxy_cache_lock   on;
-        proxy_no_cache     $pleroma_media_no_cache;
+        # Do not impose fixed-size slices on remote origins. Some valid media
+        # responses are shorter than a requested slice, which nginx rejects.
+        proxy_cache_bypass $http_authorization $http_range;
+        proxy_no_cache     $http_authorization $http_range $pleroma_media_no_cache;
         proxy_ignore_client_abort on;
         proxy_buffering    on;
         chunked_transfer_encoding on;

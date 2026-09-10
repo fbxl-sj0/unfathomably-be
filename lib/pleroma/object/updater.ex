@@ -337,12 +337,45 @@ defmodule Pleroma.Object.Updater do
 
   defp maybe_touch_changeset(changeset, _), do: changeset
 
+  # Some specialist servers publish both a native object and a generic status
+  # representation for the same canonical identifier. The generic copy can
+  # carry a slightly newer timestamp even though it is not a semantic change of
+  # type. Keep the richer representation while still accepting ordinary fields
+  # such as corrected content from the compatibility copy.
+  defp preserve_native_compatibility_representation(incoming, original) do
+    actor = compatibility_actor(incoming) || compatibility_actor(original)
+
+    if is_binary(actor) and CustomObject.compatibility_upgrade?(incoming, original, actor) do
+      original
+      |> CustomObject.standard_extension_fields()
+      |> Enum.reduce(incoming, fn field, data ->
+        if Map.has_key?(original, field) do
+          Map.put_new(data, field, original[field])
+        else
+          data
+        end
+      end)
+      |> Map.put("type", original["type"])
+      |> Map.put(CustomObject.internal_field(), original[CustomObject.internal_field()])
+    else
+      incoming
+    end
+  end
+
+  defp compatibility_actor(%{"actor" => actor}) when is_binary(actor), do: actor
+  defp compatibility_actor(%{"attributedTo" => actor}) when is_binary(actor), do: actor
+
+  defp compatibility_actor(%{"attributedTo" => [actor | _]}) when is_binary(actor),
+    do: actor
+
+  defp compatibility_actor(_data), do: nil
+
   # An Update is validated before side effects run, so its caller may hold an
   # object snapshot that became stale while another delivery was being
   # processed. Reloading the row under a PostgreSQL lock keeps timestamp
   # comparison and persistence in one serialized operation. Without this, an
   # older Update can overwrite a newer edit and produce duplicate edit events.
-  defp persist_locked_update(orig_object, updated_object, touch_changeset?) do
+  defp persist_locked_update(orig_object, updated_object, touch_changeset?, opts) do
     case Repo.transaction(fn ->
            current_object =
              Repo.one(
@@ -354,6 +387,14 @@ defmodule Pleroma.Object.Updater do
 
            case current_object do
              %Object{} ->
+               updated_object =
+                 maybe_advance_inherited_update_timestamp(
+                   current_object.data,
+                   updated_object,
+                   opts
+                 )
+                 |> preserve_native_compatibility_representation(current_object.data)
+
                %{
                  updated_data: updated_object_data,
                  updated: updated,
@@ -384,10 +425,14 @@ defmodule Pleroma.Object.Updater do
   end
 
   def do_update_and_invalidate_cache(orig_object, updated_object, touch_changeset? \\ false) do
+    do_update_and_invalidate_cache(orig_object, updated_object, touch_changeset?, [])
+  end
+
+  def do_update_and_invalidate_cache(orig_object, updated_object, touch_changeset?, opts) do
     orig_object_ap_id = updated_object["id"]
 
     with {:ok, {new_object, updated, used_history_in_new_object?}} <-
-           persist_locked_update(orig_object, updated_object, touch_changeset?),
+           persist_locked_update(orig_object, updated_object, touch_changeset?, opts),
          {:ok, _} <- Object.invalid_object_cache(new_object),
          {:ok, _} <- Object.set_cache(new_object),
          # The metadata/utils.ex uses the object id for the cache.
@@ -419,6 +464,9 @@ defmodule Pleroma.Object.Updater do
   """
   def do_custom_update_and_invalidate_cache(orig_object, updated_object, opts \\ []) do
     original_data = orig_object.data
+
+    updated_object =
+      maybe_advance_inherited_update_timestamp(original_data, updated_object, opts)
 
     ordered_update? =
       newer_update?(original_data, updated_object) or
@@ -504,6 +552,38 @@ defmodule Pleroma.Object.Updater do
       DateTime.compare(updated_time, previous_time) == :gt
     else
       _ -> false
+    end
+  end
+
+  # Some producers put their version timestamp on the outer Update and use a
+  # whole-second clock. Validation borrows that timestamp only for an existing,
+  # authority-checked object. A second Update can validate before the first one
+  # commits, so repeat the monotonic adjustment inside the object lock. This
+  # preserves authenticated arrival order within one second without allowing an
+  # Update from an older second to replace newer state.
+  defp maybe_advance_inherited_update_timestamp(original_data, updated_object, opts) do
+    if opts[:allow_inherited_timestamp_order] == true do
+      previous = original_data["updated"] || original_data["published"]
+      incoming = updated_object["updated"]
+
+      with previous when is_binary(previous) <- previous,
+           incoming when is_binary(incoming) <- incoming,
+           {:ok, previous_time, _offset} <- DateTime.from_iso8601(previous),
+           {:ok, incoming_time, _offset} <- DateTime.from_iso8601(incoming),
+           true <- DateTime.compare(previous_time, incoming_time) in [:eq, :gt],
+           true <-
+             DateTime.truncate(previous_time, :second) ==
+               DateTime.truncate(incoming_time, :second) do
+        Map.put(
+          updated_object,
+          "updated",
+          previous_time |> DateTime.add(1, :microsecond) |> DateTime.to_iso8601()
+        )
+      else
+        _other -> updated_object
+      end
+    else
+      updated_object
     end
   end
 

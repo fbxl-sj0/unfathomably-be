@@ -141,11 +141,11 @@ defmodule Pleroma.Web.ActivityPub.NativeWorkflowCatalog do
 
   @workflow_paths %{
     "audio" => %{
-      creation: ["describe the recording", "upload playable audio", "publish"],
+      creation: ["choose an audio file", "preview and describe the recording", "publish"],
       actions: ["listen", "favourite", "reply", "follow the artist"]
     },
     "video" => %{
-      creation: ["describe the video", "upload the video", "publish"],
+      creation: ["choose a video file", "preview and describe the video", "publish"],
       actions: ["watch", "comment", "react", "share"]
     },
     "longform" => %{
@@ -153,12 +153,16 @@ defmodule Pleroma.Web.ActivityPub.NativeWorkflowCatalog do
       actions: ["read", "reply", "follow the author", "share"]
     },
     "photo" => %{
-      creation: ["describe the photographs", "upload the images", "publish"],
+      creation: ["choose photographs", "preview and describe the images", "publish"],
       actions: ["view full size", "reply", "favourite", "share"]
     },
     "books" => %{
-      creation: ["identify the book", "record reading or review", "publish"],
-      actions: ["add to shelf", "rate or review", "discuss", "follow the reader"]
+      creation: [
+        "find or identify the book",
+        "choose a private shelf or reading progress",
+        "publish only when reviewing"
+      ],
+      actions: ["add to shelf", "track progress privately", "rate or review", "discuss"]
     },
     "bookmarks" => %{
       creation: ["paste the page address", "add an annotation", "publish"],
@@ -169,36 +173,40 @@ defmodule Pleroma.Web.ActivityPub.NativeWorkflowCatalog do
       actions: ["join or follow", "read discussions", "post", "moderate"]
     },
     "events" => %{
-      creation: ["describe the event", "set time and place", "publish"],
+      creation: ["describe the event", "pick its time and place", "publish"],
       actions: ["RSVP", "discuss", "follow the organizer", "share"]
     },
     "marketplace" => %{
-      creation: ["describe the offer or request", "set terms and fulfilment", "publish"],
-      actions: ["contact privately", "discuss terms", "track availability", "share"]
+      creation: [
+        "choose offer or request",
+        "add photos, details, price, and approximate area",
+        "publish"
+      ],
+      actions: ["save privately", "message the seller in context", "update availability", "share"]
     },
     "routes" => %{
-      creation: ["describe the route", "upload GPX or link its route page", "publish"],
-      actions: ["view map", "download GPX", "discuss", "follow the author"]
+      creation: ["choose a GPX file", "review and describe the route on a map", "publish"],
+      actions: ["view map", "download GPX", "track route privately", "discuss"]
     },
     "models" => %{
-      creation: ["describe the model", "upload or link its model file", "publish"],
-      actions: ["inspect", "download", "discuss", "follow the designer"]
+      creation: ["choose a model file", "preview the model", "describe and publish"],
+      actions: ["inspect geometry", "download files", "track print state privately", "discuss"]
     },
     "development" => %{
-      creation: ["choose project or ticket", "add repository and development details", "publish"],
-      actions: ["follow development", "file issues", "discuss", "track state"]
+      creation: ["name and describe the project", "create the project", "file an issue"],
+      actions: ["inspect project", "file issues", "resolve or reopen issues", "discuss"]
     },
     "coordination" => %{
-      creation: ["choose offer or request", "describe resource, place, and time", "publish"],
-      actions: ["respond", "coordinate", "track fulfilment", "share"]
+      creation: ["choose offer or request", "describe the help, place, and time", "publish"],
+      actions: ["save privately", "respond in context", "coordinate", "discuss"]
     },
     "games" => %{
-      creation: ["choose the game and players", "set position, time, and state", "publish"],
-      actions: ["inspect position", "respond or join", "follow play", "discuss"]
+      creation: ["choose an opponent", "send a challenge", "move pieces on the board"],
+      actions: ["make a legal move", "see opponent moves live", "inspect the board", "discuss"]
     },
     "culture" => %{
-      creation: ["identify the work", "record rating or review", "publish"],
-      actions: ["rate or review", "discuss", "collect", "follow reviewers"]
+      creation: ["find the work", "track or rate it privately", "publish only when reviewing"],
+      actions: ["track privately", "rate or review", "collect", "discuss"]
     },
     "publishing" => %{
       creation: ["describe the publication", "upload or link the document", "publish"],

@@ -11,7 +11,20 @@ defmodule Pleroma.Web.WebFingerTest do
   import Tesla.Mock
 
   setup do
-    mock(fn env -> apply(HttpRequestMock, :request, [env]) end)
+    request_mock = fn env ->
+      # Tesla's HostHeader middleware adds this transport header after the
+      # historical fixtures were written. The shared fixture dispatcher
+      # matches the protocol headers exactly, so remove only the generated
+      # Host header before dispatching the request.
+      headers = Enum.reject(env.headers, fn {name, _value} -> name == "host" end)
+      apply(HttpRequestMock, :request, [%{env | headers: headers}])
+    end
+
+    # WebFinger discovery can cross a task/process boundary. Keep both the
+    # current-test mock and its global fallback so this module remains
+    # independent when the suite is split across operating-system processes.
+    mock_global(request_mock)
+    mock(request_mock)
     :ok
   end
 

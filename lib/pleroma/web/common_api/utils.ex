@@ -129,7 +129,18 @@ defmodule Pleroma.Web.CommonAPI.Utils do
   def get_to_and_cc(%{visibility: "direct"} = draft) do
     case protected_parent_audience(draft) do
       {:ok, to, cc} ->
-        {Enum.uniq(to ++ cc), []}
+        # The parent's audience is a ceiling, not a list of mandatory recipients.
+        # Keep its author and only the selected recipients already in that
+        # audience. In particular, never restore a followers collection to a DM.
+        allowed = MapSet.new(to ++ cc)
+        author = protected_recipient_ids(draft.in_reply_to.data["actor"])
+
+        recipients =
+          (author ++ addressed_recipients(draft))
+          |> Enum.uniq()
+          |> Enum.filter(&MapSet.member?(allowed, &1))
+
+        {recipients, []}
 
       :error ->
         # If the OP is a DM already, add the implicit actor.

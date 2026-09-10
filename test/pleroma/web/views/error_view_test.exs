@@ -13,6 +13,11 @@ defmodule Pleroma.Web.ErrorViewTest do
     assert render(Pleroma.Web.ErrorView, "404.json", []) == %{errors: %{detail: "Page not found"}}
   end
 
+  test "renders malformed requests as client errors" do
+    assert render(Pleroma.Web.ErrorView, "400.json", reason: %Plug.Parsers.ParseError{}) ==
+             %{errors: %{detail: "Bad request"}}
+  end
+
   test "render 500.json" do
     assert capture_log(fn ->
              assert render(Pleroma.Web.ErrorView, "500.json", []) ==

@@ -12,6 +12,7 @@
 #
 # Responsibilities:
 #
+#   * reject incomplete source artifacts before changing the live tree
 #   * copy source files with rsync
 #   * preserve config/prod.secret.exs and other local secret files
 #   * preserve live instance data and local uploads
@@ -129,6 +130,19 @@ if [ "$SOURCE" = "$TARGET" ]; then
     exit 64
 fi
 
+required_source_files=(
+    "mix.exs"
+    "priv/static/instance/static.css"
+)
+
+for relative_path in "${required_source_files[@]}"; do
+    if [ ! -f "$SOURCE/$relative_path" ]; then
+        echo "Refusing promotion: source artifact is missing $relative_path." >&2
+        echo "A partial source tree is unsafe with the promotion delete pass." >&2
+        exit 78
+    fi
+done
+
 if [ ! -f "$TARGET/config/prod.secret.exs" ]; then
     echo "Refusing promotion: $TARGET/config/prod.secret.exs is missing." >&2
     echo "That file is server-local state and should exist before promotion." >&2
@@ -148,16 +162,16 @@ tar -C "$TARGET" \
 
 rsync -a --delete \
     --filter='protect /uploads/***' \
-    --exclude='.git/' \
-    --exclude='_build/' \
-    --exclude='deps/' \
-    --exclude='instance/' \
-    --exclude='uploads/' \
-    --exclude='.elixir_ls/' \
-    --exclude='erl_crash.dump' \
-    --exclude='soapbox.zip' \
-    --exclude='config/*.secret.exs' \
-    --exclude='config/prod.secret.exs' \
+    --exclude='/.git/' \
+    --exclude='/_build/' \
+    --exclude='/deps/' \
+    --exclude='/instance/' \
+    --exclude='/uploads/' \
+    --exclude='/.elixir_ls/' \
+    --exclude='/erl_crash.dump' \
+    --exclude='/soapbox.zip' \
+    --exclude='/config/*.secret.exs' \
+    --exclude='/config/prod.secret.exs' \
     "$SOURCE/" "$TARGET/"
 
 chown -R "$SERVICE_USER:$SERVICE_USER" "$TARGET"

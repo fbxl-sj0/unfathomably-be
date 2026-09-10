@@ -22,6 +22,14 @@ defmodule Pleroma.Web.MediaProxy.MediaProxyController do
   plug(:sandbox)
 
   def remote(conn, %{"sig" => sig64, "url" => url64}) do
+    # This value is recorded by our endpoint, never taken from a request header.
+    # Restore HEAD only at the forwarding boundary; ordinary GET routing stays
+    # compatible with Plug.Head elsewhere in the application.
+    conn =
+      if conn.private[:pleroma_original_method] == "HEAD",
+        do: %{conn | method: "HEAD"},
+        else: conn
+
     with {_, true} <- {:enabled, MediaProxy.enabled?()},
          {:ok, url} <- MediaProxy.decode_url(sig64, url64),
          :ok <- MediaProxy.verify_remote_http_url(url),
@@ -36,7 +44,7 @@ defmodule Pleroma.Web.MediaProxy.MediaProxyController do
         send_resp(conn, 404, Conn.Status.reason_phrase(404))
 
       {:error, :unsupported_remote_url} ->
-        send_resp(conn, 404, Conn.Status.reason_phrase(404))
+        unsupported_remote_response(conn)
 
       {:error, :invalid_signature} ->
         send_resp(conn, 403, Conn.Status.reason_phrase(403))
@@ -309,6 +317,39 @@ defmodule Pleroma.Web.MediaProxy.MediaProxyController do
   end
 
   defp parse_content_length(_), do: 0
+
+  # Private and otherwise unsupported origins remain blocked before any network
+  # request is made. Signed image URLs can still use the same local placeholder
+  # as failed upstream image fetches, which keeps stale avatars from becoming
+  # broken browser resources without weakening the SSRF boundary.
+  defp unsupported_remote_response(conn) do
+    attachment_name = Map.get(conn.params, "filename")
+
+    if image_attachment?(conn, attachment_name) do
+      ReverseProxy.failed_image_placeholder(conn)
+    else
+      send_resp(conn, 404, Conn.Status.reason_phrase(404))
+    end
+  end
+
+  defp image_attachment?(conn, attachment_name) do
+    filename_is_image? =
+      is_binary(attachment_name) and
+        attachment_name
+        |> MIME.from_path()
+        |> String.starts_with?("image/")
+
+    accept_requests_image? =
+      conn
+      |> get_req_header("accept")
+      |> Enum.any?(fn accept ->
+        accept
+        |> String.downcase()
+        |> String.contains?("image/")
+      end)
+
+    filename_is_image? or accept_requests_image?
+  end
 
   defp media_preview_proxy_config do
     Config.get!([:media_preview_proxy])

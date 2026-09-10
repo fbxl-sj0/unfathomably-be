@@ -11,7 +11,7 @@ This is not a Pleroma theme or a lightly renamed Rebased release. The project
 descends from both systems and preserves their useful compatibility surfaces,
 but it now has its own federation model, product concepts, protocol adapters,
 security rules, background services, APIs, and paired frontend. The current
-release is 3.5.0.
+release is 3.7.0.
 
 ## The system in one view
 
@@ -40,6 +40,30 @@ PostgreSQL stores durable social and federation state. Oban owns asynchronous
 delivery, ingestion, synchronization, archive, maintenance, and repair work.
 Phoenix serves the client APIs, public pages, ActivityPub endpoints, and
 WebSocket streams.
+
+## What makes Unfathomably different
+
+Unfathomably is not a collection of unrelated bridges attached to a
+microblogging server. It uses one local identity, visibility, moderation, and
+storage model while preserving the useful shape of objects from other
+ecosystems.
+
+- **Shape-preserving federation** keeps books, games, events, routes, media,
+  marketplace listings, software work, and coordination records meaningful
+  instead of flattening everything into unexplained text posts.
+- **Deliberate discovery** resolves remote actors and objects when people
+  search, follow, open, or interact with them. It does not require importing
+  an entire public network to make another protocol useful.
+- **Native participation** pairs wire compatibility with local create, view,
+  update, discussion, and lifecycle controls.
+- **One trust boundary** applies local blocks, visibility, authorization, and
+  moderation before data reaches ActivityPub or a selective protocol bridge.
+- **Self-maintenance** uses bounded workers, uniqueness guards, negative
+  caching, retention catalogues, and janitors to keep long-running instances
+  healthy without dismissing recurring federation failures as harmless noise.
+- **Measured interoperability** tests stock peer software in both directions
+  and records stock limitations instead of claiming support from successful
+  JSON delivery alone.
 
 ## What people can do with it
 
@@ -88,6 +112,28 @@ The 16 current Worlds families are:
 | Communities and coordination | Groups, events, coordination |
 | Tools and exchange | Software development, 3D models, marketplace, routes |
 
+### Native workflows, not protocol forms
+
+The API is designed around what a person is trying to do. ActivityPub object
+types, remote identifiers, chess notation, and raw coordinate data remain
+available where useful, but they are not the primary user workflow.
+
+| Workflow | Native server behavior |
+| --- | --- |
+| Books and culture | Catalogue records, editions and identifiers, shelves, reading progress, ratings, reviews, and deliberate review publication |
+| Chess and games | Game state, legal moves, turns, promotion, move history, challenges, and live opponent updates |
+| Events and places | Event creation, time and place data, attendance state, discussion, and calendar-compatible metadata |
+| Audio, video, and photography | Uploads, structured media metadata, playback, galleries, comments, reactions, favourites, and lifecycle updates |
+| Routes and 3D models | GPX and model files, geographic or model metadata, downloads, tracking state, and safe file lifecycles |
+| Marketplace and coordination | Listings, photographs, offers, needs, resources, responses, and conversation state |
+| Software development | Projects, repositories, issues, comments, and development activity, with peer-specific capability limits made explicit |
+| Long-form publishing | Articles, source-aware editing, previews, attribution, replies, and federated publication |
+
+Private catalogue state is kept separate from public social activity. Adding
+many books to a shelf, changing reading progress, tracking a route, or updating
+a private collection does not silently publish a new timeline post. Reviews,
+recommendations, and other public acts are explicit.
+
 Worlds uses bounded server-side discovery and fixed authoring schemas. It
 preserves remote ownership, visibility, licensing, and source-specific actions;
 it does not flatten every remote object into a generic status or let an
@@ -115,6 +161,12 @@ implementations. A capability is recorded as unsupported or untested when the
 peer does not expose it; a successful HTTP exchange alone is not counted as
 working interoperability.
 
+For specialized software, acceptance means more than receiving an inbox
+document. The matrix checks wire delivery, the stock peer's native state, the
+human workflow exposed by Unfathomably FE, and the resulting update or delete
+lifecycle. The current specialized workflow results are recorded in
+[`docs/NATIVE_WORKFLOW_RUNTIME_AUDIT_2026-08-29.md`](docs/NATIVE_WORKFLOW_RUNTIME_AUDIT_2026-08-29.md).
+
 See [federation testing](FEDERATION_TESTING.md) for the peer matrix, supported
 directions, known stock limitations, and test commands.
 
@@ -132,6 +184,13 @@ Bridge availability is configuration-dependent. The instance API reports which
 adapters are actually enabled so clients do not have to infer support from a
 software version string.
 
+Linked protocol identities remain visible as identities, not pretend-local
+accounts. Local profiles can advertise their ActivityPub address and, when
+configured, their Nostr public key, Bluesky handle, and diaspora* address.
+Projection code preserves reply ancestry, media, mentions, reactions, and
+deletes where the destination protocol can represent them, while keeping
+protocol-specific limitations observable.
+
 ### Feeds and auxiliary discovery
 
 RSS and Atom sources, WordPress-style publishers, remote source actors,
@@ -139,6 +198,10 @@ FediBuzz event discovery, and administrator-approved FASP providers can extend
 local discovery. These integrations are paced and bounded. Results still use
 the normal fetch, origin, visibility, blocking, and moderation paths, and an
 unapproved provider is not queried.
+
+Optional Tor client routing supports configured `.onion` fetches and
+federation without making the instance a Tor exit node. Publishing an onion
+service remains an explicit operator deployment choice.
 
 ## Security and trust boundaries
 
@@ -176,6 +239,10 @@ demonstration federation node. Operator-facing facilities include:
 - remote host health and reachability tracking
 - stale actor, cached post, group discussion, job, application, and hashtag
   cleanup
+- reference-aware retention catalogues that distinguish locally meaningful
+  objects from disposable remote cache data
+- queue cooldowns, negative caching, and race-safe inserts that prevent a
+  failing remote object from amplifying into unbounded work
 - media proxying, attachment processing, backups, and archive jobs
 - Prometheus-compatible metrics and federation diagnostics
 - optional Meilisearch and OpenTranslate-compatible services
@@ -191,6 +258,11 @@ appropriate for their community.
 browser frontend. It owns the complete Worlds interface, group and source
 navigation, docked media, archive workflows, federation health views,
 translation controls, and presentation of Unfathomably-specific metadata.
+
+The paired frontend provides natural controls for shelves, chess boards,
+calendars, players, galleries, maps, model viewers, listings, projects, and
+coordination records. Capability metadata keeps those controls honest when the
+frontend is used with an older or partial Mastodon-compatible backend.
 
 Mastodon-compatible clients can use the common account, timeline, posting,
 notification, search, list, filter, conversation, and streaming APIs they
@@ -260,6 +332,7 @@ Their requirements and platform-specific commands are documented in
 | Operator and API documentation | [docs/README.md](docs/README.md) |
 | Federation capabilities | [FEDERATION.md](FEDERATION.md) |
 | Federation verification | [FEDERATION_TESTING.md](FEDERATION_TESTING.md) |
+| Native workflow runtime audit | [docs/NATIVE_WORKFLOW_RUNTIME_AUDIT_2026-08-29.md](docs/NATIVE_WORKFLOW_RUNTIME_AUDIT_2026-08-29.md) |
 | Worlds product contract | [docs/WORLDS_USER_EPICS_AND_STORIES.md](docs/WORLDS_USER_EPICS_AND_STORIES.md) |
 | Security reporting | [SECURITY.md](SECURITY.md) |
 | Release history | [CHANGELOG.md](CHANGELOG.md) |

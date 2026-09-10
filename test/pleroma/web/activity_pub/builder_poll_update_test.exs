@@ -60,6 +60,10 @@ defmodule Pleroma.Web.ActivityPub.BuilderPollUpdateTest do
 
     assert first["id"] == repeated["id"]
     refute first["id"] == other["id"]
+
+    first_uri = URI.parse(first["id"])
+    assert first_uri.path =~ ~r{/activities/[^/]+$}
+    assert is_nil(first_uri.fragment)
   end
 end
 

@@ -18,34 +18,50 @@
 defmodule Pleroma.Web.MastodonAPI.NativeObjectController do
   use Pleroma.Web, :controller
 
+  require Logger
+
+  alias Pleroma.User
+  alias Pleroma.Web.ActivityPub.ManyfoldModelPreview
   alias Pleroma.Web.ActivityPub.Marketplace
   alias Pleroma.Web.ActivityPub.NativeCatalog
+  alias Pleroma.Web.ActivityPub.NativeModelActor
   alias Pleroma.Web.ActivityPub.NativeObject
   alias Pleroma.Web.ActivityPub.NativeObjectLifecycle
   alias Pleroma.Web.ActivityPub.NativeObjectResolver
+  alias Pleroma.Web.ActivityPub.RoutePreview
+  alias Pleroma.Web.ActivityPub.Visibility
   alias Pleroma.Web.MastodonAPI.StatusView
   alias Pleroma.Web.Plugs.OAuthScopesPlug
   alias Pleroma.Web.Plugs.RateLimiter
-  alias Pleroma.User
   alias Pleroma.WorldObjectState
 
   plug(
     OAuthScopesPlug,
-    %{scopes: ["read:search"]} when action in [:catalog, :connectors, :resolve]
+    %{scopes: ["read:search"]} when action in [:catalog, :connectors, :model_preview, :resolve]
   )
 
-  plug(OAuthScopesPlug, %{scopes: ["write:statuses"]} when action in [:create, :transition])
   plug(
     OAuthScopesPlug,
-    %{scopes: ["read:statuses"]} when action in [:workspace_state, :workspace_states]
+    %{scopes: ["write:statuses"]} when action in [:create, :update, :transition]
+  )
+
+  plug(
+    OAuthScopesPlug,
+    %{scopes: ["read:statuses"]}
+    when action in [:workspace_state, :workspace_states]
   )
 
   plug(
     OAuthScopesPlug,
     %{scopes: ["write:statuses"]} when action in [:put_workspace_state, :delete_workspace_state]
   )
-  plug(RateLimiter, [name: :search] when action in [:catalog, :connectors, :resolve])
-  plug(RateLimiter, [name: :statuses_post] when action in [:create, :transition])
+
+  plug(
+    RateLimiter,
+    [name: :search] when action in [:catalog, :connectors, :model_preview, :resolve]
+  )
+
+  plug(RateLimiter, [name: :statuses_post] when action in [:create, :update, :transition])
 
   @doc "GET /api/v1/discovery/native-objects/catalog"
   def catalog(conn, params) do
@@ -113,9 +129,44 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectController do
     |> json(%{error: "Enter a complete HTTP(S) object URL"})
   end
 
+  @doc "GET /api/v1/discovery/native-objects/model-preview"
+  def model_preview(conn, %{"q" => source_url}) do
+    case ManyfoldModelPreview.fetch(source_url) do
+      {:ok, preview} ->
+        json(conn, Map.put(preview, :available, true))
+
+      {:error, :not_found} ->
+        conn |> put_status(:not_found) |> json(%{error: "Public model not found"})
+
+      {:error, _reason} ->
+        json(conn, %{available: false, reason: "unavailable"})
+    end
+  end
+
+  def model_preview(conn, _params) do
+    conn |> put_status(:unprocessable_entity) |> json(%{error: "Enter a public model URL"})
+  end
+
+  @doc "GET /api/v1/discovery/native-objects/:id/route-preview"
+  def route_preview(conn, %{"id" => id}) do
+    user = conn.assigns[:user]
+
+    with %Pleroma.Activity{} = activity <- Pleroma.Activity.get_by_id_with_object(id),
+         true <- Visibility.visible_for_user?(activity, user),
+         {:ok, preview} <- RoutePreview.fetch(activity) do
+      json(conn, Map.put(preview, :available, true))
+    else
+      nil -> conn |> put_status(:not_found) |> json(%{error: "Route not found"})
+      false -> conn |> put_status(:not_found) |> json(%{error: "Route not found"})
+      {:error, :not_found} -> json(conn, %{available: false, reason: "not_found"})
+      {:error, _reason} -> json(conn, %{available: false, reason: "unavailable"})
+    end
+  end
+
   @doc "POST /api/v1/discovery/native-objects"
   def create(%{assigns: %{user: user}} = conn, params) do
-    with {:ok, activity} <- NativeObject.create(user, params) do
+    with {:ok, activity} <- NativeObject.create(user, params),
+         {:ok, activity} <- NativeModelActor.maybe_provision(user, params, activity) do
       conn
       |> put_view(StatusView)
       |> render("show.json",
@@ -132,9 +183,38 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectController do
     end
   end
 
+  @doc "PUT /api/v1/discovery/native-objects/:id"
+  def update(%{assigns: %{user: user}} = conn, %{"id" => id} = params) do
+    case NativeObject.update(user, id, Map.delete(params, "id")) do
+      {:ok, activity} ->
+        conn
+        |> put_view(StatusView)
+        |> render("show.json",
+          activity: activity,
+          for: user,
+          as: :activity,
+          with_direct_conversation_id: true
+        )
+
+      {:error, :not_found} ->
+        conn |> put_status(:not_found) |> json(%{error: "Native object not found"})
+
+      {:error, :forbidden} ->
+        conn |> put_status(:forbidden) |> json(%{error: "You cannot edit this native object"})
+
+      {:error, reason} ->
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{error: public_error(reason)})
+    end
+  end
+
   @doc "PATCH /api/v1/discovery/native-objects/:id/state"
-  def transition(%{assigns: %{user: user}} = conn, %{"id" => id, "state" => state}) do
-    case NativeObjectLifecycle.transition(user, id, state) do
+  def transition(
+        %{assigns: %{user: user}} = conn,
+        %{"id" => id, "state" => state} = params
+      ) do
+    case NativeObjectLifecycle.transition(user, id, state, params["expected_updated_at"]) do
       {:ok, activity} ->
         conn
         |> put_view(StatusView)
@@ -155,6 +235,15 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectController do
 
       {:error, :invalid_state} ->
         conn |> put_status(:unprocessable_entity) |> json(%{error: "Invalid lifecycle state"})
+
+      {:error, {:stale_native_object, current_state, current_revision}} ->
+        conn
+        |> put_status(:conflict)
+        |> json(%{
+          error: "This item changed in another window. Review the latest state and try again.",
+          current_state: current_state,
+          current_updated_at: current_revision
+        })
 
       {:error, _reason} ->
         conn
@@ -191,7 +280,8 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectController do
     with %User{} = user <- User.get_cached_by_nickname_or_id(id, for: reading_user),
          :visible <- User.visible_for(user, reading_user) do
       json(conn, %{
-        states: Enum.map(WorldObjectState.list_public(user, params), &render_public_workspace_state/1)
+        states:
+          Enum.map(WorldObjectState.list_public(user, params), &render_public_workspace_state/1)
       })
     else
       _error -> conn |> put_status(:not_found) |> json(%{error: "Account not found"})
@@ -207,6 +297,9 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectController do
           allowed_states: WorldObjectState.allowed_states(entry.family)
         })
 
+      {:error, :stale_world_object_state} ->
+        stale_workspace_state_response(conn)
+
       {:error, changeset} ->
         conn
         |> put_status(:unprocessable_entity)
@@ -217,15 +310,37 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectController do
   @doc "DELETE /api/v1/discovery/native-objects/state"
   def delete_workspace_state(%{assigns: %{user: user}} = conn, params) do
     object_uri = params["object_uri"] || conn.body_params["object_uri"]
+    expected_updated_at = params["expected_updated_at"] || conn.body_params["expected_updated_at"]
 
-    case WorldObjectState.remove(user, object_uri) do
-      {:ok, _entry} -> json(conn, %{})
-      {:error, _reason} -> conn |> put_status(:unprocessable_entity) |> json(%{error: "Invalid object URI"})
+    case WorldObjectState.remove(user, object_uri, expected_updated_at) do
+      {:ok, _entry} ->
+        json(conn, %{})
+
+      {:error, :stale_world_object_state} ->
+        stale_workspace_state_response(conn)
+
+      {:error, _reason} ->
+        conn |> put_status(:unprocessable_entity) |> json(%{error: "Invalid object URI"})
     end
   end
 
+  defp stale_workspace_state_response(conn) do
+    conn
+    |> put_status(:conflict)
+    |> json(%{
+      error: "This item changed in another window. The latest state has been loaded; try again."
+    })
+  end
+
   defp public_error(reason) when is_binary(reason), do: reason
-  defp public_error(_reason), do: "The native object could not be created"
+
+  defp public_error(reason) do
+    Logger.warning(
+      "Native object operation failed: #{inspect(reason, limit: 20, printable_limit: 1_000)}"
+    )
+
+    "The native object could not be created"
+  end
 
   defp render_workspace_state(nil), do: nil
 

@@ -17,12 +17,13 @@
 #   * exercise account relationships, statuses, native book statuses, and Likes
 #   * prove native Review and compatibility Article semantic deduplication
 #   * exercise replies, Updates, Deletes, Blocks, and federated reports
+#   * prove shelves, progress, review publication, and removal in a real browser
 #   * keep unsupported Group and defederation behavior explicit
 #
 # This file intentionally does NOT contain:
 #
 #   * patched BookWyrm source or images
-#   * browser automation or production credentials
+#   * production credentials
 #   * synthetic activities substituted for BookWyrm model behavior
 #
 
@@ -30,18 +31,19 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FAMILY_HARNESS="$SCRIPT_DIR/unfathomably-gotosocial-smoke.sh"
+NATIVE_BROWSER_HELPER="$SCRIPT_DIR/unfathomably-native-workflow-browser.sh"
 
-if [ ! -f "$FAMILY_HARNESS" ]; then
-    printf 'Required account-federation harness not found: %s\n' "$FAMILY_HARNESS" >&2
+if [ ! -f "$FAMILY_HARNESS" ] || [ ! -f "$NATIVE_BROWSER_HELPER" ]; then
+    printf 'Required federation harness or native browser helper is missing\n' >&2
     exit 1
 fi
 
 export SMOKE_PREFIX="${SMOKE_PREFIX:-unfathomably-bookwyrm-smoke}"
 export BE_HOST="${BE_HOST:-unfathomably-bookwyrm.test}"
-export BE_PORT="${BE_PORT:-5031}"
+export BE_PORT="${BE_PORT:-5131}"
 export BE_DB_NAME="${BE_DB_NAME:-unfathomably_bookwyrm_smoke_be}"
 export GTS_HOST="${GTS_HOST:-bookwyrm-ref.test}"
-export GTS_PORT="${GTS_PORT:-5032}"
+export GTS_PORT="${GTS_PORT:-5132}"
 export GTS_APP_PORT=8000
 export GTS_LABEL=BookWyrm
 export GTS_USERNAME=reader
@@ -51,6 +53,9 @@ export BE_FEDERATION_PORT=443
 
 # shellcheck source=unfathomably-gotosocial-smoke.sh
 source "$FAMILY_HARNESS"
+
+# shellcheck source=unfathomably-native-workflow-browser.sh
+source "$NATIVE_BROWSER_HELPER"
 
 BOOKWYRM_SOURCE="${BOOKWYRM_SOURCE:-/home/jkfirth/unfathomably-smoke/reference/bookwyrm}"
 BOOKWYRM_IMAGE="${BOOKWYRM_IMAGE:-unfathomably-bookwyrm-smoke:0.9.1}"
@@ -67,6 +72,13 @@ BOOKWYRM_REDIS_ACTIVITY_PASSWORD="${BOOKWYRM_REDIS_ACTIVITY_PASSWORD:-bookwyrm-s
 BOOKWYRM_REDIS_BROKER_PASSWORD="${BOOKWYRM_REDIS_BROKER_PASSWORD:-bookwyrm-smoke-broker-password}"
 BOOKWYRM_PASSWORD="${BOOKWYRM_PASSWORD:-bookwyrm-smoke-password-12345}"
 BOOKWYRM_ACTOR="https://$GTS_HOST/user/$GTS_USERNAME"
+BOOKWYRM_FE_ROOT="${BOOKWYRM_FE_ROOT:-$SCRIPT_DIR/../../unfathomably-fe}"
+BOOKWYRM_FE_CONTAINER="${SMOKE_PREFIX}-fe"
+BOOKWYRM_FE_BUILD_ROOT="$WORK_DIR/unfathomably-fe-build"
+BOOKWYRM_FE_DIST="$WORK_DIR/unfathomably-fe-dist"
+BOOKWYRM_FE_CONFIG="$WORK_DIR/unfathomably-fe-nginx.conf"
+BOOKWYRM_BROWSER_DRIVER="$WORK_DIR/bookwyrm-browser.cjs"
+BOOKWYRM_PLAYWRIGHT_VERSION="${BOOKWYRM_PLAYWRIGHT_VERSION:-1.62.1}"
 
 BOOKWYRM_ENV=(
     -e "DOMAIN=$GTS_HOST"
@@ -104,11 +116,17 @@ BOOKWYRM_ENV=(
 cleanup_bookwyrm_smoke() {
     local status="$?"
 
+    if [ "$status" -ne 0 ]; then
+        docker logs "$GTS_CONTAINER" >&2 || true
+        docker logs "$BOOKWYRM_WORKER_CONTAINER" >&2 || true
+    fi
+
     if [ "$KEEP_CONTAINERS" = "1" ]; then
         cleanup "$status"
     fi
 
     docker rm -f \
+        "$BOOKWYRM_FE_CONTAINER" \
         "$BOOKWYRM_WORKER_CONTAINER" \
         "$BOOKWYRM_REDIS_BROKER_CONTAINER" \
         "$BOOKWYRM_REDIS_ACTIVITY_CONTAINER" \
@@ -319,6 +337,338 @@ PY
     fail "Follower-only BookWyrm status leaked into Unfathomably's public timeline"
 }
 
+write_bookwyrm_browser_driver() {
+    cat >"$BOOKWYRM_BROWSER_DRIVER" <<'EOF'
+/*
+ * BookWyrm human-workflow browser driver
+ * ---------------------------------------
+ *
+ * This disposable driver uses the visible Unfathomably reader workflow. The
+ * parent harness separately verifies authoritative BookWyrm application state.
+ */
+
+const { chromium } = require('playwright');
+const { createNativeWorkflowAudit } = require(process.env.NATIVE_WORKFLOW_CONTRACT);
+
+const site = process.env.NATIVE_WORKFLOW_SITE;
+const token = process.env.BOOKWYRM_TOKEN;
+const bookUri = process.env.BOOKWYRM_BOOK_URI;
+const bookTitle = process.env.BOOKWYRM_BOOK_TITLE;
+const reviewText = process.env.BOOKWYRM_REVIEW_TEXT;
+
+const asJson = async (response) => {
+  const text = await response.text();
+  try {
+    return JSON.parse(text);
+  } catch (_error) {
+    throw new Error(`Expected JSON from ${response.url()}, received ${text.slice(0, 200)}`);
+  }
+};
+
+const requestPath = (response) => new URL(response.url()).pathname;
+
+const main = async () => {
+  if (!site || !token || !bookUri || !bookTitle || !reviewText) {
+    throw new Error('BookWyrm browser workflow environment is incomplete');
+  }
+
+  const verifyResponse = await fetch(`${site}/api/v1/accounts/verify_credentials`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  if (!verifyResponse.ok) throw new Error(`Credential verification returned ${verifyResponse.status}`);
+  const account = await verifyResponse.json();
+
+  const authToken = {
+    access_token: token,
+    token_type: 'Bearer',
+    scope: 'read write follow push admin',
+    created_at: Math.floor(Date.now() / 1000),
+    me: account.url,
+  };
+  const auth = {
+    tokens: { [token]: authToken },
+    users: { [account.url]: { id: String(account.id), url: account.url, access_token: token } },
+    me: account.url,
+  };
+
+  const browser = await chromium.launch({ headless: true });
+  // The disposable smoke network uses its own short-lived CA. Production
+  // browsers must never bypass certificate validation; this isolated context
+  // explicitly trusts only the test topology exercised by the harness.
+  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  await context.addInitScript(({ serializedAuth, me }) => {
+    localStorage.setItem('soapbox:auth', serializedAuth);
+    sessionStorage.setItem('soapbox:auth:me', me);
+  }, { serializedAuth: JSON.stringify(auth), me: account.url });
+
+  const page = await context.newPage();
+  const audit = createNativeWorkflowAudit(page, 'bookwyrm');
+  const browserErrors = [];
+  const httpErrors = [];
+  const serverErrors = [];
+  const expectedHttpErrors = [];
+  const webSockets = [];
+
+  page.on('console', (message) => {
+    const text = message.text();
+
+    if (message.type() === 'error' && !text.includes('status of 409 (Conflict)')) {
+      browserErrors.push(text);
+    }
+  });
+  page.on('pageerror', (error) => browserErrors.push(String(error)));
+  page.on('response', (response) => {
+    if (response.status() === 409 && requestPath(response) === '/api/v1/book_shelves') {
+      expectedHttpErrors.push(`${response.status()} ${response.url()}`);
+    } else if (response.status() >= 400) httpErrors.push(`${response.status()} ${response.url()}`);
+    if (response.status() >= 500) serverErrors.push(`${response.status()} ${response.url()}`);
+  });
+  page.on('websocket', (socket) => {
+    webSockets.push(socket.url());
+    socket.on('socketerror', (error) => browserErrors.push(`WebSocket ${socket.url()}: ${error}`));
+  });
+
+  try {
+    const statusCountBefore = Number(account.statuses_count || 0);
+    const waitForShelf = async (predicate, description) => {
+      for (let attempt = 0; attempt < 60; attempt += 1) {
+        const shelves = await asJson(await fetch(`${site}/api/v1/book_shelves`, {
+          headers: { authorization: `Bearer ${token}` },
+        }));
+        const entry = (shelves.shelves || [])
+          .flatMap(shelf => shelf.items || [])
+          .find(item => item.book_uri === bookUri);
+        if (predicate(entry, shelves)) return { entry, shelves };
+        await page.waitForTimeout(250);
+      }
+      throw new Error(`Shelf state did not converge after ${description}`);
+    };
+    const resolvedPath = `/worlds/books?view=search&resolve=${encodeURIComponent(bookUri)}`;
+    await page.goto(`${site}${resolvedPath}`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.getByText(bookTitle, { exact: true }).first().waitFor({ timeout: 90000 });
+    audit.pass('discover-catalog-book');
+
+    const wantToRead = page.getByRole('button', { name: 'Want to read' }).first();
+    await audit.requireVisibleControl('Want to read', wantToRead);
+    await audit.requireNaturalInstrument('reading shelf', wantToRead);
+    await wantToRead.click();
+    await page.getByRole('button', { name: 'Start reading' }).first().waitFor({ timeout: 30000 });
+    await waitForShelf(entry => entry?.shelf === 'to-read', 'choosing Want to read');
+
+    let credentials = await asJson(await fetch(`${site}/api/v1/accounts/verify_credentials`, {
+      headers: { authorization: `Bearer ${token}` },
+    }));
+    if (Number(credentials.statuses_count || 0) !== statusCountBefore) {
+      throw new Error('Adding a shelf entry unexpectedly published a status');
+    }
+    await audit.directPass('add-to-shelf-without-posting');
+
+    await page.goto(`${site}/worlds/books?view=library`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.getByText(bookTitle, { exact: true }).first().waitFor({ timeout: 60000 });
+
+    const startReading = page.getByRole('button', { name: 'Start reading' }).first();
+    await audit.requireVisibleControl('Start reading', startReading);
+    await startReading.click();
+    await page.getByRole('button', { name: 'Finish reading' }).first().waitFor({ timeout: 30000 });
+    await waitForShelf(entry => entry?.shelf === 'reading', 'starting the book');
+
+    const progress = page.getByLabel('Reading progress').first();
+    const saveProgress = page.getByRole('button', { name: 'Save progress' }).first();
+    await audit.requireVisibleControl('Reading progress', progress);
+    const readingProgress = progress.locator(
+      'xpath=ancestor::*[.//button[normalize-space()="Save progress"]][1]',
+    );
+    await audit.requireNaturalInstrument('reading progress', readingProgress);
+    await progress.focus();
+    await progress.press('Home');
+    for (let percent = 0; percent < 25; percent += 1) await progress.press('ArrowRight');
+    await audit.requireVisibleControl('Save progress', saveProgress);
+    await saveProgress.click();
+    await waitForShelf(
+      entry => entry?.shelf === 'reading' && entry.progress === 25 && entry.progress_mode === 'percent',
+      'saving 25 percent progress',
+    );
+
+    const shelves = await asJson(await fetch(`${site}/api/v1/book_shelves`, {
+      headers: { authorization: `Bearer ${token}` },
+    }));
+    const readingEntry = (shelves.shelves || [])
+      .flatMap(shelf => shelf.items || [])
+      .find(entry => entry.book_uri === bookUri);
+    if (!readingEntry || readingEntry.shelf !== 'reading' || readingEntry.progress !== 25 || readingEntry.progress_mode !== 'percent') {
+      throw new Error('Visible reading progress did not reach the private shelf API');
+    }
+
+    credentials = await asJson(await fetch(`${site}/api/v1/accounts/verify_credentials`, {
+      headers: { authorization: `Bearer ${token}` },
+    }));
+    if (Number(credentials.statuses_count || 0) !== statusCountBefore) {
+      throw new Error('Reading progress unexpectedly published a status');
+    }
+    await audit.directPass('track-progress-without-posting');
+
+    const concurrentPage = await context.newPage();
+    concurrentPage.on('console', (message) => {
+      const text = message.text();
+
+      // Chromium duplicates the deliberately provoked optimistic-lock conflict
+      // as a pathless console error. The response listener below still proves
+      // that exactly one expected conflict came from the shelf endpoint.
+      if (message.type() === 'error' && !text.includes('status of 409 (Conflict)')) {
+        browserErrors.push(text);
+      }
+    });
+    concurrentPage.on('pageerror', (error) => browserErrors.push(String(error)));
+    concurrentPage.on('response', (response) => {
+      if (response.status() === 409 && requestPath(response) === '/api/v1/book_shelves') {
+        expectedHttpErrors.push(`${response.status()} ${response.url()}`);
+      } else if (response.status() >= 400) httpErrors.push(`${response.status()} ${response.url()}`);
+      if (response.status() >= 500) serverErrors.push(`${response.status()} ${response.url()}`);
+    });
+    concurrentPage.on('websocket', (socket) => {
+      webSockets.push(socket.url());
+      socket.on('socketerror', (error) => browserErrors.push(`WebSocket ${socket.url()}: ${error}`));
+    });
+
+    await concurrentPage.goto(`${site}/worlds/books?view=library`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await concurrentPage.getByText(bookTitle, { exact: true }).first().waitFor({ timeout: 60000 });
+
+    const concurrentProgressToggle = concurrentPage.getByRole('button', { name: 'Update progress' }).first();
+    await audit.requireVisibleControl('Update progress in the second tab', concurrentProgressToggle);
+    await concurrentProgressToggle.click();
+
+    const concurrentProgress = concurrentPage.getByLabel('Reading progress').first();
+    const concurrentSave = concurrentPage.getByRole('button', { name: 'Save progress' }).first();
+    await audit.requireVisibleControl('Reading progress in the second tab', concurrentProgress);
+    await progress.fill('60');
+    await concurrentProgress.fill('65');
+
+    const primaryResponsePromise = page.waitForResponse(
+      response => requestPath(response) === '/api/v1/book_shelves' && response.request().method() === 'POST',
+      { timeout: 30000 },
+    );
+    const concurrentResponsePromise = concurrentPage.waitForResponse(
+      response => requestPath(response) === '/api/v1/book_shelves' && response.request().method() === 'POST',
+      { timeout: 30000 },
+    );
+    audit.allowConsoleErrorOnce('Failed to load resource: the server responded with a status of 409 (Conflict)');
+    await Promise.all([saveProgress.click(), concurrentSave.click()]);
+    const concurrentResponses = await Promise.all([primaryResponsePromise, concurrentResponsePromise]);
+    const concurrencyStatuses = concurrentResponses.map(response => response.status()).sort();
+    if (concurrencyStatuses.join(',') !== '200,409') {
+      throw new Error(`Concurrent reading updates returned ${concurrencyStatuses.join(',')} instead of one success and one conflict`);
+    }
+
+    const failedPage = concurrentResponses[0].status() === 409 ? page : concurrentPage;
+    await failedPage.getByRole('alert').getByText('Your reading state changed elsewhere.', { exact: false }).waitFor({ timeout: 30000 });
+    const retryProgress = failedPage.getByLabel('Reading progress').first();
+    await retryProgress.fill('70');
+    const retryResponsePromise = failedPage.waitForResponse(
+      response => requestPath(response) === '/api/v1/book_shelves' && response.request().method() === 'POST',
+      { timeout: 30000 },
+    );
+    await failedPage.getByRole('button', { name: 'Save progress' }).first().click();
+    const retryResponse = await retryResponsePromise;
+    if (retryResponse.status() !== 200) throw new Error(`Reading-state retry returned ${retryResponse.status()}`);
+    await waitForShelf(
+      entry => entry?.shelf === 'reading' && entry.progress === 70 && entry.progress_mode === 'percent',
+      'retrying after a simultaneous-tab conflict',
+    );
+
+    const reviewLink = page.getByRole('link', { name: 'Review' }).first();
+    await audit.requireVisibleControl('Review book', reviewLink);
+    await reviewLink.click();
+    const publishReview = page.getByRole('button', { name: 'Publish review' });
+    await publishReview.waitFor({ timeout: 60000 });
+    const rating = page.getByRole('button', { name: '4 out of 5 stars' });
+    const review = page.getByLabel('Your review');
+    const reviewEditor = review.locator('xpath=ancestor::form[1]');
+    await audit.requireNaturalInstrument('review editor', reviewEditor);
+    await audit.requireVisibleControl('Book rating', rating);
+    await rating.click();
+    await audit.requireVisibleControl('Book review', review);
+    await review.fill(reviewText);
+    const responsePromise = page.waitForResponse(
+      response => requestPath(response) === '/api/v1/discovery/native-objects'
+        && response.request().method() === 'POST',
+      { timeout: 30000 },
+    );
+    await audit.requireVisibleControl('Publish review', publishReview);
+    const reviewStreamCheckpoint = audit.streamCheckpoint();
+    await publishReview.click();
+    const created = await asJson(await responsePromise);
+
+    credentials = await asJson(await fetch(`${site}/api/v1/accounts/verify_credentials`, {
+      headers: { authorization: `Bearer ${token}` },
+    }));
+    if (Number(credentials.statuses_count || 0) !== statusCountBefore + 1) {
+      throw new Error('The visible review workflow did not publish exactly one status');
+    }
+    await audit.requireStreamUpdate(reviewStreamCheckpoint, 'published book review');
+    await audit.directPass('publish-deliberate-review');
+
+    await page.goto(`${site}/worlds/books?view=library`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.getByText(bookTitle, { exact: true }).first().waitFor({ timeout: 60000 });
+    const removeBook = page.getByRole('button', { name: 'Remove from my books' }).first();
+    await audit.requireVisibleControl('Remove from my books', removeBook);
+    await removeBook.click();
+    await waitForShelf(entry => !entry, 'removing the book');
+    await page.getByText('Your shelves are ready', { exact: true }).waitFor({ timeout: 30000 });
+
+    const emptyShelves = await asJson(await fetch(`${site}/api/v1/book_shelves`, {
+      headers: { authorization: `Bearer ${token}` },
+    }));
+    if (emptyShelves.total !== 0) throw new Error('Removing the book did not empty the disposable library');
+
+    audit.pass('remove-from-library');
+    audit.finish([
+      'discover-catalog-book',
+      'add-to-shelf-without-posting',
+      'track-progress-without-posting',
+      'publish-deliberate-review',
+      'remove-from-library',
+    ]);
+    await page.waitForTimeout(1000);
+    process.stdout.write(JSON.stringify({
+      browserErrors,
+      created,
+      concurrencyStatuses,
+      expectedHttpErrors,
+      httpErrors,
+      reviewText,
+      serverErrors,
+      statusCountBefore,
+      webSockets,
+    }));
+  } catch (error) {
+    const bodyText = await page.locator('body').innerText().catch(() => '');
+    console.error(JSON.stringify({
+      bookWyrmBrowserFailure: {
+        bodyText: bodyText.slice(0, 4000),
+        browserErrors,
+        error: String(error),
+        expectedHttpErrors,
+        httpErrors,
+        serverErrors,
+        url: page.url(),
+        webSockets,
+      },
+    }));
+    throw error;
+  } finally {
+    await browser.close();
+  }
+};
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+
+/* end of bookwyrm-browser.cjs */
+EOF
+}
+
 run_bookwyrm_smoke() {
     local webfinger actor work
     local be_credentials alice_ap_id alice_in_bookwyrm
@@ -330,6 +680,7 @@ run_bookwyrm_smoke() {
     local bw_comment_text bw_comment_data bw_comment_uri be_comment_id
     local private_text private_data private_uri be_private_id
     local be_report_text bw_report_text
+    local browser_result browser_review_text
 
     ensure_bookwyrm_image
     write_be_secret
@@ -420,7 +771,7 @@ run_bookwyrm_smoke() {
     be_native_status="$(http_form GET "$BE_BASE/api/v1/statuses/$be_native_id" "$ALICE_TOKEN" 200)"
     json_assert "$be_native_status" \
         "data.get('uri') == '$native_uri' and data.get('account', {}).get('statuses_count') == 1 and data.get('pleroma', {}).get('native', {}).get('type') == 'Review' and data.get('pleroma', {}).get('native', {}).get('class') == 'status' and data.get('pleroma', {}).get('native', {}).get('controls') == ['open'] and str(data.get('pleroma', {}).get('native', {}).get('fields', {}).get('rating')) in ['4.5', '4.50'] and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('in_reply_to_book') == '$edition_uri'" \
-        "Unfathomably did not preserve and classify BookWyrm Review metadata"
+        "Unfathomably did not preserve and classify BookWyrm Review metadata: $be_native_status"
 
     #
     # BookWyrm intentionally ignores unrelated top-level Notes. A reply to an
@@ -441,11 +792,47 @@ run_bookwyrm_smoke() {
 
     log "Updating the native Review"
     native_updated_text="$native_text updated"
-    bookwyrm_shell "from bookwyrm import models; review=models.Status.objects.select_subclasses().get(remote_id='$native_uri'); review.content='$native_updated_text'; review.save()" >/dev/null
+    bookwyrm_shell "from django.utils import timezone; from bookwyrm import models; review=models.Status.objects.select_subclasses().get(remote_id='$native_uri'); review.content='$native_updated_text'; review.edited_date=timezone.now(); review.save()" >/dev/null
     poll_json_assert \
         "http_form GET '$BE_BASE/api/v1/statuses/$be_native_id' '$ALICE_TOKEN' 200" \
         "'$native_updated_text' in (data.get('content') or '')" \
         "Unfathomably did not apply the BookWyrm Review Update" >/dev/null
+
+    log "Building the current Unfathomably FE for the native reader workflow"
+    write_bookwyrm_browser_driver
+    native_workflow_prepare_frontend \
+        "$BOOKWYRM_FE_ROOT" \
+        "$BOOKWYRM_FE_BUILD_ROOT" \
+        "$BOOKWYRM_FE_DIST"
+    native_workflow_write_gateway \
+        "$BOOKWYRM_FE_CONFIG" \
+        "$BE_PROXY_CONTAINER" \
+        "$BE_HOST"
+    native_workflow_start_frontend \
+        "$BOOKWYRM_FE_CONTAINER" \
+        "$NETWORK" \
+        "$BOOKWYRM_FE_DIST" \
+        "$BOOKWYRM_FE_CONFIG"
+    native_workflow_wait_frontend "$BOOKWYRM_FE_CONTAINER"
+
+    log "Tracking and reviewing the stock BookWyrm edition through the visible reader workflow"
+    browser_review_text="Browser review $(basename "$WORK_DIR")"
+    browser_result="$(native_workflow_run_browser \
+        "$NETWORK" \
+        "http://$BOOKWYRM_FE_CONTAINER:8080" \
+        "$BOOKWYRM_BROWSER_DRIVER" \
+        "$BOOKWYRM_PLAYWRIGHT_VERSION" \
+        "mcr.microsoft.com/playwright:v${BOOKWYRM_PLAYWRIGHT_VERSION}-noble" \
+        -e "BOOKWYRM_TOKEN=$ALICE_TOKEN" \
+        -e "BOOKWYRM_BOOK_URI=$edition_uri" \
+        -e 'BOOKWYRM_BOOK_TITLE=Alien federation edition' \
+        -e "BOOKWYRM_REVIEW_TEXT=$browser_review_text")"
+    json_assert "$browser_result" \
+        'data.get("created", {}).get("id") and data.get("statusCountBefore") is not None and data.get("concurrencyStatuses") == [200, 409] and len(data.get("expectedHttpErrors") or []) == 1 and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+        "The BookWyrm reader workflow did not complete cleanly in the browser"
+    poll_bookwyrm_value \
+        "from bookwyrm import models; print(models.Review.objects.filter(user__remote_id='$alice_ap_id', content__contains='$browser_review_text', deleted=False, book__remote_id='$edition_uri').count())" \
+        1 "BookWyrm did not retain the review published through the visible Unfathomably workflow"
 
     log "Testing Likes and Undo Likes in both directions"
     http_form POST "$BE_BASE/api/v1/statuses/$be_native_id/favourite" "$ALICE_TOKEN" 200 >/dev/null
@@ -580,8 +967,12 @@ Covered against stock BookWyrm:
 * supported: Blocks and Undo Blocks in both directions
 * supported: federated moderation reports are received in both directions
 * supported: UI metadata classifies Review as a native status with only the honest open control
+* supported: a real browser resolves a stock edition, tracks shelf and progress state without publishing extra statuses, publishes one review retained as native BookWyrm state, and removes the shelf entry
 * not_supported: BookWyrm does not expose Group-specific follow or group-unfollow semantics
 * not_supported: BookWyrm does not receive a durable signal that a remote server defederated it
+NATIVE_WORKFLOW_RESULT platform=bookwyrm wire=passed remote_application_state=passed human_workflow=passed lifecycle=passed
+NATIVE_LIFECYCLE_RESULT platform=bookwyrm streaming=passed edits=passed errors=passed retries=passed deletes=passed concurrency=passed
+NATIVE_ORIGINATION_RESULT platform=bookwyrm local_authoring=passed stock_application_state=passed lifecycle=passed
 EOF
 }
 

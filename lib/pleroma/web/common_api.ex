@@ -248,10 +248,19 @@ defmodule Pleroma.Web.CommonAPI do
          {_, %Object{} = object, _} <-
            {:find_object, Object.normalize(activity, fetch: false), activity},
          true <- User.privileged?(user, :messages_delete) || user.ap_id == object.data["actor"],
-         {_, {:ok, _}} <- {:cancel_jobs, maybe_cancel_jobs(activity)},
-         {:ok, delete_data, _} <- Builder.delete(user, object.data["id"]),
-         delete_opts = delete_pipeline_opts(activity),
+         {_, {:ok, delivery_outcome_uncertain?}} <-
+           {:cancel_jobs, maybe_cancel_jobs(activity)},
+         {:ok, delete_data, _} <-
+           Builder.delete(user, object.data["id"], bcc: activity.data["bcc"]),
+         {:ok, delete_data} <-
+           Pleroma.Web.ActivityPub.Marketplace.add_peer_recipients(delete_data, object.data),
+         delete_opts =
+           activity
+           |> delete_pipeline_opts(delivery_outcome_uncertain?)
+           |> Keyword.put(:deleted_activity_id, activity.id),
          {:ok, delete, _} <- Pipeline.common_pipeline(delete_data, delete_opts) do
+      Pleroma.Web.ActivityPub.NativeModelActor.maybe_delete(object)
+
       if User.privileged?(user, :messages_delete) and user.ap_id != object.data["actor"] do
         action =
           if object.data["type"] == "ChatMessage" do
@@ -295,11 +304,14 @@ defmodule Pleroma.Web.CommonAPI do
   # A Delete is useful only after a peer has accepted the object. Existing
   # rows are conservatively backfilled as federated, while new rows acquire
   # this state from the publisher after a successful remote response.
-  defp delete_pipeline_opts(%Activity{local: true, federated: false}) do
+  defp delete_pipeline_opts(
+         %Activity{local: true, federated: false},
+         false
+       ) do
     [local: true, do_not_federate: true]
   end
 
-  defp delete_pipeline_opts(_activity), do: [local: true]
+  defp delete_pipeline_opts(_activity, _delivery_outcome_uncertain?), do: [local: true]
 
   def repeat(id, user, params \\ %{}) do
     with %Activity{data: %{"type" => "Create"}} = activity <- repeat_target_activity(id),
@@ -1003,7 +1015,8 @@ defmodule Pleroma.Web.CommonAPI do
          :ok <- validate_update_transitions(orig_object, changes),
          {:ok, new_object} <- make_update_data(user, orig_object, changes),
          {:ok, update_data, _} <- Builder.update(user, new_object),
-         {:ok, update, _} <- Pipeline.common_pipeline(update_data, local: true) do
+         {:ok, update, _} <- Pipeline.common_pipeline(update_data, local: true),
+         :ok <- Utils.maybe_handle_group_updates(update) do
       {:ok, update}
     else
       {:error, _reason} = error -> error
@@ -1082,6 +1095,7 @@ defmodule Pleroma.Web.CommonAPI do
   defp make_update_data(user, orig_object, changes) do
     kept_params = %{
       visibility: Visibility.get_visibility(orig_object),
+      group_ids: Addressing.addressed_group_ap_ids(orig_object.data),
       in_reply_to_id:
         with replied_id when is_binary(replied_id) <- orig_object.data["inReplyTo"],
              %Activity{id: activity_id} <- Activity.get_create_by_object_ap_id(replied_id) do
@@ -1287,15 +1301,41 @@ defmodule Pleroma.Web.CommonAPI do
     end
   end
 
-  defp maybe_cancel_jobs(%Activity{data: %{"id" => ap_id}}) when is_binary(ap_id) do
-    Oban.Job
-    |> where([j], j.worker == "Pleroma.Workers.PublisherWorker")
-    |> where([j], j.args["op"] == "publish_one")
-    |> where([j], j.args["params"]["id"] == ^ap_id)
-    |> Oban.cancel_all_jobs()
+  defp maybe_cancel_jobs(%Activity{id: activity_id, data: %{"id" => ap_id}})
+       when is_binary(ap_id) do
+    query =
+      Oban.Job
+      |> where([j], j.worker == "Pleroma.Workers.PublisherWorker")
+      |> where([j], j.args["op"] == "publish_one")
+      |> where([j], j.args["params"]["id"] == ^ap_id)
+
+    # An executing HTTP delivery may have committed remotely before Oban can
+    # stop its local worker. Its outcome is therefore uncertain, and the
+    # compensating activity must still be sent so a peer cannot retain a post
+    # which disappeared locally. Jobs that never started remain safe to cancel
+    # without advertising an unnecessary Delete.
+    executing_delivery? =
+      query
+      |> where([j], j.state == "executing")
+      |> Repo.exists?()
+
+    {:ok, _cancelled_count} = Oban.cancel_all_jobs(query)
+
+    attempted_delivery? =
+      query
+      |> where([j], j.attempt > 0)
+      |> Repo.exists?()
+
+    persisted_delivery? =
+      match?(
+        %Activity{federated: true},
+        Activity.get_by_id(activity_id, filter: [])
+      )
+
+    {:ok, executing_delivery? or attempted_delivery? or persisted_delivery?}
   end
 
-  defp maybe_cancel_jobs(_), do: {:ok, 0}
+  defp maybe_cancel_jobs(_), do: {:ok, false}
 
   defp activity_is_public(activity) do
     with false <- Visibility.is_public?(activity) do
@@ -1519,7 +1559,8 @@ defmodule Pleroma.Web.CommonAPI do
     with orig_object <- Object.normalize(orig_activity),
          {:ok, new_object} <- make_update_event_data(user, orig_object, changes, location),
          {:ok, update_data, _} <- Builder.update(user, new_object),
-         {:ok, update, _} <- Pipeline.common_pipeline(update_data, local: true) do
+         {:ok, update, _} <- Pipeline.common_pipeline(update_data, local: true),
+         :ok <- Utils.maybe_handle_group_updates(update) do
       {:ok, update}
     else
       _ -> {:error, nil}
@@ -1529,6 +1570,7 @@ defmodule Pleroma.Web.CommonAPI do
   defp make_update_event_data(user, orig_object, changes, location) do
     kept_params = %{
       visibility: Visibility.get_visibility(orig_object),
+      group_ids: Pleroma.Web.ActivityPub.Addressing.addressed_group_ap_ids(orig_object.data),
       in_reply_to_id:
         with replied_id when is_binary(replied_id) <- orig_object.data["inReplyTo"],
              %Activity{id: activity_id} <- Activity.get_create_by_object_ap_id(replied_id) do

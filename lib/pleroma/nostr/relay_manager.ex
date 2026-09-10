@@ -18,8 +18,11 @@
 defmodule Pleroma.Nostr.RelayManager do
   use GenServer
 
+  require Logger
+
   alias Pleroma.Config
   alias Pleroma.Nostr
+  alias Pleroma.Nostr.Bridge
   alias Pleroma.Nostr.Identity
   alias Pleroma.Nostr.Protocol
   alias Pleroma.Nostr.RelayConnection
@@ -30,6 +33,14 @@ defmodule Pleroma.Nostr.RelayManager do
 
   def sync_now do
     if Process.whereis(__MODULE__), do: GenServer.cast(__MODULE__, :sync)
+    :ok
+  end
+
+  def refresh_connection(relay_url) when is_binary(relay_url) do
+    if Process.whereis(__MODULE__) do
+      GenServer.cast(__MODULE__, {:refresh_connection, relay_url})
+    end
+
     :ok
   end
 
@@ -52,7 +63,7 @@ defmodule Pleroma.Nostr.RelayManager do
   @impl true
   def init(_opts) do
     send(self(), :sync)
-    {:ok, %{refresh_timer: nil}}
+    {:ok, %{refresh_timer: nil, refreshing: MapSet.new()}}
   end
 
   @impl true
@@ -63,16 +74,37 @@ defmodule Pleroma.Nostr.RelayManager do
 
   def handle_cast(:sync, state), do: {:noreply, state}
 
+  def handle_cast({:refresh_connection, relay_url}, state) do
+    {:noreply, start_subscription_refresh(relay_url, state)}
+  end
+
   @impl true
   def handle_info(:sync, state) do
-    sync_relays(false)
+    state = sync_relays(false, state)
     Process.send_after(self(), :sync, refresh_interval())
     {:noreply, state}
   end
 
   def handle_info(:refresh_subscriptions, state) do
-    sync_relays(true)
+    state = sync_relays(true, state)
     {:noreply, %{state | refresh_timer: nil}}
+  end
+
+  def handle_info({:subscription_filters, relay_url, result}, state) do
+    state = %{state | refreshing: MapSet.delete(state.refreshing, relay_url)}
+
+    case result do
+      {:ok, filters} when is_list(filters) ->
+        refresh_if_connected(relay_url, filters)
+
+      {:error, reason} ->
+        Logger.warning("Could not refresh Nostr relay subscriptions",
+          relay: relay_url,
+          reason: inspect(reason)
+        )
+    end
+
+    {:noreply, state}
   end
 
   def ensure_connection(relay_url) do
@@ -82,6 +114,7 @@ defmodule Pleroma.Nostr.RelayManager do
           :ok
 
         [] ->
+          Logger.info("Starting missing Nostr relay connection", relay: relay_url)
           DynamicSupervisor.start_child(@supervisor, {RelayConnection, relay_url})
       end
     end
@@ -93,7 +126,7 @@ defmodule Pleroma.Nostr.RelayManager do
     :exit, _reason -> :ok
   end
 
-  defp sync_relays(refresh_subscriptions?) do
+  defp sync_relays(refresh_subscriptions?, state) do
     relays =
       Identity.all_relay_urls()
       |> Kernel.++(Nostr.configured_relays())
@@ -101,20 +134,71 @@ defmodule Pleroma.Nostr.RelayManager do
       |> Enum.filter(&Nostr.allowed_relay?/1)
       |> Enum.uniq()
 
-    Enum.each(relays, fn relay_url ->
+    Enum.reduce(relays, state, fn relay_url, state ->
       ensure_connection(relay_url)
 
       if refresh_subscriptions? do
-        refresh_if_connected(relay_url)
+        start_subscription_refresh(relay_url, state)
+      else
+        state
       end
     end)
   rescue
-    _ -> :ok
+    _ -> state
   end
 
-  defp refresh_if_connected(relay_url) do
+  defp start_subscription_refresh(relay_url, state) do
+    if relay_connected?(relay_url) and not MapSet.member?(state.refreshing, relay_url) do
+      manager = self()
+
+      case Task.Supervisor.start_child(
+             Pleroma.TaskSupervisor,
+             subscription_refresh_task(manager, relay_url)
+           ) do
+        {:ok, _pid} ->
+          %{state | refreshing: MapSet.put(state.refreshing, relay_url)}
+
+        {:error, reason} ->
+          Logger.warning("Could not start Nostr subscription refresh",
+            relay: relay_url,
+            reason: inspect(reason)
+          )
+
+          state
+      end
+    else
+      state
+    end
+  end
+
+  defp subscription_refresh_task(manager, relay_url) do
+    fn -> refresh_subscription_filters(manager, relay_url) end
+  end
+
+  defp refresh_subscription_filters(manager, relay_url) do
+    result =
+      try do
+        {:ok, Bridge.filters_for_relay(relay_url)}
+      rescue
+        exception -> {:error, Exception.message(exception)}
+      catch
+        kind, reason -> {:error, {kind, reason}}
+      end
+
+    send(manager, {:subscription_filters, relay_url, result})
+  end
+
+  defp relay_connected?(relay_url) do
+    Registry.lookup(Pleroma.Nostr.ProcessRegistry, {:relay, relay_url}) != []
+  rescue
+    _ -> false
+  catch
+    :exit, _reason -> false
+  end
+
+  defp refresh_if_connected(relay_url, filters) do
     case Registry.lookup(Pleroma.Nostr.ProcessRegistry, {:relay, relay_url}) do
-      [{_pid, _value}] -> RelayConnection.refresh(relay_url)
+      [{_pid, _value}] -> RelayConnection.refresh(relay_url, filters)
       [] -> :ok
     end
   rescue

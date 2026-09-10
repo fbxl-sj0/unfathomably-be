@@ -18,6 +18,8 @@ defmodule Pleroma.Diaspora.Bridge do
   import Ecto.Query
 
   alias Pleroma.Activity
+  alias Pleroma.Diaspora
+  alias Pleroma.Diaspora.Fetcher
   alias Pleroma.Diaspora.Identities
   alias Pleroma.Diaspora.Protocol
   alias Pleroma.Diaspora.Record
@@ -27,16 +29,20 @@ defmodule Pleroma.Diaspora.Bridge do
   alias Pleroma.Repo
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.ActivityPub
+  alias Pleroma.Web.ActivityPub.Builder
+  alias Pleroma.Web.ActivityPub.Pipeline
+  alias Pleroma.Web.ActivityPub.Utils
+  alias Pleroma.Web.ActivityPub.Visibility
   alias Pleroma.Web.CommonAPI
   alias Pleroma.Web.CommonAPI.ActivityDraft
 
   def receive_public(envelope) do
-    with true <- Pleroma.Diaspora.enabled?(),
+    with true <- Diaspora.enabled?(),
          {:ok, data, raw_xml} <- Protocol.parse_public_envelope(envelope),
          true <- data["type"] != "contact" and relevant?(data),
          true <- valid_envelope_author?(data),
-         {:ok, stored} <- Store.put(data, raw_xml),
-         :ok <- maybe_translate(data, stored) do
+         :ok <- ensure_reshare_root(data),
+         :ok <- persist_and_translate(data, raw_xml) do
       :ok
     else
       false -> {:error, :not_relevant}
@@ -45,12 +51,11 @@ defmodule Pleroma.Diaspora.Bridge do
   end
 
   def receive_private(envelope, %User{local: true} = recipient) do
-    with true <- Pleroma.Diaspora.enabled?(),
+    with true <- Diaspora.enabled?(),
          {:ok, data, raw_xml} <- Protocol.parse_public_envelope(envelope),
          true <- privately_relevant?(data, recipient),
          true <- valid_envelope_author?(data),
-         {:ok, stored} <- Store.put(data, raw_xml),
-         :ok <- maybe_translate(data, stored, recipient) do
+         :ok <- persist_and_translate(data, raw_xml, recipient) do
       :ok
     else
       false -> {:error, :not_relevant}
@@ -64,15 +69,16 @@ defmodule Pleroma.Diaspora.Bridge do
        when public not in [true, "true"],
        do: false
 
-  defp relevant?(%{"type" => "status_message", "author" => author}) do
-    case Identities.get_by_diaspora_id(author) do
-      entity when not is_nil(entity) -> locally_followed?(entity.user_id)
-      nil -> false
-    end
+  defp relevant?(%{"type" => "status_message", "author" => author} = data) do
+    Fetcher.public_post?(data) and followed?(author)
+  end
+
+  defp relevant?(%{"type" => "reshare", "author" => author} = data) do
+    followed?(author) or match?(%Record{}, Store.get(data["root_guid"]))
   end
 
   defp relevant?(%{"type" => type} = data)
-       when type in ["comment", "like", "reshare", "retraction"] do
+       when type in ["comment", "like", "retraction"] do
     [data["parent_guid"], data["target_guid"], data["root_guid"]]
     |> Enum.filter(&is_binary/1)
     |> Enum.any?(&match?(%Record{}, Store.get(&1)))
@@ -90,7 +96,7 @@ defmodule Pleroma.Diaspora.Bridge do
   defp relevant?(_data), do: false
 
   defp privately_relevant?(%{"type" => "contact", "recipient" => recipient}, user) do
-    recipient == Pleroma.Diaspora.diaspora_id(user)
+    recipient == Diaspora.diaspora_id(user)
   end
 
   # Encrypted Diaspora posts are aspect-scoped. Until the bridge can map that
@@ -124,13 +130,99 @@ defmodule Pleroma.Diaspora.Bridge do
 
   defp root_record(record, _remaining), do: record
 
+  def followed?(author) do
+    case Identities.get_by_diaspora_id(author) do
+      %{user_id: user_id} -> locally_followed?(user_id)
+      _ -> false
+    end
+  end
+
+  def fetch_followed_post(author, guid) do
+    with true <- Diaspora.enabled?() and followed?(author),
+         %Record{author: ^author, ap_activity_id: id} when not is_nil(id) <- Store.get(guid),
+         %Activity{} <- Activity.get_by_id(id) do
+      :ok
+    else
+      false -> {:error, :not_relevant}
+      _ -> fetch_followed_uncached(author, guid)
+    end
+  end
+
+  defp fetch_followed_uncached(author, guid) do
+    with true <- Diaspora.enabled?() and followed?(author),
+         {:ok, data, xml} <- Fetcher.fetch_post(author, guid),
+         true <- followed?(author),
+         :ok <- ensure_reshare_root(data) do
+      persist_and_translate(data, xml)
+    else
+      false -> {:error, :not_relevant}
+      error -> error
+    end
+  end
+
+  defp ensure_reshare_root(%{
+         "type" => "reshare",
+         "root_guid" => guid,
+         "root_author" => author
+       })
+       when is_binary(guid) and is_binary(author) do
+    author = String.downcase(author)
+
+    case Store.get(guid) do
+      %Record{author: ^author, type: "status_message", ap_activity_id: id, data: data}
+      when not is_nil(id) ->
+        if Fetcher.public_post?(data), do: :ok, else: {:error, :private_reshare_root}
+
+      %Record{author: different} when different != author ->
+        {:error, :reshare_author_mismatch}
+
+      _ ->
+        with {:ok, %{"type" => "status_message"} = data, xml} <-
+               Fetcher.fetch_post(author, guid) do
+          persist_and_translate(data, xml)
+        else
+          {:error, _reason} = error -> error
+          _ -> {:error, :invalid_reshare_root}
+        end
+    end
+  end
+
+  # A stock reshare may refer to a deleted original. It has no displayable
+  # post, but it must not make a whole bounded history batch retry forever.
+  defp ensure_reshare_root(%{"type" => "reshare"}), do: {:error, {:http, 410}}
+  defp ensure_reshare_root(_data), do: :ok
+
+  defp persist_and_translate(data, xml, recipient \\ nil) do
+    # Native GUIDs identify one entity across push delivery and history fetch.
+    # Serialize its projection, not just its record insert, so concurrent
+    # arrivals cannot stream duplicate posts before claim_activity/3 runs.
+    result =
+      Repo.transaction(fn ->
+        Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+          "diaspora:" <> data["guid"]
+        ])
+
+        with {:ok, stored} <- Store.put(data, xml),
+             :ok <- maybe_translate(data, stored, recipient) do
+          :ok
+        else
+          {:error, reason} -> Repo.rollback(reason)
+        end
+      end)
+
+    case result do
+      {:ok, :ok} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
   defp locally_followed?(user_id) do
     FollowingRelationship
     |> join(:inner, [relationship], follower in User, on: follower.id == relationship.follower_id)
     |> where(
       [relationship, follower],
       relationship.following_id == ^user_id and relationship.state == ^:follow_accept and
-        follower.local == true
+        follower.local == true and follower.is_active == true
     )
     |> Repo.exists?()
   end
@@ -156,15 +248,18 @@ defmodule Pleroma.Diaspora.Bridge do
 
   defp maybe_translate(%{"type" => "contact"} = data, _stored, recipient) do
     with {:ok, actor} <- Identities.resolve(data["author"]) do
-      case data["following"] do
-        "true" -> User.follow(actor, recipient, :follow_accept)
-        "false" -> User.unfollow(actor, recipient)
-        _ -> :ok
-      end
+      result =
+        case data["following"] do
+          "true" -> User.follow(actor, recipient, :follow_accept)
+          "false" -> User.unfollow(actor, recipient)
+          _ -> {:error, :invalid_contact}
+        end
 
-      :ok
-    else
-      _ -> :ok
+      case result do
+        {:ok, _, _} -> :ok
+        {:ok, _} -> :ok
+        {:error, _reason} = error -> error
+      end
     end
   end
 
@@ -218,21 +313,46 @@ defmodule Pleroma.Diaspora.Bridge do
     with %Activity{} = target <- target_activity(data),
          {:ok, actor} <- Identities.resolve(data["author"]),
          {:ok, activity} <- CommonAPI.favorite(actor, target.id) do
-      Store.claim_activity(stored.guid, activity.id, nil)
-      :ok
+      case Store.claim_activity(stored.guid, activity.id, nil) do
+        {:ok, _claim} -> :ok
+        error -> error
+      end
     else
-      _ -> :ok
+      {:error, _reason} = error -> error
+      _ -> {:error, :target_not_found}
     end
   end
 
   defp import_reshare(data, stored) do
     with %Activity{} = target <- target_activity(data),
          {:ok, actor} <- Identities.resolve(data["author"]),
-         {:ok, activity} <- CommonAPI.repeat(target.id, actor) do
-      Store.claim_activity(stored.guid, activity.id, nil)
-      :ok
+         %Object{} = object <- Object.normalize(target, fetch: false),
+         true <- Visibility.is_public?(object),
+         {:ok, activity} <- repeat_remote(actor, object) do
+      case Store.claim_activity(stored.guid, activity.id, nil) do
+        {:ok, _claim} -> :ok
+        error -> error
+      end
     else
-      _ -> :ok
+      {:error, _reason} = error -> error
+      _ -> {:error, :target_not_found}
+    end
+  end
+
+  defp repeat_remote(actor, object) do
+    case Utils.get_existing_announce(actor.ap_id, object) do
+      %Activity{} = activity ->
+        {:ok, activity}
+
+      nil ->
+        with {:ok, announce, meta} <- Builder.announce(actor, object, visibility: "public"),
+             {:ok, activity, _meta} <-
+               Pipeline.common_pipeline(
+                 Map.put(announce, "unfathomably:diaspora_ingest", true),
+                 Keyword.merge(meta, local: false, diaspora_ingest: true)
+               ) do
+          {:ok, activity}
+        end
     end
   end
 
@@ -243,7 +363,10 @@ defmodule Pleroma.Diaspora.Bridge do
          true <- author == data["author"],
          %Activity{} = activity <- Activity.get_by_id(activity_id),
          %User{} = actor <- User.get_cached_by_ap_id(activity.data["actor"]) do
-      CommonAPI.delete(activity.id, actor)
+      case CommonAPI.delete(activity.id, actor) do
+        {:ok, _deleted} -> :ok
+        {:error, _reason} = error -> error
+      end
     else
       _ -> :ok
     end

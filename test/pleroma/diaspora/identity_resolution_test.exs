@@ -41,6 +41,10 @@ defmodule Pleroma.Diaspora.IdentityResolutionTest do
         "subject" => "acct:#{@diaspora_id}",
         "links" => [
           %{
+            "rel" => "http://webfinger.net/rel/profile-page",
+            "href" => "https://diaspora.example/u/hq"
+          },
+          %{
             "rel" => "http://microformats.org/profile/hcard",
             "type" => "text/html",
             "href" => @hcard_url

@@ -31,9 +31,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FAMILY_HARNESS="$SCRIPT_DIR/unfathomably-gotosocial-smoke.sh"
+NATIVE_BROWSER_HELPER="$SCRIPT_DIR/unfathomably-native-workflow-browser.sh"
+ACTIVITYPODS_BROWSER_DRIVER="$SCRIPT_DIR/unfathomably-activitypods-workflow-browser.cjs"
 
-if [ ! -f "$FAMILY_HARNESS" ]; then
-    printf 'Required account-federation harness not found: %s\n' "$FAMILY_HARNESS" >&2
+if [ ! -f "$FAMILY_HARNESS" ] || [ ! -f "$NATIVE_BROWSER_HELPER" ] || [ ! -f "$ACTIVITYPODS_BROWSER_DRIVER" ]; then
+    printf 'Required ActivityPods federation or browser harness is missing\n' >&2
     exit 1
 fi
 
@@ -55,6 +57,10 @@ export BE_FEDERATION_PORT=443
 # shellcheck source=unfathomably-gotosocial-smoke.sh
 source "$FAMILY_HARNESS"
 
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=unfathomably-native-workflow-browser.sh
+source "$NATIVE_BROWSER_HELPER"
+
 ACTIVITYPODS_SOURCE_URL="${ACTIVITYPODS_SOURCE_URL:-https://github.com/assemblee-virtuelle/activitypods.git}"
 ACTIVITYPODS_SOURCE_COMMIT="${ACTIVITYPODS_SOURCE_COMMIT:-8e0efd6e4df5e8ddde603f38f0b2d4d726acf516}"
 ACTIVITYPODS_IMAGE="${ACTIVITYPODS_IMAGE:-unfathomably-activitypods-stock:${ACTIVITYPODS_SOURCE_COMMIT:0:12}}"
@@ -69,6 +75,12 @@ ACTIVITYPODS_REDIS_CONTAINER="${PREFIX}-activitypods-redis"
 ACTIVITYPODS_MAIL_CONTAINER="${PREFIX}-activitypods-mail"
 ACTIVITYPODS_FUSEKI_VOLUME="${PREFIX}-activitypods-fuseki-data"
 ACTIVITYPODS_REDIS_VOLUME="${PREFIX}-activitypods-redis-data"
+ACTIVITYPODS_FE_ROOT="${ACTIVITYPODS_FE_ROOT:-$SCRIPT_DIR/../../unfathomably-fe}"
+ACTIVITYPODS_FE_CONTAINER="${SMOKE_PREFIX}-fe"
+ACTIVITYPODS_FE_BUILD_ROOT="$WORK_DIR/unfathomably-fe-build"
+ACTIVITYPODS_FE_DIST="$WORK_DIR/unfathomably-fe-dist"
+ACTIVITYPODS_FE_CONFIG="$WORK_DIR/unfathomably-fe-nginx.conf"
+ACTIVITYPODS_PLAYWRIGHT_VERSION="${ACTIVITYPODS_PLAYWRIGHT_VERSION:-1.62.1}"
 
 # ------------------------------------------------------------------------------
 # Stock image and service lifecycle
@@ -83,6 +95,7 @@ cleanup_activitypods_smoke() {
     fi
 
     docker rm -f \
+        "$ACTIVITYPODS_FE_CONTAINER" \
         "$ACTIVITYPODS_MAIL_CONTAINER" \
         "$ACTIVITYPODS_REDIS_CONTAINER" \
         "$ACTIVITYPODS_FUSEKI_CONTAINER" >/dev/null 2>&1 || true
@@ -716,7 +729,8 @@ run_activitypods_smoke() {
     local be_like project_after_like project_likes_uri
     local activitypods_comment_text activitypods_comment_payload activitypods_comment_uri
     local activitypods_comment_create_payload activitypods_comment_status_id
-    local be_reply_text be_reply be_reply_id be_reply_uri project_with_replies project_replies_uri
+    local be_reply_text activitypods_browser_result be_reply_id be_reply_uri project_with_replies project_replies_uri
+    local browser_project_id browser_project_uri browser_issue_id browser_issue_uri browser_issue_status
     local comment_delete_payload updated_project_payload project_update_payload
     local updated_project_object updated_project_status
     local activitypods_report_text activitypods_flag_payload be_report_text
@@ -1061,6 +1075,22 @@ PY
     poll_be_object_count "$native_project_uri" 1 \
         "Concurrent ActivityPods redelivery duplicated the canonical Project"
 
+    log "Building the current Unfathomably FE for the native Project workflow"
+    native_workflow_prepare_frontend \
+        "$ACTIVITYPODS_FE_ROOT" \
+        "$ACTIVITYPODS_FE_BUILD_ROOT" \
+        "$ACTIVITYPODS_FE_DIST"
+    native_workflow_write_gateway \
+        "$ACTIVITYPODS_FE_CONFIG" \
+        "$BE_PROXY_CONTAINER" \
+        "$BE_HOST"
+    native_workflow_start_frontend \
+        "$ACTIVITYPODS_FE_CONTAINER" \
+        "$NETWORK" \
+        "$ACTIVITYPODS_FE_DIST" \
+        "$ACTIVITYPODS_FE_CONFIG"
+    native_workflow_wait_frontend "$ACTIVITYPODS_FE_CONTAINER"
+
     log "Testing Likes and Undo Likes in both directions"
     activitypods_like_payload="$(python3 - \
         "$be_post_uri" "$alice_ap_id" <<'PY'
@@ -1192,11 +1222,30 @@ PY
         "Unfathomably did not receive ActivityPods' reply")"
 
     be_reply_text="Unfathomably reply to ActivityPods Project $(basename "$WORK_DIR")"
-    be_reply="$(http_form POST "$BE_BASE/api/v1/statuses" "$ALICE_TOKEN" 200 \
-        "status=$be_reply_text" \
-        "in_reply_to_id=$native_project_status_id")"
-    be_reply_id="$(json_get "$be_reply" id)"
-    be_reply_uri="$(json_get "$be_reply" uri)"
+    activitypods_browser_result="$(native_workflow_run_browser \
+        "$NETWORK" \
+        "http://$ACTIVITYPODS_FE_CONTAINER:8080" \
+        "$ACTIVITYPODS_BROWSER_DRIVER" \
+        "$ACTIVITYPODS_PLAYWRIGHT_VERSION" \
+        "mcr.microsoft.com/playwright:v${ACTIVITYPODS_PLAYWRIGHT_VERSION}-noble" \
+        -e "ACTIVITYPODS_BE_TOKEN=$ALICE_TOKEN" \
+        -e "ACTIVITYPODS_STATUS_ACCT=$GTS_USERNAME@$GTS_HOST" \
+        -e "ACTIVITYPODS_STATUS_ID=$native_project_status_id" \
+        -e 'ACTIVITYPODS_PROJECT_TITLE=ActivityPods native federation project' \
+        -e "ACTIVITYPODS_REPLY_TEXT=$be_reply_text")"
+    json_assert "$activitypods_browser_result" \
+        'data.get("replyId") and data.get("replyUri") and data.get("projectId") and data.get("projectUri") and data.get("issueId") and data.get("issueUri") and data.get("webSockets") and len(data.get("recoverableErrors", [])) == 1 and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+        "The visible ActivityPods Project workflow did not complete cleanly"
+    be_reply_id="$(json_get "$activitypods_browser_result" replyId)"
+    be_reply_uri="$(json_get "$activitypods_browser_result" replyUri)"
+    browser_project_id="$(json_get "$activitypods_browser_result" projectId)"
+    browser_project_uri="$(json_get "$activitypods_browser_result" projectUri)"
+    browser_issue_id="$(json_get "$activitypods_browser_result" issueId)"
+    browser_issue_uri="$(json_get "$activitypods_browser_result" issueUri)"
+    browser_issue_status="$(http_form GET "$BE_BASE/api/v1/statuses/$browser_issue_id" "$ALICE_TOKEN" 200)"
+    json_assert "$browser_issue_status" \
+        "data.get('uri') == '$browser_issue_uri' and data.get('pleroma', {}).get('native', {}).get('type') == 'Ticket' and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('repository') == '$browser_project_uri' and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('state') == 'open'" \
+        "The browser-created issue lost its project context or reopened lifecycle state"
     project_with_replies="$(poll_json_assert \
         "activitypods_json GET '$(activitypods_local_url "$native_project_uri")' '$ACTIVITYPODS_TOKEN' 200" \
         "data.get('replies') is not None" \
@@ -1222,6 +1271,9 @@ PY
         "$project_replies_uri" "$ACTIVITYPODS_TOKEN" \
         "$be_reply_uri" false \
         "ActivityPods retained the deleted Unfathomably reply"
+
+    http_form DELETE "$BE_BASE/api/v1/statuses/$browser_issue_id" "$ALICE_TOKEN" 200 >/dev/null
+    http_form DELETE "$BE_BASE/api/v1/statuses/$browser_project_id" "$ALICE_TOKEN" 200 >/dev/null
 
     comment_delete_payload="$(python3 - \
         "$alice_ap_id" "$activitypods_comment_uri" <<'PY'
@@ -1508,7 +1560,11 @@ PY
 
     cat <<EOF
 
-ActivityPods federation smoke passed.
+NATIVE_WORKFLOW_RESULT platform=activitypods wire=passed remote_application_state=passed human_workflow=passed lifecycle=passed
+NATIVE_LIFECYCLE_RESULT platform=activitypods streaming=passed edits=passed errors=passed retries=passed deletes=passed concurrency=passed
+NATIVE_ORIGINATION_RESULT platform=activitypods local_authoring=passed stock_application_state=passed lifecycle=passed
+
+ActivityPods native federation smoke passed.
 
 Pinned stock source:
 * activitypods: $ACTIVITYPODS_SOURCE_COMMIT
@@ -1523,7 +1579,7 @@ Alien ActivityPub matrix:
 * Concurrency: supported; concurrent stock outbox publication completed and Unfathomably remained canonical
 * Collections: supported; stock inbox, outbox, followers, following, liked, likes, and replies collections were traversed through bounded pages
 * Context: supported; ActivityPods and Unfathomably replies retained their parent relationships
-* Capabilities: partially_supported; native Projects are exposed with honest read-only ActivityPods controls, while stock Groups are incomplete
+* Capabilities: partially_supported; native Projects can be opened and discussed through ordinary local controls, and the browser creates a local project, files a contextual issue, resolves it, and reopens it, while stock Groups are incomplete
 * Round trip: partially_supported; Person and one-way Group follows, Likes, replies, Deletes, Flags, Blocks, and Undos changed observable state, while ActivityPods has no native moderation model
 * Unknown JSON-LD: supported; the proof node and inert linked predicate survived validation, storage, export, and Update
 * Privacy: supported; an owner-only Pod resource rejected anonymous access while publication explicitly granted public read access
@@ -1545,6 +1601,7 @@ Relationship and moderation boundaries:
 * stock_limitation: ActivityPods grants public object read access only when Public is in the activity to field
 * not_supported: stock ActivityPods exposes no durable signal by which it can know that a remote instance has defederated it
 EOF
+
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then

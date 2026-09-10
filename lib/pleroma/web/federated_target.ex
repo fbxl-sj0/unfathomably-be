@@ -1479,26 +1479,69 @@ defmodule Pleroma.Web.FederatedTarget do
 
   defp path(_), do: nil
 
-  defp list_targets(kind, %User{} = user, params) do
+  defp list_targets(:group, %User{} = user, params) do
     case search_param(params) do
       "" ->
-        followed_targets(kind, user, params)
+        listed_groups(user, params)
 
       _ ->
-        search_targets(kind, params)
+        search_targets(:group, params)
+    end
+  end
+
+  defp list_targets(kind, %User{} = user, params) do
+    case search_param(params) do
+      "" -> followed_targets(kind, user, params)
+      _ -> search_targets(kind, params)
     end
   end
 
   defp list_targets(kind, _user, params), do: search_targets(kind, params)
 
   defp followed_targets(kind, user, params) do
+    followed_targets(kind, user, offset_param(params), limit_param(params))
+  end
+
+  defp followed_targets(kind, user, offset, limit) do
     user
     |> FollowingRelationship.following_query()
     |> filter_followed_kind(kind)
     |> order_by([r, _u], desc: r.updated_at)
     |> select([_r, u], u)
-    |> offset(^offset_param(params))
-    |> limit(^limit_param(params))
+    |> offset(^offset)
+    |> limit(^limit)
+    |> Repo.all()
+  end
+
+  defp listed_groups(user, params) do
+    offset = offset_param(params)
+    limit = limit_param(params)
+    window_limit = offset + limit
+
+    membership_groups = active_local_membership_groups(user, window_limit)
+    followed_groups = followed_targets(:group, user, 0, window_limit)
+
+    # Local memberships are explicit state and must remain visible even when
+    # the generic follow row is delayed or missing. Keep those groups first so
+    # organizer and moderation pickers do not bury groups the user manages.
+    (membership_groups ++ followed_groups)
+    |> Enum.uniq_by(& &1.id)
+    |> Enum.drop(offset)
+    |> Enum.take(limit)
+  end
+
+  defp active_local_membership_groups(%User{} = user, limit) do
+    GroupMembership
+    |> where([membership], membership.account_id == ^user.id and membership.state == "active")
+    |> join(:inner, [membership], group in User, on: group.id == membership.group_id)
+    |> where(
+      [_membership, group],
+      group.local == true and group.actor_type == @group_actor_type and group.is_active == true and
+        group.invisible == false
+    )
+    |> order_by([membership, _group], desc: membership.updated_at)
+    |> select([_membership, group], group)
+    |> limit(^limit)
     |> Repo.all()
   end
 
@@ -2802,7 +2845,7 @@ defmodule Pleroma.Web.FederatedTarget do
 
   defp remote_group_items_result(group, params, group_context, limit, reading_user) do
     with {:ok, collection} <- group_items_collection(group, params),
-         {:ok, page} <- first_source_item_page(collection) do
+         {:ok, page} <- first_group_preview_page(collection) do
       items =
         page
         |> source_collection_items()
@@ -3605,6 +3648,24 @@ defmodule Pleroma.Web.FederatedTarget do
   end
 
   defp first_source_item_page(_), do: {:error, :empty_collection}
+
+  # A newly-created PeerTube channel can expose a valid OrderedCollection with
+  # totalItems set to zero and no first page. It is an empty preview, not a
+  # failed upstream request. Collections without that explicit count remain
+  # errors so malformed actor documents do not get hidden as quiet groups.
+  defp first_group_preview_page(collection) do
+    case first_source_item_page(collection) do
+      {:error, :empty_collection} = error ->
+        if collection_total_items(collection) == 0 do
+          {:ok, Map.put(collection, "orderedItems", [])}
+        else
+          error
+        end
+
+      result ->
+        result
+    end
+  end
 
   defp source_collection_items(%{"orderedItems" => items}) when is_list(items), do: items
 
@@ -4861,7 +4922,10 @@ defmodule Pleroma.Web.FederatedTarget do
       "url" => source.uri || source.ap_id
     }
 
-    case render_source_item(item_data, source_context) do
+    # The source is an already-cached, active remote Person. Actor documents do
+    # not normally carry activity addressing, so the generic native-object
+    # privacy guard needs this explicit profile-card exception.
+    case render_source_item(item_data, source_context, nil, cached_actor?: true) do
       %{} = item ->
         {:ok,
          %{
@@ -4995,6 +5059,9 @@ defmodule Pleroma.Web.FederatedTarget do
 
       Keyword.get(opts, :public_collection?, false) and
           item["type"] in @public_collection_source_item_types ->
+        true
+
+      Keyword.get(opts, :cached_actor?, false) ->
         true
 
       source_item_native_presentation(item) != nil ->

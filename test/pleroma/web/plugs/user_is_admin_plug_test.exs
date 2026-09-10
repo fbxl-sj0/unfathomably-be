@@ -18,6 +18,18 @@ defmodule Pleroma.Web.Plugs.UserIsAdminPlugTest do
     assert conn == ret_conn
   end
 
+  test "denies an inactive admin even when another authentication layer assigned it" do
+    user = insert(:user, is_admin: true, is_active: false)
+
+    conn =
+      build_conn()
+      |> assign(:user, user)
+      |> UserIsAdminPlug.call(%{})
+
+    assert conn.status == 403
+    assert conn.halted
+  end
+
   test "denies a user that isn't an admin" do
     user = insert(:user)
 

@@ -11,6 +11,27 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AttachmentValidatorTest do
   import Pleroma.Factory
 
   describe "attachments" do
+    test "normalizes a compacted Link URL and preserves media metadata" do
+      data = %{
+        "type" => "Image",
+        "mediaType" => "image/webp",
+        "url" => %{"type" => "Link", "href" => "https://media.example/image", "width" => 320}
+      }
+
+      assert {:ok, attachment} =
+               data
+               |> AttachmentValidator.cast_and_validate()
+               |> Ecto.Changeset.apply_action(:insert)
+
+      assert [%{href: "https://media.example/image", mediaType: "image/webp", width: 320}] =
+               attachment.url
+
+      for href <- ["javascript:alert(1)", "https://user:password@media.example/image"] do
+        invalid = put_in(data, ["url", "href"], href)
+        refute AttachmentValidator.cast_and_validate(invalid).valid?
+      end
+    end
+
     test "fails without url" do
       attachment = %{
         "mediaType" => "",

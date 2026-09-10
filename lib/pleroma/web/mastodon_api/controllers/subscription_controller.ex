@@ -21,8 +21,7 @@ defmodule Pleroma.Web.MastodonAPI.SubscriptionController do
   # POST /api/v1/push/subscription
   #
   def create(%{assigns: %{user: user, token: token}, body_params: params} = conn, _) do
-    with {:ok, _} <- Subscription.delete_if_exists(user, token),
-         {:ok, subscription} <- Subscription.create(user, token, params) do
+    with {:ok, subscription} <- Subscription.create(user, token, params) do
       render(conn, "show.json", subscription: subscription)
     end
   end
@@ -71,7 +70,7 @@ defmodule Pleroma.Web.MastodonAPI.SubscriptionController do
     |> json(%{error: dgettext("errors", "Record not found")})
   end
 
-  def errors(conn, _) do
-    Pleroma.Web.MastodonAPI.FallbackController.call(conn, nil)
+  def errors(conn, error) do
+    Pleroma.Web.MastodonAPI.FallbackController.call(conn, error)
   end
 end

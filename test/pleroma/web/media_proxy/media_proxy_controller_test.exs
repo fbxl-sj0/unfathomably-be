@@ -20,6 +20,19 @@ defmodule Pleroma.Web.MediaProxy.MediaProxyControllerTest do
       [url: MediaProxy.encode_url("https://google.fn/test.png")]
     end
 
+    test "serves a local placeholder for blocked private image URLs", %{conn: conn} do
+      response = get(conn, MediaProxy.encode_url("http://127.0.0.1/avatar.png"))
+
+      assert response.status == 200
+      assert get_resp_header(response, "content-type") == ["image/svg+xml"]
+    end
+
+    test "does not turn blocked private non-image URLs into placeholders", %{conn: conn} do
+      response = get(conn, MediaProxy.encode_url("http://127.0.0.1/video.mp4"))
+
+      assert response.status == 404
+    end
+
     test "it returns 404 when disabled", %{conn: conn} do
       clear_config([:media_proxy, :enabled], false)
 

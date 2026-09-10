@@ -17,7 +17,7 @@ defmodule Pleroma.Web.ActivityPub.QuoteAuthorizationController do
            ) do
       conn
       |> maybe_put_cache_header(id)
-      |> put_resp_content_type("application/activity+json")
+      |> put_resp_content_type("application/activity+json", nil)
       |> json(document)
     else
       _ -> send_resp(conn, :not_found, "Not found")

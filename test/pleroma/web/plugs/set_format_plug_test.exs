@@ -83,4 +83,26 @@ defmodule Pleroma.Web.Plugs.SetFormatPlugTest do
 
     assert conn.assigns.format == "html"
   end
+
+  test "restores a dotted profile nickname for ActivityPub negotiation" do
+    conn =
+      :get
+      |> conn("/users/library.alice.3798965b151b")
+      |> put_private(:phoenix_format, "3798965b151b")
+      |> Map.put(:params, %{
+        "_format" => "3798965b151b",
+        "nickname" => "library.alice"
+      })
+      |> Map.put(:path_params, %{
+        "_format" => "3798965b151b",
+        "nickname" => "library.alice"
+      })
+      |> Map.put(:path_info, ["users", "library.alice"])
+      |> put_req_header("accept", "application/activity+json")
+      |> SetFormatPlug.call([])
+
+    assert conn.assigns.format == "activity+json"
+    assert conn.params == %{"nickname" => "library.alice.3798965b151b"}
+    assert conn.path_params == %{"nickname" => "library.alice.3798965b151b"}
+  end
 end

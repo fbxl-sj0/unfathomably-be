@@ -53,6 +53,17 @@ defmodule Pleroma.Workers.Cron.GroupDiscussionCleanupWorkerTest do
     assert Repo.get(Activity, activity.id)
   end
 
+  test "an executing peer job without the cleanup lock cannot starve group cleanup" do
+    %{object: object} = remote_group_discussion()
+
+    Pleroma.Workers.Cron.RemotePostCleanupWorker.new(%{})
+    |> Ecto.Changeset.put_change(:state, "executing")
+    |> Repo.insert!()
+
+    assert {:ok, 1} = GroupDiscussionCleanupWorker.perform(%Oban.Job{})
+    assert %Object{data: %{"type" => "Tombstone"}} = Object.get_by_ap_id(object.data["id"])
+  end
+
   test "keeps old remote group discussions replied to by a local user" do
     %{activity: activity, object: object} = remote_group_discussion()
     user = insert(:user)

@@ -318,6 +318,7 @@ defmodule Pleroma.Workers.Cron.ObanCleanupWorkerTest do
     persistent_job =
       ReceiverWorker.new(%{
         "op" => "incoming_ap_doc",
+        "activity_key" => "persistent-server-error",
         "params" => %{"type" => "Like", "id" => "https://remote.example/like"}
       })
       |> insert_job(now, state: "retryable", errors: [%{"error" => "remote response http 500"}])
@@ -327,6 +328,7 @@ defmodule Pleroma.Workers.Cron.ObanCleanupWorkerTest do
     recovering_job =
       ReceiverWorker.new(%{
         "op" => "incoming_ap_doc",
+        "activity_key" => "recovering-server-error",
         "params" => %{"type" => "Like", "id" => "https://remote.example/like-2"}
       })
       |> insert_job(now, state: "retryable", errors: [%{"error" => "remote response http 502"}])

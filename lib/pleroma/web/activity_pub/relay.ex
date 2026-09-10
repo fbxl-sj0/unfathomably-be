@@ -60,7 +60,8 @@ defmodule Pleroma.Web.ActivityPub.Relay do
   end
 
   @spec publish(any()) :: {:ok, Activity.t()} | {:error, any()}
-  def publish(%Activity{data: %{"type" => "Create"}} = activity) do
+  def publish(%Activity{id: id, data: %{"type" => "Create"}} = activity)
+      when is_binary(id) do
     with %User{} = user <- get_actor(),
          true <- Visibility.is_public?(activity) do
       CommonAPI.repeat(activity.id, user)
@@ -68,6 +69,9 @@ defmodule Pleroma.Web.ActivityPub.Relay do
       error -> format_error(error)
     end
   end
+
+  def publish(%Activity{data: %{"type" => "Create"}}),
+    do: {:error, :activity_not_persisted}
 
   def publish(_), do: {:error, "Not implemented"}
 

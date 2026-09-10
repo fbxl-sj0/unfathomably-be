@@ -115,7 +115,7 @@ defmodule Pleroma.Nostr.Protocol do
          :ok <- validate_filter_integer(filter, "since", 0, 9_999_999_999),
          :ok <- validate_filter_integer(filter, "until", 0, 9_999_999_999),
          :ok <-
-           validate_filter_integer(filter, "limit", 1, config_integer(:max_filter_limit, 500)),
+           validate_filter_integer(filter, "limit", 0, config_integer(:max_filter_limit, 500)),
          :ok <- validate_filter_search(filter) do
       {:ok, filter}
     else

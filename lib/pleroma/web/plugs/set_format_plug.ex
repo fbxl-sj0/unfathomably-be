@@ -18,6 +18,7 @@ defmodule Pleroma.Web.Plugs.SetFormatPlug do
 
   @known_formats ["html", "xml", "rss", "atom", "activity+json", "json"]
   @activity_pub_media_types [{"application", "activity+json"}, {"application", "ld+json"}]
+  @json_media_types [{"application", "json"}]
   @html_media_types [{"text", "html"}]
 
   def init(_), do: nil
@@ -76,19 +77,27 @@ defmodule Pleroma.Web.Plugs.SetFormatPlug do
   end
 
   defp normalize_remote_profile_format(
-         %{path_info: ["users", nickname]} = conn,
+         conn,
          format
        )
        when format not in @known_formats do
-    if String.contains?(nickname, "@") and accepts_html?(conn) do
-      conn =
-        conn
-        |> put_private(:phoenix_format, "html")
-        |> then(&%{&1 | params: Map.put(&1.params, "_format", "html")})
+    with nickname when is_binary(nickname) <- profile_nickname_from_request_path(conn) do
+      case profile_accept_format(conn) do
+        accepted_format when accepted_format in ["activity+json", "json"] ->
+          {restore_profile_nickname(conn, nickname, accepted_format), accepted_format}
 
-      {conn, "html"}
+        "html" ->
+          if String.contains?(nickname, "@") do
+            {restore_profile_nickname(conn, nickname, "html"), "html"}
+          else
+            {conn, format}
+          end
+
+        _ ->
+          {conn, format}
+      end
     else
-      {conn, format}
+      _ -> {conn, format}
     end
   end
 
@@ -96,5 +105,46 @@ defmodule Pleroma.Web.Plugs.SetFormatPlug do
 
   defp accepts_html?(conn) do
     MediaType.match(get_req_header(conn, "accept"), @html_media_types) != nil
+  end
+
+  defp profile_accept_format(conn) do
+    activity_pub_accept_format(conn) ||
+      if(MediaType.match(get_req_header(conn, "accept"), @json_media_types),
+        do: "json",
+        else: if(accepts_html?(conn), do: "html")
+      )
+  end
+
+  defp profile_nickname_from_request_path(%{request_path: "/users/" <> encoded_nickname}) do
+    nickname = URI.decode(encoded_nickname)
+
+    if nickname != "" and
+         not String.contains?(nickname, ["/", "\\", <<0>>]) do
+      nickname
+    end
+  rescue
+    URI.Error -> nil
+  end
+
+  defp profile_nickname_from_request_path(_conn), do: nil
+
+  # Phoenix treats the final dotted segment as a response extension before
+  # this pipeline runs. ActivityPub actor names may legitimately contain dots,
+  # so restore the route value from path_info after content negotiation proves
+  # the request is for a profile representation rather than an unknown format.
+  defp restore_profile_nickname(conn, nickname, format) do
+    params =
+      conn.params
+      |> Map.put("nickname", nickname)
+      |> Map.delete("_format")
+
+    path_params =
+      conn.path_params
+      |> Map.put("nickname", nickname)
+      |> Map.delete("_format")
+
+    conn
+    |> put_private(:phoenix_format, format)
+    |> then(&%{&1 | params: params, path_params: path_params})
   end
 end

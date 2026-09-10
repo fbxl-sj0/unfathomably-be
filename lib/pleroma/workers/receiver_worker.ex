@@ -236,6 +236,10 @@ defmodule Pleroma.Workers.ReceiverWorker do
       {:error, :not_found} = reason ->
         {:cancel, reason}
 
+      {:error, reason}
+      when reason in [:invalid_address, :private_network_address, :unresolvable_address] ->
+        {:cancel, reason}
+
       {:error, :forbidden} = reason ->
         {:cancel, reason}
 
@@ -257,7 +261,7 @@ defmodule Pleroma.Workers.ReceiverWorker do
       {:error, :already_present} ->
         {:ok, :already_present}
 
-      {:error, {:http, status}} when status in [400, 401, 403, 404, 405, 406, 410, 501] ->
+      {:error, {:http, status}} when status in [400, 401, 403, 404, 405, 406, 410, 421, 501] ->
         {:cancel, {:http, status}}
 
       {:error, {:content_type, _} = reason} ->

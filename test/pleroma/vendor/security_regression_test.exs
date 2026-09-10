@@ -13,6 +13,8 @@
 #   * Guard Gun request headers against CR/LF injection.
 #   * Guard cowlib structured header strings against control characters.
 #   * Guard cowlib cookie values against response-header injection.
+#   * Guard cowlib Link targets, relations, and attribute keys against
+#     directive smuggling.
 #
 # This file intentionally does not test application HTTP policy or networking.
 
@@ -36,6 +38,38 @@ defmodule Pleroma.Vendor.SecurityRegressionTest do
       assert_raise MatchError, fn ->
         :cow_cookie.cookie([{"session", "safe\r\ninjected"}])
       end
+    end
+
+    test "cowlib rejects directive smuggling in generated Link headers" do
+      assert catch_error(
+               :cow_link.link([
+                 %{
+                   target: "/>; rel=\"preconnect\", <https://attacker.invalid/",
+                   rel: "self",
+                   attributes: []
+                 }
+               ])
+             )
+
+      assert catch_error(
+               :cow_link.link([
+                 %{
+                   target: "/",
+                   rel: "self\", <https://attacker.invalid/>; rel=\"preconnect",
+                   attributes: []
+                 }
+               ])
+             )
+
+      assert catch_error(
+               :cow_link.link([
+                 %{
+                   target: "/",
+                   rel: "self",
+                   attributes: [{"title\"; rel=\"preconnect", "value"}]
+                 }
+               ])
+             )
     end
   end
 end

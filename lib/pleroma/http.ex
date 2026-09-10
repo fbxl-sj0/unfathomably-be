@@ -145,8 +145,23 @@ defmodule Pleroma.HTTP do
   end
 
   @prefix Pleroma.Gun.ConnectionPool
+  @missing_limiter {__MODULE__, :missing_limiter}
   defp maybe_limit(fun, Tesla.Adapter.Gun, opts) do
-    ConcurrentLimiter.limit(:"#{@prefix}.#{opts[:pool] || :default}", fun)
+    limiter = :"#{@prefix}.#{opts[:pool] || :default}"
+    limiter_key = Module.concat(ConcurrentLimiter, limiter)
+
+    # Gun's limiter and connection pools are supervised together in the full
+    # application. Short-lived release and maintenance tasks may intentionally
+    # omit those children while still loading the Gun adapter configuration.
+    # Refuse the request before invoking the adapter rather than crashing,
+    # bypassing the concurrency limit, or risking a replay after an exception.
+    case :persistent_term.get(limiter_key, @missing_limiter) do
+      {ConcurrentLimiter, _, _, _, _, _} ->
+        ConcurrentLimiter.limit(limiter, fun)
+
+      _ ->
+        {:error, :http_pool_not_started}
+    end
   end
 
   defp maybe_limit(fun, _, _) do

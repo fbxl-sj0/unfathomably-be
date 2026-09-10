@@ -10,16 +10,17 @@
 #   - compare HTTP origins by normalized scheme, hostname, and effective port
 #   - include the endpoint, WebFinger domain, and fetch-actor origin
 #   - recognize WebFinger authorities without weakening URL-origin matching
+#   - delegate remote-address safety to the central outbound HTTP policy
 #
 # This file intentionally does not perform HTTP requests or decide whether a
-# genuinely remote destination is safe to contact.
+# remote response is trustworthy.
 
 defmodule Pleroma.Web.LocalOrigin do
   alias Pleroma.Config
+  alias Pleroma.HTTP.PublicAddress
   alias Pleroma.Web.Endpoint
   alias Pleroma.Web.WebFinger
 
-  @blocked_host_suffixes [".internal", ".invalid", ".local", ".localhost"]
   @type origin :: {String.t(), String.t(), pos_integer()}
 
   @spec local_url?(term()) :: boolean()
@@ -60,36 +61,7 @@ defmodule Pleroma.Web.LocalOrigin do
 
   @spec public_remote_host?(term()) :: boolean()
   def public_remote_host?(host) when is_binary(host) do
-    host =
-      host
-      |> String.trim()
-      |> String.trim_leading("[")
-      |> String.trim_trailing("]")
-      |> normalize_host()
-
-    parsed_address = :inet.parse_address(String.to_charlist(host))
-
-    cond do
-      host == "" ->
-        false
-
-      host in ["localhost", "localhost.localdomain"] ->
-        false
-
-      Enum.any?(@blocked_host_suffixes, &String.ends_with?(host, &1)) ->
-        false
-
-      match?({:ok, _address}, parsed_address) ->
-        {:ok, address} = parsed_address
-        public_address?(address)
-
-      Config.get(:env) == :test ->
-        true
-
-      true ->
-        addresses = resolve_addresses(host)
-        addresses != [] and Enum.all?(addresses, &public_address?/1)
-    end
+    PublicAddress.federation_host_allowed?(host)
   rescue
     _ -> false
   catch
@@ -159,53 +131,6 @@ defmodule Pleroma.Web.LocalOrigin do
   defp effective_port(%URI{port: port}) when is_integer(port), do: port
   defp effective_port(%URI{scheme: "https"}), do: 443
   defp effective_port(%URI{scheme: "http"}), do: 80
-
-  defp resolve_addresses(host) do
-    char_host = String.to_charlist(host)
-
-    [:inet, :inet6]
-    |> Enum.flat_map(fn family ->
-      case :inet.getaddrs(char_host, family) do
-        {:ok, addresses} -> addresses
-        _ -> []
-      end
-    end)
-    |> Enum.uniq()
-  end
-
-  defp public_address?({a, _, _, _}) when a in [0, 10, 127], do: false
-  defp public_address?({169, 254, _, _}), do: false
-  defp public_address?({172, b, _, _}) when b in 16..31, do: false
-  defp public_address?({192, 168, _, _}), do: false
-  defp public_address?({100, b, _, _}) when b in 64..127, do: false
-  defp public_address?({192, 0, 0, _}), do: false
-  defp public_address?({192, 0, 2, _}), do: false
-  defp public_address?({198, a, _, _}) when a in [18, 19], do: false
-  defp public_address?({198, 51, 100, _}), do: false
-  defp public_address?({203, 0, 113, _}), do: false
-  defp public_address?({a, _, _, _}) when a >= 224, do: false
-  defp public_address?({_a, _b, _c, _d}), do: true
-  defp public_address?({0, 0, 0, 0, 0, 0, 0, 0}), do: false
-  defp public_address?({0, 0, 0, 0, 0, 0, 0, 1}), do: false
-
-  defp public_address?({0, 0, 0, 0, 0, prefix, high, low})
-       when prefix in [0, 0xFFFF] and high in 0..0xFFFF and low in 0..0xFFFF do
-    # IPv4-compatible and IPv4-mapped IPv6 literals must inherit the embedded
-    # IPv4 classification. Otherwise ::ffff:127.0.0.1 can bypass an apparently
-    # complete IPv4 and IPv6 loopback policy.
-    public_address?({div(high, 256), rem(high, 256), div(low, 256), rem(low, 256)})
-  end
-
-  defp public_address?({first, _, _, _, _, _, _, _}) when first in 0xFC00..0xFDFF,
-    do: false
-
-  defp public_address?({first, _, _, _, _, _, _, _}) when first in 0xFE80..0xFEBF,
-    do: false
-
-  defp public_address?({0x2001, 0xDB8, _, _, _, _, _, _}), do: false
-  defp public_address?({first, _, _, _, _, _, _, _}) when first >= 0xFF00, do: false
-  defp public_address?({_a, _b, _c, _d, _e, _f, _g, _h}), do: true
-  defp public_address?(_address), do: false
 end
 
 # end of local_origin.ex

@@ -350,6 +350,8 @@ defmodule Pleroma.Web.ApiSpec.NotificationOperation do
       type: :string,
       enum: [
         "follow",
+        "group_follow",
+        "group_follow_request",
         "favourite",
         "reblog",
         "mention",
@@ -372,6 +374,8 @@ defmodule Pleroma.Web.ApiSpec.NotificationOperation do
       The type of event that resulted in the notification.
 
       - `follow` - Someone followed you
+      - `group_follow` - Someone followed one of your groups
+      - `group_follow_request` - Someone requested to follow one of your groups
       - `mention` - Someone mentioned you in their status
       - `reblog` - Someone boosted one of your statuses
       - `favourite` - Someone favourited one of your statuses

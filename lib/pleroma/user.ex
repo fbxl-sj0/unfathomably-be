@@ -1593,9 +1593,15 @@ defmodule Pleroma.User do
   end
 
   def get_or_fetch_by_nickname(nickname) do
-    case resolve_legacy_native_actor(nickname) do
-      :not_applicable -> get_or_fetch_activitypub_by_nickname(nickname)
-      result -> result
+    case get_by_nickname(nickname) do
+      %User{} = user ->
+        {:ok, user}
+
+      nil ->
+        case resolve_legacy_native_actor(nickname) do
+          :not_applicable -> get_or_fetch_activitypub_by_nickname(nickname)
+          result -> result
+        end
     end
   end
 
@@ -2299,6 +2305,8 @@ defmodule Pleroma.User do
   def delete(%User{} = user) do
     # Purge the user immediately
     purge(user)
+    # Revoke credentials and close their streams before slow cleanup is queued.
+    global_sign_out(user)
     DeleteWorker.enqueue("delete_user", %{"user_id" => user.id})
   end
 
@@ -3028,29 +3036,57 @@ defmodule Pleroma.User do
   eventual Delete so its server can remove the cached object.
   """
   def get_remote_interactors_by_object_ap_id(object_ap_id) when is_binary(object_ap_id) do
-    from(activity in Activity,
-      inner_join: user in User,
-      on: user.ap_id == activity.actor,
-      left_join: object in Object,
-      on: fragment("(?)->>'id' = associated_object_id(?)", object.data, activity.data),
-      where: user.local == false and user.is_active == true,
-      where:
-        (fragment("?->>'type'", activity.data) in [
-           "Announce",
-           "Dislike",
-           "EmojiReact",
-           "Like"
-         ] and
-           fragment("associated_object_id(?)", activity.data) == ^object_ap_id) or
-          (fragment("?->>'type'", activity.data) == "Create" and
-             (fragment("?->>'inReplyTo'", object.data) == ^object_ap_id or
-                fragment("?->>'quoteUrl'", object.data) == ^object_ap_id or
-                fragment("?->>'quoteUri'", object.data) == ^object_ap_id or
-                fragment("?->>'_misskey_quote'", object.data) == ^object_ap_id)),
-      distinct: true,
-      select: user
-    )
-    |> Repo.all()
+    direct_interactors =
+      from(activity in Activity,
+        inner_join: user in User,
+        on: user.ap_id == activity.actor,
+        where: user.local == false and user.is_active == true,
+        where:
+          fragment("?->>'type'", activity.data) in [
+            "Announce",
+            "Dislike",
+            "EmojiReact",
+            "Like"
+          ],
+        where: fragment("associated_object_id(?)", activity.data) == ^object_ap_id,
+        distinct: true,
+        select: user
+      )
+      |> Repo.all()
+
+    # Keep the object-reference predicates aligned with the live indexes. The
+    # quote indexes store JSONB values, while inReplyTo has a text-expression
+    # index and the Misskey compatibility field uses the general path-ops GIN
+    # index. Combining the old text comparisons with the direct-activity branch
+    # forced PostgreSQL to scan the complete object table for some Deletes.
+    referenced_object_ids =
+      from(object in Object,
+        where:
+          fragment("?->>'inReplyTo'", object.data) == ^object_ap_id or
+            fragment("?->'quoteUrl' = to_jsonb(?::text)", object.data, ^object_ap_id) or
+            fragment("?->'quoteUri' = to_jsonb(?::text)", object.data, ^object_ap_id) or
+            fragment(
+              "? @> jsonb_build_object('_misskey_quote', ?::text)",
+              object.data,
+              ^object_ap_id
+            ),
+        select: fragment("?->>'id'", object.data)
+      )
+
+    create_interactors =
+      from(activity in Activity,
+        inner_join: user in User,
+        on: user.ap_id == activity.actor,
+        where: user.local == false and user.is_active == true,
+        where: fragment("?->>'type'", activity.data) == "Create",
+        where:
+          fragment("associated_object_id(?)", activity.data) in subquery(referenced_object_ids),
+        distinct: true,
+        select: user
+      )
+      |> Repo.all()
+
+    Enum.uniq_by(direct_interactors ++ create_interactors, & &1.id)
   end
 
   def get_remote_interactors_by_object_ap_id(_object_ap_id), do: []

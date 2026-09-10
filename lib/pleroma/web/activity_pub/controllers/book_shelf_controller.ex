@@ -59,7 +59,7 @@ defmodule Pleroma.Web.ActivityPub.BookShelfController do
         end
 
       conn
-      |> put_resp_content_type("application/activity+json")
+      |> put_resp_content_type("application/activity+json", nil)
       |> json(body)
     else
       _ -> render_error(conn, :not_found, "Shelf not found")

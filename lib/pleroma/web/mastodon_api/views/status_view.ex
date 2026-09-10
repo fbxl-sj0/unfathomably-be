@@ -1061,11 +1061,12 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
   defp object_image_description(_image), do: nil
 
   defp render_attachment(%{attachment: attachment}) do
-    [attachment_url | _] = attachment["url"]
-    href_remote = attachment_url["href"]
+    attachment_url = attachment_url_data(attachment["url"]) || %{}
+    href_remote = attachment_url["href"] || ""
 
     media_type =
-      (attachment_url["mediaType"] || attachment_url["mimeType"])
+      (attachment_url["mediaType"] || attachment_url["mimeType"] || attachment["mediaType"] ||
+         attachment["mimeType"])
       |> attachment_media_type(href_remote)
 
     href = href_remote |> MediaProxy.url()
@@ -1114,6 +1115,25 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
     }
     |> Maps.put_if_present(:meta, meta)
   end
+
+  defp attachment_url_data([first | rest]) do
+    case attachment_url_data(first) do
+      nil -> attachment_url_data(rest)
+      url -> url
+    end
+  end
+
+  defp attachment_url_data(%{"href" => href} = url) when is_binary(href), do: url
+
+  defp attachment_url_data(%{"url" => nested_url} = url) do
+    case attachment_url_data(nested_url) do
+      %{} = nested -> Map.merge(url, nested)
+      nil -> nil
+    end
+  end
+
+  defp attachment_url_data(url) when is_binary(url), do: %{"href" => url}
+  defp attachment_url_data(_url), do: nil
 
   defp present_attachment_text(value) when is_binary(value) do
     if String.trim(value) == "", do: nil, else: value
@@ -1406,14 +1426,24 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
     end
   end
 
-  def get_quote(%{data: %{"object" => _object}} = activity, _) do
+  def get_quote(%{data: %{"object" => _object}} = activity, opts) do
     object = Object.normalize(activity, fetch: false)
 
-    if QuoteAuthorization.visible_state?(object.data) && object.data["quoteUrl"] &&
-         object.data["quoteUrl"] != "" do
-      Activity.get_create_by_object_ap_id(object.data["quoteUrl"])
+    with true <- QuoteAuthorization.visible_state?(object.data),
+         quote_url when is_binary(quote_url) and quote_url != "" <- object.data["quoteUrl"] do
+      case Activity.get_create_by_object_ap_id_with_object(quote_url) do
+        %Activity{} = quote_activity ->
+          if Object.normalize(quote_activity, fetch: false) do
+            quote_activity
+          else
+            enqueue_missing_quote(object, opts)
+          end
+
+        _ ->
+          enqueue_missing_quote(object, opts)
+      end
     else
-      nil
+      _ -> nil
     end
   end
 

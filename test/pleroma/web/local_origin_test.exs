@@ -9,7 +9,7 @@
 # This file intentionally does not exercise network transport.
 
 defmodule Pleroma.Web.LocalOriginTest do
-  use ExUnit.Case, async: true
+  use Pleroma.DataCase, async: false
 
   alias Pleroma.Web.LocalOrigin
 
@@ -74,6 +74,21 @@ defmodule Pleroma.Web.LocalOriginTest do
     assert LocalOrigin.public_remote_host?("2606:4700:4700::1111")
     assert LocalOrigin.public_remote_host?("::ffff:8.8.8.8")
     assert LocalOrigin.public_remote_host?("federation.example")
+  end
+
+  test "honors only exact private-peer allowlist entries during discovery" do
+    clear_config([:http, :private_address_allowlist], ["peer.internal"])
+
+    assert LocalOrigin.public_remote_host?("peer.internal")
+    assert LocalOrigin.public_remote_host?("PEER.INTERNAL.")
+    refute LocalOrigin.public_remote_host?("other.peer.internal")
+    refute LocalOrigin.public_remote_host?("other.internal")
+  end
+
+  test "allows onion discovery without classifying onion names as public DNS" do
+    assert LocalOrigin.public_remote_host?(
+             "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwxyz2345.onion"
+           )
   end
 end
 

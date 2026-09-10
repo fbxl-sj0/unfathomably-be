@@ -113,6 +113,18 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CustomObjectValidator do
     end
   end
 
+  defp validate_type(%{"type" => types}) when is_list(types) do
+    cond do
+      types == [] -> error(:missing_type)
+      length(types) > @default_max_items -> error(:too_many_types)
+      Enum.any?(types, &(not is_binary(&1))) -> error(:invalid_type)
+      Enum.any?(types, &(byte_size(&1) == 0)) -> error(:missing_type)
+      Enum.any?(types, &(byte_size(&1) > @maximum_type_bytes)) -> error(:type_too_long)
+      CustomObject.custom_type?(types) -> :ok
+      true -> error(:not_a_custom_object)
+    end
+  end
+
   defp validate_type(_object), do: error(:missing_type)
 
   defp validate_identifier(%{"id" => id}) when is_binary(id) do

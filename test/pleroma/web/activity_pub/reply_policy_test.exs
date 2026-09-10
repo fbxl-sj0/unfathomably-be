@@ -84,7 +84,27 @@ defmodule Pleroma.Web.ActivityPub.ReplyPolicyTest do
              CommonAPI.post(owner, %{status: "Moderator reply", in_reply_to_id: child.id})
   end
 
-  test "inspects the root at the maximum supported ancestor depth" do
+  test "an object author retains authority to reply to their own locked object" do
+    author = insert(:user, local: false)
+    stranger = insert(:user, local: false)
+
+    locked_object =
+      insert(:note,
+        user: author,
+        data: %{
+          "actor" => author.ap_id,
+          "attributedTo" => author.ap_id,
+          "commentsEnabled" => false,
+          "to" => [Pleroma.Constants.as_public()],
+          "cc" => []
+        }
+      )
+
+    assert :ok = ReplyPolicy.allowed?(locked_object, author)
+    assert {:error, :locked} = ReplyPolicy.allowed?(locked_object, stranger)
+  end
+
+  test "accepts a normal remote thread beyond the former 64-ancestor limit" do
     remote_actor =
       insert(:user,
         local: false,
@@ -93,7 +113,7 @@ defmodule Pleroma.Web.ActivityPub.ReplyPolicyTest do
       )
 
     deepest_object =
-      Enum.reduce(0..64, nil, fn index, parent ->
+      Enum.reduce(0..66, nil, fn index, parent ->
         insert(:note,
           user: remote_actor,
           data: %{
@@ -109,6 +129,37 @@ defmodule Pleroma.Web.ActivityPub.ReplyPolicyTest do
       end)
 
     assert :ok = ReplyPolicy.allowed?(deepest_object, remote_actor)
+    assert :ok = ReplyPolicy.check(deepest_object, remote_actor)
+
+    root = Object.get_by_ap_id("https://remote.example/statuses/deep-0")
+    {:ok, _root} = Object.update_data(root, %{"commentsEnabled" => false})
+    stranger = insert(:user)
+    assert {:error, :locked} = ReplyPolicy.check(deepest_object, stranger)
+  end
+
+  test "reports a cycle separately while retaining the fail-closed compatibility API" do
+    author = insert(:user)
+    object = insert(:note, user: author)
+    {:ok, object} = Object.update_data(object, %{"inReplyTo" => object.data["id"]})
+
+    assert {:error, :cycle} = ReplyPolicy.check(object, author)
+    assert {:error, :locked} = ReplyPolicy.allowed?(object, author)
+    refute ReplyPolicy.open?(object)
+  end
+
+  test "bounds cached ancestor work and identifies budget exhaustion" do
+    author = insert(:user)
+
+    deepest =
+      Enum.reduce(0..257, nil, fn _index, parent ->
+        insert(:note,
+          user: author,
+          data: %{"inReplyTo" => parent && parent.data["id"]}
+        )
+      end)
+
+    assert {:error, :maximum_depth} = ReplyPolicy.check(deepest, author)
+    assert {:error, :locked} = ReplyPolicy.allowed?(deepest, author)
   end
 end
 

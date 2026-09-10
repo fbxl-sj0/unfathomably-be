@@ -180,6 +180,9 @@ defmodule Pleroma.Web.Endpoint do
     body_reader: {Pleroma.Web.Plugs.DigestPlug, :read_body, []}
   )
 
+  # Plug.Head routes through GET. Keep the transport method in trusted private
+  # state so media forwarding can request metadata without downloading a body.
+  plug(:preserve_request_method)
   plug(Plug.MethodOverride)
   plug(Plug.Head)
 
@@ -220,6 +223,10 @@ defmodule Pleroma.Web.Endpoint do
   def load_from_system_env(config) do
     port = System.get_env("PORT") || raise "expected the PORT environment variable to be set"
     {:ok, Keyword.put(config, :http, [:inet6, port: port])}
+  end
+
+  defp preserve_request_method(conn, _opts) do
+    Plug.Conn.put_private(conn, :pleroma_original_method, conn.method)
   end
 
   def websocket_url do

@@ -45,7 +45,6 @@ defmodule Pleroma.Workers.Cron.ObanCleanupWorker do
   @persistent_publisher_server_error_pattern "status[^0-9]*5[0-9][0-9]"
   @persistent_publisher_server_error_attempts 12
   @terminal_incoming_status_pattern "http[^0-9]*(400|401|403|404|405|406|410|501)"
-  @persistent_receiver_server_error_pattern "http[^0-9]*5[0-9][0-9]"
   @persistent_receiver_server_error_attempts 12
   @terminal_remote_fetch_status_pattern "http[^0-9]*(400|403|404|405|406|410|501)"
   @receiver_worker "Pleroma.Workers.ReceiverWorker"
@@ -494,9 +493,11 @@ defmodule Pleroma.Workers.Cron.ObanCleanupWorker do
         [job],
         fragment("?::text ILIKE ANY(?)", job.errors, ^@fixed_federation_error_patterns) or
           fragment("?::text ~ ?", job.errors, ^@terminal_incoming_status_pattern) or
-          (job.worker == ^@receiver_worker and
-             job.attempt >= ^@persistent_receiver_server_error_attempts and
-             fragment("?::text ~ ?", job.errors, ^@persistent_receiver_server_error_pattern))
+          (job.attempt >= ^@persistent_receiver_server_error_attempts and
+             fragment(
+               "CAST(substring(?::text from 'http[^0-9]*([0-9]{3})') AS integer) BETWEEN 500 AND 599",
+               job.errors
+             ))
       )
     )
   end

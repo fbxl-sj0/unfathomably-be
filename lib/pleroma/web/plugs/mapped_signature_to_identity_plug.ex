@@ -69,15 +69,15 @@ defmodule Pleroma.Web.Plugs.MappedSignatureToIdentityPlug do
   def call(conn, _opts), do: conn
 
   defp key_actor_id_from_conn(conn) do
-    case HTTPSignatures.signature_for_conn(conn) do
-      %{"keyId" => key_id} when is_binary(key_id) ->
-        case Signature.key_id_to_actor_id(key_id) do
-          {:ok, ap_id} -> ap_id
-          _ -> :invalid
-        end
+    case Signature.get_actor_id(conn) do
+      {:ok, ap_id} when is_binary(ap_id) ->
+        ap_id
+
+      {:error, nil} ->
+        :missing
 
       _ ->
-        :missing
+        :invalid
     end
   end
 

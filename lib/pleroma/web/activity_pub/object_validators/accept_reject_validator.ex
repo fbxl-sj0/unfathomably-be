@@ -64,7 +64,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AcceptRejectValidator do
   end
 
   defp validate_actor(%Activity{data: %{"type" => "Follow", "object" => followed_actor}}, actor) do
-    followed_actor == actor
+    followed_actor == actor or library_owner?(followed_actor, actor)
   end
 
   defp validate_actor(%Activity{data: %{"type" => "Join", "object" => joined_event}}, actor) do
@@ -105,6 +105,13 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AcceptRejectValidator do
   end
 
   defp validate_actor(_, _), do: false
+
+  defp library_owner?(library_ap_id, actor) do
+    match?(
+      %User{actor_type: "Library", attributed_to_address: ^actor},
+      User.get_cached_by_ap_id(library_ap_id)
+    )
+  end
 
   defp validate_quote_result(changeset) do
     with "Accept" <- get_field(changeset, :type),

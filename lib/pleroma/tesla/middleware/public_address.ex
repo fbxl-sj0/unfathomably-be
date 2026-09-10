@@ -20,12 +20,14 @@ defmodule Pleroma.Tesla.Middleware.PublicAddress do
 
   @impl Tesla.Middleware
   def call(%Tesla.Env{url: url} = env, next, _options) do
-    if PublicAddress.public_url?(url) do
-      env
-      |> put_uri_authority()
-      |> Tesla.run(next)
-    else
-      {:error, :private_network_address}
+    case PublicAddress.check_public_url(url) do
+      :ok ->
+        env
+        |> put_uri_authority()
+        |> Tesla.run(next)
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 

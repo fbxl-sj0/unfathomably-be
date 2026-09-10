@@ -133,9 +133,11 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CommonValidations do
     field_name = Keyword.get(options, :field_name, :inReplyTo)
 
     validate_change(cng, field_name, fn field_name, parent_ref ->
-      case ReplyPolicy.allowed?(parent_ref, get_field(cng, :actor)) do
+      case ReplyPolicy.check(parent_ref, get_field(cng, :actor)) do
         :ok -> []
         {:error, :locked} -> [{field_name, "reply thread is locked"}]
+        {:error, :cycle} -> [{field_name, "reply ancestry contains a cycle"}]
+        {:error, :maximum_depth} -> [{field_name, "reply ancestry exceeds safety limit"}]
       end
     end)
   end
