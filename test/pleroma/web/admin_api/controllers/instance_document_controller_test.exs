@@ -2,25 +2,24 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: instance_document_controller_test.exs
+# Purpose: Exercise staff document overrides without changing bundled assets.
+# Does not edit production branding or shared source-tree defaults.
+
 defmodule Pleroma.Web.AdminAPI.InstanceDocumentControllerTest do
   use Pleroma.Web.ConnCase
   import Pleroma.Factory
 
-  @dir "test/tmp/instance_static"
+  @moduletag :tmp_dir
   @default_instance_panel ~s(<p>Welcome to <a href="https://pleroma.social" target="_blank">Pleroma!</a></p>)
 
-  setup do
-    File.mkdir_p!(@dir <> "/instance")
-    File.write!(@dir <> "/instance/panel.html", @default_instance_panel)
-
-    bundled_panel = Application.app_dir(:pleroma, "priv/static/instance/panel.html")
-    File.mkdir_p!(Path.dirname(bundled_panel))
-    File.write!(bundled_panel, @default_instance_panel)
-
-    on_exit(fn -> File.rm_rf(@dir) end)
+  setup %{tmp_dir: dir} do
+    File.mkdir_p!(Path.join(dir, "instance"))
+    File.write!(Path.join([dir, "instance", "panel.html"]), @default_instance_panel)
+    clear_config([:instance, :static_dir], dir)
+    on_exit(fn -> File.rm_rf(dir) end)
+    %{static_dir: dir}
   end
-
-  setup do: clear_config([:instance, :static_dir], @dir)
 
   setup do
     admin = insert(:user, is_admin: true)
@@ -86,9 +85,8 @@ defmodule Pleroma.Web.AdminAPI.InstanceDocumentControllerTest do
   end
 
   describe "DELETE /api/pleroma/admin/instance_document/:name" do
-    test "deletes the instance document", %{conn: conn} do
-      File.mkdir_p!(@dir <> "/instance/")
-      File.write!(@dir <> "/instance/panel.html", "Custom instance panel")
+    test "deletes the instance document", %{conn: conn, static_dir: dir} do
+      File.write!(Path.join([dir, "instance", "panel.html"]), "Custom instance panel")
 
       conn_resp =
         conn
@@ -105,7 +103,11 @@ defmodule Pleroma.Web.AdminAPI.InstanceDocumentControllerTest do
         |> get("/api/pleroma/admin/instance_document/instance-panel")
 
       assert content = html_response(conn_resp, 200)
-      assert String.contains?(content, @default_instance_panel)
+
+      assert content ==
+               File.read!(Application.app_dir(:pleroma, "priv/static/instance/panel.html"))
     end
   end
 end
+
+# end of instance_document_controller_test.exs

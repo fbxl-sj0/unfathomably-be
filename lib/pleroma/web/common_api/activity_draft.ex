@@ -1,3 +1,6 @@
+# Unfathomably CommonAPI: activity_draft.ex
+# Build a validated local draft with persisted reply identity and audience checks.
+# Owns draft transformations, not activity persistence or federation delivery.
 # Pleroma: A lightweight social networking server
 # Copyright Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -8,7 +11,6 @@ defmodule Pleroma.Web.CommonAPI.ActivityDraft do
   alias Pleroma.GroupMembership
   alias Pleroma.Language.LanguageDetector
   alias Pleroma.Object
-  alias Pleroma.Repo
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.Addressing
   alias Pleroma.Web.ActivityPub.Builder
@@ -77,7 +79,7 @@ defmodule Pleroma.Web.CommonAPI.ActivityDraft do
     |> with_valid(&full_payload/1)
     |> with_valid(&visibility/1)
     |> with_valid(&quoting_visibility/1)
-    |> content()
+    |> with_valid(&content/1)
     |> with_valid(&to_and_cc/1)
     |> with_valid(&context/1)
     |> with_valid(&language/1)
@@ -129,7 +131,7 @@ defmodule Pleroma.Web.CommonAPI.ActivityDraft do
          } = draft
        )
        when not_empty_string(track_ap_id) and visibility in ["public", "unlisted"] do
-    case Object.get_cached_by_ap_id(track_ap_id) do
+    case listen_target_object(draft, track_ap_id) do
       %Object{data: %{"actor" => actor}} when is_binary(actor) and actor != draft.user.ap_id ->
         %__MODULE__{draft | cc: Enum.uniq([actor | draft.cc])}
 
@@ -139,6 +141,29 @@ defmodule Pleroma.Web.CommonAPI.ActivityDraft do
   end
 
   defp listen_target(%__MODULE__{} = draft), do: draft
+
+  # A playable Audio can reference a Track that is not cached independently.
+  # CommonAPI supplies the already-authorized source object internally; JSON
+  # input cannot construct this Ecto struct. Require an exact Track reference
+  # before using its publisher, and never fetch a remote object here.
+  defp listen_target_object(
+         %__MODULE__{params: %{listen_source_object: %Object{data: data} = object}},
+         track_ap_id
+       )
+       when is_map(data) do
+    reference =
+      case data["track"] do
+        %{"id" => id} -> id
+        id when is_binary(id) -> id
+        _ -> nil
+      end
+
+    if data["id"] == track_ap_id or reference == track_ap_id,
+      do: object,
+      else: Object.get_cached_by_ap_id(track_ap_id)
+  end
+
+  defp listen_target_object(_draft, track_ap_id), do: Object.get_cached_by_ap_id(track_ap_id)
 
   defp maybe_put_external_link(object, nil), do: object
 
@@ -285,14 +310,16 @@ defmodule Pleroma.Web.CommonAPI.ActivityDraft do
     end
   end
 
-  defp in_reply_to(
-         %__MODULE__{params: %{in_reply_to_status_id: %Activity{} = in_reply_to}} = draft
-       ) do
-    case ReplyPolicy.allowed?(in_reply_to, draft.user) do
-      :ok -> %__MODULE__{draft | in_reply_to: in_reply_to}
-      {:error, :locked} -> add_error(draft, dgettext("errors", "The discussion is locked"))
-    end
+  defp in_reply_to(%__MODULE__{params: %{in_reply_to_status_id: %Activity{id: id}}} = draft)
+       when not_empty_string(id) do
+    # Protocol adapters may already hold a parent struct. Its cached fields
+    # are not authority: use the persisted identity and the same visibility,
+    # activity-type and reply-policy checks as an ordinary status-ID request.
+    in_reply_to(%__MODULE__{draft | params: Map.put(draft.params, :in_reply_to_status_id, id)})
   end
+
+  defp in_reply_to(%__MODULE__{params: %{in_reply_to_status_id: %Activity{}}} = draft),
+    do: add_error(draft, dgettext("errors", "The post being replied to was deleted"))
 
   defp in_reply_to(%__MODULE__{} = draft), do: draft
 
@@ -434,7 +461,9 @@ defmodule Pleroma.Web.CommonAPI.ActivityDraft do
 
   defp sensitive(%__MODULE__{} = draft) do
     sensitive =
-      Pleroma.Web.Utils.Params.truthy_param?(draft.params[:sensitive]) ||
+      Pleroma.Web.Utils.Params.truthy_param?(
+        Map.get(draft.params, :sensitive, Pleroma.User.PostingDefaults.sensitive(draft.user))
+      ) ||
         Enum.any?(draft.tags, &nsfw_tag?/1)
 
     %__MODULE__{draft | sensitive: sensitive}
@@ -446,7 +475,9 @@ defmodule Pleroma.Web.CommonAPI.ActivityDraft do
 
   defp language(%__MODULE__{} = draft) do
     language =
-      Utils.get_valid_language(draft.params[:language]) ||
+      Utils.get_valid_language(
+        Map.get(draft.params, :language, Pleroma.User.PostingDefaults.language(draft.user))
+      ) ||
         LanguageDetector.detect(
           draft.content_html <> " " <> (draft.summary || draft.params[:name])
         )
@@ -489,6 +520,8 @@ defmodule Pleroma.Web.CommonAPI.ActivityDraft do
     object =
       note_data
       |> Addressing.put_addressed_groups(draft.addressed_groups)
+      |> maybe_put_group_wall_target(draft)
+      |> maybe_put_board_topic_reply_target(draft)
       |> Map.put("emoji", emoji)
       |> Map.put("source", source_representation(draft, media_type))
       |> maybe_put("htmlMfm", true, media_type == "text/x.misskeymarkdown")
@@ -532,6 +565,60 @@ defmodule Pleroma.Web.CommonAPI.ActivityDraft do
   end
 
   defp maybe_put_group_root_post_type(object, _draft), do: object
+
+  # FEP-400e wall owners advertise the collection that accepts top-level
+  # posts. Addressing the Group alone is not enough: Smithereen deliberately
+  # drops a root without this target because it cannot distinguish a wall post
+  # from an unrelated delivery to the Group inbox.
+  defp maybe_put_group_wall_target(
+         object,
+         %__MODULE__{addressed_groups: [group_ap_id], in_reply_to: nil}
+       )
+       when is_map(object) do
+    with %User{local: false, actor_type: "Group", actor_extensions: extensions}
+         when is_map(extensions) <- User.get_cached_by_ap_id(group_ap_id),
+         wall when is_binary(wall) and wall != "" <- extensions["wall"] do
+      Map.put(object, "target", %{
+        "id" => wall,
+        "type" => "Collection",
+        "attributedTo" => group_ap_id
+      })
+    else
+      _ -> object
+    end
+  end
+
+  defp maybe_put_group_wall_target(object, _draft), do: object
+
+  # A Smithereen board reply is a Note whose target is the Group-owned
+  # BoardTopic. The authoritative topic is learned asynchronously after the
+  # group accepts TopicCreationRequest and is retained on its first comment by
+  # SpecializedSideEffects. Smithereen requires replies to carry a bounded
+  # embedded BoardTopic: a bare URI is classified as an ordinary wall reply
+  # before Smithereen attempts to resolve its parent. Copy only the protocol
+  # fields needed to retain the reply in the board.
+  defp maybe_put_board_topic_reply_target(
+         object,
+         %__MODULE__{in_reply_to: %Activity{} = parent_activity}
+       )
+       when is_map(object) do
+    with %Object{data: parent_data} <- Object.normalize(parent_activity, fetch: false),
+         %{"id" => topic_id, "type" => type, "attributedTo" => group_id} <-
+           parent_data["target"],
+         "BoardTopic" <- Pleroma.Web.ActivityPub.CustomObject.short_type(type),
+         true <- is_binary(topic_id) and topic_id != "",
+         %User{local: false, actor_type: "Group"} <- User.get_cached_by_ap_id(group_id) do
+      Map.put(object, "target", %{
+        "attributedTo" => group_id,
+        "id" => topic_id,
+        "type" => "BoardTopic"
+      })
+    else
+      _not_a_board_reply -> object
+    end
+  end
+
+  defp maybe_put_board_topic_reply_target(object, _draft), do: object
 
   defp put_group_root_name(object) do
     name =
@@ -703,7 +790,6 @@ defmodule Pleroma.Web.CommonAPI.ActivityDraft do
     location = %{
       "type" => "Place",
       "name" => address.description,
-      "id" => address.url,
       "address" => %{
         "type" => "PostalAddress",
         "streetAddress" => address.street,
@@ -713,6 +799,12 @@ defmodule Pleroma.Web.CommonAPI.ActivityDraft do
         "addressCountry" => address.country
       }
     }
+
+    location =
+      case event_place_url(address) do
+        url when is_binary(url) -> Map.put(location, "id", url)
+        _missing_url -> location
+      end
 
     location =
       if is_nil(address.geom) do
@@ -735,14 +827,67 @@ defmodule Pleroma.Web.CommonAPI.ActivityDraft do
 
   defp event_location(%__MODULE__{} = draft, _), do: draft
 
-  defp event_banner(%__MODULE__{} = draft) do
-    with media_id when is_binary(media_id) <- draft.params[:banner_id],
-         %Object{data: data} <- Repo.get(Object, media_id) do
-      banner = Map.put(data, "name", "Banner")
+  defp event_place_url(%Geospatial.Address{} = address) do
+    event_place_url(address.url) ||
+      nominatim_place_url(address.origin_provider, address.origin_id)
+  end
 
-      %__MODULE__{draft | attachments: [banner]}
-    else
-      _ -> draft
+  defp event_place_url(url) when is_binary(url) and byte_size(url) in 1..2_048 do
+    url = String.trim(url)
+
+    case URI.parse(url) do
+      %URI{scheme: scheme, host: host}
+      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+        url
+
+      _invalid_url ->
+        nil
+    end
+  end
+
+  defp event_place_url(_url), do: nil
+
+  defp nominatim_place_url("nominatim", origin_id)
+       when is_binary(origin_id) and byte_size(origin_id) <= 24 do
+    case Regex.run(~r/\A([NRW])([1-9][0-9]{0,19})\z/i, origin_id) do
+      [_, osm_type, osm_id] ->
+        object_type =
+          case String.upcase(osm_type) do
+            "N" -> "node"
+            "W" -> "way"
+            "R" -> "relation"
+          end
+
+        "https://www.openstreetmap.org/#{object_type}/#{osm_id}"
+
+      _untyped_id ->
+        if Regex.match?(~r/\A[1-9][0-9]{0,19}\z/, origin_id) do
+          "https://www.openstreetmap.org/search?query=#{origin_id}"
+        end
+    end
+  end
+
+  defp nominatim_place_url(_provider, _origin_id), do: nil
+
+  defp event_banner(%__MODULE__{} = draft) do
+    case draft.params[:banner_id] do
+      nil ->
+        draft
+
+      media_id when is_binary(media_id) and byte_size(media_id) <= 19 ->
+        # Reuse the status upload authority/type rules. A database object ID
+        # alone is not permission to publish another account's media as a banner.
+        # PostgreSQL signed bigint IDs have at most 19 decimal digits. Bound
+        # parsing and casting so an oversized input cannot raise in Repo.get.
+        with {id, ""} when id > 0 and id <= 9_223_372_036_854_775_807 <- Integer.parse(media_id),
+             [data] <- Utils.attachments_from_ids(%{media_ids: [id]}, draft.user) do
+          %__MODULE__{draft | attachments: [Map.put(data, "name", "Banner")]}
+        else
+          _ -> add_error(draft, dgettext("errors", "Invalid event banner"))
+        end
+
+      _ ->
+        add_error(draft, dgettext("errors", "Invalid event banner"))
     end
   end
 
@@ -756,3 +901,5 @@ defmodule Pleroma.Web.CommonAPI.ActivityDraft do
   defp validate(%__MODULE__{valid?: true} = draft), do: {:ok, draft}
   defp validate(%__MODULE__{errors: [message | _]}), do: {:error, message}
 end
+
+# end of activity_draft.ex

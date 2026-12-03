@@ -2,6 +2,10 @@
 # Copyright (C) 2017-2026 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: database_cleanup_lock.ex
+# Serialize heavy janitors and yield to external repacking. This module does
+# not own retention policy, database transactions, or maintenance execution.
+
 defmodule Pleroma.Workers.Cron.DatabaseCleanupLock do
   @moduledoc """
   Serializes database-heavy cleanup work without occupying a database connection.
@@ -14,6 +18,8 @@ defmodule Pleroma.Workers.Cron.DatabaseCleanupLock do
 
   @lock_resource :unfathomably_database_cleanup
 
+  alias Pleroma.Workers.Cron.DatabaseMaintenance
+
   @doc "Runs `function` while no other database cleanup owns the runtime lock."
   @spec run((-> result)) :: {:acquired, result} | :busy when result: var
   def run(function) when is_function(function, 0) do
@@ -21,7 +27,7 @@ defmodule Pleroma.Workers.Cron.DatabaseCleanupLock do
 
     if :global.set_lock(lock_id, [node()], 0) do
       try do
-        {:acquired, function.()}
+        if DatabaseMaintenance.ready?(), do: {:acquired, function.()}, else: :busy
       after
         :global.del_lock(lock_id, [node()])
       end

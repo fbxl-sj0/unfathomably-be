@@ -569,6 +569,41 @@ defmodule Pleroma.Web.MastodonAPI.AccountControllerTest do
       assert [%{"id" => ^public_activity_id}] = json_response_and_validate_schema(conn, 200)
     end
 
+    test "excluding direct messages keeps followers-only posts that mention the viewer", %{
+      user: reader,
+      conn: conn
+    } do
+      author = insert(:user)
+
+      {:ok, private_activity} =
+        CommonAPI.post(author, %{
+          status: "Followers-only post for @#{reader.nickname}",
+          visibility: "private"
+        })
+
+      {:ok, _direct_activity} =
+        CommonAPI.post(author, %{
+          status: "Direct post for @#{reader.nickname}",
+          visibility: "direct"
+        })
+
+      statuses =
+        conn
+        |> get("/api/v1/accounts/#{author.id}/statuses?exclude_direct=true")
+        |> json_response_and_validate_schema(200)
+
+      assert [%{"id" => id}] = statuses
+      assert id == to_string(private_activity.id)
+
+      statuses =
+        conn
+        |> get("/api/v1/accounts/#{author.id}/statuses?exclude_direct=1")
+        |> json_response_and_validate_schema(200)
+
+      assert [%{"id" => id}] = statuses
+      assert id == to_string(private_activity.id)
+    end
+
     test "muted reactions", %{user: user, conn: conn} do
       user2 = insert(:user)
       User.mute(user, user2)
@@ -2260,6 +2295,15 @@ defmodule Pleroma.Web.MastodonAPI.AccountControllerTest do
     result =
       conn
       |> get("/api/v1/accounts/lookup?acct=#{acct}")
+      |> json_response_and_validate_schema(200)
+
+    assert %{"acct" => ^acct} = result
+
+    local_qualified_acct = "#{acct}@#{Pleroma.Web.WebFinger.domain()}"
+
+    result =
+      conn
+      |> get("/api/v1/accounts/lookup?acct=#{URI.encode_www_form(local_qualified_acct)}")
       |> json_response_and_validate_schema(200)
 
     assert %{"acct" => ^acct} = result

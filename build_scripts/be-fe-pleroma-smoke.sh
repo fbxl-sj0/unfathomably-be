@@ -323,8 +323,13 @@ PY
 wait_http() {
     local url="$1"
     local label="$2"
+    local timeout_seconds="${SMOKE_STARTUP_TIMEOUT_SECONDS:-600}"
 
-    for _ in $(seq 1 120); do
+    if ! [[ "$timeout_seconds" =~ ^[1-9][0-9]{0,3}$ ]] || (( timeout_seconds > 1800 )); then
+        fail "SMOKE_STARTUP_TIMEOUT_SECONDS must be an integer between 1 and 1800"
+    fi
+
+    for _ in $(seq 1 "$timeout_seconds"); do
         if curl -fsS "$url" >/dev/null 2>&1; then
             return 0
         fi
@@ -332,7 +337,7 @@ wait_http() {
         sleep 1
     done
 
-    fail "Timed out waiting for $label at $url"
+    fail "Timed out waiting for $label at $url after ${timeout_seconds}s"
 }
 
 write_secret() {
@@ -459,6 +464,8 @@ start_backend() {
         -e MIX_ENV=dev \
         -e MIX_HOME=/tmp/mix \
         -e HEX_HOME=/tmp/hex \
+        -e "UNFATHOMABLY_TEST_PRIVATE_FEDERATION_PEERS=$PLEROMA_HOST" \
+        -e "UNFATHOMABLY_TEST_PRIVATE_FEDERATION_PEER_ORIGINS=http://$PLEROMA_HOST:4000" \
         -v "$root:/work" \
         -v "$secret:/work/config/dev.secret.exs:ro" \
         "$image" \
@@ -489,7 +496,7 @@ create_token() {
     app="$(http_json POST "$base/api/v1/apps" "" 200 \
         "client_name=stack-smoke-$username" \
         "redirect_uris=urn:ietf:wg:oauth:2.0:oob" \
-        "scopes=read write follow push admin")"
+        "scopes=read write follow push")"
 
     local client_id
     local client_secret
@@ -503,7 +510,7 @@ create_token() {
         "password=$PASSWORD" \
         "client_id=$client_id" \
         "client_secret=$client_secret" \
-        "scope=read write follow push admin")"
+        "scope=read write follow push")"
 
     json_get "$token" access_token
 }

@@ -87,6 +87,46 @@ defmodule Pleroma.Web.MastodonAPI.CoordinationResponseControllerTest do
     assert response["in_reply_to_id"]
   end
 
+  test "an implicit request assigns its organizer as the private response receiver", %{
+    conn: conn,
+    user: responder
+  } do
+    {organizer, activity, object} = proposal()
+    intent_id = object.data["id"] <> "#intent"
+
+    # Stock ValueFlows Proposals can omit purpose and name the organizer only
+    # in the published Intent. Keep this a normal API response to stored data.
+    data =
+      object.data
+      |> Map.delete("purpose")
+      |> Map.put("type", "ValueFlows:Proposal")
+      |> update_in(["publishes", Access.at(0), "publishes"], fn intent ->
+        intent
+        |> Map.delete("provider")
+        |> Map.put("receiver", %{"id" => organizer.ap_id, "type" => "Person"})
+      end)
+
+    {:ok, proposal} = Object.change(object, %{data: data}) |> Pleroma.Repo.update()
+    {:ok, _} = Object.invalidate_cache_locally(object.data["id"])
+
+    response =
+      conn
+      |> get("/api/v1/statuses/#{activity.id}")
+      |> json_response(200)
+
+    assert get_in(response, ["pleroma", "native", "fields", "purpose"]) == "request"
+
+    response = conn |> respond(proposal, %{"quantity" => "1"}) |> json_response(200)
+    commitment = Object.get_by_ap_id(response["uri"])
+
+    assert response["visibility"] == "direct"
+    assert commitment.data["to"] == [organizer.ap_id]
+    assert commitment.data["cc"] == []
+    assert commitment.data["provider"] == responder.ap_id
+    assert commitment.data["receiver"] == organizer.ap_id
+    assert commitment.data["satisfies"] == [intent_id]
+  end
+
   test "legacy private callers still create organizer-only responses", %{conn: conn} do
     {organizer, _activity, object} = proposal()
     response = conn |> respond(object, %{"quantity" => "1"}, "private") |> json_response(200)

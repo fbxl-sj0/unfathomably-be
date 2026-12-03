@@ -17,20 +17,22 @@
 
 defmodule Pleroma.Web.ActivityPub.PeerTubeChannelDiscovery do
   alias Pleroma.Config
-  alias Pleroma.HTTP
+  alias Pleroma.HTTP.RemoteDocument, as: HTTP
+  alias Pleroma.Web.ActivityPub.DiscoveryInputs
   alias Pleroma.Web.ActivityPub.NativeDiscovery
 
   @max_indexes 4
   @max_limit 20
   @max_offset 5_000
   @max_query_length 200
+  @max_response_bytes 1_000_000
   @search_path "/api/v1/search/video-channels"
 
   @spec search(map()) :: map()
   def search(params) when is_map(params) do
     query = params |> value("q") |> normalize_query()
-    limit = params |> value("limit") |> bounded_integer(12, 1, @max_limit)
-    offset = params |> value("offset") |> bounded_integer(0, 0, @max_offset)
+    limit = params |> value("limit") |> DiscoveryInputs.bounded_integer(12, 1, @max_limit)
+    offset = params |> value("offset") |> DiscoveryInputs.bounded_integer(0, 0, @max_offset)
 
     if String.length(query) < 2 do
       response(query, offset, limit, [], [], false, 0)
@@ -86,7 +88,8 @@ defmodule Pleroma.Web.ActivityPub.PeerTubeChannelDiscovery do
   end
 
   defp configured_indexes do
-    Config.get([:native_discovery, :peertube_indexes], [])
+    [:native_discovery, :peertube_indexes]
+    |> Config.get([])
     |> case do
       values when is_list(values) -> values
       value when is_binary(value) -> [value]
@@ -156,7 +159,7 @@ defmodule Pleroma.Web.ActivityPub.PeerTubeChannelDiscovery do
           "start" => offset
         })
 
-    case HTTP.get(url, [{"accept", "application/json"}]) do
+    case HTTP.get(url, [{"accept", "application/json"}], adapter: [max_body: @max_response_bytes]) do
       {:ok, %{status: 200, body: body}} -> decode_body(body)
       _ -> {:error, :unavailable}
     end
@@ -167,10 +170,10 @@ defmodule Pleroma.Web.ActivityPub.PeerTubeChannelDiscovery do
   defp decode_body(_body), do: {:error, :invalid_body}
 
   defp normalize_channel(channel, index, accepted_hosts) when is_map(channel) do
-    actor_url = value(channel, "url") |> safe_channel_url()
-    declared_host = value(channel, "host") |> normalized_host()
+    actor_url = channel |> value("url") |> safe_channel_url()
+    declared_host = channel |> value("host") |> normalized_host()
     actor_host = source_host(actor_url)
-    name = value(channel, "name") |> short_text(80)
+    name = channel |> value("name") |> short_text(80)
     title = (value(channel, "displayName") || name) |> short_text(300)
 
     if actor_url && declared_host && actor_host == declared_host && name && title &&
@@ -182,8 +185,8 @@ defmodule Pleroma.Web.ActivityPub.PeerTubeChannelDiscovery do
         family: "video",
         kind: "video_channel",
         title: title,
-        summary: value(channel, "description") |> plain_text(1_500),
-        support: value(channel, "support") |> plain_text(1_000),
+        summary: channel |> value("description") |> plain_text(1_500),
+        support: channel |> value("support") |> plain_text(1_000),
         url: actor_url,
         activitypub_url: actor_url,
         avatar_url:
@@ -229,7 +232,7 @@ defmodule Pleroma.Web.ActivityPub.PeerTubeChannelDiscovery do
     images
     |> Enum.filter(&is_map/1)
     |> Enum.sort_by(&nonnegative_integer(value(&1, "width")), :desc)
-    |> Enum.find_value(fn image -> value(image, "fileUrl") |> safe_url() end)
+    |> Enum.find_value(fn image -> image |> value("fileUrl") |> safe_url() end)
   end
 
   defp best_image(_images), do: nil
@@ -242,7 +245,8 @@ defmodule Pleroma.Web.ActivityPub.PeerTubeChannelDiscovery do
   defp actor_name(_actor), do: nil
 
   defp actor_url(actor) when is_map(actor) do
-    value(actor, "url")
+    actor
+    |> value("url")
     |> safe_url()
   end
 
@@ -274,27 +278,6 @@ defmodule Pleroma.Web.ActivityPub.PeerTubeChannelDiscovery do
   end
 
   defp normalize_query(_value), do: ""
-
-  defp bounded_integer(value, default, minimum, maximum) do
-    parsed =
-      case value do
-        integer when is_integer(integer) ->
-          integer
-
-        binary when is_binary(binary) ->
-          case Integer.parse(binary) do
-            {integer, ""} -> integer
-            _ -> default
-          end
-
-        _ ->
-          default
-      end
-
-    parsed
-    |> max(minimum)
-    |> min(maximum)
-  end
 
   defp nonnegative_integer(value) when is_integer(value) and value >= 0, do: value
   defp nonnegative_integer(value) when is_float(value) and value >= 0, do: trunc(value)

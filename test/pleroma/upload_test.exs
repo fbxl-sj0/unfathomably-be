@@ -2,6 +2,10 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: upload_test.exs
+# Purpose: Exercise upload validation, callbacks and stored media metadata.
+# Does not publish media to production storage or authenticate API requests.
+
 defmodule Pleroma.UploadTest do
   use Pleroma.DataCase
 
@@ -57,6 +61,7 @@ defmodule Pleroma.UploadTest do
                  "name" => "image.jpg",
                  "type" => "Document",
                  "mediaType" => "image/jpeg",
+                 "size" => File.stat!("test/fixtures/image.jpg").size,
                  "url" => [
                    %{
                      "href" => "http://localhost:4001/media/post-process-file.jpg",
@@ -189,6 +194,14 @@ defmodule Pleroma.UploadTest do
       assert String.ends_with?(data["name"], ".jpg")
     end
 
+    test "rejects malformed image data URIs without raising" do
+      assert {:error, :invalid_image_type} =
+               Upload.store(%{img: "data:image/png;base64,not-base64!"})
+
+      assert {:error, :invalid_image_type} =
+               Upload.store(%{img: "data:image/unknown;base64,YQ=="})
+    end
+
     test "copies the file to the configured folder with anonymizing filename" do
       File.cp!("test/fixtures/image.jpg", "test/fixtures/image_tmp.jpg")
 
@@ -260,3 +273,5 @@ defmodule Pleroma.UploadTest do
     end
   end
 end
+
+# end of upload_test.exs

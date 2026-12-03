@@ -153,12 +153,23 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AnnounceValidator do
     object = get_field(cng, :object)
 
     if is_binary(actor) && is_binary(object) &&
+         not remote_group_actor?(actor) &&
          Utils.get_existing_announce(actor, %{data: %{"id" => object}}) do
       cng
       |> add_error(:actor, "already announced this object")
       |> add_error(:object, "already announced by this actor")
     else
       cng
+    end
+  end
+
+  # Group Announces assert where a public post belongs. A remote group can
+  # issue a new envelope for that assertion without creating a second boost;
+  # group side effects reconcile the stored object and its cached counters.
+  defp remote_group_actor?(actor) do
+    case User.get_cached_by_ap_id(actor) do
+      %User{actor_type: "Group", local: false} -> true
+      _ -> false
     end
   end
 end

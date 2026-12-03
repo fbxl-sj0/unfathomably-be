@@ -8,9 +8,12 @@ defmodule Pleroma.Web.ActivityPub.FeatureAuthorizationController do
   alias Pleroma.FeatureAuthorization
 
   def show(conn, %{"id" => id}) do
+    # Consent can disappear immediately when its owner withdraws discoverability.
+    # Neither a successful grant nor a previous miss should outlive that policy.
+    conn = put_resp_header(conn, "cache-control", "no-store")
+
     with {:ok, document} <- FeatureAuthorization.authorization_document(id) do
       conn
-      |> put_resp_header("cache-control", "public, max-age=30")
       |> put_resp_content_type("application/activity+json", nil)
       |> json(document)
     else

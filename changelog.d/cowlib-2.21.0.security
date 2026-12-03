@@ -1,0 +1,1 @@
+Reject non-printable bytes while Cowlib serializes Link header parameters; carry the existing local guard into Cowlib 2.21.0.

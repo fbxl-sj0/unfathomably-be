@@ -60,6 +60,95 @@ defmodule Pleroma.Web.CommonAPI.ActivityDraftTest do
       refute Map.has_key?(draft.object, "name")
     end
 
+    test "targets an advertised remote group wall" do
+      user = insert(:user)
+
+      group =
+        insert(:user,
+          actor_type: "Group",
+          local: false,
+          actor_extensions: %{
+            "wall" => "https://smithereen.example/groups/1/wall",
+            "featureState" => %{"wall" => "sm:Open"}
+          }
+        )
+
+      assert {:ok, draft} =
+               ActivityDraft.create(user, %{
+                 status: "A post for the advertised wall",
+                 group_id: group.id,
+                 visibility: "public"
+               })
+
+      assert draft.object["target"] == %{
+               "id" => "https://smithereen.example/groups/1/wall",
+               "type" => "Collection",
+               "attributedTo" => group.ap_id
+             }
+    end
+
+    test "links an authoritative BoardTopic and targets replies to it" do
+      author = insert(:user)
+
+      group =
+        insert(:user,
+          actor_type: "Group",
+          ap_id: "https://smithereen.example/groups/1",
+          local: false
+        )
+
+      {:ok, root} = CommonAPI.post(author, %{status: "A board opening note"})
+
+      opener_data =
+        root.object.data
+        |> Map.put("type", "Note")
+        |> Map.put("target", group.ap_id)
+        |> Map.update("to", [group.ap_id], &Enum.uniq([group.ap_id | List.wrap(&1)]))
+
+      assert {:ok, _opener} =
+               root.object
+               |> Pleroma.Object.change(%{data: opener_data})
+               |> Pleroma.Object.update_and_set_cache()
+
+      topic_id = "https://smithereen.example/topics/1"
+
+      assert {:ok, topic} =
+               Pleroma.Object.create(%{
+                 "attributedTo" => group.ap_id,
+                 "author" => author.ap_id,
+                 "firstComment" => root.object.data["id"],
+                 "id" => topic_id,
+                 "name" => "A board topic",
+                 "type" => "BoardTopic"
+               })
+
+      assert {:ok, ^topic, []} =
+               Pleroma.Web.ActivityPub.SpecializedSideEffects.handle(topic, [])
+
+      linked_opener = Pleroma.Object.get_by_ap_id(root.object.data["id"])
+
+      assert linked_opener.data["target"] == %{
+               "attributedTo" => group.ap_id,
+               "id" => topic_id,
+               "type" => "BoardTopic"
+             }
+
+      assert group.ap_id in linked_opener.data["to"]
+
+      assert {:ok, draft} =
+               ActivityDraft.create(author, %{
+                 status: "A reply that belongs to the board",
+                 in_reply_to_status_id: root.id,
+                 visibility: "public"
+               })
+
+      assert draft.object["target"] == %{
+               "attributedTo" => group.ap_id,
+               "id" => topic_id,
+               "type" => "BoardTopic"
+             }
+    end
+
     test "inherits the canonical group when an ordinary client replies without group_id" do
       author = insert(:user)
       replier = insert(:user)
@@ -93,6 +182,17 @@ defmodule Pleroma.Web.CommonAPI.ActivityDraftTest do
       assert reply.object.data["audience"] == group.ap_id
       assert reply.data["audience"] == group.ap_id
       assert group.ap_id in reply.recipients
+    end
+
+    test "rejects a malformed group id without invoking the FlakeId decoder" do
+      user = insert(:user)
+
+      assert {:error, "Group target was not found"} =
+               ActivityDraft.create(user, %{
+                 status: "A post with an invalid group target",
+                 group_id: "000001a0-c178-d7f4-69aa-b06c520b0000",
+                 visibility: "public"
+               })
     end
   end
 

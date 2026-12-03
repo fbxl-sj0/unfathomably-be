@@ -22,6 +22,14 @@ defmodule Pleroma.Web.ActivityPub.RoutePreview do
   alias Pleroma.Web.LocalOrigin
   alias Pleroma.Web.XML
 
+  require Record
+
+  Record.defrecordp(
+    :xml_element,
+    :xmlElement,
+    Record.extract(:xmlElement, from_lib: "xmerl/include/xmerl.hrl")
+  )
+
   @maximum_body_bytes 2_097_152
   @maximum_points 2_000
   @request_timeout 5_000
@@ -48,29 +56,35 @@ defmodule Pleroma.Web.ActivityPub.RoutePreview do
     try do
       document = SweetXml.parse(body, dtd: :none, allow_entities: false, quiet: true)
 
-      points =
+      paths =
         :xmerl_xpath.string(
-          ~c"//*[local-name()='trkpt'] | //*[local-name()='rtept']",
+          ~c"//*[local-name()='trkseg' or local-name()='rte']",
           document
         )
-        # xmerl returns this union in reverse document order. Route previews must
-        # retain traversal order or their start/end points and geometry are wrong.
-        |> Enum.reverse()
-        |> Enum.flat_map(&coordinate/1)
-        |> Enum.take(@maximum_points + 1)
+        |> Enum.sort_by(&document_position/1)
+        |> Enum.map(fn segment ->
+          :xmerl_xpath.string(
+            ~c"./*[local-name()='trkpt' or local-name()='rtept']",
+            segment
+          )
+          |> Enum.flat_map(&coordinate/1)
+        end)
+        |> Enum.reject(&(&1 == []))
 
-      case points do
+      case paths do
         [] ->
           {:error, :invalid_gpx}
 
-        points ->
-          truncated = length(points) > @maximum_points
-          path = Enum.take(points, @maximum_points)
+        paths ->
+          {paths, truncated} = preview_paths(paths)
+          path = hd(paths)
 
           {:ok,
            %{
              path: path,
+             paths: paths,
              point_count: length(path),
+             total_point_count: Enum.reduce(paths, 0, &(length(&1) + &2)),
              truncated: truncated
            }}
       end
@@ -82,6 +96,57 @@ defmodule Pleroma.Web.ActivityPub.RoutePreview do
   end
 
   def parse_gpx(_body), do: {:error, :invalid_gpx}
+
+  # xmerl's descendant-axis result can group nodes in reverse document order.
+  # Sort by ancestor sibling positions before choosing the primary path, while
+  # keeping disconnected tracks/routes separate rather than joining them.
+  defp document_position(node) do
+    parents =
+      node
+      |> xml_element(:parents)
+      |> Enum.reverse()
+      |> Enum.map(fn {_name, position} -> position end)
+
+    parents ++ [xml_element(node, :pos)]
+  end
+
+  # Taking the first 2,000 points hides the destination of a long trail.
+  # Spread the same bounded preview budget over the entire traversal instead.
+  defp preview_paths(paths) do
+    point_count = Enum.reduce(paths, 0, &(length(&1) + &2))
+
+    if point_count <= @maximum_points do
+      {paths, false}
+    else
+      last_point_index = point_count - 1
+      last_preview_index = @maximum_points - 1
+
+      selected_indices =
+        0..last_preview_index
+        |> Enum.map(&div(&1 * last_point_index, last_preview_index))
+        |> MapSet.new()
+
+      {sampled_paths, _next_index} =
+        Enum.reduce(paths, {[], 0}, fn path, {sampled_paths, offset} ->
+          {sampled_points, next_offset} =
+            Enum.reduce(path, {[], offset}, fn point, {sampled_points, index} ->
+              sampled_points =
+                if MapSet.member?(selected_indices, index),
+                  do: [point | sampled_points],
+                  else: sampled_points
+
+              {sampled_points, index + 1}
+            end)
+
+          case sampled_points do
+            [] -> {sampled_paths, next_offset}
+            points -> {[Enum.reverse(points) | sampled_paths], next_offset}
+          end
+        end)
+
+      {Enum.reverse(sampled_paths), true}
+    end
+  end
 
   defp gpx_url(data) do
     direct = [data["gpxUrl"], data["gpx_url"]]
@@ -161,7 +226,7 @@ defmodule Pleroma.Web.ActivityPub.RoutePreview do
     case HTTP.get(url, headers,
            pool: :federation,
            public_only: true,
-           max_body: @maximum_body_bytes,
+           adapter: [max_body: @maximum_body_bytes],
            recv_timeout: @request_timeout
          ) do
       {:ok, %Tesla.Env{status: status, body: body, headers: headers}}

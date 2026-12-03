@@ -11,6 +11,7 @@
 #
 #   * verify duplicate-safe shelf moves and progress validation
 #   * verify personal library listing and removal
+#   * verify shelf mutations remain scoped to the authenticated reader
 #   * verify BookWyrm-compatible actor-owned Shelf collection output
 #
 # This file intentionally does NOT exercise remote delivery workers.
@@ -67,6 +68,42 @@ defmodule Pleroma.Web.MastodonAPI.BookShelfControllerTest do
              |> json_response(:ok)
 
     assert BookShelfEntry.list(user) == []
+  end
+
+  test "shelf writes and removals are scoped to the authenticated reader" do
+    reader = insert(:user)
+    %{user: other_reader, conn: conn} = oauth_access(["read:statuses", "write:statuses"])
+    book_uri = "https://books.example/book/shared-edition"
+
+    assert {:ok, _entry} =
+             BookShelfEntry.put(reader, %{
+               "book_uri" => book_uri,
+               "shelf" => "reading",
+               "progress" => 42,
+               "progress_mode" => "page"
+             })
+
+    assert %{"shelf" => "read", "progress" => 100, "progress_mode" => "percent"} =
+             conn
+             |> put_req_header("content-type", "application/json")
+             |> post("/api/v1/book_shelves", %{
+               "book_uri" => book_uri,
+               "shelf" => "read",
+               "progress" => 100,
+               "progress_mode" => "percent"
+             })
+             |> json_response(:ok)
+
+    assert %{} =
+             conn
+             |> put_req_header("content-type", "application/json")
+             |> delete("/api/v1/book_shelves", %{"book_uri" => book_uri})
+             |> json_response(:ok)
+
+    assert %{shelf: "reading", progress: 42, progress_mode: "page"} =
+             BookShelfEntry.get(reader, book_uri)
+
+    assert BookShelfEntry.get(other_reader, book_uri) == nil
   end
 
   test "rejects percentage progress outside its bounded range" do

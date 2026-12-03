@@ -16,6 +16,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.TagValidator do
     PodcastEpisode TVEpisode TVSeason TVShow
   ]
   @tag_types ~w[Mention Hashtag Emoji Link] ++ @neodb_catalog_types
+  @max_hashtag_name_bytes 2_048
 
   @primary_key false
   embedded_schema do
@@ -56,18 +57,23 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.TagValidator do
     |> validate_required([:type, :href])
   end
 
-  def changeset(struct, %{"type" => "Hashtag", "name" => name} = data) when is_binary(name) do
-    data = Map.put(data, "name", String.downcase(name))
+  def changeset(struct, %{"type" => "Hashtag", "name" => name} = data)
+      when is_binary(name) and byte_size(name) <= @max_hashtag_name_bytes do
+    normalized_name = String.downcase(name)
 
-    struct
-    |> cast(data, [:type, :name, :href])
-    |> validate_required([:type, :name])
+    if byte_size(normalized_name) <= @max_hashtag_name_bytes do
+      data = Map.put(data, "name", normalized_name)
+
+      struct
+      |> cast(data, [:type, :name, :href])
+      |> validate_required([:type, :name])
+    else
+      ignore_optional_hashtag(struct, data)
+    end
   end
 
   def changeset(struct, %{"type" => "Hashtag"} = data) do
-    struct
-    |> cast(data, [])
-    |> Map.put(:action, :ignore)
+    ignore_optional_hashtag(struct, data)
   end
 
   def changeset(struct, %{"type" => "Emoji", "name" => name} = data) when is_binary(name) do
@@ -123,6 +129,12 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.TagValidator do
     else
       ignore(struct, data)
     end
+  end
+
+  defp ignore_optional_hashtag(struct, data) do
+    struct
+    |> cast(data, [])
+    |> Map.put(:action, :ignore)
   end
 
   def normalize(data) when is_map(data), do: infer_type(data)

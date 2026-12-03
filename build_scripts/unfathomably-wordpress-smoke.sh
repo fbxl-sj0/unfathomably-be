@@ -46,6 +46,7 @@ export GTS_APP_PORT=80
 export GTS_LABEL=WordPress
 export GTS_USERNAME="${WORDPRESS_BLOG_IDENTIFIER:-blog}"
 export GTS_IMAGE="${WORDPRESS_IMAGE:-wordpress:latest}"
+export SMOKE_TLS="${SMOKE_TLS:-1}"
 
 # shellcheck source=unfathomably-gotosocial-smoke.sh
 source "$FAMILY_HARNESS"
@@ -59,7 +60,7 @@ WORDPRESS_DB_PASSWORD=wordpress-smoke-password
 WORDPRESS_ADMIN=smokeadmin
 WORDPRESS_ADMIN_EMAIL=admin@wordpress-smoke.test
 WORDPRESS_VOLUME="$GTS_VOLUME"
-WORDPRESS_ACTOR="http://$GTS_HOST/@$GTS_USERNAME"
+WORDPRESS_HANDLE="$GTS_USERNAME@$GTS_HOST"
 
 cleanup() {
     local status="$?"
@@ -69,7 +70,7 @@ cleanup() {
         exit "$status"
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$GTS_PROXY_CONTAINER" \
         "$GTS_CONTAINER" \
         "$WORDPRESS_DB_CONTAINER" \
@@ -92,7 +93,7 @@ wordpress_cli() {
         -e WORDPRESS_DB_NAME="$WORDPRESS_DB_NAME" \
         -e WORDPRESS_DB_USER="$WORDPRESS_DB_USER" \
         -e WORDPRESS_DB_PASSWORD="$WORDPRESS_DB_PASSWORD" \
-        -e WORDPRESS_CONFIG_EXTRA="define('WP_HOME', 'http://$GTS_HOST'); define('WP_SITEURL', 'http://$GTS_HOST');" \
+        -e WORDPRESS_CONFIG_EXTRA="define('WP_HOME', 'https://$GTS_HOST'); define('WP_SITEURL', 'https://$GTS_HOST');" \
         "$WORDPRESS_CLI_IMAGE" \
         --path=/var/www/html "$@"
 }
@@ -144,7 +145,7 @@ start_wordpress() {
         -e WORDPRESS_DB_NAME="$WORDPRESS_DB_NAME" \
         -e WORDPRESS_DB_USER="$WORDPRESS_DB_USER" \
         -e WORDPRESS_DB_PASSWORD="$WORDPRESS_DB_PASSWORD" \
-        -e WORDPRESS_CONFIG_EXTRA="define('WP_HOME', 'http://$GTS_HOST'); define('WP_SITEURL', 'http://$GTS_HOST');" \
+        -e WORDPRESS_CONFIG_EXTRA="define('WP_HOME', 'https://$GTS_HOST'); define('WP_SITEURL', 'https://$GTS_HOST');" \
         -v "$WORDPRESS_VOLUME:/var/www/html" \
         "$GTS_IMAGE" >/dev/null
 
@@ -155,7 +156,7 @@ start_wordpress() {
 
 install_activitypub_plugin() {
     wordpress_cli core install \
-        --url="http://$GTS_HOST" \
+        --url="https://$GTS_HOST" \
         --title='Unfathomably WordPress Smoke' \
         --admin_user="$WORDPRESS_ADMIN" \
         --admin_password="$PASSWORD" \
@@ -296,11 +297,12 @@ prepare_wordpress_block() {
     "
 }
 
+prepare_smoke_tls
 write_be_secret
 write_proxy_configs
 
 log "Creating Docker network"
-docker rm -f \
+docker rm -f -v \
     "$GTS_PROXY_CONTAINER" \
     "$GTS_CONTAINER" \
     "$WORDPRESS_DB_CONTAINER" \
@@ -339,9 +341,13 @@ BE_GROUP="$(http_form POST "$BE_BASE/api/v1/groups" "$ALICE_TOKEN" 200 \
 BE_GROUP_ACTOR="http://$BE_HOST/users/unfathomably_wordpress_smoke"
 BE_ALICE_ACTOR="http://$BE_HOST/users/alice"
 
-log "Following the WordPress blog Group from Unfathomably"
-WORDPRESS_ACCOUNT_ID="$(resolve_account_id "$BE_BASE" "$ALICE_TOKEN" "$WORDPRESS_ACTOR" \
+log "Following the WordPress blog Person account from Unfathomably"
+WORDPRESS_ACCOUNT_ID="$(resolve_account_id "$BE_BASE" "$ALICE_TOKEN" "$WORDPRESS_HANDLE" \
     "Unfathomably could not resolve the WordPress blog actor")"
+WORDPRESS_ACCOUNT="$(http_form GET "$BE_BASE/api/v1/accounts/$WORDPRESS_ACCOUNT_ID" "$ALICE_TOKEN" 200)"
+json_assert "$WORDPRESS_ACCOUNT" \
+    'data.get("local") is False and (data.get("pleroma", {}).get("actor_type") == "Person" or "Person" in data.get("pleroma", {}).get("actor_types", []))' \
+    "Unfathomably resolved the WordPress blog handle to something other than its remote Person actor"
 BE_FOLLOW="$(http_form POST "$BE_BASE/api/v1/accounts/$WORDPRESS_ACCOUNT_ID/follow" "$ALICE_TOKEN" 200)"
 json_assert "$BE_FOLLOW" \
     'data.get("following") is True or data.get("requested") is True' \
@@ -501,8 +507,8 @@ cat <<EOF
 WordPress federation smoke passed.
 
 Covered against stock WordPress ActivityPub:
-* supported: Unfathomably follows and unfollows the WordPress blog Group
-* supported: the WordPress blog Group follows and unfollows Person and Group actors
+* supported: Unfathomably follows and unfollows the WordPress blog Person
+* supported: the WordPress blog Person follows and unfollows Person and Group actors
 * supported: WordPress posts, comments, Likes, Undo Likes, and Deletes reach Unfathomably
 * supported: Unfathomably comments, Likes, Undo Likes, and Deletes reach WordPress
 * supported: WordPress sends Block and Unfathomably records being blocked

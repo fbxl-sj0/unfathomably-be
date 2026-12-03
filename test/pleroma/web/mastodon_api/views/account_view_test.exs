@@ -111,6 +111,7 @@ defmodule Pleroma.Web.MastodonAPI.AccountViewTest do
         relationship: %{},
         skip_thread_containment: false,
         accepts_chat_messages: nil,
+        reposter: false,
         location: nil
       }
     }
@@ -370,6 +371,7 @@ defmodule Pleroma.Web.MastodonAPI.AccountViewTest do
         relationship: %{},
         skip_thread_containment: false,
         accepts_chat_messages: nil,
+        reposter: false,
         location: nil
       }
     }
@@ -573,6 +575,7 @@ defmodule Pleroma.Web.MastodonAPI.AccountViewTest do
       subscribing: false,
       notifying: false,
       requested: false,
+      requested_by: false,
       domain_blocking: false,
       showing_reblogs: true,
       endorsed: false,
@@ -654,6 +657,23 @@ defmodule Pleroma.Web.MastodonAPI.AccountViewTest do
         Map.merge(
           @blank_response,
           %{requested: true, following: false, id: to_string(other_user.id)}
+        )
+
+      test_relationship_rendering(user, other_user, expected)
+    end
+
+    test "represent a relationship when the other user requested to follow us" do
+      user = insert(:user, is_locked: true)
+      other_user = insert(:user)
+
+      {:ok, other_user, user, _} = CommonAPI.follow(other_user, user)
+      user = User.get_cached_by_id(user.id)
+      other_user = User.get_cached_by_id(other_user.id)
+
+      expected =
+        Map.merge(
+          @blank_response,
+          %{requested_by: true, followed_by: false, id: to_string(other_user.id)}
         )
 
       test_relationship_rendering(user, other_user, expected)

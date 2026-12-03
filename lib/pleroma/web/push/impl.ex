@@ -1,3 +1,8 @@
+# Unfathomably Web Push notification delivery
+# File: impl.ex
+# Purpose: build private notification payloads and classify subscription deliveries.
+# Responsibilities: scoped fanout, payload formatting and endpoint retirement.
+# HTTP destination policy and job retry timing are owned by dedicated helpers.
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -7,11 +12,14 @@ defmodule Pleroma.Web.Push.Impl do
 
   alias Pleroma.Activity
   alias Pleroma.Notification
+  alias Pleroma.Notification.Policy
   alias Pleroma.Object
   alias Pleroma.Repo
   alias Pleroma.User
   alias Pleroma.Web.Metadata.Utils
+  alias Pleroma.Web.Push.RetryAfter
   alias Pleroma.Web.Push.Subscription
+  alias Pleroma.Workers.WebPusherWorker
 
   require Logger
   import Ecto.Query
@@ -20,46 +28,91 @@ defmodule Pleroma.Web.Push.Impl do
   @title_character_limit 80
   @body_character_limit 80
 
+  # A parent fanout can retry after a partial queue insert. Include terminal
+  # children for a day so that retry does not resend successful notifications.
+  @delivery_unique [
+    period: 86_400,
+    fields: [:worker, :args],
+    keys: [:op, :notification_id, :subscription_id],
+    states: [
+      :available,
+      :scheduled,
+      :executing,
+      :retryable,
+      :suspended,
+      :completed,
+      :cancelled,
+      :discarded
+    ]
+  ]
+
+  @doc "Queue one independent delivery per enabled subscription without persisting payload secrets."
+  def enqueue(%{activity: %{data: %{"type" => type}}, user_id: user_id, id: id} = notification)
+      when type in @types do
+    with {:ok, _user} <- Policy.authorize_delivery(notification) do
+      user_id
+      |> fetch_subscriptions()
+      |> Enum.filter(&(not is_nil(&1.token) and Subscription.enabled?(&1, notification.type)))
+      |> Enum.reduce_while({:ok, []}, fn subscription, {:ok, jobs} ->
+        case WebPusherWorker.enqueue(
+               "web_push_one",
+               %{"notification_id" => id, "subscription_id" => subscription.id},
+               unique: @delivery_unique
+             ) do
+          {:ok, job} -> {:cont, {:ok, [job | jobs]}}
+          {:error, reason} -> {:halt, {:error, reason}}
+        end
+      end)
+    end
+  end
+
+  def enqueue(_notification), do: {:cancel, :unknown_type}
+
   @doc "Performs sending notifications for user subscriptions"
-  @spec perform(Notification.t()) :: list(any) | :error | {:error, :unknown_type}
+  @spec perform(Notification.t()) :: {:ok, list()} | {:error, :unknown_type} | {:cancel, atom()}
+  def perform(notification), do: perform(notification, :all)
+
   def perform(
         %{
           activity: %{data: %{"type" => activity_type}} = activity,
           user_id: user_id
-        } = notification
+        } = notification,
+        subscription_id
       )
       when activity_type in @types do
-    actor = User.get_cached_by_ap_id(notification.activity.data["actor"])
+    with {:ok, user} <- Policy.authorize_delivery(notification) do
+      actor = User.get_cached_by_ap_id(notification.activity.data["actor"])
 
-    mastodon_type = notification.type
-    gcm_api_key = Application.get_env(:web_push_encryption, :gcm_api_key)
-    avatar_url = User.avatar_url(actor)
-    object = Object.normalize(activity, fetch: false)
-    user = User.get_cached_by_id(user_id)
-    notification = Map.put(notification, :user, user)
-    direct_conversation_id = Activity.direct_conversation_id(activity, user)
+      mastodon_type = notification.type
+      gcm_api_key = Application.get_env(:web_push_encryption, :gcm_api_key)
+      avatar_url = User.avatar_url(actor)
+      object = Object.normalize(activity, fetch: false)
+      notification = Map.put(notification, :user, user)
+      direct_conversation_id = Activity.direct_conversation_id(activity, user)
 
-    for subscription <- fetch_subscriptions(user_id),
-        Subscription.enabled?(subscription, mastodon_type) do
-      %{
-        access_token: subscription.token.token,
-        notification_id: notification.id,
-        notification_type: mastodon_type,
-        icon: avatar_url,
-        preferred_locale: "en",
-        pleroma: %{
-          activity_id: notification.activity.id,
-          direct_conversation_id: direct_conversation_id
+      for subscription <- fetch_subscriptions(user_id, subscription_id),
+          not is_nil(subscription.token),
+          Subscription.enabled?(subscription, mastodon_type) do
+        %{
+          access_token: subscription.token.token,
+          notification_id: notification.id,
+          notification_type: mastodon_type,
+          icon: avatar_url,
+          preferred_locale: "en",
+          pleroma: %{
+            activity_id: notification.activity.id,
+            direct_conversation_id: direct_conversation_id
+          }
         }
-      }
-      |> Map.merge(build_content(notification, actor, object, mastodon_type))
-      |> Jason.encode!()
-      |> push_message(build_sub(subscription), gcm_api_key, subscription)
+        |> Map.merge(build_content(notification, actor, object, mastodon_type))
+        |> Jason.encode!()
+        |> push_message(build_sub(subscription), gcm_api_key, subscription)
+      end
+      |> (&{:ok, &1}).()
     end
-    |> (&{:ok, &1}).()
   end
 
-  def perform(_) do
+  def perform(_, _subscription_id) do
     Logger.warning("Unknown notification type")
     {:error, :unknown_type}
   end
@@ -68,17 +121,40 @@ defmodule Pleroma.Web.Push.Impl do
   def push_message(body, sub, api_key, subscription) do
     try do
       case WebPushEncryption.send_web_push(body, sub, api_key) do
-        {:ok, %{status: code}} when code in 400..499 ->
+        # RFC 8030 distinguishes an expired endpoint from a delivery failure.
+        # A bad payload, VAPID failure or rate limit does not revoke the user's
+        # browser subscription. Providers also use 404 for missing endpoints.
+        {:ok, %{status: code}} when code in [404, 410] ->
           Logger.debug("Removing subscription record")
-          Repo.delete!(subscription)
+          # Another delivery may already have retired this row, or the browser
+          # may have replaced its endpoint while this request was in flight.
+          # Retire only the subscription credentials that actually failed.
+          from(s in Subscription,
+            where:
+              s.id == ^subscription.id and s.endpoint == ^subscription.endpoint and
+                s.key_auth == ^subscription.key_auth and s.key_p256dh == ^subscription.key_p256dh
+          )
+          |> Repo.delete_all()
+
           :ok
+
+        {:ok, %{status: 429} = response} ->
+          {:snooze, RetryAfter.seconds(Map.get(response, :headers, []))}
 
         {:ok, %{status: code}} when code in 200..299 ->
           :ok
 
         {:ok, %{status: code}} ->
           Logger.error("Web Push Notification failed with code: #{code}")
-          :error
+          {:error, {:http, code}}
+
+        {:error, reason}
+        when reason in [:invalid_push_endpoint, :invalid_address, :private_network_address] ->
+          Logger.warning(
+            "Web Push endpoint rejected for subscription #{subscription.id}: #{reason}"
+          )
+
+          {:cancel, reason}
 
         error ->
           Logger.error("Web Push Notification failed with #{inspect(error)}")
@@ -93,10 +169,29 @@ defmodule Pleroma.Web.Push.Impl do
 
   @doc "Gets user subscriptions"
   def fetch_subscriptions(user_id) do
-    Subscription
-    |> where(user_id: ^user_id)
-    |> preload(:token)
-    |> Repo.all()
+    fetch_subscriptions(user_id, :all)
+  end
+
+  defp fetch_subscriptions(user_id, subscription_id) do
+    query =
+      Subscription
+      |> where(user_id: ^user_id)
+      |> preload(:token)
+
+    query =
+      case subscription_id do
+        :all ->
+          # Older installations can already have more subscriptions than the
+          # registration limit. Bound the query before preloading their tokens.
+          query
+          |> order_by(desc: :id)
+          |> limit(^Subscription.account_limit())
+
+        id ->
+          where(query, id: ^id)
+      end
+
+    Repo.all(query)
   end
 
   def build_sub(subscription) do
@@ -312,3 +407,5 @@ defmodule Pleroma.Web.Push.Impl do
 
   defp group_name(_), do: "the group"
 end
+
+# end of impl.ex

@@ -1,8 +1,12 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2021 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: card.ex
+# Purpose: Project scraped/oEmbed metadata into a bounded Mastodon preview card.
+# Owns representation selection, not provider trust or remote document fetching.
 
 defmodule Pleroma.Web.RichMedia.Parser.Card do
+  alias Pleroma.Web.RichMedia.EmbedHTML
   alias Pleroma.Web.RichMedia.Parser.Card
   alias Pleroma.Web.RichMedia.Parser.Embed
 
@@ -93,14 +97,7 @@ defmodule Pleroma.Web.RichMedia.Parser.Card do
   defp get_image(%{"type" => "photo", "url" => image}), do: image
   defp get_image(_), do: ""
 
-  defp sanitize_html(html) do
-    with {:ok, html} <- FastSanitize.Sanitizer.scrub(html, Pleroma.HTML.Scrubber.OEmbed),
-         {:ok, [{"iframe", _, _}]} <- Floki.parse_fragment(html) do
-      html
-    else
-      _ -> ""
-    end
-  end
+  defp sanitize_html(html), do: EmbedHTML.sanitize(html)
 
   def to_map(%Card{} = card) do
     card
@@ -146,3 +143,5 @@ defmodule Pleroma.Web.RichMedia.Parser.Card do
 
   def validate(card), do: {:error, {:invalid_metadata, card}}
 end
+
+# end of card.ex

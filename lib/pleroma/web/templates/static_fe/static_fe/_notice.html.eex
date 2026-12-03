@@ -1,3 +1,8 @@
+<!--
+  Unfathomably StaticFE: _notice.html.eex
+  Render a plaintext title and separately sanitized rich post content.
+  Does not authorize objects or convert titles into trusted HTML.
+-->
 <div class="activity h-entry" <%= if @selected do %> id="selected" <% end %>>
   <p class="pull-right">
     <a class="activity-link u-url u-uid" href="<%= @link %>">
@@ -10,7 +15,7 @@
   <div class="activity-content">
     <%= if @title != "" do %>
       <details <%= if open_content?() do %>open<% end %>>
-        <summary class="p-name"><%= raw @title %></summary>
+        <summary class="p-name"><%= @title %></summary>
         <div class="e-content"><%= raw @content %></div>
       </details>
     <% else %>
@@ -37,3 +42,5 @@
     </dl>
   <% end %>
 </div>
+
+<!-- end of _notice.html.eex -->

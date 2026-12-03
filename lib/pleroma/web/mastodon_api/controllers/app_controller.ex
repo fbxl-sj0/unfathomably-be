@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: app_controller.ex
+# Purpose: Register and inspect OAuth applications through the Mastodon API.
+# Responsibilities: Apply registration policy and render app credentials.
+# Does not authorize consent or exchange OAuth authorization codes.
 
 defmodule Pleroma.Web.MastodonAPI.AppController do
   @moduledoc """
@@ -30,15 +34,16 @@ defmodule Pleroma.Web.MastodonAPI.AppController do
   @doc "POST /api/v1/apps"
   def create(%{body_params: params} = conn, _params) do
     scopes = Scopes.fetch_scopes(params, ["read"])
+    user = conn.assigns[:user]
     user_id = get_user_id(conn)
 
     app_attrs =
       params
       |> Map.take([:client_name, :redirect_uris, :website])
-      |> Map.put(:scopes, scopes)
       |> Maps.put_if_present(:user_id, user_id)
 
-    with {:ok, app} <- App.get_or_make(app_attrs) do
+    with {:ok, scopes} <- Scopes.validate_user_scopes(user, scopes),
+         {:ok, app} <- Pleroma.Web.OAuth.PublicAppRegistration.register(app_attrs, scopes) do
       render(conn, "show.json", app: app)
     end
   end
@@ -56,3 +61,5 @@ defmodule Pleroma.Web.MastodonAPI.AppController do
     end
   end
 end
+
+# end of app_controller.ex

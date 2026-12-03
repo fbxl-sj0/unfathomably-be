@@ -1,6 +1,6 @@
 # Project: Unfathomably
 # File: marketplace_object_discovery_query_test.exs
-# Purpose: Preserve the owner-first marketplace query's optimization boundary.
+# Purpose: Preserve the object-first marketplace query's optimization boundary.
 # Responsibilities: inspect real Ecto SQL without timing-sensitive assertions.
 # This file does not replace listing visibility tests or query production data.
 
@@ -50,14 +50,17 @@ defmodule Pleroma.Web.ActivityPub.MarketplaceObjectDiscoveryQueryTest do
     assert owner.ap_id in params
   end
 
-  test "public discovery does not add the private-owner optimization barrier", %{
+  test "public discovery applies the public object filter before joining activities", %{
     reference: reference
   } do
     assert %{"scope" => "public"} = MarketplaceObjectDiscovery.search(%{})
     assert_receive {:marketplace_query, ^reference, sql, _params}
 
-    refute String.downcase(sql) =~ "offset 0)"
-    assert sql =~ "unfathomably_native_discoverable"
+    [object_query, activity_join] = String.split(String.downcase(sql), "offset 0)", parts: 2)
+    assert object_query =~ "inner join (select"
+    assert object_query =~ "unfathomably_native_discoverable"
+    refute activity_join =~ "unfathomably_native_discoverable"
+    refute object_query =~ "coalesce("
   end
 end
 

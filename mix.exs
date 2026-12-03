@@ -1,3 +1,8 @@
+# Project: Unfathomably backend
+# File: mix.exs
+# Purpose: Define the build, dependencies and release configuration.
+# Responsibilities: Toolchain contracts, build tasks and package metadata.
+# This file does not contain instance secrets or application runtime behavior.
 defmodule Pleroma.Mixfile do
   use Mix.Project
 
@@ -8,7 +13,7 @@ defmodule Pleroma.Mixfile do
       app: :pleroma,
       name: "unfathomably-be",
       compat_name: "unfathomably-be",
-      version: version("3.7.0"),
+      version: version("3.9.0"),
       elixir: "~> 1.20",
       elixirc_paths: elixirc_paths(Mix.env()),
       compilers: Mix.compilers(),
@@ -143,17 +148,35 @@ defmodule Pleroma.Mixfile do
   # Specifies your project dependencies.
   #
   # Type `mix help deps` for examples and options.
+  defp native_make_command do
+    case :os.type() do
+      {:unix, platform} when platform in [:dragonfly, :freebsd, :netbsd, :openbsd] ->
+        "gmake"
+
+      _ ->
+        "make"
+    end
+  end
+
   defp deps do
     [
       {:phoenix, "~> 1.8.0"},
       {:tzdata, "~> 1.1"},
       {:plug_cowboy, "~> 2.7"},
+      # Cowboy ships the HTTP/1 backpressure fix in the vendored release.
+      # Rebar's bare compiler uses Mix-owned dependencies and the packaged config.
+      {:cowboy, path: "vendor/cowboy", manager: :rebar3, override: true},
+      # Retain the locked Hex Ranch rather than Cowboy's upstream Git spec.
+      {:ranch, "~> 2.3", override: true},
       {:phoenix_pubsub, "~> 2.0"},
       {:phoenix_ecto, "~> 4.7"},
       {:ecto_enum, "~> 1.4"},
       {:ecto_sql, "~> 3.14"},
+      # Keep numeric parsing and rounding on the security-fixed release line.
+      {:decimal, "~> 3.2"},
       {:postgrex, "~> 0.22"},
-      {:phoenix_html, "~> 4.3"},
+      {:phoenix_html, "~> 4.4"},
+      {:ssl_verify_fun, "~> 1.1.8"},
       {:phoenix_html_helpers, "~> 1.0"},
       {:phoenix_live_reload, "~> 1.6", only: :dev},
       {:phoenix_live_view, "~> 1.2"},
@@ -173,16 +196,33 @@ defmodule Pleroma.Mixfile do
       {:cachex, "~> 4.1"},
       {:ex_hash_ring, "~> 7.0", override: true},
       {:csv, "~> 3.2"},
-      {:tesla, "~> 1.21.0", override: true},
+      {:tesla, "~> 1.23", override: true},
       {:castore, "~> 1.0"},
-      {:cowlib, path: "vendor/cowlib", override: true},
-      {:gun, path: "vendor/gun", override: true},
+      # Hackney 4.12 requires IDNA 8. Swoosh still uses the retained
+      # utf8_to_ascii/1 compatibility API for international email addresses.
+      {:idna, "~> 8.0.0", override: true},
+      # erlang.mk may generate rebar.config; keep clean and warm builds on Make.
+      # Mix's erlang.mk default cleans on every invocation. Let Make track changes.
+      {:cowlib,
+       path: "vendor/cowlib",
+       manager: :make,
+       compile: native_make_command(),
+       system_env: [{"IS_DEP", "1"}],
+       override: true},
+      # Mix owns Cowlib; Gun's Make build must not fetch another upstream copy.
+      {:gun,
+       path: "vendor/gun",
+       manager: :make,
+       compile: native_make_command(),
+       system_env: [{"IS_DEP", "1"}, {"SKIP_DEPS", "1"}],
+       override: true},
       {:finch, "~> 0.23"},
       {:jason, "~> 1.2"},
       {:jcs, "~> 0.2.0"},
       {:mogrify, "~> 0.9.1"},
       {:ex_aws, "~> 2.7"},
       {:ex_aws_s3, "~> 2.5"},
+      {:exif_stripper, "~> 0.1.3"},
       {:sweet_xml, "~> 0.7.5"},
       {:mdex, "~> 0.13"},
       {:nimble_parsec, "~> 1.4", override: true},
@@ -202,7 +242,7 @@ defmodule Pleroma.Mixfile do
       {:floki, "~> 0.38"},
       {:timex, "~> 3.7"},
       {:ueberauth, "~> 0.10"},
-      {:linkify, "~> 0.5.3"},
+      {:linkify, path: "vendor/linkify"},
       {:http_signatures, "~> 0.1.3"},
       {:httpoison, "~> 3.0", override: true},
       {:telemetry, "~> 1.0", override: true},
@@ -214,15 +254,15 @@ defmodule Pleroma.Mixfile do
       {:plug_static_index_html, "~> 1.0.0"},
       {:flake_id, "~> 0.1.0"},
       {:concurrent_limiter, "~> 0.1.1"},
-      {:remote_ip, "~> 1.2.0"},
+      {:remote_ip, "~> 1.3"},
       {:inet_cidr, "~> 1.0"},
-      {:captcha, "~> 1.0.3", hex: :pleroma_captcha},
+      {:captcha, "~> 1.0.4", hex: :pleroma_captcha},
       {:restarter, path: "./restarter"},
       {:majic, "~> 1.2"},
       {:elixir_make, "~> 0.10", override: true},
       {:eblurhash,
        git: "https://github.com/zotonic/eblurhash.git",
-       ref: "bc37ceb426ef021ee9927fb249bb93f7059194ab"},
+       ref: "c9721ea00ddcd27e72970040eff39cc94bcb3225"},
       {:oembed_providers, "~> 0.1.0"},
       {:open_api_spex, "~> 3.22"},
       {:ecto_psql_extras, "~> 0.8"},
@@ -231,9 +271,9 @@ defmodule Pleroma.Mixfile do
       {:geo, "~> 4.1", override: true},
       {:tz_world, "~> 2.3", override: true},
       {:prom_ex, "~> 1.11"},
-      {:peep, "~> 5.0", override: true},
+      {:peep, "~> 6.0", override: true},
       {:unplug, "~> 1.1"},
-      {:certifi, "~> 2.12"},
+      {:certifi, "~> 2.18"},
 
       ## dev & test
       {:ex_doc, "~> 0.40", only: :dev, runtime: false},
@@ -242,7 +282,7 @@ defmodule Pleroma.Mixfile do
       {:mock, "~> 0.3.5", only: :test},
       {:meck, "~> 1.2", only: :test, override: true},
       {:covertool, "~> 2.0", only: :test},
-      {:hackney, "~> 4.4", override: true},
+      {:hackney, path: "vendor/hackney", override: true},
       {:mox, "~> 1.2", only: :test},
       {:websockex, "~> 0.5.1"},
       {:benchee, "~> 1.5", only: :benchmark}
@@ -416,16 +456,7 @@ defmodule Pleroma.Mixfile do
 
   defp hex_options do
     [
-      # These advisories misclassify the vendored fixed Gun 2.5 and cowlib
-      # 2.19 sources. The vendored security regression test proves that the
-      # relevant header, cookie, and Link construction protections remain
-      # present.
-      ignore_advisories: [
-        "GHSA-w4f7-4cxr-rv3c",
-        "CVE-2026-43966",
-        "CVE-2026-43969",
-        "CVE-2026-43971"
-      ]
+      ignore_advisories: []
     ]
   end
 
@@ -527,22 +558,52 @@ defmodule Pleroma.Mixfile do
 # Copyright © 2017-#{year} Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
-] |> String.replace("\n", "\\n")
+]
 
-    find = "find lib test priv -type f \\( -name '*.ex' -or -name '*.exs' \\) -exec "
-    grep = "grep -L '# Copyright © [0-9\-]* Pleroma' {} \\;"
-    xargs = "xargs -n1 sed -i'' '1s;^;#{template};'"
-
-    :os.cmd(String.to_charlist("#{find}#{grep} | #{xargs}"))
+    update_copyright_files(fn source ->
+      if Regex.match?(~r/# Copyright © [0-9-]* Pleroma/u, source),
+        do: source,
+        else: template <> source
+    end)
   end
 
   defp bump_copyright(_) do
     year = NaiveDateTime.utc_now().year
-    find = "find lib test priv -type f \\( -name '*.ex' -or -name '*.exs' \\)"
+    header = "# Copyright © 2017-#{year} Pleroma Authors <https://pleroma.social/>"
 
-    xargs =
-      "xargs sed -i'' 's;# Copyright © [0-9\-]* Pleroma.*$;# Copyright © 2017-#{year} Pleroma Authors <https://pleroma.social/>;'"
+    update_copyright_files(fn source ->
+      Regex.replace(~r/# Copyright © [0-9-]* Pleroma[^\r\n]*/u, source, header)
+    end)
+  end
 
-    :os.cmd(String.to_charlist("#{find} | #{xargs}"))
+  defp update_copyright_files(update) do
+    # Keep filenames as data, not shell arguments. Like find without -L, do
+    # not follow symlinks into files or directories outside the source tree.
+    Enum.each(["lib", "test", "priv"], &update_copyright_path(&1, update))
+  end
+
+  defp update_copyright_path(path, update) do
+    case File.lstat(path) do
+      {:ok, %{type: :directory}} ->
+        Enum.each(File.ls!(path), &update_copyright_path(Path.join(path, &1), update))
+
+      {:ok, %{type: :regular}} ->
+        if Path.extname(path) in [".ex", ".exs"] do
+          source = File.read!(path)
+          updated = update.(source)
+          if updated != source, do: File.write!(path, updated)
+        end
+
+      {:error, :enoent} ->
+        :ok
+
+      {:ok, _} ->
+        :ok
+
+      {:error, reason} ->
+        raise File.Error, reason: reason, action: "read file information", path: path
+    end
   end
 end
+
+# end of mix.exs

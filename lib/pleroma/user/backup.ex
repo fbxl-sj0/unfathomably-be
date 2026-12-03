@@ -226,7 +226,7 @@ defmodule Pleroma.User.Backup do
          :ok <- followers(dir, backup.user, caller_pid),
          :ok <- following(dir, backup.user, caller_pid),
          {:ok, zip_path} <-
-           :zip.create(String.to_charlist(dir <> ".zip"), @files, cwd: to_charlist(dir)),
+           Pleroma.SafeZip.zip(String.to_charlist(dir <> ".zip"), @files, dir, false),
          {:ok, _} <- File.rm_rf(dir) do
       {:ok, to_string(zip_path)}
     end

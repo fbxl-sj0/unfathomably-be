@@ -19,6 +19,7 @@
 #   * enable NodeBB ActivityPub through normal NodeBB configuration
 #   * exercise category/group follow, post, reply, like, unlike, delete,
 #     and unfollow paths in both supported directions
+#   * separate private transport shims from system-trusted public HTTPS checks
 #   * fail loudly if either server logs obvious 500/crash output
 #
 # This file intentionally does NOT contain:
@@ -53,8 +54,14 @@ PASSWORD="${SMOKE_USER_PASSWORD:-SmokeTest_01}"
 DB_PASSWORD="${SMOKE_DB_PASSWORD:-postgres}"
 NODEBB_ADMIN_PASSWORD="${NODEBB_ADMIN_PASSWORD:-NodeBBSmoke_01}"
 KEEP_SMOKE="${KEEP_SMOKE:-0}"
+PUBLIC_ORIGINS="${NODEBB_PUBLIC_ORIGINS:-0}"
+if [ "$PUBLIC_ORIGINS" = "0" ]; then
+    PRIVATE_TLS="${NODEBB_PRIVATE_TLS:-1}"
+else
+    PRIVATE_TLS="${NODEBB_PRIVATE_TLS:-0}"
+fi
 NODEBB_ENV="${NODEBB_ENV:-production}"
-NODEBB_CI="${NODEBB_CI:-true}"
+NODEBB_CI="${NODEBB_CI-}"
 POLL_ATTEMPTS="${SMOKE_POLL_ATTEMPTS:-90}"
 
 WORK_DIR="${SMOKE_WORK_DIR:-}"
@@ -65,6 +72,11 @@ fi
 BASE_URL="http://127.0.0.1:$A_PORT"
 NODEBB_URL="http://127.0.0.1:$NODEBB_PORT"
 NODEBB_AP_BASE="http://$NODEBB_HOST"
+NODEBB_NETWORK_HOST="$NODEBB_HOST"
+NODEBB_FORWARD_SCHEME=http
+NODEBB_MODULES_VOLUME="$PREFIX-nodebb-modules"
+NODEBB_MODULES_CREATED=0
+NODEBB_MODULES_MOUNT="$NODEBB_MODULES_VOLUME:/usr/src/app/node_modules"
 
 log() {
     printf '\n==> %s\n' "$*"
@@ -101,7 +113,7 @@ EOF
         return
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$PREFIX-nodebb-proxy" \
         "$PREFIX-nodebb" \
         "$PREFIX-nodebb-setup" \
@@ -110,8 +122,44 @@ EOF
         "$BE_PREFIX-b" \
         "$BE_PREFIX-db" >/dev/null 2>&1 || true
     docker network rm "$NETWORK" >/dev/null 2>&1 || true
+    if [ "$NODEBB_MODULES_CREATED" = "1" ]; then
+        docker volume rm "$NODEBB_MODULES_VOLUME" >/dev/null
+    fi
     rm -rf "$WORK_DIR"
 }
+
+# NodeBB disables federation sending whenever CI exists, even as "false".
+# A private transport fixture still needs the normal sender and retry worker.
+[ -z "$NODEBB_CI" ] || fail "NodeBB federation qualification requires CI absent"
+case "$PUBLIC_ORIGINS:$PRIVATE_TLS" in
+    0:0|0:1|1:0) ;;
+    *) fail "Private TLS must be a boolean and must not replace public origins" ;;
+esac
+[ "${NODE_TLS_REJECT_UNAUTHORIZED:-1}" != "0" ] || fail "TLS verification must remain enabled"
+
+case "$PUBLIC_ORIGINS" in
+    0) ;;
+    1)
+        [ "$NODEBB_ENV" = "production" ] && [ -z "$NODEBB_CI" ] ||
+            fail "Public NodeBB qualification requires production mode and CI absent"
+        [ "${NODE_TLS_REJECT_UNAUTHORIZED:-1}" != "0" ] || fail "TLS verification must remain enabled"
+        [ -n "${NODEBB_ORIGIN:-}" ] && [ -n "${SMOKE_A_ORIGIN:-}" ] ||
+            fail "Public NodeBB qualification requires NODEBB_ORIGIN and SMOKE_A_ORIGIN"
+        [[ "$NODEBB_IMAGE" =~ ^ghcr\.io/nodebb/nodebb@sha256:[0-9a-f]{64}$ ]] ||
+            fail "Public NodeBB qualification requires a digest-pinned official image"
+        IFS=$'\t' read -r scheme NODEBB_HOST public_port NODEBB_AP_BASE < <(
+            python3 "$SCRIPT_DIR/unfathomably-smoke-origin.py" "$NODEBB_ORIGIN"
+        )
+        [ "$scheme" = "https" ] && [ "$NODEBB_HOST" != "$NODEBB_NETWORK_HOST" ] ||
+            fail "Public NodeBB requires HTTPS and a separate private Docker alias"
+        NODEBB_FORWARD_SCHEME=https
+        NODEBB_MODULES_MOUNT+=:ro
+        ;;
+    *) fail "NODEBB_PUBLIC_ORIGINS must be 0 or 1" ;;
+esac
+
+NODEBB_PROCESS_ENV=(-e "NODE_ENV=$NODEBB_ENV" -e CONFIG=/opt/config/config.json)
+# Do not inherit the host CI flag into either kind of disposable peer.
 
 trap cleanup EXIT
 
@@ -159,7 +207,8 @@ expr = sys.argv[1]
 data = json.loads(os.environ["JSON_PAYLOAD"])
 helpers = {"any": any, "all": all, "len": len, "str": str, "int": int}
 
-if not eval(expr, {"__builtins__": {}}, {"data": data, **helpers}):
+namespace = {"__builtins__": {}, "data": data, **helpers}
+if not eval(expr, namespace, namespace):
     raise SystemExit(1)
 PY
 }
@@ -380,9 +429,23 @@ resolve_be_status_id() {
     local message="$3"
     local result
 
+    # A resolving search can import the object even if federation never sent
+    # it. Require an inbox-delivered object before looking up its API ID.
+    local delivered="" object_sql
+    object_sql="$(sql_escape "$uri")"
+    for _ in $(seq 1 "$POLL_ATTEMPTS"); do
+        delivered="$(docker exec "$BE_PREFIX-db" psql -U postgres -d pleroma_smoke_a -Atc \
+            "SELECT 1 FROM objects WHERE data->>'id' = '$object_sql' AND data->>'type' <> 'Tombstone' LIMIT 1")"
+        if [ "$delivered" = "1" ]; then
+            break
+        fi
+        sleep 2
+    done
+    [ "$delivered" = "1" ] || fail "$message: object was not delivered before lookup"
+
     result="$(
         poll_json_assert GET \
-            "$BASE_URL/api/v2/search?resolve=true&type=statuses&q=$(urlencode "$uri")" \
+            "$BASE_URL/api/v2/search?resolve=false&type=statuses&q=$(urlencode "$uri")" \
             "$token" \
             200 \
             'len(data.get("statuses", [])) >= 1' \
@@ -401,6 +464,10 @@ resolve_be_context_status_id() {
     local message="$4"
     local result
     local id
+
+    # Context rendering may schedule remote reply refreshes. Prove delivery
+    # before reading it, so backfill cannot masquerade as an inbox success.
+    resolve_be_status_id "$uri" "$token" "$message" >/dev/null
 
     for _ in $(seq 1 90); do
         result="$(
@@ -933,7 +1000,7 @@ exports.installSmokeRewrites = async function () {
 };
 
 exports.allowSmokeHosts = async function (payload) {
-  if (!payload || !payload.allowed || typeof payload.allowed.add !== 'function') {
+  if (!payload || !(payload.allowed instanceof Set)) {
     return payload;
   }
 
@@ -945,11 +1012,14 @@ exports.allowSmokeHosts = async function (payload) {
     .map(host => host.trim())
     .filter(Boolean);
 
+  // NodeBB clears its existing Set before copying the hook result. Returning
+  // that same Set loses every added host, so keep the result independent.
+  const allowed = new Set(payload.allowed);
   hosts.forEach((host) => {
-    payload.allowed.add(host);
+    allowed.add(host);
   });
 
-  return payload;
+  return { ...payload, allowed };
 };
 EOF
 
@@ -973,11 +1043,18 @@ prestart.loadConfig('/opt/config/config.json');
   const meta = require('/usr/src/app/src/meta');
   await meta.configs.init();
   await meta.configs.set('activitypubEnabled', 1);
+  // Permit this isolated lab's single-label actor URLs. The request-layer
+  // private-address guard remains enabled with only the exact fixture hosts
+  // approved by the plugin above.
+  const publicOrigins = process.env.NODEBB_PUBLIC_ORIGINS === '1';
+  await meta.configs.set('activitypubAllowLoopback', publicOrigins ? 0 : 1);
 
   const pluginId = 'nodebb-plugin-smoke-allowlist';
   await db.sortedSetRemove('plugins:active', pluginId);
-  const pluginCount = await db.sortedSetCard('plugins:active');
-  await db.sortedSetAdd('plugins:active', pluginCount, pluginId);
+  if (!publicOrigins) {
+    const pluginCount = await db.sortedSetCard('plugins:active');
+    await db.sortedSetAdd('plugins:active', pluginCount, pluginId);
+  }
 
   const api = require('/usr/src/app/src/api');
   const token = await api.utils.tokens.generate({ uid: 1, description: 'NodeBB smoke token' });
@@ -1062,7 +1139,7 @@ http {
       proxy_set_header Host \$host;
       proxy_set_header X-Real-IP \$remote_addr;
       proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-      proxy_set_header X-Forwarded-Proto http;
+      proxy_set_header X-Forwarded-Proto $NODEBB_FORWARD_SCHEME;
       proxy_set_header Upgrade \$http_upgrade;
       proxy_set_header Connection "upgrade";
     }
@@ -1071,12 +1148,25 @@ http {
 EOF
 }
 
+prepare_nodebb_private_tls() {
+    [ "$PRIVATE_TLS" = "1" ] || return 0
+    python3 "$SCRIPT_DIR/unfathomably-nodebb-private-tls.py" prepare \
+        --work-dir "$WORK_DIR" --backend "$BE_PREFIX-a" --peer "$PREFIX-nodebb" \
+        --raw-a-host "$A_HOST" --raw-peer-host "$NODEBB_NETWORK_HOST" \
+        --a-origin "${SMOKE_A_ORIGIN:-https://smoke-a.test}" \
+        --b-origin "${SMOKE_B_ORIGIN:-https://smoke-b.test}" \
+        --peer-origin "${NODEBB_PRIVATE_ORIGIN:-https://nodebb-smoke.test}"
+    source "$WORK_DIR/nodebb-private-tls.env"
+    export SMOKE_A_ORIGIN SMOKE_B_ORIGIN SMOKE_EXTRA_CA_CERT
+    export SMOKE_TEST_PRIVATE_FEDERATION_PEER_ORIGINS
+}
+
 start_nodebb() {
     mkdir -p "$WORK_DIR/nodebb-config"
     chmod 777 "$WORK_DIR" "$WORK_DIR/nodebb-config"
     write_nodebb_files
 
-    docker rm -f \
+    docker rm -f -v \
         "$PREFIX-nodebb-proxy" \
         "$PREFIX-nodebb" \
         "$PREFIX-nodebb-setup" \
@@ -1087,21 +1177,39 @@ start_nodebb() {
         --network "$NETWORK" \
         "$REDIS_IMAGE" >/dev/null
 
+    # Stock NodeBB declares node_modules as a Docker volume. Without an
+    # explicit shared fixture volume, every helper copies the whole dependency
+    # tree, including while the server is already using another copy.
+    if docker volume inspect "$NODEBB_MODULES_VOLUME" >/dev/null 2>&1; then
+        fail "NodeBB dependency volume already exists; use a fresh smoke prefix"
+    fi
+    docker volume create --label "unfathomably.smoke.prefix=$PREFIX" \
+        "$NODEBB_MODULES_VOLUME" >/dev/null
+    NODEBB_MODULES_CREATED=1
+
     docker run --rm \
         --name "$PREFIX-nodebb-setup" \
         --network "$NETWORK" \
+        -v "$NODEBB_MODULES_MOUNT" \
         -v "$WORK_DIR/nodebb-config:/opt/config" \
         -v "$WORK_DIR/nodebb-setup.json:/tmp/nodebb-setup.json:ro" \
         --entrypoint /bin/sh \
         "$NODEBB_IMAGE" \
         -lc 'SETUP_JSON="$(cat /tmp/nodebb-setup.json)"; ./nodebb setup "$SETUP_JSON" --config=/opt/config/config.json --skip-build' >/dev/null
 
+    if [ "$PRIVATE_TLS" = "1" ]; then
+        python3 "$SCRIPT_DIR/unfathomably-nodebb-private-tls.py" configure \
+            --config "$WORK_DIR/nodebb-config/config.json"
+    fi
+
     NODEBB_TOKEN="$(
         docker run --rm \
             --network "$NETWORK" \
+            -v "$NODEBB_MODULES_MOUNT" \
             -v "$WORK_DIR/nodebb-config:/opt/config" \
             -v "$WORK_DIR/nodebb-init-token.js:/tmp/nodebb-init-token.js:ro" \
-            -e "CI=$NODEBB_CI" \
+            "${NODEBB_PROCESS_ENV[@]}" \
+            -e "NODEBB_PUBLIC_ORIGINS=$PUBLIC_ORIGINS" \
             --entrypoint node \
             "$NODEBB_IMAGE" \
             /tmp/nodebb-init-token.js |
@@ -1112,30 +1220,82 @@ start_nodebb() {
         fail "Could not create NodeBB API token"
     fi
 
+    local shim_args=()
+    local entrypoint_args=()
+    local start_command=()
+    local publish_args=(-p "127.0.0.1:$NODEBB_PORT:80")
+    local proxy_args=()
+    local proxy_config="$WORK_DIR/nodebb-nginx.conf"
+
+    if [ "$PUBLIC_ORIGINS" = "0" ]; then
+        shim_args+=(
+            -e NODEBB_ADDITIONAL_PLUGINS=/tmp/nodebb-plugin-smoke-allowlist
+            -v "$WORK_DIR/nodebb-plugin-smoke-allowlist:/tmp/nodebb-plugin-smoke-allowlist:ro"
+        )
+        if [ "$PRIVATE_TLS" = "1" ]; then
+            # Keep native HTTPS key/actor checks. The plugin only permits the
+            # exact private hosts; no URL-scheme rewrites are installed.
+            shim_args+=(
+                -e "NODEBB_SMOKE_ALLOW_HOSTS=$NODEBB_PRIVATE_ALLOWED_HOSTS"
+                -e NODEBB_SMOKE_PRIVATE_TLS=1
+                -e NODEBB_PUBLIC_ORIGINS=0
+                -e NODE_OPTIONS=--require=/tmp/nodebb-private-hosts.cjs
+                -e NODE_EXTRA_CA_CERTS=/tmp/nodebb-smoke-ca.crt
+                -v "$SCRIPT_DIR/unfathomably-nodebb-private-hosts.cjs:/tmp/nodebb-private-hosts.cjs:ro"
+                -v "$WORK_DIR/tls/ca.crt:/tmp/nodebb-smoke-ca.crt:ro"
+            )
+            proxy_config="$WORK_DIR/nodebb-private-tls.conf"
+            proxy_args+=(
+                --network-alias "$NODEBB_HOST"
+                --network-alias "$NODEBB_PRIVATE_A_TLS_HOST"
+                -v "$WORK_DIR/tls:/opt/smoke-tls:ro"
+            )
+        else
+            shim_args+=(
+                -e "NODEBB_SMOKE_ALLOW_HOSTS=$A_HOST,$B_HOST,$NODEBB_HOST"
+                -e "NODEBB_SMOKE_A_HOST=$A_HOST" -e NODEBB_SMOKE_A_PORT=4000
+                -e "NODEBB_SMOKE_B_HOST=$B_HOST" -e NODEBB_SMOKE_B_PORT=4000
+            )
+        fi
+    else
+        # Use the stock server, not the image's dependency-install wrapper.
+        # CONFIG is required by loader.js itself; its --config argument alone
+        # does not prevent the first-run web installer from being launched.
+        entrypoint_args=(--entrypoint node)
+        start_command=(loader.js --no-silent --no-daemon)
+    fi
+
+    if [ "${SMOKE_BIND_ADDRESS:-127.0.0.1}" != "127.0.0.1" ]; then
+        local bind
+        bind="$(python3 "$SCRIPT_DIR/unfathomably-smoke-origin.py" --bind "$SMOKE_BIND_ADDRESS")"
+        publish_args+=(-p "$bind:$NODEBB_PORT:80")
+    fi
+
     docker run -d \
         --name "$PREFIX-nodebb" \
         --network "$NETWORK" \
-        -e "NODE_ENV=$NODEBB_ENV" \
-        -e "CI=$NODEBB_CI" \
-        -e "NODEBB_SMOKE_ALLOW_HOSTS=$A_HOST,$B_HOST,$NODEBB_HOST" \
-        -e "NODEBB_SMOKE_A_HOST=$A_HOST" \
-        -e "NODEBB_SMOKE_A_PORT=4000" \
-        -e "NODEBB_SMOKE_B_HOST=$B_HOST" \
-        -e "NODEBB_SMOKE_B_PORT=4000" \
-        -e "NODEBB_ADDITIONAL_PLUGINS=/tmp/nodebb-plugin-smoke-allowlist" \
+        -v "$NODEBB_MODULES_MOUNT" \
+        "${NODEBB_PROCESS_ENV[@]}" \
+        "${shim_args[@]}" \
         -v "$WORK_DIR/nodebb-config:/opt/config" \
-        -v "$WORK_DIR/nodebb-plugin-smoke-allowlist:/tmp/nodebb-plugin-smoke-allowlist:ro" \
-        "$NODEBB_IMAGE" >/dev/null
+        "${entrypoint_args[@]}" \
+        "$NODEBB_IMAGE" "${start_command[@]}" >/dev/null
 
     docker run -d \
         --name "$PREFIX-nodebb-proxy" \
         --network "$NETWORK" \
-        --network-alias "$NODEBB_HOST" \
-        -p "127.0.0.1:$NODEBB_PORT:80" \
-        -v "$WORK_DIR/nodebb-nginx.conf:/etc/nginx/nginx.conf:ro" \
+        --network-alias "$NODEBB_NETWORK_HOST" \
+        "${proxy_args[@]}" \
+        "${publish_args[@]}" \
+        -v "$proxy_config:/etc/nginx/nginx.conf:ro" \
         "$NGINX_IMAGE" >/dev/null
 
     wait_nodebb
+    if [ "$PUBLIC_ORIGINS" = "1" ]; then
+        docker exec "$PREFIX-nodebb" node -e \
+            'if (Object.prototype.hasOwnProperty.call(process.env, "CI")) process.exit(1)' ||
+            fail "Stock NodeBB must not suppress its outbound sender with CI"
+    fi
 }
 
 configure_nodebb_category() {
@@ -1143,8 +1303,9 @@ configure_nodebb_category() {
 
     docker run --rm \
         --network "$NETWORK" \
+        -v "$NODEBB_MODULES_MOUNT" \
         -e "NODEBB_CATEGORY_ID=$cid" \
-        -e "CI=$NODEBB_CI" \
+        "${NODEBB_PROCESS_ENV[@]}" \
         -v "$WORK_DIR/nodebb-config:/opt/config" \
         -v "$WORK_DIR/nodebb-configure-category.js:/tmp/nodebb-configure-category.js:ro" \
         --entrypoint node \
@@ -1152,14 +1313,21 @@ configure_nodebb_category() {
         /tmp/nodebb-configure-category.js >/dev/null
 }
 
-docker rm -f \
+mkdir -p "$WORK_DIR"
+
+docker rm -f -v \
     "$PREFIX-nodebb-proxy" \
     "$PREFIX-nodebb" \
     "$PREFIX-nodebb-setup" \
     "$PREFIX-nodebb-redis" >/dev/null 2>&1 || true
 
+prepare_nodebb_private_tls
+
 log "Bootstrapping Unfathomably smoke pair"
 KEEP_SMOKE=1 \
+SMOKE_BOOTSTRAP_ONLY=1 \
+SMOKE_PUBLIC_ORIGINS="$PUBLIC_ORIGINS" \
+SMOKE_WORK_DIR="$WORK_DIR/backend" \
 SMOKE_PREFIX="$BE_PREFIX" \
 SMOKE_NETWORK="$NETWORK" \
 SMOKE_A_HOST="$A_HOST" \
@@ -1168,14 +1336,12 @@ SMOKE_A_PORT="$A_PORT" \
 SMOKE_B_PORT="$B_PORT" \
 SMOKE_IMAGE="$IMAGE" \
 SMOKE_USER_PASSWORD="$PASSWORD" \
-bash build_scripts/two-instance-federation-smoke.sh >/tmp/unfathomably-nodebb-bootstrap.log 2>&1 || {
-    cat /tmp/unfathomably-nodebb-bootstrap.log >&2 || true
+bash "$SCRIPT_DIR/two-instance-federation-smoke.sh" >"$WORK_DIR/backend-bootstrap.log" 2>&1 || {
+    cat "$WORK_DIR/backend-bootstrap.log" >&2 || true
     fail "Unfathomably bootstrap smoke failed"
 }
 
-# NodeBB-specific checks use instance A after the two-instance baseline. Stop
-# instance B before NodeBB starts so its Node process has predictable memory.
-docker stop -t 15 "$BE_PREFIX-b" >/dev/null 2>&1 || true
+# Bootstrap-only mode starts A; the full pair baseline remains a separate gate.
 
 log "Starting NodeBB"
 start_nodebb
@@ -1214,8 +1380,22 @@ BE_JOIN_NODEBB="$(
 )"
 json_assert "$BE_JOIN_NODEBB" 'data.get("member") is True or data.get("requested") is True' \
     "Unfathomably could not follow the NodeBB category"
+poll_json_assert GET "$BASE_URL/api/v1/groups/$BE_REMOTE_NODEBB_GROUP_ID" \
+    "$ALICE_TOKEN" 200 \
+    'data.get("relationship", {}).get("member") is True and data.get("relationship", {}).get("requested") is False' \
+    "NodeBB accepts the category follow rather than leaving it pending" >/dev/null
 
-log "Skipping NodeBB category follow of Unfathomably Group: official NodeBB category follows only account-style actors"
+nodebb_json PUT "/api/v3/categories/$NODEBB_CATEGORY_ID/follow" 200 \
+    "{\"actor\":\"$BE_GROUP_AP_ID\"}" >/dev/null
+NODEBB_FOLLOW_ACCEPTED=0
+for _ in $(seq 1 "$POLL_ATTEMPTS"); do
+    if [ -n "$(docker exec "$PREFIX-nodebb-redis" redis-cli ZSCORE "cid:$NODEBB_CATEGORY_ID:following" "$BE_GROUP_AP_ID")" ]; then
+        NODEBB_FOLLOW_ACCEPTED=1
+        break
+    fi
+    sleep 2
+done
+[ "$NODEBB_FOLLOW_ACCEPTED" = "1" ] || fail "NodeBB did not accept its category follow of the local Group"
 
 log "Testing NodeBB category topic delivery into Unfathomably"
 NODEBB_TO_BE_TITLE="NodeBB to Unfathomably topic $(basename "$WORK_DIR")"
@@ -1272,18 +1452,33 @@ poll_nodebb_post_absent_or_deleted \
     "/api/v3/posts/$NODEBB_VIEW_OF_BE_REPLY_PID" \
     "NodeBB sees Unfathomably deleted reply"
 
-log "Testing Unfathomably group post delivery into NodeBB"
+log "Testing Unfathomably topic delivery into the followed NodeBB category"
 BE_TO_NODEBB_TEXT="Unfathomably to NodeBB post $(basename "$WORK_DIR")"
 BE_TO_NODEBB_POST="$(
     http_form POST "$BASE_URL/api/v1/statuses" "$ALICE_TOKEN" 200 \
         "status=$BE_TO_NODEBB_TEXT" \
-        "group_id=$BE_GROUP_ID"
+        "group_id=$BE_REMOTE_NODEBB_GROUP_ID"
 )"
 BE_TO_NODEBB_POST_ID="$(json_get "$BE_TO_NODEBB_POST" id)"
 BE_TO_NODEBB_POST_AP_ID="$(json_get "$BE_TO_NODEBB_POST" uri)"
 NODEBB_IMPORTED_BE_GROUP_POST=0
 
-if NODEBB_VIEW_OF_BE_POST_PID="$(try_resolve_nodebb_post_id "$BE_TO_NODEBB_POST_AP_ID")"; then
+# Querying /api/ap can itself import a remote object. Native storage must
+# already contain this post before any API resolver is allowed to see it.
+NODEBB_DELIVERED=0
+for _ in $(seq 1 "$POLL_ATTEMPTS"); do
+    if [ "$(docker exec "$PREFIX-nodebb-redis" redis-cli EXISTS "post:$BE_TO_NODEBB_POST_AP_ID")" = "1" ]; then
+        NODEBB_DELIVERED=1
+        break
+    fi
+    sleep 2
+done
+[ "$NODEBB_DELIVERED" = "1" ] || fail "NodeBB did not receive the category topic before API lookup"
+
+# Imported posts retain their canonical URI as NodeBB's native post key. Its
+# percent-encoded browser redirect is not a numeric local post identifier.
+NODEBB_VIEW_OF_BE_POST_PID="$(urlencode "$BE_TO_NODEBB_POST_AP_ID")"
+if NODEBB_VIEW_OF_BE_POST="$(nodebb_json GET "/api/v3/posts/$NODEBB_VIEW_OF_BE_POST_PID" 200)"; then
     NODEBB_IMPORTED_BE_GROUP_POST=1
     NODEBB_VIEW_OF_BE_POST="$(
         poll_nodebb_json_assert GET \
@@ -1293,6 +1488,9 @@ if NODEBB_VIEW_OF_BE_POST_PID="$(try_resolve_nodebb_post_id "$BE_TO_NODEBB_POST_
             "NodeBB sees Unfathomably group post"
     )"
     NODEBB_VIEW_OF_BE_POST_TID="$(json_get "$NODEBB_VIEW_OF_BE_POST" response.tid)"
+    NODEBB_VIEW_OF_BE_POST_CID="$(docker exec "$PREFIX-nodebb-redis" redis-cli HGET "topic:$NODEBB_VIEW_OF_BE_POST_TID" cid)"
+    [ "$NODEBB_VIEW_OF_BE_POST_CID" = "$NODEBB_CATEGORY_ID" ] || \
+        fail "NodeBB stored the delivered topic outside its addressed category"
 
     NODEBB_REPLY_TEXT="NodeBB reply to Unfathomably $(basename "$WORK_DIR")"
     NODEBB_REPLY="$(
@@ -1309,7 +1507,7 @@ if NODEBB_VIEW_OF_BE_POST_PID="$(try_resolve_nodebb_post_id "$BE_TO_NODEBB_POST_
             "Unfathomably receives NodeBB reply under Unfathomably post"
     )"
 
-    nodebb_json DELETE "/api/v3/posts/$NODEBB_REPLY_PID" 200 >/dev/null
+    nodebb_json DELETE "/api/v3/posts/$NODEBB_REPLY_PID/state" 200 >/dev/null
     poll_http_status GET \
         "$BASE_URL/api/v1/statuses/$BE_VIEW_OF_NODEBB_REPLY_ID" \
         "$ALICE_TOKEN" \
@@ -1334,15 +1532,57 @@ if NODEBB_VIEW_OF_BE_POST_PID="$(try_resolve_nodebb_post_id "$BE_TO_NODEBB_POST_
         "$NODEBB_AP_BASE/uid/1" \
         "Unfathomably sees NodeBB unlike on Unfathomably post"
 else
-    log "Skipping NodeBB reply/like tests for Unfathomably Group post: official NodeBB redirects remote Group objects to their origin instead of importing them as local posts"
+    fail "NodeBB could not expose its already-delivered category topic"
 fi
 
+log "Testing local Group delivery to its native remote-category representation"
+BE_LOCAL_GROUP_POST="$(
+    http_form POST "$BASE_URL/api/v1/statuses" "$ALICE_TOKEN" 200 \
+        "status=Local Group category workflow $(basename "$WORK_DIR")" \
+        "group_id=$BE_GROUP_ID"
+)"
+BE_LOCAL_GROUP_POST_ID="$(json_get "$BE_LOCAL_GROUP_POST" id)"
+BE_LOCAL_GROUP_POST_URI="$(json_get "$BE_LOCAL_GROUP_POST" uri)"
+NODEBB_LOCAL_GROUP_DELIVERED=0
+for _ in $(seq 1 "$POLL_ATTEMPTS"); do
+    if [ "$(docker exec "$PREFIX-nodebb-redis" redis-cli EXISTS "post:$BE_LOCAL_GROUP_POST_URI")" = "1" ]; then
+        NODEBB_LOCAL_GROUP_DELIVERED=1
+        break
+    fi
+    sleep 2
+done
+[ "$NODEBB_LOCAL_GROUP_DELIVERED" = "1" ] || fail "NodeBB did not inbox-receive the followed local Group post"
+NODEBB_LOCAL_GROUP_POST="$(nodebb_json GET "/api/v3/posts/$(urlencode "$BE_LOCAL_GROUP_POST_URI")" 200)"
+NODEBB_LOCAL_GROUP_TID="$(json_get "$NODEBB_LOCAL_GROUP_POST" response.tid)"
+NODEBB_LOCAL_GROUP_CID="$(docker exec "$PREFIX-nodebb-redis" redis-cli HGET "topic:$NODEBB_LOCAL_GROUP_TID" cid)"
+# A followed remote Group remains its own category, rather than becoming the
+# local NodeBB category that follows it. Preserve that native identity.
+[ "$NODEBB_LOCAL_GROUP_CID" = "$BE_GROUP_AP_ID" ] || fail "NodeBB lost the remote Group category identity"
+
+NODEBB_LOCAL_GROUP_REPLY="$(nodebb_json POST "/api/v3/topics/$(urlencode "$NODEBB_LOCAL_GROUP_TID")" 200 \
+    "{\"content\":\"Native reply in the followed local Group $(basename "$WORK_DIR")\"}")"
+NODEBB_LOCAL_GROUP_REPLY_PID="$(json_get "$NODEBB_LOCAL_GROUP_REPLY" response.pid)"
+NODEBB_LOCAL_GROUP_REPLY_URI="$NODEBB_AP_BASE/post/$NODEBB_LOCAL_GROUP_REPLY_PID"
+BE_LOCAL_GROUP_REPLY_ID="$(resolve_be_context_status_id "$BE_LOCAL_GROUP_POST_ID" \
+    "$NODEBB_LOCAL_GROUP_REPLY_URI" "$ALICE_TOKEN" "Local Group receives the native NodeBB reply")"
+nodebb_json DELETE "/api/v3/posts/$NODEBB_LOCAL_GROUP_REPLY_PID/state" 200 >/dev/null
+poll_http_status GET "$BASE_URL/api/v1/statuses/$BE_LOCAL_GROUP_REPLY_ID" "$ALICE_TOKEN" \
+    404 "Local Group receives the native reply Delete"
+
+http_form DELETE "$BASE_URL/api/v1/statuses/$BE_LOCAL_GROUP_POST_ID" "$ALICE_TOKEN" 200 >/dev/null
+poll_nodebb_post_absent_or_deleted "/api/v3/posts/$(urlencode "$BE_LOCAL_GROUP_POST_URI")" \
+    "NodeBB receives the followed local Group post Delete"
+
 log "Deleting posts and unfollowing groups"
-nodebb_json DELETE "/api/v3/topics/$NODEBB_TOPIC_ID" 200 >/dev/null
-poll_nodebb_post_absent_or_deleted \
-    "/api/v3/posts/$NODEBB_TOPIC_PID" \
-    "NodeBB locally deletes its topic main post"
-log "Skipping Unfathomably remote-delete check for NodeBB topic: official NodeBB API delete did not federate a Delete in the stock smoke path"
+nodebb_json DELETE "/api/v3/topics/$NODEBB_TOPIC_ID/state" 200 >/dev/null
+poll_nodebb_json_assert GET \
+    "/api/v3/topics/$NODEBB_TOPIC_ID" 200 \
+    'data.get("response", {}).get("deleted") in [1, True]' \
+    "NodeBB locally deletes its topic" >/dev/null
+poll_http_status GET \
+    "$BASE_URL/api/v1/statuses/$BE_VIEW_OF_NODEBB_TOPIC_ID" \
+    "$ALICE_TOKEN" 404 \
+    "Unfathomably receives the ordinary NodeBB topic Delete"
 
 http_form DELETE "$BASE_URL/api/v1/statuses/$BE_TO_NODEBB_POST_ID" "$ALICE_TOKEN" 200 >/dev/null
 if [ "$NODEBB_IMPORTED_BE_GROUP_POST" = "1" ]; then
@@ -1359,6 +1599,11 @@ BE_LEAVE_NODEBB="$(
 json_assert "$BE_LEAVE_NODEBB" 'data.get("member") is False and data.get("requested") is False' \
     "Unfathomably could not unfollow NodeBB category"
 
+nodebb_json DELETE "/api/v3/categories/$NODEBB_CATEGORY_ID/follow" 200 \
+    "{\"actor\":\"$BE_GROUP_AP_ID\"}" >/dev/null
+[ -z "$(docker exec "$PREFIX-nodebb-redis" redis-cli ZSCORE "cid:$NODEBB_CATEGORY_ID:following" "$BE_GROUP_AP_ID")" ] || \
+    fail "NodeBB kept the local Group category follow after Undo Follow"
+
 log "Checking logs for obvious crashes"
 for container in "$PREFIX-nodebb" "$PREFIX-nodebb-proxy" "$BE_PREFIX-a"; do
     if docker logs "$container" 2>&1 |
@@ -1370,15 +1615,16 @@ done
 
 cat <<EOF
 
-Unfathomably/NodeBB federation smoke test passed.
+Unfathomably/NodeBB protocol smoke test passed.
+This does not by itself qualify the native browser or strict public matrix lane.
 
 Covered:
   * supported: clean NodeBB Docker boot with Redis and internal proxy
   * supported: Unfathomably follow of a NodeBB category actor
-  * not_supported: stock NodeBB categories do not follow remote ActivityPub Group actors
+  * supported: stock NodeBB category follow and unfollow of a remote Group actor
   * supported: NodeBB-to-Unfathomably category topic, like, unlike, reply, and reply Delete
-  * not_supported: stock NodeBB redirects remote Group posts to their origin instead of importing them locally
-  * not_supported: stock NodeBB API-driven deletes do not federate a remote Delete in this harness
+  * supported: Unfathomably publishes into its followed NodeBB category without resolver-assisted import
+  * supported: ordinary NodeBB topic and reply deletes are delivered and applied remotely
   * supported: local NodeBB delete and Unfathomably-to-NodeBB Delete propagation checks
   * supported: Unfathomably unfollow of a NodeBB category actor
   * supported: basic log scan for 500/crash output

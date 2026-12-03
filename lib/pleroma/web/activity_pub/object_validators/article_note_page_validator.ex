@@ -9,6 +9,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.ArticleNotePageValidator do
   alias Pleroma.HTML
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.ContentLinks
+  alias Pleroma.Web.ActivityPub.ObjectValidators.AttachmentValidator
   alias Pleroma.Web.ActivityPub.ObjectValidators.CommonFixes
   alias Pleroma.Web.ActivityPub.ObjectValidators.CommonValidations
   alias Pleroma.Web.ActivityPub.Transmogrifier
@@ -17,6 +18,10 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.ArticleNotePageValidator do
   import Ecto.Changeset
 
   @default_remote_media_attachment_limit 32
+  # Leave room for malformed optional entries, but never cast an unbounded
+  # peer-controlled album. The omission notice covers any uninspected tail.
+  @min_media_candidate_budget 32
+  @max_media_candidate_budget 1_024
   @source_content_media_types ~w[text/html text/markdown text/plain]
 
   @primary_key false
@@ -226,10 +231,17 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.ArticleNotePageValidator do
     do: data |> Map.put("attachment", [attachment]) |> fix_attachments()
 
   def fix_attachments(%{"attachment" => attachments} = data) when is_list(attachments) do
-    attachments = Enum.filter(attachments, &media_attachment?/1)
+    limit = remote_media_attachment_limit()
+    budget = min(max(limit * 4, @min_media_candidate_budget), @max_media_candidate_budget)
+    {candidates, uninspected} = Enum.split(attachments, budget)
+
+    attachments =
+      candidates
+      |> Enum.filter(&media_attachment?/1)
+      |> Enum.filter(&valid_optional_media?/1)
 
     {attachments, overflow} =
-      Enum.split(attachments, remote_media_attachment_limit())
+      Enum.split(attachments, limit)
 
     data =
       if attachments == [] do
@@ -238,7 +250,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.ArticleNotePageValidator do
         Map.put(data, "attachment", attachments)
       end
 
-    append_overflow_attachment_links(data, overflow)
+    append_overflow_attachment_links(data, overflow, uninspected != [])
   end
 
   def fix_attachments(%{"attachment" => _attachment} = data), do: Map.drop(data, ["attachment"])
@@ -253,6 +265,11 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.ArticleNotePageValidator do
 
   defp media_attachment?(%{"href" => href}) when is_binary(href), do: true
   defp media_attachment?(_attachment), do: false
+
+  # Optional media has its own changeset boundary. Do not suppress exceptions
+  # or relax the parent object's actor, addressing, origin or content checks.
+  defp valid_optional_media?(attachment),
+    do: AttachmentValidator.cast_and_validate(attachment).valid?
 
   # Remote albums can legitimately contain more media than a local composer
   # permits. Keep a separate, generous ceiling for the structured attachment
@@ -269,9 +286,16 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.ArticleNotePageValidator do
     end
   end
 
-  defp append_overflow_attachment_links(data, []), do: data
+  defp normalize_single_attachment(%{"attachment" => attachment} = data)
+       when is_map(attachment) do
+    Map.put(data, "attachment", [attachment])
+  end
 
-  defp append_overflow_attachment_links(data, overflow) do
+  defp normalize_single_attachment(data), do: data
+
+  defp append_overflow_attachment_links(data, [], false), do: data
+
+  defp append_overflow_attachment_links(data, overflow, uninspected?) do
     limit = remote_media_attachment_limit()
 
     urls =
@@ -281,7 +305,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.ArticleNotePageValidator do
       |> Enum.filter(&safe_remote_media_url?/1)
       |> Enum.uniq()
 
-    omitted? = length(overflow) > limit
+    omitted? = uninspected? or length(overflow) > limit
 
     case {data["content"], urls, omitted?} do
       {content, urls, omitted?} when (is_binary(content) or is_nil(content)) and urls != [] ->
@@ -297,22 +321,25 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.ArticleNotePageValidator do
     end
   end
 
-  defp attachment_url(%{"href" => href}) when is_binary(href), do: href
-  defp attachment_url(%{"url" => url}), do: attachment_url_value(url)
-  defp attachment_url(_attachment), do: nil
+  # Reuse the bounded canonical URL selection. A raw href must not shadow a
+  # valid url or make overflow links traverse an unbounded representation list.
+  defp attachment_url(attachment) do
+    changeset = AttachmentValidator.cast_and_validate(attachment)
 
-  defp attachment_url_value(url) when is_binary(url), do: url
-  defp attachment_url_value(%{"href" => href}) when is_binary(href), do: href
-  defp attachment_url_value(%{"url" => url}), do: attachment_url_value(url)
-
-  defp attachment_url_value(urls) when is_list(urls),
-    do: Enum.find_value(urls, &attachment_url_value/1)
-
-  defp attachment_url_value(_url), do: nil
+    if changeset.valid? do
+      case {get_field(changeset, :href), get_field(changeset, :url)} do
+        {href, _urls} when is_binary(href) -> href
+        {_href, [%{href: href} | _]} -> href
+        _ -> nil
+      end
+    else
+      nil
+    end
+  end
 
   defp safe_remote_media_url?(url) when is_binary(url) do
     case URI.parse(url) do
-      %URI{scheme: scheme, host: host}
+      %URI{scheme: scheme, host: host, userinfo: nil}
       when scheme in ["http", "https"] and is_binary(host) and host != "" ->
         true
 
@@ -559,6 +586,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.ArticleNotePageValidator do
     |> fix_quote_url()
     |> fix_reply_authorization()
     |> Pleroma.Web.ActivityPub.DistinguishedComment.normalize()
+    |> normalize_single_attachment()
     |> fix_attachments()
     |> normalize_source()
     |> normalize_source_links()

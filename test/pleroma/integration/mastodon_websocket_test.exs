@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: test/pleroma/integration/mastodon_websocket_test.exs
+# Purpose: Verify authenticated and public streaming over real local sockets.
+# Responsibilities: Exercise stream aliases, token checks and activity delivery.
+# This file does not create production tokens or contact external servers.
+
 defmodule Pleroma.Integration.MastodonWebsocketTest do
   # Needs a streamer, needs to stay synchronous
   use Pleroma.DataCase
@@ -9,11 +14,16 @@ defmodule Pleroma.Integration.MastodonWebsocketTest do
   import ExUnit.CaptureLog
   import Pleroma.Factory
 
+  alias Pleroma.Activity
   alias Pleroma.Integration.WebsocketClient
+  alias Pleroma.Repo
   alias Pleroma.Tests.ObanHelpers
+  alias Pleroma.User
   alias Pleroma.Web.CommonAPI
   alias Pleroma.Web.MastodonAPI.StatusView
   alias Pleroma.Web.OAuth
+  alias Pleroma.Web.Streamer
+  alias Pleroma.Web.StreamerView
 
   @moduletag needs_streamer: true, capture_log: true
 
@@ -114,6 +124,20 @@ defmodule Pleroma.Integration.MastodonWebsocketTest do
       end)
 
     %{status: String.to_integer(status), headers: headers, body: body}
+  end
+
+  defp socket_for_topic(topic, token_id, attempts \\ 100)
+  defp socket_for_topic(_topic, _token_id, 0), do: {:error, :socket_not_registered}
+
+  defp socket_for_topic(topic, token_id, attempts) do
+    case Registry.lookup(Streamer.registry(), topic) do
+      [{server, ^token_id}] ->
+        {:ok, server}
+
+      _ ->
+        Process.sleep(10)
+        socket_for_topic(topic, token_id, attempts - 1)
+    end
   end
 
   defp decode_json(json) do
@@ -338,7 +362,7 @@ defmodule Pleroma.Integration.MastodonWebsocketTest do
           OAuth.App.register_changeset(%OAuth.App{}, %{
             client_name: "client",
             scopes: ["read"],
-            redirect_uris: "url"
+            redirect_uris: "https://client.example/callback"
           })
         )
 
@@ -585,6 +609,92 @@ defmodule Pleroma.Integration.MastodonWebsocketTest do
       refute_receive {:close, _}
     end
 
+    test "EventSource rechecks the token after its bounded interval", %{user: user, token: token} do
+      state = %{user: user, oauth_token: token, last_auth_check: 0}
+      interval = :timer.seconds(15)
+
+      assert {:ok, ^state} =
+               Pleroma.Web.MastodonAPI.WebsocketPlug.revalidate_eventsource_session(
+                 state,
+                 interval - 1
+               )
+
+      assert {:ok, %{last_auth_check: ^interval} = state} =
+               Pleroma.Web.MastodonAPI.WebsocketPlug.revalidate_eventsource_session(
+                 state,
+                 interval
+               )
+
+      OAuth.Token.Strategy.Revoke.revoke(token)
+
+      assert :expired =
+               Pleroma.Web.MastodonAPI.WebsocketPlug.revalidate_eventsource_session(
+                 state,
+                 interval * 2
+               )
+    end
+
+    for template <- ["update.json", "status_update.json"],
+        change <- [:unfollow, :withdrawal, :delete] do
+      test "queued #{template} rechecks #{change} over a real authenticated socket", %{
+        user: reader,
+        token: token
+      } do
+        clear_config([:instance, :skip_thread_containment], true)
+        author = insert(:user)
+        User.follow(reader, author, :follow_accept)
+
+        # These fixtures are sent explicitly below. Posting through CommonAPI
+        # also queues asynchronous updates that can reach the newly opened socket.
+        note =
+          if unquote(change) == :unfollow,
+            do: insert(:followers_only_note, user: author),
+            else: insert(:note, user: author)
+
+        activity = insert(:note_activity, note: note, user: author)
+        snapshot = Activity.get_by_id_with_object(activity.id)
+        barrier = insert(:note_activity, user: reader)
+        barrier = Activity.get_by_id_with_object(barrier.id)
+
+        assert {:ok, _socket} = start_socket("?stream=user&access_token=#{token.token}")
+        topic = "user:#{reader.id}"
+        assert {:ok, server} = socket_for_topic(topic, token.id)
+
+        case unquote(change) do
+          :unfollow ->
+            User.unfollow(reader, author)
+
+            assert_receive {:text, relationship_json}, 1_000
+
+            assert {:ok,
+                    %{
+                      "event" => "pleroma:follow_relationships_update",
+                      "payload" => %{"state" => "unfollow"}
+                    }} = decode_json(relationship_json)
+
+          :withdrawal ->
+            snapshot.object
+            |> Ecto.Changeset.change(
+              data: Map.merge(snapshot.object.data, %{"to" => [author.ap_id], "cc" => []})
+            )
+            |> Repo.update!()
+
+          :delete ->
+            Repo.delete!(snapshot)
+        end
+
+        # Send through the actual socket's final queue, after access changes.
+        # A permitted event from this same sender is an ordered completion
+        # barrier: a timeout alone would not prove the denied event ran.
+        send(server, {:render_with_user, StreamerView, unquote(template), snapshot, topic})
+        send(server, {:render_with_user, StreamerView, unquote(template), barrier, topic})
+        assert_receive {:text, raw_json}, 1_000
+        assert {:ok, %{"payload" => %{"id" => id}}} = decode_json(raw_json)
+        assert id == barrier.id
+        refute_receive {:text, _}, 100
+      end
+    end
+
     test "receives private statuses", %{user: reading_user, token: token} do
       user = insert(:user)
       CommonAPI.follow(reading_user, user)
@@ -668,3 +778,5 @@ defmodule Pleroma.Integration.MastodonWebsocketTest do
     end
   end
 end
+
+# end of test/pleroma/integration/mastodon_websocket_test.exs

@@ -2,6 +2,12 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably notification delivery
+# File: notification_test.exs
+# Purpose: Verify notification recipient policy, persistence and delivery.
+# Responsibilities: Cover activity fixtures, read state and delivery decisions.
+# Does not deliver to production clients or federation peers.
+
 defmodule Pleroma.NotificationTest do
   use Pleroma.DataCase, async: false
 
@@ -29,6 +35,35 @@ defmodule Pleroma.NotificationTest do
   end
 
   describe "create_notifications" do
+    test "stores a mention only for a reader who can see the enclosed post" do
+      author = insert(:user)
+      addressed = insert(:user)
+      tagged = insert(:user)
+
+      note =
+        insert(:note,
+          user: author,
+          data: %{
+            "to" => [addressed.ap_id],
+            "cc" => [],
+            "tag" => Enum.map([addressed, tagged], &%{"type" => "Mention", "href" => &1.ap_id})
+          }
+        )
+
+      activity =
+        insert(:note_activity,
+          user: author,
+          note: note,
+          data_attrs: %{"to" => [Pleroma.Constants.as_public(), addressed.ap_id]}
+        )
+
+      assert {:ok, [%Notification{user_id: addressed_id, type: "mention"}]} =
+               Notification.create_notifications(activity, do_send: false)
+
+      assert addressed_id == addressed.id
+      refute Repo.get_by(Notification, activity_id: activity.id, user_id: tagged.id)
+    end
+
     test "persists only one notification for a user and activity" do
       user = insert(:user)
       activity = insert(:note_activity)
@@ -39,6 +74,33 @@ defmodule Pleroma.NotificationTest do
       assert first.id == second.id
       assert [persisted] = Repo.all(Notification)
       assert persisted.id == first.id
+    end
+
+    test "does not treat an unrelated insert constraint as a duplicate" do
+      user = insert(:user)
+      activity = insert(:note_activity)
+      assert {:created, existing} = Notification.persist_notification(activity, user, "mention")
+
+      failed_changeset =
+        %Notification{}
+        |> Ecto.Changeset.change(user_id: user.id, activity_id: activity.id)
+        |> Ecto.Changeset.add_error(:activity_id, "is invalid",
+          constraint: :foreign_key,
+          constraint_name: "notifications_activity_id_fkey"
+        )
+
+      with_mocks([
+        {Repo, [:passthrough],
+         [
+           transaction: fn _multi -> {:error, :notification, failed_changeset, %{}} end,
+           get_by: fn Notification, _filters -> existing end,
+           in_transaction?: fn -> false end
+         ]}
+      ]) do
+        assert_raise Ecto.InvalidChangesetError, fn ->
+          Notification.persist_notification(activity, user, "mention")
+        end
+      end
     end
 
     test "never returns nil" do
@@ -353,7 +415,7 @@ defmodule Pleroma.NotificationTest do
   end
 
   describe "CommonApi.post/2 notification-related functionality" do
-    test_with_mock "creates but does NOT send notification to blocker user",
+    test_with_mock "does not create or send a mention notification to blocker user",
                    Push,
                    [:passthrough],
                    [] do
@@ -365,8 +427,8 @@ defmodule Pleroma.NotificationTest do
 
       Pleroma.Tests.ObanHelpers.perform_all()
 
-      blocker_id = blocker.id
-      assert [%Notification{user_id: ^blocker_id}] = Repo.all(Notification)
+      assert [] == Repo.all(Notification)
+      assert Notification.unread_notifications_count(blocker) == 0
       refute called(Push.send(:_))
     end
 
@@ -489,13 +551,26 @@ defmodule Pleroma.NotificationTest do
       refute called(Push.send(:_))
     end
 
-    test "it creates a notification for user if the user blocks the activity author" do
+    test "it does not create a mention notification when the author blocks the recipient" do
+      author = insert(:user)
+      recipient = insert(:user)
+
+      {:ok, _relationship} = User.block(author, recipient)
+      {:ok, _activity} = CommonAPI.post(author, %{status: "hey @#{recipient.nickname}"})
+
+      Pleroma.Tests.ObanHelpers.perform_all()
+
+      assert [] == Repo.all(Notification)
+      assert Notification.unread_notifications_count(recipient) == 0
+    end
+
+    test "it does not create a mention notification if the user blocks the author" do
       activity = insert(:note_activity)
       author = User.get_cached_by_ap_id(activity.data["actor"])
       user = insert(:user)
       {:ok, _user_relationship} = User.block(user, author)
 
-      assert Notification.create_notification(activity, user)
+      refute Notification.create_notification(activity, user)
     end
 
     test "it creates a notification for the user if the user mutes the activity author" do
@@ -612,6 +687,19 @@ defmodule Pleroma.NotificationTest do
 
       {:ok, status} = CommonAPI.post(author, %{status: "hey @#{user.nickname}"})
       refute Notification.create_notification(status, user)
+    end
+
+    test "it doesn't normalize notification objects when the user has no content filters" do
+      user = insert(:user)
+      activity = insert(:note_activity)
+      activity = %{activity | object: nil}
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          refute Notification.skip?(:filtered, activity, user, [])
+        end)
+
+      refute log =~ "Object.normalize() called without preloaded object"
     end
 
     test "it doesn't create notifications if content matches with an irreversible filter" do
@@ -839,6 +927,36 @@ defmodule Pleroma.NotificationTest do
                )
 
       assert m.last_read_id == to_string(n2.id)
+    end
+
+    @tag needs_streamer: true
+    test "bulk read broadcasts only after its owning transaction commits" do
+      %{user: user, token: oauth_token} = oauth_access(["read"])
+      sender = insert(:user)
+      {:ok, _activity} = CommonAPI.post(sender, %{status: "hi @#{user.nickname}!"})
+      Pleroma.Tests.ObanHelpers.perform_all()
+      [%{id: notification_id}] = Notification.for_user(user)
+      {:ok, _topic} = Streamer.get_topic_and_add_socket("user", user, oauth_token)
+
+      assert {:error, :aborted_read} =
+               Repo.transaction(fn ->
+                 assert {:ok, _} = Notification.set_read_up_to(user, notification_id)
+                 Repo.rollback(:aborted_read)
+               end)
+
+      refute_receive {:text, _}
+      refute Repo.get!(Notification, notification_id).seen
+
+      assert {:ok, :read} =
+               Repo.transaction(fn ->
+                 assert {:ok, _} = Notification.set_read_up_to(user, notification_id)
+                 refute_receive {:text, _}
+                 :read
+               end)
+
+      assert_receive {:text, event}
+      assert %{"event" => "marker"} = Jason.decode!(event)
+      assert Repo.get!(Notification, notification_id).seen
     end
 
     @tag needs_streamer: true
@@ -1568,3 +1686,5 @@ defmodule Pleroma.NotificationTest do
     end
   end
 end
+
+# end of notification_test.exs

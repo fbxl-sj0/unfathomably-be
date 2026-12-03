@@ -100,6 +100,122 @@ defmodule Pleroma.Web.Plugs.InboxGuardPlugTest do
     assert Jason.decode!(conn.resp_body) == "Activity actor is required"
   end
 
+  test "rejects a signed activity ID on another actor's host" do
+    conn =
+      build_conn(:post, "/inbox", %{
+        "actor" => "https://remote.example/users/alice",
+        "id" => "https://other.example/activities/forged",
+        "object" => %{"type" => "Note"},
+        "type" => "Create"
+      })
+      |> assign(:valid_signature, true)
+      |> InboxGuardPlug.call([])
+
+    assert conn.halted
+    assert conn.status == 400
+    assert Jason.decode!(conn.resp_body) == "Activity id and actor must share an origin"
+  end
+
+  test "rejects signed activity IDs with a mismatched scheme or effective port" do
+    for activity_id <- [
+          "http://remote.example/activities/forged",
+          "https://remote.example:444/activities/forged"
+        ] do
+      conn =
+        build_conn(:post, "/inbox", %{
+          "actor" => "https://remote.example/users/alice",
+          "id" => activity_id,
+          "object" => %{"type" => "Note"},
+          "type" => "Create"
+        })
+        |> assign(:valid_signature, true)
+        |> InboxGuardPlug.call([])
+
+      assert conn.halted
+      assert conn.status == 400
+      assert Jason.decode!(conn.resp_body) == "Activity id and actor must share an origin"
+    end
+  end
+
+  test "admits a directly verified Follow-derived Accept for a stored local Follow" do
+    {_follower, target, follow} = local_follow_fixture()
+
+    for reference <- [follow.data["id"], follow.data] do
+      conn =
+        build_conn(:post, "/inbox", %{
+          "type" => "Accept",
+          "id" => follow.data["id"] <> "/accept",
+          "actor" => target.ap_id,
+          "object" => reference
+        })
+        |> assign(:valid_signature, true)
+        |> assign(:user, target)
+        |> InboxGuardPlug.call([])
+
+      refute conn.halted
+    end
+  end
+
+  test "does not admit unsigned or differently signed Follow-derived Accepts" do
+    {_follower, target, follow} = local_follow_fixture()
+    other = insert(:user, local: false)
+
+    for {verified, signer} <- [{false, target}, {true, other}] do
+      conn =
+        build_conn(:post, "/inbox", %{
+          "type" => "Accept",
+          "id" => follow.data["id"] <> "/accept",
+          "actor" => target.ap_id,
+          "object" => follow.data["id"]
+        })
+        |> assign(:valid_signature, verified)
+        |> assign(:user, signer)
+        |> InboxGuardPlug.call([])
+
+      assert conn.halted
+      assert conn.status == 400
+    end
+  end
+
+  test "rejects unknown, altered and mismatched Follow-derived Accepts" do
+    {_follower, target, follow} = local_follow_fixture()
+    other = insert(:user, local: false)
+
+    for {actor, id, reference} <- [
+          {other, follow.data["id"] <> "/accept", follow.data["id"]},
+          {target, follow.data["id"] <> "/accept/extra", follow.data["id"]},
+          {target, follow.data["id"] <> "/unknown/accept", follow.data["id"] <> "/unknown"},
+          {target, follow.data["id"] <> "/accept", Map.put(follow.data, "object", other.ap_id)}
+        ] do
+      conn =
+        build_conn(:post, "/inbox", %{
+          "type" => "Accept",
+          "id" => id,
+          "actor" => actor.ap_id,
+          "object" => reference
+        })
+        |> assign(:valid_signature, true)
+        |> assign(:user, actor)
+        |> InboxGuardPlug.call([])
+
+      assert conn.halted
+      assert conn.status == 400
+    end
+  end
+
+  test "allows a signed legacy activity without an envelope ID" do
+    conn =
+      build_conn(:post, "/inbox", %{
+        "actor" => "https://remote.example/users/alice",
+        "object" => %{"type" => "Note"},
+        "type" => "Create"
+      })
+      |> assign(:valid_signature, true)
+      |> InboxGuardPlug.call([])
+
+    refute conn.halted
+  end
+
   test "derives an actorless FeatureRequest actor from its verified direct signer" do
     signer = insert(:user, local: false, is_active: true)
 
@@ -117,6 +233,31 @@ defmodule Pleroma.Web.Plugs.InboxGuardPlugTest do
     refute conn.halted
     assert conn.body_params["actor"] == signer.ap_id
     assert conn.params["actor"] == signer.ap_id
+  end
+
+  test "does not derive an actorless FeatureRequest across web origins" do
+    signer = insert(:user, local: false, is_active: true)
+    signer_uri = URI.parse(signer.ap_id)
+    other_scheme = if signer_uri.scheme == "https", do: "http", else: "https"
+
+    activity_id =
+      %{signer_uri | scheme: other_scheme, path: "/feature-requests/2"}
+      |> URI.to_string()
+
+    conn =
+      build_conn(:post, "/inbox", %{
+        "id" => activity_id,
+        "instrument" => signer.ap_id <> "/collections/starter-pack",
+        "object" => "https://local.example/users/alice",
+        "type" => "FeatureRequest"
+      })
+      |> assign(:valid_signature, true)
+      |> assign(:user, signer)
+      |> InboxGuardPlug.call([])
+
+    assert conn.halted
+    assert conn.status == 400
+    assert Jason.decode!(conn.resp_body) == "Activity actor is required"
   end
 
   test "passes supported QuoteRequest activities to the receiver" do
@@ -165,6 +306,14 @@ defmodule Pleroma.Web.Plugs.InboxGuardPlugTest do
     assert conn.halted
     assert conn.status == 202
     assert conn.resp_body == "Delete acknowledged for unknown actor"
+  end
+
+  defp local_follow_fixture do
+    follower = insert(:user)
+    target = insert(:user, local: false)
+    {:ok, data, _meta} = Pleroma.Web.ActivityPub.Builder.follow(follower, target)
+    {:ok, follow, _meta} = Pleroma.Web.ActivityPub.ActivityPub.persist(data, local: true)
+    {follower, target, follow}
   end
 
   test "rejects an unknown actor deleting a different object" do

@@ -6,7 +6,8 @@ ARG MIX_ENV=prod \
 WORKDIR /src
 
 RUN apt-get update &&\
-    apt-get install -y git elixir erlang-dev erlang-nox build-essential cmake libssl-dev libmagic-dev libvips-dev automake autoconf libncurses5-dev &&\
+    apt-get install -y ca-certificates git elixir erlang-dev erlang-nox build-essential cmake libssl-dev libmagic-dev libvips-dev automake autoconf libncurses5-dev &&\
+    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge '20260816ubuntu0.22.04.1' &&\
     mix local.hex --force &&\
     mix local.rebar --force
 
@@ -41,6 +42,7 @@ ARG DATA=/var/lib/pleroma
 
 RUN apt-get update &&\
     apt-get install -y --no-install-recommends curl ca-certificates imagemagick libmagic-dev libvips42 ffmpeg libimage-exiftool-perl libncurses5 postgresql-client fasttext &&\
+    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge '20260816ubuntu0.22.04.1' &&\
     adduser --system --shell /bin/false --home ${HOME} pleroma &&\
     mkdir -p ${DATA}/uploads &&\
     mkdir -p ${DATA}/static &&\

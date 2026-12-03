@@ -55,6 +55,42 @@ defmodule Pleroma.ATProto.ReplyAncestryTest do
     }
   end
 
+  test "an uncached incoming reference projects its target before hydrating context", ctx do
+    uri = ctx.child["uri"]
+    successor = post(@did, "successor", uri)
+
+    response = %{
+      "thread" => %{
+        "parent" => %{"post" => ctx.parent},
+        "post" => ctx.child,
+        "replies" => [%{"post" => successor}]
+      }
+    }
+
+    announce = %{
+      "type" => "Announce",
+      "actor" => "https://remote.example/users/sender",
+      "object" => "https://bsky.brid.gy/convert/ap/" <> uri
+    }
+
+    with_appview(ctx, [], response, fn ->
+      assert {:forwarded, %{"object" => target}} =
+               Pleroma.ATProto.BridgyCompat.handle_incoming(announce, &{:forwarded, &1})
+
+      assert Store.get(uri).ap_object_id == target
+      assert Store.get(ctx.parent["uri"]).ap_object_id
+      assert_receive {:thread_read, ^uri, 0, 6}
+      refute Store.get(successor["uri"])
+      assert [job] = all_enqueued(worker: ATProtoThreadFetchWorker)
+      assert job.args == %{"op" => "hydrate_atproto_reference_context", "uri" => uri}
+
+      assert :ok = ATProtoThreadFetchWorker.perform(job)
+      assert_receive {:thread_read, ^uri, 6, 6}
+      assert Store.get(successor["uri"]).ap_activity_id
+      assert Store.get(uri).ap_object_id == target
+    end)
+  end
+
   test "follow refresh queues new and unchanged orphan replies only once", ctx do
     with_appview(ctx, [%{"post" => ctx.child}], nil, fn ->
       identity = %Identity{did: @did}
@@ -190,6 +226,24 @@ defmodule Pleroma.ATProto.ReplyAncestryTest do
     end)
   end
 
+  test "an unavailable enrichment response keeps the already projected target", ctx do
+    uri = ctx.child["uri"]
+
+    with_appview(ctx, [%{"post" => ctx.child}], %{"thread" => %{"notFound" => true}}, fn ->
+      identity = %Identity{did: @did}
+      assert :ok = Bridge.ingest_author_feed(identity)
+      activity_id = Store.get(uri).ap_activity_id
+
+      assert {:cancel, :not_found} =
+               ATProtoThreadFetchWorker.perform(%Oban.Job{
+                 args: %{"op" => "hydrate_atproto_reference_context", "uri" => uri}
+               })
+
+      assert Activity.get_by_id(activity_id)
+      assert Store.get(uri).ap_activity_id == activity_id
+    end)
+  end
+
   defp perform(uri) do
     ATProtoThreadFetchWorker.perform(%Oban.Job{args: %{"op" => @op, "uri" => uri}})
   end
@@ -206,6 +260,13 @@ defmodule Pleroma.ATProto.ReplyAncestryTest do
       {Client, [],
        [
          get_author_feed: fn _did, nil, 100 -> {:ok, %{"feed" => feed}} end,
+         get_post_thread: fn uri ->
+           send(owner, {:thread_read, uri, 6, 6})
+           if is_tuple(response), do: response, else: {:ok, response}
+         end,
+         get_quotes: fn _uri, nil, 50 -> {:ok, %{"posts" => []}} end,
+         get_likes: fn _uri, _cid, nil, 50 -> {:ok, %{"likes" => []}} end,
+         get_reposted_by: fn _uri, nil, 50 -> {:ok, %{"repostedBy" => []}} end,
          get_post_thread: fn uri, depth, height ->
            send(owner, {:thread_read, uri, depth, height})
            if is_tuple(response), do: response, else: {:ok, response}

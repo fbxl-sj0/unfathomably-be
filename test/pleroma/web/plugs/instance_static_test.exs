@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: instance_static_test.exs
+# Purpose: Verify instance static overrides and missing-file responses.
+# Responsibilities: Check content types, mutable files and frontend precedence.
+# Excludes: Asset generation and deployment orchestration.
 
 defmodule Pleroma.Web.Plugs.InstanceStaticTest do
   use Pleroma.Web.ConnCase
@@ -13,6 +17,20 @@ defmodule Pleroma.Web.Plugs.InstanceStaticTest do
   end
 
   setup do: clear_config([:instance, :static_dir], @dir)
+
+  test "serves mutable release notes as plain text instead of the frontend shell" do
+    path = @dir <> "/changelog.txt"
+    File.write!(path, "Release notes\n")
+
+    conn = get(build_conn(), "/changelog.txt")
+    assert response(conn, 200) == "Release notes\n"
+    assert ["text/plain"] = get_resp_header(conn, "content-type")
+    assert [cache_control] = get_resp_header(conn, "cache-control")
+    assert cache_control =~ "no-cache"
+
+    File.write!(path, "Updated release notes\n")
+    assert response(get(build_conn(), "/changelog.txt"), 200) == "Updated release notes\n"
+  end
 
   test "overrides index" do
     bundled_index = get(build_conn(), "/")
@@ -154,3 +172,5 @@ defmodule Pleroma.Web.Plugs.InstanceStaticTest do
     end
   end
 end
+
+# end of instance_static_test.exs

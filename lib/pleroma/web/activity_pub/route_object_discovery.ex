@@ -1,9 +1,9 @@
 # Project: Unfathomably
 # File: route_object_discovery.ex
-# Purpose: Search public Wanderer trails already received through federation.
+# Purpose: Search public Wanderer trails and lists already received through federation.
 #
 # Responsibilities:
-# - preselect received Note objects with canonical Wanderer trail shapes
+# - preselect received Note objects with canonical Wanderer trail or list shapes
 # - reuse CustomObject's structural classification and metadata extraction
 # - expose route, author, map, GPX, source, and local-resolution information
 #
@@ -12,12 +12,13 @@
 
 defmodule Pleroma.Web.ActivityPub.RouteObjectDiscovery do
   @moduledoc """
-  Local-first discovery for received Wanderer trails.
+  Local-first discovery for received Wanderer trails and lists.
 
   Wanderer deliberately represents trails, lists, comments, and summit logs as
-  `Note` objects. A trail is therefore accepted here only when its canonical
-  path and structured GPX, Place, or distance metadata also pass the existing
-  `CustomObject.presentation/1` classifier.
+  `Note` objects. Trails must have a canonical path and structured GPX, Place,
+  or distance metadata; lists must have the canonical list path. Both kinds
+  still pass the `CustomObject.presentation/1` classifier and public-visibility
+  filters.
   """
 
   import Ecto.Query
@@ -72,82 +73,109 @@ defmodule Pleroma.Web.ActivityPub.RouteObjectDiscovery do
 
   defp search_query(query, limit, offset) do
     public_recipient = @public
+    objects = route_candidates(query)
 
-    base_query =
-      from(activity in Activity,
-        join: object in Object,
-        on:
-          fragment(
-            "(?->>'id') = associated_object_id(?)",
-            object.data,
-            activity.data
-          ),
-        where: activity.local == false,
-        where: fragment("?->>'type' = 'Create'", activity.data),
-        where: fragment("?->>'type' = 'Note'", object.data),
-        where:
-          fragment(
-            """
+    from(activity in Activity,
+      join: object in subquery(objects),
+      on:
+        fragment(
+          "(?->>'id') = associated_object_id(?)",
+          object.data,
+          activity.data
+        ),
+      where: activity.local == false,
+      where: fragment("?->>'type' = 'Create'", activity.data),
+      where:
+        fragment(
+          """
+          jsonb_exists(coalesce(?->'to', '[]'::jsonb), ?) OR
+          jsonb_exists(coalesce(?->'cc', '[]'::jsonb), ?) OR
+          ?->>'to' = ? OR
+          ?->>'cc' = ? OR (
+            NOT (jsonb_exists(?, 'to') OR jsonb_exists(?, 'cc')) AND (
+              jsonb_exists(coalesce(?->'to', '[]'::jsonb), ?) OR
+              jsonb_exists(coalesce(?->'cc', '[]'::jsonb), ?) OR
+              ?->>'to' = ? OR
+              ?->>'cc' = ?
+            )
+          )
+          """,
+          object.data,
+          ^public_recipient,
+          object.data,
+          ^public_recipient,
+          object.data,
+          ^@public,
+          object.data,
+          ^@public,
+          object.data,
+          object.data,
+          activity.data,
+          ^public_recipient,
+          activity.data,
+          ^public_recipient,
+          activity.data,
+          ^@public,
+          activity.data,
+          ^@public
+        ),
+      order_by: [desc: activity.inserted_at, desc: activity.id],
+      limit: ^limit,
+      offset: ^offset,
+      select: {activity, object}
+    )
+  end
+
+  defp route_candidates(query) do
+    # The partial index matches these shape and opt-out predicates. Keep the
+    # candidate scan before the activity join, with no limit before the
+    # authoritative audience checks and original activity ordering.
+    from(object in Object,
+      where: fragment("?->>'type' = 'Note'", object.data),
+      where:
+        fragment(
+          """
+          (?->'indexable') IS DISTINCT FROM 'false'::jsonb AND
+          (?->'discoverable') IS DISTINCT FROM 'false'::jsonb
+          """,
+          object.data,
+          object.data
+        ),
+      where:
+        fragment(
+          """
+          ?->>'id' ~ '/api/v1/list/[^/]+$' OR (
             ?->>'id' ~ '/api/v1/trail/[^/]+$' AND (
               position('application/xml+gpx' in coalesce((?->'attachment')::text, '')) > 0 OR
               position('application/gpx+xml' in coalesce((?->'attachment')::text, '')) > 0 OR
               ?->'location'->>'type' = 'Place' OR
               position('"name": "distance"' in coalesce((?->'tag')::text, '')) > 0
             )
-            """,
-            object.data,
-            object.data,
-            object.data,
-            object.data,
-            object.data
-          ),
-        where:
-          fragment(
-            """
-            jsonb_exists(coalesce(?->'to', '[]'::jsonb), ?) OR
-            jsonb_exists(coalesce(?->'cc', '[]'::jsonb), ?) OR
-            ?->>'to' = ? OR
-            ?->>'cc' = ? OR
-            jsonb_exists(coalesce(?->'to', '[]'::jsonb), ?) OR
-            jsonb_exists(coalesce(?->'cc', '[]'::jsonb), ?) OR
-            ?->>'to' = ? OR
-            ?->>'cc' = ?
-            """,
-            object.data,
-            ^public_recipient,
-            object.data,
-            ^public_recipient,
-            object.data,
-            ^@public,
-            object.data,
-            ^@public,
-            activity.data,
-            ^public_recipient,
-            activity.data,
-            ^public_recipient,
-            activity.data,
-            ^@public,
-            activity.data,
-            ^@public
-          ),
-        order_by: [desc: activity.inserted_at, desc: activity.id],
-        limit: ^limit,
-        offset: ^offset,
-        select: {activity, object}
-      )
-
-    if query == "" do
-      base_query
-    else
-      from([_activity, object] in base_query,
-        where:
-          fragment(
-            "unfathomably_route_search_document(?) @@ websearch_to_tsquery('simple', ?)",
-            object.data,
-            ^query
           )
-      )
-    end
+          """,
+          object.data,
+          object.data,
+          object.data,
+          object.data,
+          object.data,
+          object.data
+        ),
+      offset: 0
+    )
+    |> search_candidates(query)
+  end
+
+  defp search_candidates(objects, ""), do: objects
+
+  defp search_candidates(objects, query) do
+    from(object in objects,
+      where:
+        fragment(
+          "unfathomably_route_search_document(?) @@ websearch_to_tsquery('simple', ?)",
+          object.data,
+          ^query
+        )
+    )
   end
 
   defp normalize_result({activity, object}) do
@@ -155,7 +183,7 @@ defmodule Pleroma.Web.ActivityPub.RouteObjectDiscovery do
 
     with %{fields: fields} <- CustomObject.presentation(data),
          "wanderer" <- fields[:platform],
-         "trail" <- fields[:route_kind],
+         kind when kind in ["trail", "list"] <- fields[:route_kind],
          title when is_binary(title) <- clean_text(data["name"], 300),
          activitypub_url when is_binary(activitypub_url) <- reference_url(data["id"]) do
       source_url = reference_url(data["url"]) || activitypub_url
@@ -168,7 +196,7 @@ defmodule Pleroma.Web.ActivityPub.RouteObjectDiscovery do
       %{
         "id" => activity.id,
         "family" => "route",
-        "kind" => "trail",
+        "kind" => kind,
         "title" => title,
         "summary" =>
           data |> first_present(["summary", "content"]) |> plain_text() |> truncate(900),
@@ -195,6 +223,7 @@ defmodule Pleroma.Web.ActivityPub.RouteObjectDiscovery do
         "elevation_loss" => measurement_in_metres(fields[:elevation_loss]),
         "start_time" => scalar_string(fields[:start_time]),
         "published_at" => scalar_string(data["published"]),
+        "revision" => scalar_string(data["updated"] || data["published"]),
         "tags" => wanderer_tags(data["tag"]),
         "local_action" => "resolve"
       }

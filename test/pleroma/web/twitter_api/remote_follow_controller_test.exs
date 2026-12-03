@@ -1,16 +1,25 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# Project: Unfathomably remote-follow API
+# File: remote_follow_controller_test.exs
+# Purpose: Verify remote-follow navigation and native item URL handling.
+# Responsibilities: cover visible status redirects and scoped resolver fallback.
+# This test does not exercise production networking or federated delivery.
 
 defmodule Pleroma.Web.TwitterAPI.RemoteFollowControllerTest do
   use Pleroma.Web.ConnCase, async: false
 
+  alias Pleroma.Activity
   alias Pleroma.MFA
   alias Pleroma.MFA.TOTP
+  alias Pleroma.Object.Fetcher
   alias Pleroma.User
+  alias Pleroma.Web.ActivityPub.NativeObjectResolver
   alias Pleroma.Web.CommonAPI
 
   import ExUnit.CaptureLog
+  import Mock
   import Pleroma.Factory
   import Ecto.Query
 
@@ -18,6 +27,11 @@ defmodule Pleroma.Web.TwitterAPI.RemoteFollowControllerTest do
   setup do: clear_config([:user, :deny_follow_blocked])
 
   describe "GET /ostatus_subscribe - remote_follow/2" do
+    setup %{conn: conn} do
+      # Controller tests bypass RemoteIp, which normally records this proof.
+      %{conn: Plug.Conn.assign(conn, :remote_ip_found, true)}
+    end
+
     test "adds status to pleroma instance if the `acct` is a status", %{conn: conn} do
       Tesla.Mock.mock(fn
         %{method: :get, url: "https://mastodon.social/users/emelie/statuses/101849165031453009"} ->
@@ -51,7 +65,29 @@ defmodule Pleroma.Web.TwitterAPI.RemoteFollowControllerTest do
                  acct: "https://mastodon.social/users/emelie/statuses/101849165031453009"
                })
              )
-             |> redirected_to() =~ "/notice/"
+             |> redirected_to() =~ "/posts/"
+    end
+
+    test "resolves an uncached native item URL to its visible post", %{conn: conn} do
+      url = "https://peertube.example/videos/watch/remote-video"
+      user = insert(:user)
+      activity = %Activity{id: "resolved-post-id"}
+
+      with_mocks([
+        {Fetcher, [:passthrough],
+         [
+           fetch_and_contain_remote_object_from_id: fn ^url -> {:error, :not_found} end
+         ]},
+        {User, [:passthrough], [get_or_fetch: fn ^url -> {:error, :not_found} end]},
+        {NativeObjectResolver, [], [resolve: fn ^user, ^url -> {:ok, {:status, activity}} end]}
+      ]) do
+        response =
+          conn
+          |> assign(:user, user)
+          |> get(remote_follow_path(conn, :follow, %{acct: url}))
+
+        assert redirected_to(response) == "/posts/#{activity.id}"
+      end
     end
 
     test "show follow account page if the `acct` is a account link", %{conn: conn} do
@@ -510,3 +546,5 @@ defmodule Pleroma.Web.TwitterAPI.RemoteFollowControllerTest do
     end
   end
 end
+
+# end of remote_follow_controller_test.exs

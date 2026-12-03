@@ -23,6 +23,15 @@ defmodule Pleroma.XmlBuilderTest do
     assert XmlBuilder.to_doc(data) == expected_xml
   end
 
+  test "escapes repeated XML text and attribute characters" do
+    data = {:note, %{title: "A&B & C <D> \"quoted\""}, "Tom & Jerry <3 > 1"}
+
+    expected_xml =
+      "<note title=\"A&amp;B &amp; C &lt;D&gt; &quot;quoted&quot;\">Tom &amp; Jerry &lt;3 &gt; 1</note>"
+
+    assert XmlBuilder.to_xml(data) == expected_xml
+  end
+
   test "Works without attributes" do
     data = {
       :feed,

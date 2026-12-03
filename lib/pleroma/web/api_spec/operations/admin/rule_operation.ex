@@ -2,6 +2,10 @@
 # Copyright Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: rule_operation.ex
+# Purpose: Describe persisted-rule administration API contracts.
+# Responsibilities: Request schemas and resource/authorization errors.
+# Excludes: Authorization enforcement and database mutations.
 defmodule Pleroma.Web.ApiSpec.Admin.RuleOperation do
   alias OpenApiSpex.Operation
   alias OpenApiSpex.Schema
@@ -58,6 +62,7 @@ defmodule Pleroma.Web.ApiSpec.Admin.RuleOperation do
       responses: %{
         200 => Operation.response("Response", "application/json", rule()),
         400 => Operation.response("Bad Request", "application/json", ApiError),
+        404 => Operation.response("Not Found", "application/json", ApiError),
         403 => Operation.response("Forbidden", "application/json", ApiError)
       }
     }
@@ -114,3 +119,5 @@ defmodule Pleroma.Web.ApiSpec.Admin.RuleOperation do
     }
   end
 end
+
+# end of rule_operation.ex

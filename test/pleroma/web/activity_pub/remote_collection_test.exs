@@ -42,7 +42,7 @@ defmodule Pleroma.Web.ActivityPub.RemoteCollectionTest do
            %{
              "id" => @root,
              "type" => "OrderedCollection",
-             "orderedItems" => [@first, %{"id" => @second}, nil, false],
+             "orderedItems" => [@first, @second, nil, false],
              "first" => @page
            }}
 
@@ -55,10 +55,23 @@ defmodule Pleroma.Web.ActivityPub.RemoteCollectionTest do
              "next" => @root
            }}
       end do
-      assert {:ok, [@first, %{"id" => @second}, @third]} =
+      assert {:ok, [@first, @second, @third]} =
                RemoteCollection.fetch(@root, max_items: 10, max_pages: 4)
 
       assert {:ok, 3} = RemoteCollection.count(@root, max_items: 10, max_pages: 4)
+    end
+  end
+
+  test "refetches a cross-origin embedded member before trusting its fields" do
+    embedded = %{"id" => @second, "preferredUsername" => "forged"}
+    canonical = %{"id" => @second, "preferredUsername" => "bob"}
+
+    with_mock Fetcher,
+      fetch_and_contain_remote_collection_from_id: fn @root ->
+        {:ok, %{"type" => "OrderedCollection", "orderedItems" => [embedded]}}
+      end,
+      fetch_and_contain_remote_object_from_id: fn @second -> {:ok, canonical} end do
+      assert {:ok, [^canonical]} = RemoteCollection.fetch(@root)
     end
   end
 
@@ -92,6 +105,85 @@ defmodule Pleroma.Web.ActivityPub.RemoteCollectionTest do
       assert {:error, :collection_too_large} =
                RemoteCollection.count(@root, max_items: 10, max_pages: 1)
     end
+  end
+
+  test "complete-snapshot callers reject item truncation without changing preview behavior" do
+    with_mock Fetcher,
+      fetch_and_contain_remote_collection_from_id: fn @root ->
+        {:ok, %{"type" => "OrderedCollection", "orderedItems" => [@first, @second]}}
+      end do
+      assert {:ok, [@first]} = RemoteCollection.fetch(@root, max_items: 1)
+
+      assert {:error, :collection_too_large} =
+               RemoteCollection.fetch(@root, max_items: 1, require_complete: true)
+    end
+  end
+
+  test "complete-snapshot callers reject page truncation but accept authoritative empty roots" do
+    with_mock Fetcher,
+      fetch_and_contain_remote_collection_from_id: fn @root ->
+        {:ok, %{"type" => "OrderedCollection", "first" => @page}}
+      end do
+      assert {:error, :collection_too_large} =
+               RemoteCollection.fetch(@root, max_pages: 1, require_complete: true)
+    end
+
+    with_mock Fetcher,
+      fetch_and_contain_remote_collection_from_id: fn @root ->
+        {:ok, %{"type" => "OrderedCollection", "orderedItems" => []}}
+      end do
+      assert {:ok, []} = RemoteCollection.fetch(@root, require_complete: true)
+    end
+  end
+
+  test "embedded snapshots follow inline pages without fetching transport links" do
+    root = %{
+      "type" => "OrderedCollection",
+      "first" => %{"type" => "OrderedCollectionPage", "id" => @page, "items" => [@first]}
+    }
+
+    with_mock Fetcher,
+      fetch_and_contain_remote_collection_from_id: fn _ -> flunk("Unexpected embedded fetch") end do
+      assert {:ok, [@first]} = RemoteCollection.from_embedded(root, @root, require_complete: true)
+
+      assert {:error, :collection_incomplete} =
+               RemoteCollection.from_embedded(Map.put(root, "next", @page <> "&page=2"), @root,
+                 require_complete: true
+               )
+    end
+  end
+
+  test "embedded snapshots reduce cross-origin members to references without fetching" do
+    root = %{
+      "type" => "OrderedCollection",
+      "orderedItems" => [%{"id" => @second, "preferredUsername" => "forged"}]
+    }
+
+    with_mock Fetcher,
+      fetch_and_contain_remote_collection_from_id: fn _ ->
+        flunk("Unexpected collection fetch")
+      end,
+      fetch_and_contain_remote_object_from_id: fn _ -> flunk("Unexpected member fetch") end do
+      assert {:ok, [@second]} = RemoteCollection.from_embedded(root, @root)
+    end
+  end
+
+  test "malformed membership cannot certify a complete empty snapshot" do
+    for items <- [nil, "invalid", [nil], [%{}]] do
+      assert {:error, :collection_incomplete} =
+               RemoteCollection.from_embedded(
+                 %{"type" => "OrderedCollection", "orderedItems" => items},
+                 @root,
+                 require_complete: true
+               )
+    end
+
+    assert {:error, :collection_incomplete} =
+             RemoteCollection.from_embedded(
+               %{"type" => "OrderedCollection", "totalItems" => 1},
+               @root,
+               require_complete: true
+             )
   end
 end
 

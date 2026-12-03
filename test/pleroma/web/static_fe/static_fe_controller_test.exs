@@ -282,6 +282,21 @@ defmodule Pleroma.Web.StaticFE.StaticFEControllerTest do
       assert html_response(conn, 404) =~ "not found"
     end
 
+    test "404 for a private cached remote status on both notice routes", %{conn: conn} do
+      user = insert(:user, local: false, nickname: "private@example.com")
+
+      {:ok, activity} =
+        CommonAPI.post(user, %{status: "private remote post", visibility: "private"})
+
+      assert conn
+             |> get("/notice/#{activity.id}")
+             |> html_response(404) =~ "not found"
+
+      assert conn
+             |> get("/@#{user.nickname}/posts/#{activity.id}")
+             |> html_response(404) =~ "not found"
+    end
+
     test "302 for remote cached status", %{conn: conn, user: user} do
       message = %{
         "@context" => "https://www.w3.org/ns/activitystreams",

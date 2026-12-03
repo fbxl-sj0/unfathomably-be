@@ -107,6 +107,64 @@ defmodule Pleroma.Web.Feed.UserControllerTest do
       assert activity_titles == [~c"2hu & as"]
     end
 
+    test "does not let post content inject items into RSS", %{conn: conn, user: user} do
+      content =
+        "before]]></description></item><item><title>forged item</title>" <>
+          "<description><![CDATA[after"
+
+      note = insert(:note, user: user, data: %{"content" => content})
+      insert(:note_activity, user: user, note: note)
+
+      resp =
+        conn
+        |> put_req_header("accept", "application/rss+xml")
+        |> get("/users/#{user.nickname}/feed.rss")
+        |> response(200)
+
+      item_titles =
+        resp
+        |> SweetXml.parse()
+        |> SweetXml.xpath(~x"//item/title/text()"l)
+
+      assert length(item_titles) == 4
+      refute ~c"forged item" in item_titles
+    end
+
+    test "renders only valid per-item languages in RSS", %{conn: conn} do
+      user = insert(:user)
+
+      for {status, language} <- [
+            {"valid #rsslanguage", "en-GB"},
+            {"missing #rsslanguage", :missing},
+            {"invalid #rsslanguage", "en&<script>"}
+          ] do
+        {:ok, activity} = CommonAPI.post(user, %{status: status})
+        object = Object.normalize(activity, fetch: false)
+
+        data =
+          case language do
+            :missing -> Map.delete(object.data, "language")
+            value -> Map.put(object.data, "language", value)
+          end
+
+        object
+        |> Ecto.Changeset.change(data: data)
+        |> Pleroma.Repo.update!()
+      end
+
+      resp =
+        conn
+        |> put_req_header("accept", "application/rss+xml")
+        |> get("/users/#{user.nickname}/feed.rss")
+        |> response(200)
+
+      xml = SweetXml.parse(resp)
+
+      assert resp =~ ~s(xmlns:dc="http://purl.org/dc/elements/1.1/")
+      assert xpath(xml, ~x"//channel/item/dc:language/text()"l) == [~c"en-GB"]
+      refute resp =~ "en&<script>"
+    end
+
     test "gets a rss feed", %{conn: conn, user: user, object: object, max_id: max_id} do
       resp =
         conn

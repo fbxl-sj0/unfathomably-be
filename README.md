@@ -11,7 +11,7 @@ This is not a Pleroma theme or a lightly renamed Rebased release. The project
 descends from both systems and preserves their useful compatibility surfaces,
 but it now has its own federation model, product concepts, protocol adapters,
 security rules, background services, APIs, and paired frontend. The current
-release is 3.7.0.
+release is 3.8.0.
 
 ## The system in one view
 
@@ -247,6 +247,8 @@ demonstration federation node. Operator-facing facilities include:
 - Prometheus-compatible metrics and federation diagnostics
 - optional Meilisearch and OpenTranslate-compatible services
 - migration and upgrade paths from Rebased, Soapbox, and Pleroma deployments
+- load-balancer liveness/readiness probes, node-local draining, clustered
+  streaming fanout, and an explicit two-node deployment contract
 
 Protocol adapters are not all enabled by default. Operators choose the networks,
 relays, providers, import policy, discovery connectors, and external services
@@ -296,9 +298,10 @@ frontend.
 - [Install a new Unfathomably instance from source](docs/INSTALLATION.MD)
 - [Upgrade a Rebased, Soapbox, or Pleroma installation](docs/UPGRADE.MD)
 - [Review configuration and operator documentation](docs/README.md)
+- [Prepare a two-node high-availability deployment](docs/administration/high_availability.md)
 
 Use [`.tool-versions`](.tool-versions) as the source of truth for Erlang and
-Elixir versions. Version 3.5 uses Erlang/OTP 29 and Elixir 1.20.
+Elixir versions. The qualified source build currently uses Erlang/OTP 29 and Elixir 1.20.
 
 ## Development and verification
 
@@ -330,6 +333,7 @@ Their requirements and platform-specific commands are documented in
 | Optional protocols and product features | [docs/FEATURE_ENABLEMENT.md](docs/FEATURE_ENABLEMENT.md) |
 | Upgrading | [docs/UPGRADE.MD](docs/UPGRADE.MD) |
 | Operator and API documentation | [docs/README.md](docs/README.md) |
+| High availability and load sharing | [docs/administration/high_availability.md](docs/administration/high_availability.md) |
 | Federation capabilities | [FEDERATION.md](FEDERATION.md) |
 | Federation verification | [FEDERATION_TESTING.md](FEDERATION_TESTING.md) |
 | Native workflow runtime audit | [docs/NATIVE_WORKFLOW_RUNTIME_AUDIT_2026-08-29.md](docs/NATIVE_WORKFLOW_RUNTIME_AUDIT_2026-08-29.md) |

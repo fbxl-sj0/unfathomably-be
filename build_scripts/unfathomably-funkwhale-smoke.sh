@@ -118,6 +118,24 @@ POLL_ATTEMPTS="${SMOKE_POLL_ATTEMPTS:-120}"
 CAPABILITY_POLL_ATTEMPTS="${SMOKE_CAPABILITY_POLL_ATTEMPTS:-8}"
 WAIT_BE_ATTEMPTS="${SMOKE_WAIT_BE_ATTEMPTS:-600}"
 WAIT_FUNKWHALE_ATTEMPTS="${SMOKE_WAIT_FUNKWHALE_ATTEMPTS:-240}"
+BE_MEDIA_SANDBOX_DOCKER_ARGS=()
+case "${FUNKWHALE_NESTED_MEDIA_NAMESPACES:-0}" in
+    0) ;;
+    1)
+        # Explicit opt-in for disposable nested QA only. Docker's outer masks
+        # otherwise prevent the application's own user/PID/mount namespaces.
+        # This grants no host capabilities and never disables media_sandbox.py.
+        BE_MEDIA_SANDBOX_DOCKER_ARGS=(
+            --security-opt seccomp=unconfined
+            --security-opt apparmor=unconfined
+            --security-opt systempaths=unconfined
+        )
+        ;;
+    *)
+        printf 'FUNKWHALE_NESTED_MEDIA_NAMESPACES must be 0 or 1\n' >&2
+        exit 64
+        ;;
+esac
 WORK_DIR="${SMOKE_WORK_DIR:-}"
 
 if [ -z "$WORK_DIR" ]; then
@@ -185,7 +203,7 @@ cleanup() {
         exit "$status"
     fi
     native_workflow_cleanup_frontend "$FUNKWHALE_FE_CONTAINER"
-    docker rm -f "$FW_PROXY_CONTAINER" "$FW_WORKER_CONTAINER" "$FW_API_CONTAINER" "$FW_REDIS_CONTAINER" "$FW_DB_CONTAINER" "$BE_PROXY_CONTAINER" "$BE_CONTAINER" "$BE_DB_CONTAINER" >/dev/null 2>&1 || true
+    docker rm -f -v "$FW_PROXY_CONTAINER" "$FW_WORKER_CONTAINER" "$FW_API_CONTAINER" "$FW_REDIS_CONTAINER" "$FW_DB_CONTAINER" "$BE_PROXY_CONTAINER" "$BE_CONTAINER" "$BE_DB_CONTAINER" >/dev/null 2>&1 || true
     docker network rm "$NETWORK" >/dev/null 2>&1 || true
 
     # Funkwhale writes imported media as the container root user.  Reclaim the
@@ -211,7 +229,7 @@ run_funkwhale_browser() {
 }
 
 clean_previous() {
-    docker rm -f "$FUNKWHALE_FE_CONTAINER" "$FW_PROXY_CONTAINER" "$FW_WORKER_CONTAINER" "$FW_API_CONTAINER" "$FW_REDIS_CONTAINER" "$FW_DB_CONTAINER" "$BE_PROXY_CONTAINER" "$BE_CONTAINER" "$BE_DB_CONTAINER" >/dev/null 2>&1 || true
+    docker rm -f -v "$FUNKWHALE_FE_CONTAINER" "$FW_PROXY_CONTAINER" "$FW_WORKER_CONTAINER" "$FW_API_CONTAINER" "$FW_REDIS_CONTAINER" "$FW_DB_CONTAINER" "$BE_PROXY_CONTAINER" "$BE_CONTAINER" "$BE_DB_CONTAINER" >/dev/null 2>&1 || true
     docker network rm "$NETWORK" >/dev/null 2>&1 || true
 }
 
@@ -621,7 +639,21 @@ wait_postgres() {
 prepare_database() { docker exec "$1" psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $2;" >/dev/null; }
 
 start_be() {
-    docker run -d --user "$(id -u):$(id -g)" --name "$BE_CONTAINER" --hostname "$BE_APP_HOST" --network "$NETWORK" --network-alias "$BE_APP_HOST" -e HOME=/smoke-work/be-home -e XDG_CACHE_HOME=/smoke-work/be-home/.cache -e MIX_ENV=dev -e MIX_HOME=/tmp/mix -e HEX_HOME=/tmp/hex -e MIX_BUILD_PATH="$MIX_BUILD_PATH" -e MIX_DEPS_PATH="$MIX_DEPS_PATH" -e SSL_CERT_FILE=/smoke-ca/smoke-ca.crt -v "$BE_ROOT:/work" -v "$WORK_DIR:/smoke-work" -v "$BE_SECRET:/work/config/dev.secret.exs:ro" -v "$CA_CERT:/smoke-ca/smoke-ca.crt:ro" "$IMAGE" bash -lc 'set -euo pipefail; cd /work; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; exec mix phx.server' >/dev/null
+    if [ "${#BE_MEDIA_SANDBOX_DOCKER_ARGS[@]}" -gt 0 ]; then
+        log "Using explicit nested-QA Docker options; decoder sandbox remains required"
+    fi
+    docker run -d "${BE_MEDIA_SANDBOX_DOCKER_ARGS[@]}" --user "$(id -u):$(id -g)" --name "$BE_CONTAINER" --hostname "$BE_APP_HOST" --network "$NETWORK" --network-alias "$BE_APP_HOST" -e HOME=/smoke-work/be-home -e XDG_CACHE_HOME=/smoke-work/be-home/.cache -e MIX_ENV=dev -e MIX_HOME=/tmp/mix -e HEX_HOME=/tmp/hex -e MIX_BUILD_PATH="$MIX_BUILD_PATH" -e MIX_DEPS_PATH="$MIX_DEPS_PATH" -e SSL_CERT_FILE=/smoke-ca/smoke-ca.crt -v "$BE_ROOT:/work" -v "$WORK_DIR:/smoke-work" -v "$BE_SECRET:/work/config/dev.secret.exs:ro" -v "$CA_CERT:/smoke-ca/smoke-ca.crt:ro" "$IMAGE" bash -lc 'set -euo pipefail; cd /work; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; exec mix phx.server' >/dev/null
+}
+
+check_be_media_sandbox() {
+    local result="$WORK_DIR/be-media-sandbox-probe.json"
+    if ! docker exec "$BE_CONTAINER" python3 -I /work/priv/media_sandbox.py --probe >"$result" 2>"$result.stderr"; then
+        cat "$result.stderr" >&2 || true
+        fail "Smoke BE cannot run the required decoder sandbox; configure namespace support before testing audio"
+    fi
+    json_assert "$(cat "$result")" \
+        'data.get("Sandboxed") is True and data.get("CapabilitiesCleared") is True' \
+        "Smoke BE decoder sandbox did not clear capabilities"
 }
 
 start_be_proxy() {
@@ -652,10 +684,10 @@ create_be_user() {
 
 create_be_token() {
     local app token client_id client_secret
-    app="$(http_form POST "$BE_BASE/api/v1/apps" "" 200 "client_name=funkwhale-smoke-$1" "redirect_uris=urn:ietf:wg:oauth:2.0:oob" "scopes=read write follow push admin")"
+    app="$(http_form POST "$BE_BASE/api/v1/apps" "" 200 "client_name=funkwhale-smoke-$1" "redirect_uris=urn:ietf:wg:oauth:2.0:oob" "scopes=read write follow push")"
     client_id="$(json_get "$app" client_id)"
     client_secret="$(json_get "$app" client_secret)"
-    token="$(http_form POST "$BE_BASE/oauth/token" "" 200 "grant_type=password" "username=$1" "password=$PASSWORD" "client_id=$client_id" "client_secret=$client_secret" "scope=read write follow push admin")"
+    token="$(http_form POST "$BE_BASE/oauth/token" "" 200 "grant_type=password" "username=$1" "password=$PASSWORD" "client_id=$client_id" "client_secret=$client_secret" "scope=read write follow push")"
     json_get "$token" access_token
 }
 
@@ -775,12 +807,24 @@ poll_funkwhale_favourite_count() {
 
 poll_funkwhale_listening_count() {
     local expected="$1" count
-    for _ in $(seq 1 "$POLL_ATTEMPTS"); do
-        count="$(run_funkwhale_shell "${PREFIX}-fw-listening-count" "from funkwhale_api.history.models import Listening; print(Listening.objects.filter(track__fid='$FW_TRACK_FID', actor__domain_id='$BE_HOST').count())" | awk '/^[0-9]+$/ { value = $0 } END { print value }')"
-        [ "$count" = "$expected" ] && return 0
-        sleep 2
-    done
-    return 1
+    : "${FW_TRACK_FID:?Funkwhale track identity is required}"
+    # One stock management process keeps the deadline independent of repeated
+    # Django/container startup. Each count runs in normal autocommit mode and
+    # sees newly delivered Listen records rather than a cached queryset result.
+    count="$(run_funkwhale_shell "${PREFIX}-fw-listening-count" "
+import time
+from funkwhale_api.history.models import Listening
+for _attempt in range($POLL_ATTEMPTS):
+    count = Listening.objects.filter(track__fid='$FW_TRACK_FID', actor__domain_id='$BE_HOST').count()
+    if count == $expected:
+        print(count)
+        break
+    time.sleep(2)
+else:
+    print(count)
+" | awk '/^[0-9]+$/ { value = $0 } END { print value }')" || \
+        fail "Could not inspect stock Funkwhale Listen state"
+    [ "$count" = "$expected" ]
 }
 
 funkwhale_remote_library_uuid() {
@@ -986,6 +1030,7 @@ create_be_user alice "alice@$BE_HOST"
 start_be
 start_be_proxy
 wait_be
+check_be_media_sandbox
 
 log "Migrating and starting stock Funkwhale"
 run_funkwhale_manage "${PREFIX}-fw-migrate" migrate >/dev/null
@@ -1083,7 +1128,7 @@ BE_AUDIO_EDITING="$(
         -e "FUNKWHALE_PROVE_CONCURRENT_EDIT=1"
 )"
 json_assert "$BE_AUDIO_EDITING" \
-    "data.get('localAudioId') == '$BE_AUDIO_ID' and data.get('editedTrackTitle') == '$BE_AUDIO_EDITED_TITLE' and data.get('concurrentStatuses') == [200, 200] and data.get('expectedError') == 'This track changed elsewhere. Review it and try again.'" \
+    "data.get('localAudioId') == '$BE_AUDIO_ID' and data.get('editedTrackTitle') == '$BE_AUDIO_EDITED_TITLE' and data.get('concurrentStatuses') in [[200, 409], [409, 200]] and data.get('conflictRetries') == [200] and data.get('expectedError') == 'This track changed elsewhere. Review it and try again.'" \
     "The visible Unfathomably audio editor did not recover from a stale edit and converge across simultaneous tabs"
 BE_AUDIO_EDITED_STATUS="$(http_form GET "$BE_BASE/api/v1/statuses/$BE_AUDIO_ID" "$ALICE_TOKEN" 200)"
 json_assert "$BE_AUDIO_EDITED_STATUS" \

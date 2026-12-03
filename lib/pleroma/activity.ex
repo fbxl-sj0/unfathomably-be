@@ -1,3 +1,6 @@
+# Unfathomably BE - activity.ex
+# Stores activities and provides indexed lookup and delivery-state operations.
+# Does not perform HTTP delivery or replace ActivityPub authorization.
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -15,6 +18,8 @@ defmodule Pleroma.Activity do
   alias Pleroma.ThreadMute
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.ActivityPub
+  alias Pleroma.Web.ActivityPub.IndexedId
+  alias Pleroma.Web.ActivityPub.JSONSafety
 
   import Ecto.Changeset
   import Ecto.Query
@@ -24,7 +29,7 @@ defmodule Pleroma.Activity do
 
   @primary_key {:id, FlakeId.Ecto.CompatType, autogenerate: true}
 
-  @cachex Pleroma.Config.get([:cachex, :provider], Cachex)
+  defp cache_provider, do: Pleroma.Config.get([:cachex, :provider], Cachex)
 
   schema "activities" do
     field(:data, :map)
@@ -142,10 +147,70 @@ defmodule Pleroma.Activity do
 
   def with_set_thread_muted_field(query, _), do: query
 
+  @doc "Read the viewer's bookmark and thread state for the supplied status page."
+  def status_reader_state(activities, %User{} = reader) do
+    ids =
+      activities
+      |> Enum.flat_map(fn
+        %Activity{id: id} = activity when is_binary(id) ->
+          if FlakeId.flake_id?(id) and
+               (not Ecto.assoc_loaded?(activity.bookmark) or is_nil(activity.thread_muted?)),
+             do: [id],
+             else: []
+
+        _ ->
+          []
+      end)
+      |> Enum.uniq()
+
+    if ids == [] do
+      %{}
+    else
+      Activity
+      |> where([activity], activity.id in ^ids)
+      |> with_preloaded_bookmark(reader)
+      |> with_set_thread_muted_field(reader)
+      |> exclude(:preload)
+      |> exclude(:select)
+      |> select([activity, bookmark: bookmark, thread_mute: mute], {
+        activity.id,
+        {bookmark, fragment("?->>'context'", activity.data), not is_nil(mute.id)}
+      })
+      |> Repo.all()
+      |> Map.new()
+    end
+  end
+
+  def status_reader_state(_activities, _reader), do: %{}
+
+  @doc "Apply missing renderer fields from the same viewer's page."
+  def apply_status_reader_state(%Activity{id: id} = activity, state) when is_map(state) do
+    case Map.fetch(state, id) do
+      {:ok, {bookmark, context, muted?}} ->
+        bookmark = if Ecto.assoc_loaded?(activity.bookmark), do: activity.bookmark, else: bookmark
+
+        # The persisted row may have moved to a different context since the
+        # caller loaded the activity. Let it check the original context.
+        thread_muted? =
+          if is_nil(activity.thread_muted?) and activity.data["context"] == context,
+            do: muted?,
+            else: activity.thread_muted?
+
+        %{activity | bookmark: bookmark, thread_muted?: thread_muted?}
+
+      :error ->
+        activity
+    end
+  end
+
+  def apply_status_reader_state(activity, _state), do: activity
+
   def get_by_ap_id(ap_id) do
-    ap_id
-    |> Queries.by_ap_id()
-    |> Repo.one()
+    if JSONSafety.text?(ap_id) do
+      ap_id
+      |> Queries.by_ap_id()
+      |> Repo.one()
+    end
   end
 
   @doc """
@@ -174,15 +239,16 @@ defmodule Pleroma.Activity do
   """
   @spec mark_object_federated(String.t()) :: :ok
   def mark_object_federated(object_ap_id) when is_binary(object_ap_id) do
+    # Match the shared object-reference index instead of scanning every local
+    # Create for each delivered Update, including actor profile Updates that
+    # have no corresponding Create. The helper normalizes stored references.
     Activity
     |> where([activity], activity.local == true)
     |> where([activity], fragment("?->>'type' = 'Create'", activity.data))
     |> where(
       [activity],
       fragment(
-        "(?->>'object' = ? OR ?->'object'->>'id' = ?)",
-        activity.data,
-        ^object_ap_id,
+        "associated_object_id(?) = ?",
         activity.data,
         ^object_ap_id
       )
@@ -219,14 +285,19 @@ defmodule Pleroma.Activity do
     struct
     |> cast(params, [:data, :recipients])
     |> validate_required([:data])
+    |> validate_change(:data, &JSONSafety.validate_field/2)
+    |> validate_change(:data, &IndexedId.validate_data/2)
+    |> validate_change(:recipients, &JSONSafety.validate_field/2)
     |> unique_constraint(:ap_id, name: :activities_unique_apid_index)
   end
 
   def get_by_ap_id_with_object(ap_id) do
-    ap_id
-    |> Queries.by_ap_id()
-    |> with_preloaded_object(:left)
-    |> Repo.one()
+    if JSONSafety.text?(ap_id) do
+      ap_id
+      |> Queries.by_ap_id()
+      |> with_preloaded_object(:left)
+      |> Repo.one()
+    end
   end
 
   @doc """
@@ -372,7 +443,7 @@ defmodule Pleroma.Activity do
 
   defp purge_web_resp_cache(%Activity{data: %{"id" => id}} = activity) when is_binary(id) do
     with %{path: path} <- URI.parse(id) do
-      @cachex.del(:web_resp_cache, path)
+      cache_provider().del(:web_resp_cache, path)
     end
 
     activity
@@ -460,3 +531,5 @@ defmodule Pleroma.Activity do
     |> where([a], fragment("?->>'target' = ?", a.data, ^target))
   end
 end
+
+# end of activity.ex

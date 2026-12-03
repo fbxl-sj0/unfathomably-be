@@ -11,6 +11,81 @@ defmodule Pleroma.ApplicationRequirementsTest do
   alias Pleroma.ApplicationRequirements
   alias Pleroma.Repo
 
+  describe "online index startup compatibility" do
+    setup do
+      clear_config([:i_am_aware_this_may_cause_data_loss, :disable_migration_check], false)
+    end
+
+    test "the two audited additive indexes may finish after startup" do
+      migrations = [
+        {:down, 20_261_020_160_000, "add_summary_fts_index"},
+        {:down, 20_261_022_120_000, "index_nostr_tag_candidates"}
+      ]
+
+      log = check_migration_list(migrations, :ok)
+      assert log =~ "add_summary_fts_index"
+      assert log =~ "index_nostr_tag_candidates"
+    end
+
+    test "a required table remains fatal alongside an online index" do
+      migrations = [
+        {:down, 20_261_020_160_000, "add_summary_fts_index"},
+        {:down, 20_261_022_170_000, "create_shared_rate_limit_counters"}
+      ]
+
+      log = check_migration_list(migrations, {:error, "Unapplied Migrations detected"})
+      assert log =~ "create_shared_rate_limit_counters"
+    end
+
+    test "future index migrations still require review before deferral" do
+      check_migration_list(
+        [{:down, 20_261_024_120_000, "add_another_index"}],
+        {:error, "Unapplied Migrations detected"}
+      )
+    end
+
+    test "a known version with a different migration name is not exempt" do
+      check_migration_list(
+        [{:down, 20_261_020_160_000, "alter_required_schema"}],
+        {:error, "Unapplied Migrations detected"}
+      )
+    end
+
+    defp check_migration_list(migrations, expected) do
+      with_mock Ecto.Migrator, [:passthrough],
+        with_repo: fn repo, fun -> {:ok, fun.(repo), []} end,
+        migrations: fn Repo -> migrations end do
+        capture_log(fn ->
+          assert ApplicationRequirements.check_migrations_applied!(:ok) == expected
+        end)
+      end
+    end
+  end
+
+  describe "check_html_parser!/1" do
+    test "exercises the generated selector lexer" do
+      assert :ok = ApplicationRequirements.check_html_parser!(:ok)
+    end
+
+    test "returns an actionable error for missing generated runtime code" do
+      with_mock Floki, [:passthrough],
+        attribute: fn _document, _selector, _attribute ->
+          raise UndefinedFunctionError,
+            module: :floki_selector_lexer,
+            function: :string,
+            arity: 1
+        end do
+        assert {:error, message} = ApplicationRequirements.check_html_parser!(:ok)
+        assert message =~ "mix deps.compile floki --force"
+      end
+    end
+
+    test "preserves an earlier requirements failure" do
+      assert {:error, :earlier_failure} =
+               ApplicationRequirements.check_html_parser!({:error, :earlier_failure})
+    end
+  end
+
   describe "check_repo_pool_size!/1" do
     test "raises if the pool size is unexpected" do
       clear_config([Pleroma.Repo, :pool_size], 11)
@@ -164,3 +239,5 @@ defmodule Pleroma.ApplicationRequirementsTest do
     end
   end
 end
+
+# end of application_requirements_test.exs

@@ -1,5 +1,11 @@
 # Installing on OpenBSD
 
+The OpenBSD 7.6 examples below are historical system setup guidance. Before
+building the current Unfathomably release, verify that the selected Erlang and
+Elixir packages match `.tool-versions`; otherwise upgrade the OS or build the
+required toolchain first. Current release qualification runs on Linux, not
+OpenBSD, so these examples are not a claim of a tested OpenBSD deployment.
+
 {! backend/installation/otp_vs_from_source_source.include !}
 
 This guide describes the installation and configuration of Pleroma (and the required software to run it) on a single OpenBSD 7.6 server.
@@ -16,7 +22,7 @@ For any additional information regarding commands and configuration files mentio
 To install required packages, run the following command:
 
 ```
-# pkg_add erlang%26 elixir gmake git postgresql-server postgresql-contrib cmake libmagic libvips
+# pkg_add erlang elixir gmake git postgresql-server postgresql-contrib cmake libmagic libvips
 ```
 
 Pleroma requires a reverse proxy, OpenBSD has relayd in base (and is used in this guide) and packages/ports are available for nginx (www/nginx) and apache (www/apache-httpd).
@@ -67,12 +73,22 @@ Pleroma will be run by a dedicated \_pleroma user. Before creating it, insert th
 
 ```
 pleroma:\
-	:datasize=1536M:\
+	:datasize=4096M:\
 	:openfiles-max=4096:\
 	:openfiles-cur=1024:\
 	:setenv=LC_ALL=en_US.UTF-8,VIX_COMPILATION_MODE=PLATFORM_PROVIDED_LIBVIPS,MIX_ENV=prod:\
 	:tc=daemon:
 ```
+
+Rebuild the login-class database after saving the file:
+
+```
+# cap_mkdb /etc/login.conf
+```
+
+The datasize value is a process limit, not an immediate allocation of that much
+RAM. The former 1536M limit can terminate the VM after it has started. The new
+login class takes effect for a fresh service-user session or service restart.
 
 This creates a "pleroma" login class and sets higher values than default for datasize and openfiles (see [login.conf(5)](https://man.openbsd.org/login.conf)), this is required to avoid having Pleroma crash some time after starting.
 

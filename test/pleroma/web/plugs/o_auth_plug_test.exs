@@ -2,10 +2,16 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: o_auth_plug_test.exs
+# Purpose: Cover Unfathomably OAuth credential source and authentication handling.
+# Responsibilities: Check malformed inputs, valid tokens, and revocation behavior.
+# Does not issue network requests or use production credentials.
+
 defmodule Pleroma.Web.Plugs.OAuthPlugTest do
   use Pleroma.Web.ConnCase, async: true
 
   alias Pleroma.Helpers.AuthHelper
+  alias Pleroma.Repo
   alias Pleroma.Web.OAuth.Token
   alias Pleroma.Web.OAuth.Token.Strategy.Revoke
   alias Pleroma.Web.Plugs.OAuthPlug
@@ -15,7 +21,7 @@ defmodule Pleroma.Web.Plugs.OAuthPlugTest do
 
   setup %{conn: conn} do
     user = insert(:user)
-    {:ok, oauth_token} = Token.create(insert(:oauth_app), user)
+    {:ok, oauth_token} = Token.create(insert(:oauth_app, scopes: ["read", "write"]), user)
     %{user: user, token: oauth_token, conn: conn}
   end
 
@@ -33,6 +39,29 @@ defmodule Pleroma.Web.Plugs.OAuthPlugTest do
       |> OAuthPlug.call(%{})
 
     assert conn.assigns[:user] == opts[:user]
+  end
+
+  test "records user token activity once per hour across stale reads", %{conn: conn, token: token} do
+    authenticate = fn ->
+      conn
+      |> put_req_header("authorization", "Bearer #{token.token}")
+      |> OAuthPlug.call(%{})
+    end
+
+    assert token.last_active == nil
+    assigned = authenticate.().assigns.token
+    assert %NaiveDateTime{} = assigned.last_active
+    assert Repo.reload!(token).last_active == assigned.last_active
+    assert Repo.reload!(token).updated_at == token.updated_at
+    assert authenticate.().assigns.token.last_active == assigned.last_active
+
+    # A peer can have read the same stale token before the other node wrote.
+    assert Token.record_activity(token).last_active == nil
+    assert Repo.reload!(token).last_active == assigned.last_active
+
+    stale = NaiveDateTime.add(assigned.last_active, -3_601, :second)
+    token |> Ecto.Changeset.change(last_active: stale) |> Repo.update!()
+    assert NaiveDateTime.after?(authenticate.().assigns.token.last_active, stale)
   end
 
   test "with valid token (downcase) in auth header, it assigns the user", %{conn: conn} = opts do
@@ -85,6 +114,29 @@ defmodule Pleroma.Web.Plugs.OAuthPlugTest do
     refute conn.assigns[:user]
   end
 
+  test "malformed token parameters do not raise or authenticate another token source", opts do
+    for value <- [nil, true, 42, [], [opts.token.token], %{"token" => opts.token.token}, ""] do
+      conn =
+        %{opts.conn | params: %{"access_token" => value}}
+        |> put_req_header("authorization", "Bearer #{opts.token.token}")
+        |> OAuthPlug.call(%{})
+
+      refute conn.assigns[:user]
+      refute conn.assigns[:token]
+    end
+  end
+
+  test "an array token in the query string is not passed to Ecto" do
+    conn =
+      :get
+      |> build_conn("/?access_token[]=invalid")
+      |> fetch_query_params()
+      |> OAuthPlug.call(%{})
+
+    refute conn.assigns[:user]
+    refute conn.assigns[:token]
+  end
+
   describe "with :oauth_token in session, " do
     setup %{token: oauth_token, conn: conn} do
       session_opts = [
@@ -127,6 +179,18 @@ defmodule Pleroma.Web.Plugs.OAuthPlugTest do
       assert ret_conn == conn
     end
 
+    test "malformed session credentials do not raise", %{conn: conn} do
+      for value <- [nil, true, 42, [], %{"token" => "invalid"}, ""] do
+        result =
+          conn
+          |> put_session(:oauth_token, value)
+          |> OAuthPlug.call(%{})
+
+        refute result.assigns[:user]
+        refute result.assigns[:token]
+      end
+    end
+
     test "if session-stored token matches a revoked OAuth token, does nothing", %{
       conn: conn,
       token: oauth_token
@@ -138,3 +202,5 @@ defmodule Pleroma.Web.Plugs.OAuthPlugTest do
     end
   end
 end
+
+# end of o_auth_plug_test.exs

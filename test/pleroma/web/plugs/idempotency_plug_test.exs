@@ -142,6 +142,83 @@ defmodule Pleroma.Web.Plugs.IdempotencyPlugTest do
     assert [] = Conn.get_resp_header(bob, "idempotent-replayed")
   end
 
+  test "releases the claim for a response marked no-store" do
+    request = fn ->
+      :post
+      |> conn("/cofe")
+      |> put_req_header("idempotency-key", "transient-response")
+      |> IdempotencyPlug.call([])
+    end
+
+    first =
+      request.()
+      |> put_resp_header("cache-control", "private, No-Store")
+      |> send_resp(200, "first response")
+
+    assert get_resp_header(first, "idempotency-key") == []
+
+    next = request.()
+    refute next.halted
+    assert send_resp(next, 200, "fresh response").resp_body == "fresh response"
+  end
+
+  test "each OAuth session has its own replay scope" do
+    request = fn token_id ->
+      :post
+      |> conn("/cofe")
+      |> assign(:user, %{id: "reader"})
+      |> assign(:token, %{id: token_id, scopes: ["write:statuses"]})
+      |> put_req_header("idempotency-key", "session-retry")
+      |> IdempotencyPlug.call([])
+    end
+
+    assert send_resp(request.("first-session"), 200, "posted").status == 200
+    assert request.("first-session").halted
+
+    other = request.("second-session")
+    refute other.halted
+    assert send_resp(other, 200, "posted independently").status == 200
+  end
+
+  test "an authenticated status response received from a peer replays in its own scope" do
+    key = "peer-status"
+    token = %{id: "status-session", scopes: ["write:statuses"]}
+    user = %{id: "status-owner"}
+    cache_key = {{:token, token.id, token.scopes, user.id}, "POST", "/api/v1/statuses", key}
+    record = {"peer-request", "application/json", 200, ["{", ~s("id":"example"), "}"]}
+
+    assert {:commit, ^record} = IdempotencyPlug.store_peer_response(cache_key, record)
+    late = put_elem(record, 3, ~s({"id":"late"}))
+    assert {:ignore, ^record} = IdempotencyPlug.store_peer_response(cache_key, late)
+
+    retry =
+      :post
+      |> conn("/api/v1/statuses")
+      |> assign(:user, user)
+      |> assign(:token, token)
+      |> put_req_header("idempotency-key", key)
+      |> IdempotencyPlug.call([])
+
+    assert retry.halted
+    assert IO.iodata_to_binary(retry.resp_body) == ~s({"id":"example"})
+    assert get_resp_header(retry, "x-original-request-id") == ["peer-request"]
+  end
+
+  test "only accepts bounded successful status responses from a peer" do
+    key = {{:token, "session", ["write"], "owner"}, "POST", "/api/v1/statuses", "peer-policy"}
+    ok = {"request", "application/json", 200, "{}"}
+    large = put_elem(ok, 3, :binary.copy("x", 256 * 1024 + 1))
+
+    assert {:error, :unsupported_peer_response} =
+             IdempotencyPlug.store_peer_response(key, put_elem(ok, 2, 409))
+
+    assert {:error, :unsupported_peer_response} =
+             IdempotencyPlug.store_peer_response(key, large)
+
+    assert {:error, :unsupported_peer_response} =
+             IdempotencyPlug.store_peer_response(put_elem(key, 2, "/api/v1/apps"), ok)
+  end
+
   test "passes conn downstream if idempotency is not present in headers" do
     orig_request_id = "test4"
     body = "testing"

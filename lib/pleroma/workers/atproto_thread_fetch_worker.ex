@@ -31,6 +31,7 @@ defmodule Pleroma.Workers.ATProtoThreadFetchWorker do
     ]
 
   @op "hydrate_atproto_thread"
+  @reference_op "hydrate_atproto_reference_context"
   @ancestor_op "repair_atproto_ancestors"
 
   # Keep failed or unavailable ancestry on a daily cooldown across feed polls.
@@ -59,10 +60,12 @@ defmodule Pleroma.Workers.ATProtoThreadFetchWorker do
 
   def enqueue_ancestors(_uri), do: {:error, :invalid_at_uri}
 
+  def enqueue_reference_context(uri) when is_binary(uri), do: enqueue_uri(uri, @reference_op)
+
   @spec enqueue_for_activity(Activity.t()) :: :scheduled | :ignored
   def enqueue_for_activity(%Activity{id: activity_id}) do
     case Store.get_by_ap_activity_id(activity_id) do
-      %Record{uri: uri} when is_binary(uri) -> enqueue_uri(uri)
+      %Record{uri: uri} when is_binary(uri) -> enqueue_uri(uri, @op)
       _ -> :ignored
     end
   end
@@ -75,6 +78,18 @@ defmodule Pleroma.Workers.ATProtoThreadFetchWorker do
       case Bridge.repair_reply_ancestors(uri) do
         {:ok, _activity} -> :ok
         {:error, reason} when reason in [:not_found, :invalid_reply] -> {:cancel, reason}
+        {:error, reason} -> {:error, reason}
+      end
+    else
+      {:cancel, :federation_disabled}
+    end
+  end
+
+  def perform(%Oban.Job{args: %{"op" => @reference_op, "uri" => uri}}) when is_binary(uri) do
+    if Pleroma.Federation.enabled?() and Pleroma.ATProto.enabled?() do
+      case Bridge.resolve_uri(uri) do
+        {:ok, _activity} -> :ok
+        {:error, :not_found} -> {:cancel, :not_found}
         {:error, reason} -> {:error, reason}
       end
     else
@@ -104,8 +119,8 @@ defmodule Pleroma.Workers.ATProtoThreadFetchWorker do
 
   def perform(%Oban.Job{}), do: {:cancel, :bad_request}
 
-  defp enqueue_uri(uri) do
-    %{"op" => @op, "uri" => uri}
+  defp enqueue_uri(uri, operation) do
+    %{"op" => operation, "uri" => uri}
     |> new()
     |> Oban.insert()
     |> case do

@@ -1,3 +1,6 @@
+# Unfathomably BE - common_validations.ex
+# Shared ActivityPub identity, audience and modification checks.
+# Does not authenticate transport or execute object mutations.
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -9,6 +12,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CommonValidations do
 
   alias Pleroma.Activity
   alias Pleroma.Object
+  alias Pleroma.Object.Containment
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.ReplyPolicy
   alias Pleroma.Web.ActivityPub.Visibility
@@ -118,7 +122,8 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CommonValidations do
           validate_parent_audience(cng, field_name, parent, child_recipients)
 
         nil ->
-          if protected_recipient_set?(child_recipients) do
+          if protected_recipient_set?(child_recipients) and
+               not same_origin_remote_parent?(cng, parent_id) do
             [{field_name, "protected reply parent is unavailable"}]
           else
             []
@@ -199,16 +204,18 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CommonValidations do
     end)
   end
 
+  # Keep the historical function name for callers, but compare HTTP origins.
+  # A hostname alone does not delegate authority to another scheme or port.
   @spec same_domain?(Ecto.Changeset.t(), [atom()]) :: boolean()
   def same_domain?(cng, fields \\ [:actor, :object]) do
-    hosts =
-      Enum.map(fields, fn field ->
-        cng
-        |> get_field(field)
-        |> uri_host()
-      end)
+    case Enum.map(fields, &(cng |> get_field(&1) |> ap_id())) do
+      [origin | rest] ->
+        Containment.same_origin?(origin, origin) and
+          Enum.all?(rest, &Containment.same_origin?(origin, &1))
 
-    Enum.all?(hosts, &is_binary/1) && hosts |> Enum.uniq() |> length() == 1
+      _ ->
+        false
+    end
   end
 
   # This figures out if a user is able to create, delete or modify something
@@ -217,7 +224,19 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CommonValidations do
   def validate_modification_rights(cng, privilege) do
     actor = User.get_cached_by_ap_id(get_field(cng, :actor))
 
-    if User.privileged?(actor, privilege) || same_domain?(cng) do
+    # A shared domain does not make one account the author of another
+    # account's private chat message. Keep local moderation explicit.
+    authorized? =
+      case Object.normalize(get_field(cng, :object), fetch: false) do
+        %Object{data: %{"type" => "ChatMessage"} = data} ->
+          (is_binary(data["actor"]) && get_field(cng, :actor) == data["actor"]) ||
+            (match?(%User{local: true}, actor) && User.privileged?(actor, privilege))
+
+        _ ->
+          User.privileged?(actor, privilege) || same_domain?(cng)
+      end
+
+    if authorized? do
       cng
     else
       cng
@@ -259,6 +278,20 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CommonValidations do
     recipients != [] and Pleroma.Constants.as_public() not in recipients
   end
 
+  # Some peers deliver a protected child before, or without, the protected
+  # parent. Accepting an arbitrary missing parent would let a remote actor
+  # attach content to a local or third-party private thread. A remote actor is
+  # authoritative for object identifiers on its own HTTP origin, however, so
+  # that narrow case can be retained as an orphan until the parent arrives.
+  defp same_origin_remote_parent?(cng, parent_id) when is_binary(parent_id) do
+    actor_id = get_field(cng, :actor) |> ap_id()
+
+    match?(%User{local: false}, User.get_cached_by_ap_id(actor_id)) and
+      Containment.same_origin?(actor_id, parent_id)
+  end
+
+  defp same_origin_remote_parent?(_cng, _parent_id), do: false
+
   defp changeset_recipient_ids(cng) do
     [:to, :cc, :bto, :bcc, :audience]
     |> Enum.flat_map(fn field -> recipient_ids(get_field(cng, field)) end)
@@ -277,16 +310,6 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CommonValidations do
   defp recipient_ids(value) when is_binary(value), do: [value]
   defp recipient_ids(%{"id" => value}) when is_binary(value), do: [value]
   defp recipient_ids(_value), do: []
-
-  defp uri_host(%{"id" => uri}) when is_binary(uri), do: uri_host(uri)
-
-  defp uri_host(uri) when is_binary(uri) do
-    uri
-    |> URI.parse()
-    |> Map.get(:host)
-  rescue
-    URI.Error -> nil
-  end
-
-  defp uri_host(_), do: nil
 end
+
+# end of common_validations.ex

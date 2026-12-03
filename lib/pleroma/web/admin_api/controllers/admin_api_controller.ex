@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: admin_api_controller.ex
+# Purpose: Serve scoped administrator account and maintenance APIs.
+# Responsibilities: Authorize actions and map client failures to explicit responses.
+# Does not implement persistence or worker execution.
 
 defmodule Pleroma.Web.AdminAPI.AdminAPIController do
   use Pleroma.Web, :controller
@@ -275,8 +279,9 @@ defmodule Pleroma.Web.AdminAPI.AdminAPIController do
     do: ControllerHelper.fetch_integer_param(params, name, default)
 
   @doc "Get a password reset token (base64 string) for given nickname"
-  def get_password_reset(conn, %{"nickname" => nickname}) do
+  def get_password_reset(%{assigns: %{user: actor}} = conn, %{"nickname" => nickname}) do
     with %User{local: true} = user <- User.get_cached_by_nickname(nickname),
+         :ok <- authorize_credentials_target(actor, user),
          {:ok, token} <- Pleroma.PasswordResetToken.create_token(user) do
       json(conn, %{
         token: token.token,
@@ -287,6 +292,9 @@ defmodule Pleroma.Web.AdminAPI.AdminAPIController do
         conn
         |> put_status(:unprocessable_entity)
         |> json(%{error: "This account does not have a local password to reset"})
+
+      {:error, :forbidden} ->
+        {:error, :forbidden}
 
       _ ->
         conn
@@ -299,15 +307,21 @@ defmodule Pleroma.Web.AdminAPI.AdminAPIController do
   def force_password_reset(%{assigns: %{user: admin}} = conn, %{"nicknames" => nicknames}) do
     users = nicknames |> Enum.map(&User.get_cached_by_nickname/1)
 
-    Enum.each(users, &User.force_password_reset_async/1)
+    with true <- Enum.all?(users, fn user -> match?(%User{}, user) end),
+         :ok <- authorize_credentials_targets(admin, users) do
+      Enum.each(users, &User.force_password_reset_async/1)
 
-    ModerationLog.insert_log(%{
-      actor: admin,
-      subject: users,
-      action: "force_password_reset"
-    })
+      ModerationLog.insert_log(%{
+        actor: admin,
+        subject: users,
+        action: "force_password_reset"
+      })
 
-    json_response(conn, :no_content, "")
+      json_response(conn, :no_content, "")
+    else
+      false -> {:error, :not_found}
+      {:error, :forbidden} -> {:error, :forbidden}
+    end
   end
 
   @doc "Disable mfa for user's account."
@@ -333,12 +347,32 @@ defmodule Pleroma.Web.AdminAPI.AdminAPIController do
     end
   end
 
+  defp authorize_credentials_target(%User{is_admin: true}, _target), do: :ok
+
+  defp authorize_credentials_target(%User{is_moderator: true}, %User{is_moderator: true}),
+    do: {:error, :forbidden}
+
+  defp authorize_credentials_target(_actor, %User{is_admin: true}),
+    do: {:error, :forbidden}
+
+  defp authorize_credentials_target(_actor, _target), do: :ok
+
+  defp authorize_credentials_targets(actor, targets) do
+    Enum.reduce_while(targets, :ok, fn target, :ok ->
+      case authorize_credentials_target(actor, target) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
   @doc "Updates a given user"
   def update_user_credentials(
         %{assigns: %{user: admin}} = conn,
         %{"nickname" => nickname} = params
       ) do
     with {_, %User{} = user} <- {:user, User.get_cached_by_nickname(nickname)},
+         :ok <- authorize_credentials_target(admin, user),
          {:ok, _user} <-
            User.update_as_admin(user, params) do
       ModerationLog.insert_log(%{
@@ -359,6 +393,9 @@ defmodule Pleroma.Web.AdminAPI.AdminAPIController do
 
       json(conn, %{status: "success"})
     else
+      {:error, :forbidden} ->
+        {:error, :forbidden}
+
       {:error, changeset} ->
         errors = Map.new(changeset.errors, fn {key, {error, _}} -> {key, error} end)
 
@@ -370,21 +407,29 @@ defmodule Pleroma.Web.AdminAPI.AdminAPIController do
   end
 
   def list_log(conn, params) do
-    {page, page_size} = page_params(params)
+    case ModerationLog.get_all(%{
+           page: Map.get(params, "page", 1),
+           page_size: Map.get(params, "page_size", @users_page_size),
+           start_date: params["start_date"],
+           end_date: params["end_date"],
+           user_id: params["user_id"],
+           search: params["search"]
+         }) do
+      %{items: _items, count: _count} = log ->
+        conn |> put_view(ModerationLogView) |> render("index.json", %{log: log})
 
-    log =
-      ModerationLog.get_all(%{
-        page: page,
-        page_size: page_size,
-        start_date: params["start_date"],
-        end_date: params["end_date"],
-        user_id: params["user_id"],
-        search: params["search"]
-      })
+      {:error, :invalid_log_dates} ->
+        conn
+        |> put_status(:bad_request)
+        |> json(%{error: "Log dates must be valid ISO 8601 timestamps in chronological order."})
 
-    conn
-    |> put_view(ModerationLogView)
-    |> render("index.json", %{log: log})
+      {:error, :invalid_log_filters} ->
+        conn
+        |> put_status(:bad_request)
+        |> json(%{
+          error: "Log search, actor and pagination filters must be valid bounded values."
+        })
+    end
   end
 
   def restart(conn, _params) do
@@ -458,3 +503,5 @@ defmodule Pleroma.Web.AdminAPI.AdminAPIController do
     }
   end
 end
+
+# end of admin_api_controller.ex

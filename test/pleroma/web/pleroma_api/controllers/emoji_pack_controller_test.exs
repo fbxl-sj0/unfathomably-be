@@ -136,7 +136,7 @@ defmodule Pleroma.Web.PleromaAPI.EmojiPackControllerTest do
 
       assert admin_conn
              |> get("/api/pleroma/emoji/packs/remote?url=https://example.com")
-             |> json_response_and_validate_schema(500) == %{
+             |> json_response_and_validate_schema(400) == %{
                "error" => "The requested instance does not support sharing emoji packs"
              }
     end
@@ -199,10 +199,13 @@ defmodule Pleroma.Web.PleromaAPI.EmojiPackControllerTest do
 
         %{
           method: :get,
-          url: "https://example.com/api/v1/pleroma/emoji/pack?name=test_pack&page_size=" <> _
+          url:
+            "https://example.com/api/v1/pleroma/emoji/pack?name=test_pack&page_size=" <> page_size
         } ->
+          # Preserve the requested page size: the importer obtains a count,
+          # then the complete inventory that must match the archive manifest.
           conn
-          |> get("/api/pleroma/emoji/pack?name=test_pack&page_size=1")
+          |> get("/api/pleroma/emoji/pack?name=test_pack&page_size=" <> page_size)
           |> json_response_and_validate_schema(200)
           |> json()
 
@@ -219,10 +222,10 @@ defmodule Pleroma.Web.PleromaAPI.EmojiPackControllerTest do
           method: :get,
           url:
             "https://example.com/api/v1/pleroma/emoji/pack?name=test_pack_nonshared&page_size=" <>
-                _
+                page_size
         } ->
           conn
-          |> get("/api/pleroma/emoji/pack?name=test_pack_nonshared&page_size=1")
+          |> get("/api/pleroma/emoji/pack?name=test_pack_nonshared&page_size=" <> page_size)
           |> json_response_and_validate_schema(200)
           |> json()
 
@@ -292,7 +295,7 @@ defmodule Pleroma.Web.PleromaAPI.EmojiPackControllerTest do
                  as: "test_pack2"
                }
              )
-             |> json_response_and_validate_schema(500) == %{
+             |> json_response_and_validate_schema(400) == %{
                "error" => "The requested instance does not support sharing emoji packs"
              }
     end
@@ -329,7 +332,7 @@ defmodule Pleroma.Web.PleromaAPI.EmojiPackControllerTest do
                name: "pack_bad_sha",
                as: "pack_bad_sha2"
              })
-             |> json_response_and_validate_schema(:internal_server_error) == %{
+             |> json_response_and_validate_schema(:bad_gateway) == %{
                "error" => "SHA256 for the pack doesn't match the one sent by the server"
              }
     end
@@ -357,7 +360,7 @@ defmodule Pleroma.Web.PleromaAPI.EmojiPackControllerTest do
                name: "test_pack",
                as: "test_pack2"
              })
-             |> json_response_and_validate_schema(:internal_server_error) == %{
+             |> json_response_and_validate_schema(:bad_gateway) == %{
                "error" =>
                  "The pack was not set as shared and there is no fallback src to download from"
              }

@@ -12,6 +12,7 @@ bridge support.
 - [Upgrade a Rebased, Soapbox, or Pleroma deployment](UPGRADE.MD)
 - [Review configuration](configuration/cheatsheet.md)
 - [Harden a deployment](configuration/hardening.md)
+- [Prepare high availability and load sharing](administration/high_availability.md)
 - [Understand federation support](../FEDERATION.md)
 - [Run federation tests](../FEDERATION_TESTING.md)
 - [Report a security issue](../SECURITY.md)

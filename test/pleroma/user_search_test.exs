@@ -16,6 +16,34 @@ defmodule Pleroma.UserSearchTest do
   describe "User.search" do
     setup do: clear_config([:instance, :limit_to_local_content])
 
+    test "requires every word prefix in plain account searches" do
+      wanted = insert(:user, name: "Livia Montes")
+      insert(:user, name: "Livia Jones")
+      insert(:user, name: "Rowan Montes")
+
+      assert [result] = User.search("liv mon")
+      assert result.id == wanted.id
+    end
+
+    test "recognizes stored accounts from profile links without resolving the URL" do
+      clear_config([:instance, :limit_to_local_content], false)
+
+      person =
+        insert(:user,
+          local: false,
+          nickname: "beekeeper@profile.example",
+          ap_id: "https://profile.example/actors/known-person",
+          uri: nil
+        )
+
+      assert [first | _] = User.search("https://profile.example/@beekeeper?view=profile")
+      assert first.id == person.id
+      assert first.search_type == 2
+
+      results = User.search("https://profile.example/@beekeeper/posts/123")
+      refute Enum.any?(results, &(&1.id == person.id and &1.search_type == 2))
+    end
+
     test "returns a resolved user as the first result" do
       clear_config([:instance, :limit_to_local_content], false)
       user = insert(:user, %{nickname: "no_relation", ap_id: "https://lain.com/users/lain"})

@@ -68,6 +68,37 @@ defmodule Pleroma.Web.ActivityPub.ReadingDiscoveryTest do
              Enum.sort(Enum.map(objects, & &1.data["id"]))
   end
 
+  test "rating and review filters are applied before pagination" do
+    user = insert(:user)
+    {_activity, review} = reading(user, %{"type" => "Article", "name" => "Written review"})
+
+    {_activity, rating} =
+      reading(user, %{"type" => "Rating", "name" => "Star rating", "rating" => 4})
+
+    {_activity, note_rating} =
+      reading(user, %{"type" => "Note", "name" => "Rated note", "rating" => 3})
+
+    reading(user, %{"type" => "Note", "name" => "Book comment"})
+
+    assert [review_item] = ReadingDiscovery.search(%{"kind" => "review", "limit" => 1}).items
+    assert review_item.id == review.data["id"]
+    assert review_item.kind == "review"
+
+    assert [rating_item] = ReadingDiscovery.search(%{"kind" => "rating", "limit" => 1}).items
+    assert rating_item.id == note_rating.data["id"]
+    assert rating_item.kind == "rating"
+
+    assert length(ReadingDiscovery.search(%{"kind" => "rating"}).items) == 2
+    assert length(ReadingDiscovery.search(%{"kind" => "unknown"}).items) == 4
+
+    assert rating.data["id"] in Enum.map(
+             ReadingDiscovery.search(%{"kind" => "rating"}).items,
+             & &1.id
+           )
+
+    assert ReadingDiscovery.search(%{}).capabilities.reading_filters == ["review", "rating"]
+  end
+
   test "duplicate Create envelopes do not consume distinct reading slots" do
     user = insert(:user)
     {_activity, first} = reading(user, %{"name" => "First"})
@@ -150,6 +181,115 @@ defmodule Pleroma.Web.ActivityPub.ReadingDiscoveryTest do
     assert item.book_url == @book
     assert item.book == nil
     assert item.rating == 3.0
+  end
+
+  test "exposes valid remote ISBNs but not malformed edition identifiers" do
+    user = insert(:user, local: false)
+    book = insert(:note, user: user)
+
+    book =
+      book
+      |> Ecto.Changeset.change(
+        data:
+          Map.merge(book.data, %{
+            "type" => "Edition",
+            "title" => "A catalogue edition",
+            "isbn10" => "0-306-40615-2",
+            "isbn13" => "9780306406157"
+          })
+      )
+      |> Repo.update!()
+
+    reading(user, %{"inReplyToBook" => book.data["id"]})
+
+    assert [item] = ReadingDiscovery.search(%{}).items
+    assert item.book.isbn_10 == "0-306-40615-2"
+    assert item.book.isbn_13 == "9780306406157"
+
+    book
+    |> Ecto.Changeset.change(
+      data:
+        Map.merge(book.data, %{
+          "isbn10" => "0-306-40615-3",
+          "isbn13" => "9780306406158",
+          "oclcNumber" => "123456789",
+          "asin" => "B00A1B2C3D",
+          "aasin" => "B00Z9Y8X7W",
+          "isfdb" => "54321"
+        })
+    )
+    |> Repo.update!()
+
+    assert [item] = ReadingDiscovery.search(%{}).items
+    assert item.book.isbn_10 == nil
+    assert item.book.isbn_13 == nil
+    assert item.book.oclc_number == "123456789"
+    assert item.book.asin == "B00A1B2C3D"
+    assert item.book.aasin == "B00Z9Y8X7W"
+    assert item.book.isfdb == "54321"
+  end
+
+  test "empty collection snapshots do not hide later membership changes" do
+    user = insert(:user)
+
+    {_activity, object} =
+      reading(user, %{
+        "type" => "Shelf",
+        "orderedItems" => [],
+        "items" => [],
+        "_unfathomably_reading_members" => [
+          %{
+            "id" => "https://books.example/shelf/items/2",
+            "book" => "https://books.example/book/2"
+          },
+          %{"id" => "https://books.example/shelf/items/1", "book" => @book}
+        ]
+      })
+
+    assert [shelf] = ReadingDiscovery.search(%{}).items
+    assert shelf.id == object.data["id"]
+    assert shelf.known_item_count == 2
+    assert shelf.book_urls == ["https://books.example/book/2", @book]
+  end
+
+  test "projects cached BookWyrm SeriesBook records onto a referenced Work" do
+    user = insert(:user, local: false)
+    work_url = "https://books.example/work/series-work"
+    series_url = "https://books.example/series/example-series"
+    entry_url = "https://books.example/seriesbook/example-entry"
+
+    insert(:note,
+      user: user,
+      data: %{
+        "id" => work_url,
+        "type" => "Work",
+        "title" => "A Work in a Series",
+        "seriesBooks" => [entry_url]
+      }
+    )
+
+    insert(:note,
+      user: user,
+      data: %{"id" => series_url, "type" => "Series", "name" => "The Example Series"}
+    )
+
+    insert(:note,
+      user: user,
+      data: %{
+        "id" => entry_url,
+        "type" => "SeriesBook",
+        "book" => work_url,
+        "series" => series_url,
+        "seriesNumber" => "1"
+      }
+    )
+
+    reading(user, %{"inReplyToBook" => work_url})
+
+    assert [item] = ReadingDiscovery.search(%{}).items
+
+    assert [%{url: ^series_url, title: "The Example Series", position: "1"}] =
+             item.book.series_entries
   end
 end
 

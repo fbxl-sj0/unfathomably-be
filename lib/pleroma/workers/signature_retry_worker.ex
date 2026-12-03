@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright (C) 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: signature_retry_worker.ex
+# Purpose: retry inbox authentication with preserved request metadata.
+# Responsibilities: signer recovery, origin verification, terminal failures.
+# This file does not authorize unsigned content or bypass activity validation.
 
 defmodule Pleroma.Workers.SignatureRetryWorker do
   alias Pleroma.ATProto.BridgyCompat
@@ -10,6 +14,8 @@ defmodule Pleroma.Workers.SignatureRetryWorker do
   alias Pleroma.Signature
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.ForwardedActivityVerifier
+  alias Pleroma.Web.ActivityPub.InboxRecipient
+  alias Pleroma.Web.ActivityPub.InboxRequestContext
   alias Pleroma.Web.ActivityPub.Utils
   alias Pleroma.Web.Federation.Churn
   alias Pleroma.Web.Federator
@@ -22,30 +28,46 @@ defmodule Pleroma.Workers.SignatureRetryWorker do
   use Oban.Worker, queue: :federator_incoming, max_attempts: 5, unique: [period: :infinity]
 
   @terminal_http_statuses [400, 401, 403, 404, 405, 406, 410, 501]
+  @transient_actor_lookup_errors [
+    :closed,
+    :connect_timeout,
+    :econnrefused,
+    :ehostunreach,
+    :enetunreach,
+    :nxdomain,
+    :recv_response_timeout,
+    :timeout,
+    :unreachable_host
+  ]
   @forwarded_receipt_types ["Read", "View"]
 
   @impl true
   def perform(%Job{
-        args: %{
-          "op" => "incoming_failed_signature_ap_doc",
-          "method" => method,
-          "params" => params,
-          "req_headers" => req_headers,
-          "request_path" => request_path,
-          "query_string" => query_string
-        }
+        args:
+          %{
+            "op" => "incoming_failed_signature_ap_doc",
+            "method" => method,
+            "params" => params,
+            "req_headers" => req_headers,
+            "request_path" => request_path,
+            "query_string" => query_string
+          } = args
       })
       when is_binary(method) and is_map(params) and is_list(req_headers) and
              is_binary(request_path) and is_binary(query_string) do
-    cond do
-      MostrCompat.legacy_envelope?(params) ->
-        cancel_legacy_nostr_retry(params)
+    with :ok <- InboxRecipient.validate(args) do
+      cond do
+        MostrCompat.legacy_envelope?(params) ->
+          cancel_legacy_nostr_retry(params)
 
-      BridgyCompat.legacy_envelope?(params) ->
-        {:cancel, :native_atproto_required}
+        BridgyCompat.legacy_envelope?(params) ->
+          {:cancel, :native_atproto_required}
 
-      true ->
-        perform_signature_retry(method, params, req_headers, request_path, query_string)
+        true ->
+          perform_signature_retry(method, params, req_headers, request_path, query_string, args)
+      end
+    else
+      {:error, reason} -> {:cancel, reason}
     end
   end
 
@@ -65,44 +87,60 @@ defmodule Pleroma.Workers.SignatureRetryWorker do
 
   def perform(%Job{}), do: process_errors(:missing_signature_retry_metadata)
 
-  defp perform_signature_retry(method, params, req_headers, request_path, query_string) do
-    case normalize_req_headers(req_headers) do
-      {:ok, req_headers} ->
-        conn_data = %Plug.Conn{
-          assigns: %{valid_signature: true},
-          method: method,
-          params: params,
-          req_headers: req_headers,
-          request_path: request_path,
-          query_string: query_string
-        }
+  defp perform_signature_retry(method, params, req_headers, request_path, query_string, args) do
+    with {:ok, req_headers} <- normalize_req_headers(req_headers),
+         {:ok, body_assigns} <- InboxRequestContext.restore(args, req_headers) do
+      conn_data = %Plug.Conn{
+        assigns: Map.put(body_assigns, :valid_signature, true),
+        method: method,
+        params: params,
+        req_headers: req_headers,
+        request_path: request_path,
+        query_string: query_string
+      }
 
-        signature_actor_result = signature_actor_id(conn_data)
+      signature_actor_result = signature_actor_id(conn_data)
 
-        with actor_id = Utils.get_ap_id(params["actor"]),
-             {:signature_actor, {:ok, signature_actor_id}} <-
-               {:signature_actor, signature_actor_result},
-             {:ok, _public_key} <- Signature.refetch_public_key(conn_data),
-             {:signature, true} <- {:signature, validate_signature(conn_data)},
-             {:host_header, true} <- {:host_header, validate_host_header(conn_data)},
-             {:verified_activity, {:ok, verified_params}} <-
-               {:verified_activity, verify_activity_actor(params, actor_id, signature_actor_id)},
-             {:ok, %User{}} <- User.get_or_fetch_by_ap_id(actor_id),
-             {:same_actor, true} <-
-               {:same_actor, validate_same_actor(conn_data, actor_id, signature_actor_id)},
-             {:ok, res} <- Federator.perform(:incoming_ap_doc, verified_params) do
-          unless Instances.reachable?(actor_id) do
-            domain = uri_host(actor_id)
-            Oban.insert(Pleroma.Workers.ReachabilityWorker.new(%{"domain" => domain}))
-          end
+      actor_id = Utils.get_ap_id(params["actor"])
 
-          {:ok, res}
-        else
-          e -> process_errors(e, retry_log_context(params, request_path, signature_actor_result))
-        end
+      with {:signature_actor, {:ok, signature_actor_id}} <-
+             {:signature_actor, signature_actor_result},
+           {:ok, _public_key} <- Signature.refetch_public_key(conn_data),
+           {:signature, true} <- {:signature, validate_signature(conn_data)},
+           {:host_header, true} <- {:host_header, validate_host_header(conn_data)},
+           {:verified_activity, {:ok, verified_params}} <-
+             {:verified_activity, verify_activity_actor(params, actor_id, signature_actor_id)},
+           {:ok, %User{} = actor} <- User.get_or_fetch_by_ap_id(actor_id),
+           {:same_actor, true} <-
+             {:same_actor, validate_same_actor(conn_data, actor_id, signature_actor_id)},
+           {:inbox_recipient, {:ok, addressed_params}} <-
+             {:inbox_recipient, InboxRecipient.prepare(args, actor, verified_params)},
+           {:ok, res} <- Federator.perform(:incoming_ap_doc, addressed_params) do
+        maybe_probe_reachability(actor_id)
 
-      e ->
-        process_errors(e, retry_log_context(params, request_path, nil))
+        {:ok, res}
+      else
+        {:signature, false} ->
+          signature_failure(conn_data, params, request_path, signature_actor_result)
+
+        e ->
+          process_errors(e, retry_log_context(params, request_path, signature_actor_result))
+      end
+    else
+      error -> process_errors(error, retry_log_context(params, request_path, nil))
+    end
+  end
+
+  defp signature_failure(conn_data, params, request_path, signature_actor_result) do
+    case Signature.future_valid_signature_delay(conn_data) do
+      {:ok, seconds} ->
+        {:snooze, seconds}
+
+      :error ->
+        process_errors(
+          {:signature, false},
+          retry_log_context(params, request_path, signature_actor_result)
+        )
     end
   end
 
@@ -212,66 +250,11 @@ defmodule Pleroma.Workers.SignatureRetryWorker do
        ),
        do: process_errors({:error, reason}, context)
 
-  defp process_errors({:verified_activity, {:error, _reason}}, context),
-    do: process_errors({:same_actor, false}, context)
+  defp process_errors({:verified_activity, {:error, reason}}, context),
+    do: process_errors({:forwarded_activity, reason}, context)
 
   defp process_errors(errors, context) do
-    result =
-      case errors do
-        {:error, {:http, status} = reason} when status in @terminal_http_statuses ->
-          {:cancel, reason}
-
-        {:error, :not_found} = reason ->
-          {:cancel, reason}
-
-        {:error, :forbidden} = reason ->
-          {:cancel, reason}
-
-        {:error, {:user_active, false} = reason} ->
-          {:cancel, reason}
-
-        {:error, {:validate, {:error, _changeset} = reason}} ->
-          {:cancel, reason}
-
-        {:error, :already_present} ->
-          {:cancel, :already_present}
-
-        {:error, {:reject, _} = reason} ->
-          {:cancel, reason}
-
-        {:signature_actor, {:error, _}} ->
-          {:cancel, :invalid_signature}
-
-        {:signature, false} ->
-          {:cancel, :invalid_signature}
-
-        {:same_actor, false} ->
-          {:cancel, :actor_signature_mismatch}
-
-        {:host_header, false} ->
-          {:cancel, :host_header_mismatch}
-
-        {:error, :origin_containment_failed} ->
-          {:cancel, :origin_containment_failed}
-
-        {:error, :error} ->
-          {:cancel, :opaque_incoming_failure}
-
-        {:error, {:side_effects, {:error, :no_object_actor}} = reason} ->
-          {:cancel, reason}
-
-        :missing_signature_retry_metadata ->
-          {:cancel, :missing_signature_retry_metadata}
-
-        {:error, :invalid_signature_retry_metadata} ->
-          {:cancel, :invalid_signature_retry_metadata}
-
-        {:error, _} = e ->
-          e
-
-        e ->
-          {:error, e}
-      end
+    result = signature_retry_result(errors)
 
     log_signature_retry_rejection(result, context)
     result
@@ -337,4 +320,134 @@ defmodule Pleroma.Workers.SignatureRetryWorker do
         "request_path=#{inspect(context[:request_path])}"
     )
   end
+
+  defp maybe_probe_reachability(actor_id) do
+    unless Instances.reachable?(actor_id) do
+      domain = uri_host(actor_id)
+      Oban.insert(Pleroma.Workers.ReachabilityWorker.new(%{"domain" => domain}))
+    end
+  end
+
+  defp signature_retry_result({:forwarded_activity, reason})
+       when reason in [
+              :invalid_forwarded_activity,
+              :invalid_legacy_signature,
+              :invalid_integrity_proof,
+              :non_public_activity,
+              :origin_mismatch
+            ] do
+    {:cancel, reason}
+  end
+
+  defp signature_retry_result({:error, {:http, status} = reason})
+       when status in @terminal_http_statuses do
+    {:cancel, reason}
+  end
+
+  defp signature_retry_result({:error, {:content_type, _} = reason}) do
+    {:cancel, reason}
+  end
+
+  defp signature_retry_result({:error, :not_found} = reason) do
+    {:cancel, reason}
+  end
+
+  defp signature_retry_result({:error, :forbidden} = reason) do
+    {:cancel, reason}
+  end
+
+  defp signature_retry_result({:error, {:user_active, false} = reason}) do
+    {:cancel, reason}
+  end
+
+  defp signature_retry_result({:error, {:validate, {:error, _changeset} = reason}}) do
+    {:cancel, reason}
+  end
+
+  defp signature_retry_result({:error, :already_present}) do
+    {:cancel, :already_present}
+  end
+
+  defp signature_retry_result({:error, {:reject, _} = reason}) do
+    {:cancel, reason}
+  end
+
+  defp signature_retry_result({:signature_actor, {:error, reason}} = error) do
+    if transient_actor_lookup_error?(reason) do
+      {:error, error}
+    else
+      {:cancel, :invalid_signature}
+    end
+  end
+
+  defp signature_retry_result({:inbox_recipient, {:error, reason}}) do
+    {:cancel, reason}
+  end
+
+  defp signature_retry_result({:signature, false}) do
+    {:cancel, :invalid_signature}
+  end
+
+  defp signature_retry_result({:same_actor, false}) do
+    {:cancel, :actor_signature_mismatch}
+  end
+
+  defp signature_retry_result({:host_header, false}) do
+    {:cancel, :host_header_mismatch}
+  end
+
+  defp signature_retry_result({:error, :origin_containment_failed}) do
+    {:cancel, :origin_containment_failed}
+  end
+
+  defp signature_retry_result({:error, :error}) do
+    {:cancel, :opaque_incoming_failure}
+  end
+
+  defp signature_retry_result({:error, {:side_effects, {:error, :no_object_actor}} = reason}) do
+    {:cancel, reason}
+  end
+
+  defp signature_retry_result(:missing_signature_retry_metadata) do
+    {:cancel, :missing_signature_retry_metadata}
+  end
+
+  defp signature_retry_result({:error, :invalid_inbox_digest_context}) do
+    {:cancel, :invalid_inbox_digest_context}
+  end
+
+  defp signature_retry_result({:error, :invalid_signature_retry_metadata}) do
+    {:cancel, :invalid_signature_retry_metadata}
+  end
+
+  # The job cannot authenticate this delivery while the peer certificate is
+  # rejected. Preserve the TLS reason and let the transport report the refusal.
+  defp signature_retry_result({:error, {:tls_alert, _detail} = reason} = error) do
+    if Churn.terminal_transport_error?(reason), do: {:cancel, reason}, else: error
+  end
+
+  defp signature_retry_result({:error, _} = e) do
+    e
+  end
+
+  defp signature_retry_result(e) do
+    {:error, e}
+  end
+
+  # An unresolvable signing actor is not proof that the signature is bad. Only
+  # these bounded fetch failures may be retried; bad keys and 4xx responses
+  # still terminate without giving unauthenticated senders a refresh loop.
+  defp transient_actor_lookup_error?({:error, reason}),
+    do: transient_actor_lookup_error?(reason)
+
+  defp transient_actor_lookup_error?({:http, status})
+       when status in [408, 425, 429] or status in 500..599,
+       do: true
+
+  defp transient_actor_lookup_error?({:tls_alert, {:handshake_failure, _}}), do: true
+
+  defp transient_actor_lookup_error?(reason),
+    do: reason in @transient_actor_lookup_errors
 end
+
+# end of signature_retry_worker.ex

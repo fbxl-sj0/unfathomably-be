@@ -1,6 +1,16 @@
+# Project: Unfathomably BE staff HTTP authorization
+# File: ensure_privileged_plug.ex
+# Purpose: Enforce the shared local active-account staff privilege policy.
+# Responsibilities: Request rejection and the public staff assignment check.
+# This file does not own policy configuration, OAuth scopes, or report storage.
+#
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+
+# Unfathomably moderation: ensure_privileged_plug.ex
+# Shares runtime staff privilege checks between request authorization and
+# moderation assignment. OAuth scopes and report persistence belong elsewhere.
 
 defmodule Pleroma.Web.Plugs.EnsurePrivilegedPlug do
   @moduledoc """
@@ -9,8 +19,8 @@ defmodule Pleroma.Web.Plugs.EnsurePrivilegedPlug do
   import Pleroma.Web.TranslationHelpers
   import Plug.Conn
 
-  alias Pleroma.Config
   alias Pleroma.User
+  alias Pleroma.User.Privileges
 
   def init(options) do
     options
@@ -23,11 +33,14 @@ defmodule Pleroma.Web.Plugs.EnsurePrivilegedPlug do
   end
 
   def call(
-        %{assigns: %{user: %User{is_admin: is_admin, is_moderator: is_moderator}}} = conn,
+        %{
+          assigns: %{
+            user: %User{} = user
+          }
+        } = conn,
         privilege
       ) do
-    if (is_admin and privilege in Config.get([:instance, :admin_privileges])) or
-         (is_moderator and privilege in Config.get([:instance, :moderator_privileges])) do
+    if privileged?(user, privilege) do
       conn
     else
       conn
@@ -41,4 +54,10 @@ defmodule Pleroma.Web.Plugs.EnsurePrivilegedPlug do
     |> render_error(:forbidden, "User isn't privileged.")
     |> halt()
   end
+
+  @doc "Checks the same runtime privilege policy used by staff request authorization."
+  @spec privileged?(User.t(), atom()) :: boolean()
+  def privileged?(user, privilege), do: Privileges.permitted?(user, privilege)
 end
+
+# End of ensure_privileged_plug.ex

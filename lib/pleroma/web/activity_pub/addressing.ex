@@ -1,6 +1,9 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: addressing.ex, Unfathomably audience and mention separation.
+# Keep delivery/group/quote addresses separate from intentional human mentions.
+# Does not fetch unknown actors, authorize activities or publish deliveries.
 
 defmodule Pleroma.Web.ActivityPub.Addressing do
   @moduledoc """
@@ -86,16 +89,26 @@ defmodule Pleroma.Web.ActivityPub.Addressing do
     end
   end
 
-  def filter_implicit_mention_ap_ids(ap_ids, object) when is_list(ap_ids) do
-    Enum.reject(ap_ids, &suppress_implicit_mention_ap_id?(&1, object))
+  def filter_implicit_mention_ap_ids([_ | _] = ap_ids, object) when is_list(ap_ids) do
+    # Every recipient shares the same stored reply and quote context. Resolve
+    # each address once and inspect that context once for the whole status.
+    users =
+      ap_ids
+      |> Enum.uniq()
+      |> Map.new(&{&1, User.get_cached_by_ap_id(&1)})
+
+    filter_implicit_mention_ap_ids(ap_ids, object, users)
   end
 
   def filter_implicit_mention_ap_ids(_, _object), do: []
+
+  def filter_implicit_mention_ap_ids([], _object, _users), do: []
 
   def filter_implicit_mention_ap_ids(ap_ids, object, users)
       when is_list(ap_ids) and is_map(users) do
     group_reply? = group_reply_context?(object)
     replied_to_actor = if group_reply?, do: replied_to_actor(object)
+    quoted_actor = quoted_actor(object)
 
     Enum.reject(ap_ids, fn
       ap_id when is_binary(ap_id) ->
@@ -105,6 +118,9 @@ defmodule Pleroma.Web.ActivityPub.Addressing do
 
           %User{ap_id: ^replied_to_actor} when group_reply? ->
             true
+
+          %User{ap_id: ^quoted_actor} when is_binary(quoted_actor) ->
+            not explicitly_mentioned?(quoted_actor, object)
 
           _ ->
             false
@@ -128,6 +144,32 @@ defmodule Pleroma.Web.ActivityPub.Addressing do
 
   def addressed_group_ap_ids(_), do: []
 
+  # Creation can infer a group from a mention or link. An edit must not turn a
+  # newly written reference into a new publication destination. Use only the
+  # explicit stored/wire context when validating and fanning out Updates.
+  def destination_group_ap_ids(object) when is_map(object) do
+    object
+    |> internal_group_ap_ids()
+    |> Kernel.++(audience_ap_ids(object))
+    |> Kernel.++(recipient_group_ap_ids(object))
+    |> Kernel.++(target_group_ap_ids(object))
+    |> Kernel.++(actor_group_ap_ids(object))
+    |> Kernel.++(attributed_to_group_ap_ids(object))
+    |> Kernel.++(nested_destination_group_ap_ids(object))
+    |> Enum.filter(&group_actor_ap_id?/1)
+    |> Enum.uniq()
+  end
+
+  def destination_group_ap_ids(_), do: []
+
+  defp nested_destination_group_ap_ids(%{"object" => object}) when is_map(object),
+    do: destination_group_ap_ids(object)
+
+  defp nested_destination_group_ap_ids(%{"object" => objects}) when is_list(objects),
+    do: Enum.flat_map(objects, &destination_group_ap_ids/1)
+
+  defp nested_destination_group_ap_ids(_), do: []
+
   def group_addressing_context?(object) when is_map(object) do
     object
     |> group_context_ap_ids()
@@ -139,19 +181,56 @@ defmodule Pleroma.Web.ActivityPub.Addressing do
   def suppress_implicit_mention_user?(%User{actor_type: "Group"}, _object), do: true
 
   def suppress_implicit_mention_user?(%User{ap_id: ap_id}, object) when is_binary(ap_id) do
-    group_reply_context?(object) and ap_id == replied_to_actor(object)
+    (group_reply_context?(object) and ap_id == replied_to_actor(object)) or
+      (ap_id == quoted_actor(object) and not explicitly_mentioned?(ap_id, object))
   end
 
   def suppress_implicit_mention_user?(_, _), do: false
 
-  defp suppress_implicit_mention_ap_id?(ap_id, object) when is_binary(ap_id) do
-    case User.get_cached_by_ap_id(ap_id) do
-      %User{} = user -> suppress_implicit_mention_user?(user, object)
+  # A quote author can receive delivery without having been mentioned. Inspect
+  # only the cached quoted object and intentional tags/text, never fetch during
+  # status rendering. This also preserves a tag added by optional ForceMention.
+  defp quoted_actor(object) when is_map(object) do
+    target =
+      object["quoteUrl"] || object["quoteUri"] || object["_misskey_quote"] || object["quote"]
+
+    with target when is_binary(target) <- reply_target_id(target),
+         %Object{data: %{"actor" => actor}} when is_binary(actor) <-
+           Object.normalize(target, fetch: false) do
+      actor
+    else
+      _ -> nil
+    end
+  end
+
+  defp quoted_actor(_), do: nil
+
+  defp explicitly_mentioned?(ap_id, object) do
+    explicit_tag_mention?(ap_id, object["tag"]) or
+      explicit_content_mention?(ap_id, object["content"])
+  end
+
+  defp explicit_tag_mention?(ap_id, tags) do
+    tags
+    |> List.wrap()
+    |> Enum.any?(fn
+      %{"type" => "Mention", "href" => ^ap_id} -> true
+      _ -> false
+    end)
+  end
+
+  defp explicit_content_mention?(ap_id, content) when is_binary(content) do
+    with {:ok, fragment} <- Floki.parse_fragment(content) do
+      fragment
+      |> Floki.find("a.mention[href]")
+      |> Floki.attribute("href")
+      |> Enum.member?(ap_id)
+    else
       _ -> false
     end
   end
 
-  defp suppress_implicit_mention_ap_id?(_, _), do: false
+  defp explicit_content_mention?(_ap_id, _content), do: false
 
   defp put_audience(object, [group_ap_id]) do
     Map.put(object, "audience", group_ap_id)
@@ -355,3 +434,5 @@ defmodule Pleroma.Web.ActivityPub.Addressing do
   defp reply_target_id([value | _]), do: reply_target_id(value)
   defp reply_target_id(_), do: nil
 end
+
+# end of addressing.ex

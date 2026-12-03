@@ -136,6 +136,34 @@ defmodule Pleroma.FormatterTest do
       assert user.nickname == "lain@lain.com"
     end
 
+    test "matches remote mentions with an IDN domain" do
+      nickname = "arnt@grå.org"
+      remote_user = insert(:user, %{nickname: nickname, local: false})
+
+      {_text, mentions, []} = Formatter.linkify("Hello @#{nickname}")
+
+      assert {"@#{nickname}", remote_user} in mentions
+    end
+
+    test "matches remote mentions with a CJK IDN domain" do
+      nickname = "user@慕田峪长城.网址"
+      remote_user = insert(:user, %{nickname: nickname, local: false})
+
+      {_text, mentions, []} = Formatter.linkify("Hello @#{nickname}")
+
+      assert {"@#{nickname}", remote_user} in mentions
+    end
+
+    test "links Cyrillic and Japanese IDN URLs without truncating the hostname" do
+      urls = ["https://универсальное-принятие-тест.москва", "https://どこでもつかえる.みんな"]
+
+      Enum.each(urls, fn url ->
+        {linked_text, [], []} = Formatter.linkify(url)
+
+        assert linked_text =~ ~s(href="#{url}")
+      end)
+    end
+
     test "gives a replacement for user links, using local nicknames in user links text" do
       text = "@gsimg According to @archa_eme_, that is @daggsy. Also hello @archaeme@archae.me"
       gsimg = insert(:user, %{nickname: "gsimg"})

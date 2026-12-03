@@ -1,0 +1,193 @@
+{
+  "schema": 1,
+  "roots": {
+    "be": "..",
+    "fe": "../../unfathomably-fe"
+  },
+  "jobs": [
+    {
+      "id": "browser-evidence",
+      "kind": "test",
+      "root": "be",
+      "profiles": [
+        "infrastructure"
+      ],
+      "needs": [],
+      "inputs": [
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-runner.cjs"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-contract.cjs"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-browser-evidence.cjs"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-flat-tap.cjs"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-browser-evidence.test.cjs"
+        }
+      ],
+      "command": [
+        "@node",
+        "--test",
+        "--test-concurrency=1",
+        "--test-reporter=tap",
+        "build_scripts/qualification-browser-evidence.test.cjs"
+      ],
+      "reports": [],
+      "checks": [
+        {
+          "type": "tap",
+          "inventory": {
+            "root": "be",
+            "path": "build_scripts/qualification-browser-inventory.json",
+            "suite": "browser-evidence"
+          }
+        }
+      ],
+      "timeoutMs": 30000
+    },
+    {
+      "id": "flat-tap",
+      "kind": "test",
+      "root": "be",
+      "profiles": [
+        "infrastructure"
+      ],
+      "needs": [],
+      "inputs": [
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-runner.cjs"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-contract.cjs"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-browser-evidence.cjs"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-flat-tap.cjs"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-flat-tap.test.cjs"
+        }
+      ],
+      "command": [
+        "@node",
+        "--test",
+        "--test-concurrency=1",
+        "--test-reporter=tap",
+        "build_scripts/qualification-flat-tap.test.cjs"
+      ],
+      "reports": [],
+      "checks": [
+        {
+          "type": "tap",
+          "inventory": {
+            "root": "be",
+            "path": "build_scripts/qualification-flat-tap-inventory.json",
+            "suite": "flat-tap"
+          }
+        }
+      ],
+      "timeoutMs": 30000
+    },
+    {
+      "id": "page-plan",
+      "kind": "test",
+      "root": "fe",
+      "profiles": [
+        "infrastructure"
+      ],
+      "needs": [],
+      "inputs": [
+        {
+          "root": "fe",
+          "path": "scripts/audit-page-plan.mjs"
+        },
+        {
+          "root": "fe",
+          "path": "scripts/audit-page-plan.test.mjs"
+        }
+      ],
+      "command": [
+        "@node",
+        "--test",
+        "--test-concurrency=1",
+        "--test-reporter=tap",
+        "scripts/audit-page-plan.test.mjs"
+      ],
+      "reports": [],
+      "checks": [
+        {
+          "type": "tap",
+          "inventory": {
+            "root": "fe",
+            "path": "scripts/qualification-page-plan-inventory.json",
+            "suite": "page-plan"
+          }
+        }
+      ],
+      "timeoutMs": 30000
+    },
+    {
+      "id": "matrix-selection",
+      "kind": "test",
+      "root": "be",
+      "profiles": [
+        "matrix-selection"
+      ],
+      "needs": [],
+      "cache": false,
+      "inputs": [
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-matrix-selection.test.sh"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/unfathomably-federation-selection.sh"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/unfathomably-wide-federation-smoke.sh"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/unfathomably-release-gate.sh"
+        }
+      ],
+      "command": [
+        "bash",
+        "build_scripts/qualification-matrix-selection.test.sh"
+      ],
+      "reports": [],
+      "checks": [
+        {
+          "type": "tap",
+          "tapFormat": "flat",
+          "inventory": {
+            "root": "be",
+            "path": "build_scripts/qualification-matrix-selection-inventory.json",
+            "suite": "matrix-selection"
+          }
+        }
+      ],
+      "timeoutMs": 60000
+    }
+  ],
+  "releaseJobs": []
+}

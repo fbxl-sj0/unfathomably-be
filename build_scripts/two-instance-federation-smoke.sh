@@ -88,6 +88,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 IMAGE="${UNFATHOMABLY_SMOKE_IMAGE:-${SMOKE_IMAGE:-unfathomably-elixir-smoke:otp29}}"
+# Keep each disposable VM bounded even if the container sees host CPU topology.
+# Callers can deliberately choose another budget without rebuilding the image.
+ERL_FLAGS="${SMOKE_ERL_FLAGS:-${ERL_FLAGS:-+S 2:2 +SDcpu 1 +SDio 1}}"
 PREFIX="${SMOKE_PREFIX:-unfathomably-pair-smoke}"
 NETWORK="${SMOKE_NETWORK:-$PREFIX-net}"
 NETWORK_SUBNET="${SMOKE_NETWORK_SUBNET:-}"
@@ -96,11 +99,15 @@ A_CONTAINER="${PREFIX}-a"
 B_CONTAINER="${PREFIX}-b"
 A_HOST="${SMOKE_A_HOST:-smoke-a}"
 B_HOST="${SMOKE_B_HOST:-smoke-b}"
+A_ORIGIN="${SMOKE_A_ORIGIN:-http://$A_HOST:4000}"
+B_ORIGIN="${SMOKE_B_ORIGIN:-http://$B_HOST:4000}"
 A_PORT="${SMOKE_A_PORT:-4611}"
 B_PORT="${SMOKE_B_PORT:-4612}"
 DB_PASSWORD="${SMOKE_DB_PASSWORD:-postgres}"
 PASSWORD="${SMOKE_USER_PASSWORD:-SmokeTest_01}"
 KEEP_SMOKE="${KEEP_SMOKE:-0}"
+BOOTSTRAP_ONLY="${SMOKE_BOOTSTRAP_ONLY:-0}"
+PUBLIC_ORIGINS="${SMOKE_PUBLIC_ORIGINS:-0}"
 WORK_DIR="${SMOKE_WORK_DIR:-}"
 SMOKE_BUILD_HOST_PATH=""
 
@@ -181,7 +188,7 @@ EOF
         return
     fi
 
-    docker rm -f "$A_CONTAINER" "$B_CONTAINER" "$DB_CONTAINER" >/dev/null 2>&1 || true
+    docker rm -f -v "$A_CONTAINER" "$B_CONTAINER" "$DB_CONTAINER" >/dev/null 2>&1 || true
     docker network rm "$NETWORK" >/dev/null 2>&1 || true
     remove_smoke_build_path
     rm -rf "$WORK_DIR"
@@ -192,6 +199,31 @@ trap cleanup EXIT
 require_command docker
 require_command curl
 require_command python3
+
+# Docker aliases stay private. Advertised HTTPS names must retain their real
+# public DNS when a stock peer deliberately refuses private destinations.
+IFS=$'\t' read -r A_PUBLIC_SCHEME A_PUBLIC_HOST A_PUBLIC_PORT A_ORIGIN < <(
+    python3 "$SCRIPT_DIR/unfathomably-smoke-origin.py" "$A_ORIGIN"
+)
+IFS=$'\t' read -r B_PUBLIC_SCHEME B_PUBLIC_HOST B_PUBLIC_PORT B_ORIGIN < <(
+    python3 "$SCRIPT_DIR/unfathomably-smoke-origin.py" "$B_ORIGIN"
+)
+SMOKE_BIND_ADDRESS="$(python3 "$SCRIPT_DIR/unfathomably-smoke-origin.py" --bind "${SMOKE_BIND_ADDRESS:-127.0.0.1}")"
+
+case "$BOOTSTRAP_ONLY:$PUBLIC_ORIGINS" in
+    0:0|0:1|1:0|1:1) ;;
+    *) fail "SMOKE_BOOTSTRAP_ONLY and SMOKE_PUBLIC_ORIGINS must be 0 or 1" ;;
+esac
+
+if [ "$PUBLIC_ORIGINS" = "1" ]; then
+    [ "$A_PUBLIC_SCHEME" = "https" ] && [ "$A_PUBLIC_HOST" != "$A_HOST" ] ||
+        fail "Public smoke A requires HTTPS and a separate private Docker alias"
+    if [ "$BOOTSTRAP_ONLY" = "0" ]; then
+        [ "$B_PUBLIC_SCHEME" = "https" ] && [ "$B_PUBLIC_HOST" != "$B_HOST" ] ||
+            fail "Public smoke B requires HTTPS and a separate private Docker alias"
+    fi
+    [ -z "${SMOKE_EXTRA_CA_CERT:-}" ] || fail "Public smoke must use system-trusted TLS"
+fi
 
 if [ -n "$SMOKE_BUILD_HOST_PATH" ]; then
     remove_smoke_build_path
@@ -243,7 +275,8 @@ message = sys.argv[2]
 
 try:
     helpers = {"any": any, "all": all, "len": len, "str": str, "int": int}
-    ok = bool(eval(expression, {"__builtins__": {}}, {"data": data, **helpers}))
+    namespace = {"__builtins__": {}, "data": data, **helpers}
+    ok = bool(eval(expression, namespace, namespace))
 except Exception as exc:
     print(f"assertion raised: {message}: {exc}", file=sys.stderr)
     sys.exit(1)
@@ -344,9 +377,22 @@ PY
 wait_http() {
     local url="$1"
     local label="$2"
+    local timeout="${SMOKE_STARTUP_TIMEOUT:-600}"
+    local deadline remaining request_timeout
 
-    for _ in $(seq 1 90); do
-        if curl -fsS "$url" >/dev/null 2>&1; then
+    # Cold OTP/Elixir builds can exceed three minutes before Phoenix listens.
+    # Keep a real elapsed-time ceiling and bound each request independently;
+    # an unreachable server must not turn the startup budget into an endless wait.
+    if [[ ! "$timeout" =~ ^[1-9][0-9]*$ ]] || [ "${#timeout}" -gt 4 ] || [ "$timeout" -gt 1800 ]; then
+        fail "SMOKE_STARTUP_TIMEOUT must be an integer from 1 to 1800 seconds"
+        return 1
+    fi
+
+    deadline=$((SECONDS + timeout))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        remaining=$((deadline - SECONDS))
+        request_timeout=$((remaining < 5 ? remaining : 5))
+        if curl --connect-timeout 2 --max-time "$request_timeout" -fsS "$url" >/dev/null 2>&1; then
             return 0
         fi
 
@@ -360,7 +406,7 @@ docker_exec_mix() {
     local container="$1"
     shift
 
-    docker exec -e MIX_ENV=dev -e MIX_BUILD_PATH="$MIX_BUILD_PATH" "$container" bash -lc "cd /work && $*"
+    docker exec -e MIX_ENV=dev -e ERL_FLAGS="$ERL_FLAGS" -e MIX_BUILD_PATH="$MIX_BUILD_PATH" "$container" bash -lc "cd /work && $*"
 }
 
 docker_run_mix() {
@@ -375,10 +421,11 @@ docker_run_mix() {
         -e MIX_HOME=/tmp/mix \
         -e HEX_HOME=/tmp/hex \
         -e MIX_BUILD_PATH="$MIX_BUILD_PATH" \
+        -e ERL_FLAGS="$ERL_FLAGS" \
         -v "$REPO_ROOT:/work" \
         -v "$secret:/work/config/dev.secret.exs:ro" \
         "$IMAGE" \
-        bash -lc "set -euo pipefail; cd /work; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; $*"
+        bash -lc "set -euo pipefail; cd /work; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; if [ -f deps/fast_html/c_src/lexbor/CMakeCache.txt ] && ! grep -Fqx CMAKE_CACHEFILE_DIR:INTERNAL=/work/deps/fast_html/c_src/lexbor deps/fast_html/c_src/lexbor/CMakeCache.txt; then rm -f deps/fast_html/c_src/lexbor/CMakeCache.txt deps/fast_html/c_src/lexbor/liblexbor_static.a deps/fast_html/priv/fasthtml_worker; rm -rf deps/fast_html/c_src/lexbor/CMakeFiles; fi; if find deps/fast_html/c_src/lexbor/CMakeFiles/lexbor_static.dir -type f -name '*.o' -empty -print -quit 2>/dev/null | grep -q .; then rm -f deps/fast_html/c_src/lexbor/CMakeCache.txt deps/fast_html/c_src/lexbor/liblexbor_static.a deps/fast_html/priv/fasthtml_worker; rm -rf deps/fast_html/c_src/lexbor/CMakeFiles; fi; mix deps.get >/dev/null; $*"
 }
 
 write_create_user_script() {
@@ -431,6 +478,18 @@ write_secret() {
     local database="$4"
     local uploads="$5"
     local static_dir="$6"
+    local origin="${7:-http://$host:4000}"
+    local public_scheme public_host public_port public_origin
+    local skip_thread_containment=true sign_object_fetches=false
+
+    if [ "$PUBLIC_ORIGINS" = "1" ]; then
+        skip_thread_containment=false
+        sign_object_fetches=true
+    fi
+
+    IFS=$'\t' read -r public_scheme public_host public_port public_origin < <(
+        python3 "$SCRIPT_DIR/unfathomably-smoke-origin.py" "$origin"
+    )
 
     local secret_key_base
     local signing_salt
@@ -456,7 +515,7 @@ config :pleroma, Pleroma.Web.Endpoint,
     port: 4000,
     protocol_options: [max_request_line_length: 8192, max_header_value_length: 8192]
   ],
-  url: [scheme: "http", host: "$host", port: 4000],
+  url: [scheme: "$public_scheme", host: "$public_host", port: $public_port],
   secret_key_base: "$secret_key_base",
   live_view: [signing_salt: "$signing_salt"],
   code_reloader: false,
@@ -475,19 +534,37 @@ config :pleroma, Pleroma.Repo,
 config :pleroma, :instance,
   name: "$instance_name",
   description: "$instance_name disposable federation smoke instance",
-  email: "admin@$host",
-  notify_email: "noreply@$host",
-  domain: "$host",
+  email: "admin@$public_host",
+  notify_email: "noreply@$public_host",
+  domain: "$public_host",
   federating: true,
   registrations_open: true,
   account_approval_required: false,
   external_user_synchronization: true,
-  skip_thread_containment: true,
+  skip_thread_containment: $skip_thread_containment,
   static_dir: "$static_dir"
 
 config :pleroma, :activitypub,
-  sign_object_fetches: false,
+  sign_object_fetches: $sign_object_fetches,
   follow_handshake_timeout: 5_000
+
+config :pleroma, :http,
+  private_address_allowlist: [
+    "$A_HOST",
+    "$B_HOST",
+    "smoke-a.test",
+    "smoke-b.test",
+    "lemmy-smoke",
+    "mbin-smoke",
+    "mbin-smoke.test",
+    "nodebb-smoke",
+    "nodebb-smoke.test",
+    "piefed-smoke",
+    "piefed-smoke.test",
+    "peertube-smoke",
+    "pixelfed-smoke",
+    "vervis-smoke"
+  ]
 
 config :pleroma, Pleroma.Uploaders.Local, uploads: "$uploads"
 
@@ -497,6 +574,13 @@ config :pleroma, :rich_media, enabled: false
 
 config :logger, :console, level: :warning, format: "[\$level] \$message\\n"
 EOF
+
+    if [ "$PUBLIC_ORIGINS" = "1" ]; then
+        printf '\nconfig :pleroma, :http, private_address_allowlist: []\n' >>"$file"
+        # Stock peers can intentionally prohibit cross-origin image embedding.
+        # Exercise the real media proxy, not a browser-policy exception.
+        printf 'config :pleroma, :media_proxy, enabled: true\n' >>"$file"
+    fi
 }
 
 prepare_database() {
@@ -513,10 +597,11 @@ prepare_database() {
         -e MIX_HOME=/tmp/mix \
         -e HEX_HOME=/tmp/hex \
         -e MIX_BUILD_PATH="$MIX_BUILD_PATH" \
+        -e ERL_FLAGS="$ERL_FLAGS" \
         -v "$REPO_ROOT:/work" \
         -v "$secret:/work/config/dev.secret.exs:ro" \
         "$IMAGE" \
-        bash -lc 'set -euo pipefail; cd /work; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; mix compile >/dev/null; mix pleroma.ecto.migrate --migrations-path /work/priv/repo/migrations'
+        bash -lc 'set -euo pipefail; cd /work; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; rm -f deps/fast_html/c_src/lexbor/CMakeCache.txt; rm -rf deps/fast_html/c_src/lexbor/CMakeFiles; mix deps.get >/dev/null; mix compile >/dev/null; mix pleroma.ecto.migrate --migrations-path /work/priv/repo/migrations'
 }
 
 start_instance() {
@@ -524,10 +609,25 @@ start_instance() {
     local alias="$2"
     local port="$3"
     local secret="$4"
+    local publish_args=(-p "127.0.0.1:$port:4000")
+
+    if [ "${SMOKE_BIND_ADDRESS:-127.0.0.1}" != "127.0.0.1" ]; then
+        publish_args+=(-p "$SMOKE_BIND_ADDRESS:$port:4000")
+    fi
+
+    local test_peers="smoke-a,smoke-b,mbin-smoke.test"
+    local test_origins="${SMOKE_TEST_PRIVATE_FEDERATION_PEER_ORIGINS:-http://$A_HOST:4000,http://$B_HOST:4000}"
     local ca_args=()
 
+    if [ "$PUBLIC_ORIGINS" = "0" ]; then
+        ca_args+=(
+            -e "UNFATHOMABLY_TEST_PRIVATE_FEDERATION_PEERS=$test_peers"
+            -e "UNFATHOMABLY_TEST_PRIVATE_FEDERATION_PEER_ORIGINS=$test_origins"
+        )
+    fi
+
     if [ -n "${SMOKE_EXTRA_CA_CERT:-}" ]; then
-        ca_args=(
+        ca_args+=(
             -e SSL_CERT_FILE=/tmp/smoke-extra-ca.pem
             -v "$SMOKE_EXTRA_CA_CERT:/tmp/smoke-extra-ca.pem:ro"
         )
@@ -538,16 +638,17 @@ start_instance() {
         --hostname "$alias" \
         --network "$NETWORK" \
         --network-alias "$alias" \
-        -p "127.0.0.1:$port:4000" \
+        "${publish_args[@]}" \
         -e MIX_ENV=dev \
         -e MIX_HOME=/tmp/mix \
         -e HEX_HOME=/tmp/hex \
         -e MIX_BUILD_PATH="$MIX_BUILD_PATH" \
+        -e ERL_FLAGS="$ERL_FLAGS" \
         "${ca_args[@]}" \
         -v "$REPO_ROOT:/work" \
         -v "$secret:/work/config/dev.secret.exs:ro" \
         "$IMAGE" \
-        bash -lc 'set -euo pipefail; cd /work; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; mix compile >/dev/null; exec mix phx.server' \
+        bash -lc 'set -euo pipefail; cd /work; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; rm -f deps/fast_html/c_src/lexbor/CMakeCache.txt; rm -rf deps/fast_html/c_src/lexbor/CMakeFiles; mix deps.get >/dev/null; mix compile >/dev/null; exec mix phx.server' \
         >/dev/null
 }
 
@@ -574,13 +675,14 @@ create_users() {
         -e MIX_HOME=/tmp/mix \
         -e HEX_HOME=/tmp/hex \
         -e MIX_BUILD_PATH="$MIX_BUILD_PATH" \
+        -e ERL_FLAGS="$ERL_FLAGS" \
         -e SMOKE_PASSWORD="$PASSWORD" \
         -e SMOKE_USERS="$users" \
         -v "$REPO_ROOT:/work" \
         -v "$secret:/work/config/dev.secret.exs:ro" \
         -v "$WORK_DIR/create_smoke_user.exs:/tmp/create_smoke_user.exs:ro" \
         "$IMAGE" \
-        bash -lc 'set -euo pipefail; cd /work; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; mix compile >/dev/null; mix run /tmp/create_smoke_user.exs >/dev/null'
+        bash -lc 'set -euo pipefail; cd /work; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; rm -f deps/fast_html/c_src/lexbor/CMakeCache.txt; rm -rf deps/fast_html/c_src/lexbor/CMakeFiles; mix deps.get >/dev/null; mix compile >/dev/null; mix run /tmp/create_smoke_user.exs >/dev/null'
 }
 
 create_token() {
@@ -612,7 +714,7 @@ create_token() {
 }
 
 step "Cleaning any previous smoke containers"
-docker rm -f "$A_CONTAINER" "$B_CONTAINER" "$DB_CONTAINER" >/dev/null 2>&1 || true
+docker rm -f -v "$A_CONTAINER" "$B_CONTAINER" "$DB_CONTAINER" >/dev/null 2>&1 || true
 docker network rm "$NETWORK" >/dev/null 2>&1 || true
 mkdir -p "$WORK_DIR/a/uploads" "$WORK_DIR/a/static" "$WORK_DIR/b/uploads" "$WORK_DIR/b/static"
 
@@ -658,8 +760,24 @@ docker exec "$DB_CONTAINER" pg_isready -U postgres >/dev/null 2>&1 ||
 
 A_SECRET="$WORK_DIR/a/dev.secret.exs"
 B_SECRET="$WORK_DIR/b/dev.secret.exs"
-write_secret "$A_SECRET" "Unfathomably Smoke A" "$A_HOST" "pleroma_smoke_a" "$WORK_DIR/a/uploads" "$WORK_DIR/a/static"
-write_secret "$B_SECRET" "Unfathomably Smoke B" "$B_HOST" "pleroma_smoke_b" "$WORK_DIR/b/uploads" "$WORK_DIR/b/static"
+write_secret "$A_SECRET" "Unfathomably Smoke A" "$A_HOST" "pleroma_smoke_a" "$WORK_DIR/a/uploads" "$WORK_DIR/a/static" "$A_ORIGIN"
+write_secret "$B_SECRET" "Unfathomably Smoke B" "$B_HOST" "pleroma_smoke_b" "$WORK_DIR/b/uploads" "$WORK_DIR/b/static" "$B_ORIGIN"
+
+# Peer-specific lanes need a ready authenticated backend, not another complete
+# pair baseline. This explicit mode never emits the pair's acceptance result.
+if [ "$BOOTSTRAP_ONLY" = "1" ]; then
+    step "Preparing single smoke backend (bootstrap only)"
+    prepare_database "pleroma_smoke_a" "$A_SECRET"
+    write_create_user_script
+    create_users "a" "$A_SECRET" "alice" "alice@$A_PUBLIC_HOST"
+    start_instance "$A_CONTAINER" "$A_HOST" "$A_PORT" "$A_SECRET"
+    A_BASE="http://127.0.0.1:$A_PORT"
+    wait_http "$A_BASE/api/v1/instance" "bootstrap instance A"
+    BOOTSTRAP_TOKEN="$(create_token "$A_BASE" "alice")"
+    http_json GET "$A_BASE/api/v1/accounts/verify_credentials" "$BOOTSTRAP_TOKEN" 200 >/dev/null
+    printf 'BACKEND_BOOTSTRAP_RESULT ready=1 pair_baseline_tested=0 public_origins=%s\n' "$PUBLIC_ORIGINS"
+    exit 0
+fi
 
 step "Migrating both smoke databases"
 prepare_database "pleroma_smoke_a" "$A_SECRET"
@@ -703,8 +821,8 @@ THIRDA_ID="$(json_get "$THIRDA_ACCOUNT" id)"
 BOB_ID="$(json_get "$BOB_ACCOUNT" id)"
 
 step "Checking discovery endpoints"
-ALICE_WEBFINGER_RESOURCE="$(urlencode "acct:alice@$A_HOST")"
-BOB_WEBFINGER_RESOURCE="$(urlencode "acct:bob@$B_HOST")"
+ALICE_WEBFINGER_RESOURCE="$(urlencode "acct:alice@$A_PUBLIC_HOST")"
+BOB_WEBFINGER_RESOURCE="$(urlencode "acct:bob@$B_PUBLIC_HOST")"
 http_json GET "$A_BASE/.well-known/webfinger?resource=$ALICE_WEBFINGER_RESOURCE" "" 200 >/dev/null
 http_json GET "$B_BASE/.well-known/webfinger?resource=$BOB_WEBFINGER_RESOURCE" "" 200 >/dev/null
 http_json GET "$A_BASE/nodeinfo/2.1.json" "" 200 >/dev/null

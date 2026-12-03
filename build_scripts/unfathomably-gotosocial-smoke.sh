@@ -64,6 +64,12 @@ GTS_LOOKUP_BE_BY_ACTOR_URL="${GTS_LOOKUP_BE_BY_ACTOR_URL:-0}"
 GTS_EMPTY_POST_JSON="${GTS_EMPTY_POST_JSON:-0}"
 GTS_FORM_URLENCODE="${GTS_FORM_URLENCODE:-0}"
 SMOKE_TLS="${SMOKE_TLS:-0}"
+# Opt-in for a pre-staged, physically offline disposable Docker host.
+# Image pins, memory caps and host firewall remain the runner's responsibility.
+SMOKE_OFFLINE_DEPS="${SMOKE_OFFLINE_DEPS:-0}"
+SMOKE_INTERNAL_NETWORK="${SMOKE_INTERNAL_NETWORK:-0}"
+SMOKE_MIX_HOME="${SMOKE_MIX_HOME:-/tmp/mix}"
+SMOKE_HEX_HOME="${SMOKE_HEX_HOME:-/tmp/hex}"
 BE_FEDERATION_SCHEME="${BE_FEDERATION_SCHEME:-http}"
 BE_FEDERATION_PORT="${BE_FEDERATION_PORT:-80}"
 
@@ -73,10 +79,11 @@ NGINX_IMAGE="${NGINX_IMAGE:-nginx:1.27-alpine}"
 GTS_IMAGE="${GTS_IMAGE:-superseriousbusiness/gotosocial:latest}"
 PASSWORD="${SMOKE_PASSWORD:-correct horse battery staple 12345}"
 KEEP_CONTAINERS="${KEEP_CONTAINERS:-0}"
+BE_STARTUP_TIMEOUT_SECONDS="${BE_STARTUP_TIMEOUT_SECONDS:-420}"
 WORK_DIR="${SMOKE_WORK_DIR:-}"
 
 if [ -z "$WORK_DIR" ]; then
-    WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/unfathomably-gotosocial-smoke.XXXXXX")"
+    WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/${PREFIX}.XXXXXX")"
 fi
 
 SMOKE_TLS_DIR="${SMOKE_TLS_DIR:-$WORK_DIR/tls}"
@@ -86,6 +93,7 @@ BE_CACHE_KEY="$(printf '%s' "$BE_ROOT" | cksum | cut -d ' ' -f 1)"
 BE_CACHE_ROOT="${UNFATHOMABLY_SMOKE_CACHE_ROOT:-${TMPDIR:-/tmp}/unfathomably-smoke-build-cache-$(id -u)-$BE_CACHE_KEY}"
 BE_DEPS_CACHE="$BE_CACHE_ROOT/deps"
 BE_BUILD_CACHE="$BE_CACHE_ROOT/_build"
+BE_SOURCE_MOUNTS=()
 
 BE_SECRET="$WORK_DIR/be/dev.secret.exs"
 BE_UPLOADS="$WORK_DIR/be/uploads"
@@ -103,7 +111,7 @@ fail() {
     exit 1
 }
 
-cleanup() {
+base_cleanup() {
     local incoming_status="$?"
     local status="${1:-$incoming_status}"
 
@@ -112,7 +120,7 @@ cleanup() {
         exit "$status"
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$GTS_PROXY_CONTAINER" \
         "$GTS_CONTAINER" \
         "$BE_PROXY_CONTAINER" \
@@ -127,10 +135,17 @@ cleanup() {
             sh -c 'find /source -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +' >/dev/null 2>&1 || true
     fi
 
-    normalize_be_cache_permissions
+    # Early prerequisite failures can reach this trap before helper definitions.
+    if declare -F normalize_be_cache_permissions >/dev/null 2>&1; then
+        normalize_be_cache_permissions
+    fi
 
     rm -rf "$WORK_DIR"
     exit "$status"
+}
+
+cleanup() {
+    base_cleanup "$@"
 }
 
 trap cleanup EXIT
@@ -142,6 +157,73 @@ require_command() {
 require_command curl
 require_command docker
 require_command python3
+
+case "$SMOKE_OFFLINE_DEPS:$SMOKE_INTERNAL_NETWORK" in
+    [01]:[01]) ;;
+    *) fail "SMOKE_OFFLINE_DEPS and SMOKE_INTERNAL_NETWORK must be 0 or 1" ;;
+esac
+MIX_DEPENDENCY_SETUP='mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get; '
+if [ "$SMOKE_OFFLINE_DEPS" = "1" ]; then
+    MIX_DEPENDENCY_SETUP='HEX_OFFLINE=1 mix deps; '
+fi
+if [ "$SMOKE_INTERNAL_NETWORK" = "1" ]; then
+    require_command nsenter
+    [ "$(id -u)" = "0" ] || fail "Internal API transport requires root on the disposable host"
+    for interface in /sys/class/net/*; do
+        [ ! -e "$interface/device" ] || fail "Internal mode refuses a host with a physical NIC before starting services"
+    done
+fi
+
+smoke_api_pid() {
+    local container="$1"
+    local running pid mode
+    local interface
+
+    for interface in /sys/class/net/*; do
+        [ ! -e "$interface/device" ] || fail "Internal API transport refuses a host with a physical NIC"
+    done
+    read -r running pid mode < <(docker inspect --format '{{.State.Running}} {{.State.Pid}} {{.HostConfig.NetworkMode}}' "$container")
+    [ "$running" = "true" ] && [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$mode" = "$NETWORK" ] ||
+        fail "API proxy is not running on the expected test network"
+    [ "$(docker network inspect --format '{{.Internal}}' "$NETWORK")" = "true" ] ||
+        fail "Internal API transport requires an internal Docker network"
+    printf '%s\n' "$pid"
+}
+
+curl() {
+    if [ "$SMOKE_INTERNAL_NETWORK" != "1" ]; then
+        command curl "$@"
+        return
+    fi
+    local args=("$@")
+    local index base container pid
+    local matched=0
+    for index in "${!args[@]}"; do
+        case "${args[$index]}" in
+            "$BE_BASE"|"$BE_BASE"/*) base="$BE_BASE"; container="$BE_PROXY_CONTAINER" ;;
+            "$GTS_BASE"|"$GTS_BASE"/*) base="$GTS_BASE"; container="$GTS_PROXY_CONTAINER" ;;
+            http://*|https://*) fail "Internal API transport refuses a URL outside this lane" ;;
+            *) continue ;;
+        esac
+        matched=$((matched + 1))
+        args[$index]="http://127.0.0.1:80${args[$index]#"$base"}"
+    done
+    [ "$matched" = "1" ] || fail "Internal API transport requires exactly one local API URL"
+    pid="$(smoke_api_pid "$container")" || return 1
+    command nsenter --target "$pid" --net curl --noproxy '*' "${args[@]}"
+}
+
+gts_api_python() {
+    if [ "$SMOKE_INTERNAL_NETWORK" != "1" ]; then
+        command python3 - "$@"
+        return
+    fi
+    [ "$1" = "$GTS_BASE" ] || fail "GoToSocial OAuth helper requires this lane's local API"
+    shift
+    local pid
+    pid="$(smoke_api_pid "$GTS_PROXY_CONTAINER")" || return 1
+    command nsenter --target "$pid" --net python3 - http://127.0.0.1:80 "$@"
+}
 
 normalize_be_cache_permissions() {
     if [ ! -f "$BE_CACHE_ROOT/.unfathomably-smoke-cache" ]; then
@@ -171,25 +253,110 @@ normalize_be_cache_permissions() {
 }
 
 prepare_be_run_root() {
+    # A caller-supplied work directory inside the checkout would recursively
+    # archive its own staging output. Refuse it before allocating any files.
+    local source_root run_root
+    source_root="$(realpath "$BE_ROOT")"
+    run_root="$(realpath -m "$BE_RUN_ROOT")"
+    case "$run_root/" in "$source_root/"*) fail "Smoke staging must be outside the source checkout" ;; esac
+
+    # Bind maintained source read-only instead of cloning whole checkouts per
+    # lane. Only small root/config files need writable staging for Mix and the
+    # injected private config. Dependencies and BEAM files remain shared caches.
+    BE_SOURCE_MOUNTS=()
+    local source_dir metadata
+    for source_dir in lib priv test docs vendor restarter build_scripts; do
+        if [ -d "$BE_ROOT/$source_dir" ]; then
+            BE_SOURCE_MOUNTS+=(-v "$BE_ROOT/$source_dir:/work/$source_dir:ro")
+        fi
+    done
+
+    # erlang.mk and Rebar write generated metadata and compiler state beside
+    # their project sources. Stage those vendored projects once per cache,
+    # keeping the maintained checkout read-only and avoiding full clones.
+    python3 - "$BE_ROOT" "$BE_CACHE_ROOT/native-projects" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import sys
+
+source = Path(sys.argv[1]).resolve(strict=True)
+cache = Path(sys.argv[2])
+cache.mkdir(parents=True, exist_ok=True)
+for project in ("cowboy", "cowlib", "gun", "hackney"):
+    original = source / "vendor" / project
+    files = []
+    for directory in ("src", "include", "c_src"):
+        parent = original / directory
+        if parent.exists():
+            for file in sorted(parent.rglob("*")):
+                if file.is_symlink():
+                    raise ValueError("Native source symlinks are not permitted")
+                if file.is_file():
+                    files.append(file)
+    for name in ("Makefile", "erlang.mk", "rebar.config", "rebar.config.script",
+                 "rebar.lock", "LICENSE", "NOTICE", "README.md", "UNFATHOMABLY_PATCHES.md"):
+        file = original / name
+        if file.is_symlink():
+            raise ValueError("Native metadata symlinks are not permitted")
+        if file.is_file():
+            files.append(file)
+    # Cowboy's maintained application descriptor lives in ebin, not src.
+    # Copy only that text descriptor, never generated BEAM files or caches.
+    if project == "cowboy":
+        descriptor = original / "ebin" / "cowboy.app"
+        if descriptor.is_symlink() or not descriptor.is_file():
+            raise ValueError("Cowboy staging requires its maintained application descriptor")
+        files.append(descriptor)
+    if not files or len(files) > 2000 or sum(file.stat().st_size for file in files) > 4 * 1024 * 1024:
+        raise ValueError("Native project staging exceeds its source budget")
+    rows = [{"Path": file.relative_to(original).as_posix(),
+             "SHA256": hashlib.sha256(file.read_bytes()).hexdigest()} for file in files]
+    digest = hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
+    target = cache / project
+    receipt = cache / (project + ".source.json")
+    if target.exists():
+        if target.is_symlink() or not receipt.is_file() or json.loads(receipt.read_text())["Digest"] != digest:
+            raise ValueError("Native source changed; retire only its owned workspace before rebuilding")
+        continue
+    target.mkdir()
+    for file in files:
+        destination = target / file.relative_to(original)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(file, destination)
+    receipt.write_text(json.dumps({"Digest": digest, "Files": rows}))
+PY
+    BE_SOURCE_MOUNTS+=(
+        -v "$BE_CACHE_ROOT/native-projects/cowboy:/work/vendor/cowboy"
+        -v "$BE_CACHE_ROOT/native-projects/cowlib:/work/vendor/cowlib"
+        -v "$BE_CACHE_ROOT/native-projects/gun:/work/vendor/gun"
+        -v "$BE_CACHE_ROOT/native-projects/hackney:/work/vendor/hackney"
+    )
+
     if [ -f "$BE_RUN_ROOT/.unfathomably-smoke-source" ]; then
         return 0
     fi
 
     mkdir -p "$BE_RUN_ROOT"
-    tar \
-        --exclude='./.git' \
-        --exclude='./_build' \
-        --exclude='./deps' \
-        --exclude='./erl_crash.dump' \
-        --exclude='./test/instance/static' \
-        -C "$BE_ROOT" -cf - . | tar -C "$BE_RUN_ROOT" -xf -
+    mkdir -p "$BE_RUN_ROOT/config"
+    for metadata in mix.exs mix.lock .tool-versions .formatter.exs .credo.exs README.md CHANGELOG.md COPYING LICENSE; do
+        if [ -f "$BE_ROOT/$metadata" ]; then
+            cp -p "$BE_ROOT/$metadata" "$BE_RUN_ROOT/$metadata"
+        fi
+    done
+    for metadata in "$BE_ROOT"/config/*.exs; do
+        [ -f "$metadata" ] || continue
+        case "$metadata" in *.secret.exs) continue ;; esac
+        cp -p "$metadata" "$BE_RUN_ROOT/config/"
+    done
 
     mkdir -p "$BE_DEPS_CACHE" "$BE_BUILD_CACHE"
     touch "$BE_CACHE_ROOT/.unfathomably-smoke-cache"
     normalize_be_cache_permissions
 
     for cache_dir in deps _build; do
-        if [ -d "$BE_ROOT/$cache_dir" ]; then
+        if [ "${UNFATHOMABLY_SMOKE_SEED_CACHE:-0}" = 1 ] && [ -d "$BE_ROOT/$cache_dir" ]; then
             cache_target="$BE_CACHE_ROOT/$cache_dir"
 
             if [ -z "$(find "$cache_target" -mindepth 1 -maxdepth 1 -print -quit)" ] &&
@@ -281,6 +448,7 @@ safe_builtins = {
     "isinstance": isinstance,
     "len": len,
     "list": list,
+    "set": set,
     "str": str,
 }
 if not eval(expr, {"__builtins__": safe_builtins}, {"data": data}):
@@ -378,13 +546,68 @@ http_json() {
 }
 
 poll_json_assert() {
-    local command="$1"
-    local expr="$2"
-    local message="$3"
+    local url=""
+    local token=""
+    local expr=""
+    local message=""
     local result=""
+    local request=""
+    local request_command=""
+    local legacy_request="0"
+    local -a request_parts=()
+
+    if [ "$#" -eq 3 ]; then
+        request="$1"
+        expr="$2"
+        message="$3"
+
+        # Older platform adapters pass a shell-style request. Parse it as
+        # argv so URLs and identifiers remain data and are never evaluated.
+        mapfile -d '' request_parts < <(
+            python3 - "$request" <<'SHLEX'
+import shlex
+import sys
+
+for argument in shlex.split(sys.argv[1], posix=True):
+    sys.stdout.buffer.write(argument.encode("utf-8", "surrogateescape") + b"\0")
+SHLEX
+        )
+
+        if [ "${#request_parts[@]}" -eq 0 ]; then
+            fail "Polling request is empty or malformed"
+        fi
+
+        request_command="${request_parts[0]}"
+
+        if [[ ! "$request_command" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]]; then
+            fail "Polling request has an invalid command name"
+        fi
+
+        if [ "$request_command" != "curl" ] &&
+            ! declare -F "$request_command" >/dev/null; then
+            fail "Polling request uses an unsupported command: $request_command"
+        fi
+
+        legacy_request="1"
+    elif [ "$#" -eq 4 ]; then
+        url="$1"
+        token="$2"
+        expr="$3"
+        message="$4"
+    else
+        fail "poll_json_assert expects either 3 or 4 arguments"
+    fi
 
     for _ in $(seq 1 90); do
-        result="$(eval "$command" 2>/dev/null || true)"
+        if [ "$legacy_request" = "1" ]; then
+            if [ "$request_command" = "curl" ]; then
+                result="$(command curl "${request_parts[@]:1}" 2>/dev/null || true)"
+            else
+                result="$("$request_command" "${request_parts[@]:1}" 2>/dev/null || true)"
+            fi
+        else
+            result="$(http_form GET "$url" "$token" 200 2>/dev/null || true)"
+        fi
 
         if [ -n "$result" ] && JSON_INPUT="$result" python3 - "$expr" <<'PY'
 import json
@@ -509,18 +732,42 @@ config :pleroma, :http, private_address_allowlist: ["$GTS_HOST"]
 config :pleroma, :modules, runtime_dir: "$WORK_DIR/runtime-$BE_HOST"
 config :pleroma, Pleroma.ScheduledActivity, daily_user_limit: 1000, total_user_limit: 10000
 EOF
+
+    if [ "${1:-}" = "skip_upload_filters_for_nested_matrix" ]; then
+        cat >>"$BE_SECRET" <<'EOF'
+# The nested matrix CT cannot create the Linux user namespace required by
+# Bubblewrap. Keep production upload filters enabled; this lane tests catalogue
+# federation and cover transfer, not the separately sandboxed media transforms.
+config :pleroma, Pleroma.Upload, filters: []
+EOF
+    fi
 }
 
-write_proxy_configs() {
+base_write_proxy_configs() {
+    local be_request_body_config=""
     local gts_user_agent_header=""
+    local gts_request_body_map=""
+    local gts_request_body_log=""
 
     if [ -n "$GTS_PROXY_USER_AGENT" ]; then
         gts_user_agent_header="        proxy_set_header User-Agent \"$GTS_PROXY_USER_AGENT\";"
     fi
 
+    if [ -n "${BE_CAPTURE_REQUEST_BODY_PATH:-}" ]; then
+        be_request_body_config="map \$request_uri \$captured_be_request_body { default \"\"; \"$BE_CAPTURE_REQUEST_BODY_PATH\" \$request_body; }
+log_format federation_smoke_be_body '\$request \$status date=\"\$http_date\" signature=\"\$http_signature\" body=\"\$captured_be_request_body\"';
+access_log /var/log/nginx/access.log federation_smoke_be_body;"
+    fi
+
+    if [ -n "${GTS_CAPTURE_REQUEST_BODY_PATH:-}" ]; then
+        gts_request_body_map="map \$request_uri \$captured_request_body { default \"\"; \"$GTS_CAPTURE_REQUEST_BODY_PATH\" \$request_body; \"/inbox\" \$request_body; }"
+        gts_request_body_log=' body="$captured_request_body"'
+    fi
+
     mkdir -p "$(dirname "$BE_NGINX_CONF")" "$(dirname "$GTS_NGINX_CONF")"
 
     cat >"$BE_NGINX_CONF" <<EOF
+$be_request_body_config
 server {
     listen 80;
     server_name _;
@@ -560,12 +807,27 @@ EOF
     fi
 
     cat >"$GTS_NGINX_CONF" <<EOF
+map \$http_signature \$has_legacy_signature {
+    default yes;
+    "" no;
+}
+
+map \$http_signature_input \$has_rfc9421_signature {
+    default yes;
+    "" no;
+}
+
+$gts_request_body_map
+log_format federation_smoke '\$remote_addr - \$request \$status legacy=\$has_legacy_signature rfc9421=\$has_rfc9421_signature$gts_request_body_log';
+access_log /var/log/nginx/access.log federation_smoke;
+
 server {
     listen 80;
     server_name _;
 
     location / {
         proxy_pass http://$GTS_APP_HOST:$GTS_APP_PORT;
+        proxy_read_timeout ${GTS_PROXY_READ_TIMEOUT:-60s};
         proxy_http_version 1.1;
         proxy_set_header Host $GTS_HOST;
         proxy_set_header Upgrade \$http_upgrade;
@@ -588,6 +850,7 @@ server {
 
     location / {
         proxy_pass http://$GTS_APP_HOST:$GTS_APP_PORT;
+        proxy_read_timeout ${GTS_PROXY_READ_TIMEOUT:-60s};
         proxy_http_version 1.1;
         proxy_set_header Host $GTS_HOST;
         proxy_set_header Upgrade \$http_upgrade;
@@ -599,6 +862,10 @@ $gts_user_agent_header
 }
 EOF
     fi
+}
+
+write_proxy_configs() {
+    base_write_proxy_configs "$@"
 }
 
 docker_run_mix() {
@@ -623,15 +890,17 @@ docker_run_mix() {
         --name "$name" \
         --network "$NETWORK" \
         -e MIX_ENV=dev \
-        -e MIX_HOME=/tmp/mix \
-        -e HEX_HOME=/tmp/hex \
+        -e MIX_HOME="$SMOKE_MIX_HOME" \
+        -e HEX_HOME="$SMOKE_HEX_HOME" \
         "${tls_args[@]}" \
         -v "$BE_RUN_ROOT:/work" \
+        "${BE_SOURCE_MOUNTS[@]}" \
         -v "$BE_DEPS_CACHE:/work/deps" \
         -v "$BE_BUILD_CACHE:/work/_build" \
         -v "$BE_SECRET:/work/config/dev.secret.exs:ro" \
+        -e "DIAGNOSTIC=${DIAGNOSTIC:-0}" \
         "$IMAGE" \
-        bash -lc "set -euo pipefail; ${tls_setup}cd /work; git config --global --add safe.directory /work >/dev/null 2>&1 || true; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; $*" \
+        bash -lc "set -euo pipefail; ${tls_setup}cd /work; git config --global --add safe.directory /work >/dev/null 2>&1 || true; if ${MIX_DEPENDENCY_SETUP}$*; then :; else status=\$?; for crashdump in /work/rebar3.crashdump /root/rebar3.crashdump /work/deps/*/rebar3.crashdump; do if [ -f \"\$crashdump\" ]; then printf '\\n--- Rebar diagnostic: %s ---\\n' \"\$crashdump\"; cat \"\$crashdump\"; fi; done; exit \"\$status\"; fi" \
         >"$log_file" 2>&1; then
         cat "$log_file" >&2 || true
         fail "mix command failed in $name"
@@ -666,6 +935,21 @@ prepare_database() {
 start_be() {
     local tls_setup=""
     local tls_args=()
+    local docker_security_args=()
+    local be_node_args=()
+
+    # A peer that requires signed fetches can use a local probe attached to
+    # this disposable BE. Other adapters retain a non-distributed backend.
+    if [ -n "${SMOKE_BE_ERL_OPTIONS:-}" ]; then
+        be_node_args+=(-e "ELIXIR_ERL_OPTIONS=$SMOKE_BE_ERL_OPTIONS")
+    fi
+
+    if [ "${SMOKE_BE_PRIVILEGED:-0}" = "1" ]; then
+        # Flohmarkt media uploads need Bubblewrap's nested user and PID
+        # namespaces inside the unprivileged LXC QA runner. Keep the broader
+        # Docker privilege confined to this disposable backend container.
+        docker_security_args+=(--privileged)
+    fi
 
     if [ "$SMOKE_TLS" = "1" ]; then
         tls_args+=(
@@ -682,21 +966,35 @@ start_be() {
         --hostname "$BE_APP_HOST" \
         --network "$NETWORK" \
         --network-alias "$BE_APP_HOST" \
+        "${docker_security_args[@]}" \
+        "${be_node_args[@]}" \
         -e MIX_ENV=dev \
-        -e MIX_HOME=/tmp/mix \
-        -e HEX_HOME=/tmp/hex \
+        -e MIX_HOME="$SMOKE_MIX_HOME" \
+        -e HEX_HOME="$SMOKE_HEX_HOME" \
         "${tls_args[@]}" \
         -v "$BE_RUN_ROOT:/work" \
+        "${BE_SOURCE_MOUNTS[@]}" \
         -v "$BE_DEPS_CACHE:/work/deps" \
         -v "$BE_BUILD_CACHE:/work/_build" \
         -v "$BE_SECRET:/work/config/dev.secret.exs:ro" \
         "$IMAGE" \
-        bash -lc "set -euo pipefail; ${tls_setup}cd /work; git config --global --add safe.directory /work >/dev/null 2>&1 || true; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; exec mix phx.server" \
+        bash -lc "set -euo pipefail; ${tls_setup}cd /work; git config --global --add safe.directory /work >/dev/null 2>&1 || true; ${MIX_DEPENDENCY_SETUP}exec mix phx.server" \
         >/dev/null
 }
 
 start_be_proxy() {
     local tls_args=()
+    local bind_address="${SMOKE_BIND_ADDRESS:-127.0.0.1}"
+    local publish_args=(-p "127.0.0.1:$BE_PORT:80")
+    local proxy_alias="${BE_PROXY_ALIAS:-$BE_HOST}"
+
+    # Public actor identities must resolve through their real gateway rather
+    # than a Docker alias. Keep the old alias and loopback-only default for
+    # existing private account fixtures.
+    if [ "$bind_address" != "127.0.0.1" ]; then
+        bind_address="$(python3 "$SCRIPT_DIR/unfathomably-smoke-origin.py" --bind "$bind_address")"
+        publish_args+=(-p "$bind_address:$BE_PORT:80")
+    fi
 
     if [ "$SMOKE_TLS" = "1" ]; then
         tls_args+=(-v "$SMOKE_TLS_DIR:/etc/nginx/tls:ro")
@@ -706,16 +1004,34 @@ start_be_proxy() {
         --name "$BE_PROXY_CONTAINER" \
         --hostname "$BE_PROXY_CONTAINER" \
         --network "$NETWORK" \
-        --network-alias "$BE_HOST" \
-        -p "127.0.0.1:$BE_PORT:80" \
+        --network-alias "$proxy_alias" \
+        "${publish_args[@]}" \
         "${tls_args[@]}" \
         -v "$BE_NGINX_CONF:/etc/nginx/conf.d/default.conf:ro" \
         "$NGINX_IMAGE" >/dev/null
 }
 
 wait_be() {
-    for _ in $(seq 1 140); do
-        if curl -fsS "$BE_BASE/api/v1/instance" >/dev/null 2>&1; then
+    local deadline
+    local remaining
+
+    deadline=$((SECONDS + BE_STARTUP_TIMEOUT_SECONDS))
+
+    while (( SECONDS < deadline )); do
+        if ! docker inspect --format '{{.State.Running}}' "$BE_CONTAINER" 2>/dev/null | grep -qx true; then
+            docker logs "$BE_CONTAINER" >&2 || true
+            fail "Unfathomably container $BE_CONTAINER exited before becoming ready"
+        fi
+
+        remaining=$((deadline - SECONDS))
+
+        if (( remaining > 5 )); then
+            remaining=5
+        elif (( remaining < 1 )); then
+            break
+        fi
+
+        if curl --connect-timeout 2 --max-time "$remaining" -fsS "$BE_BASE/api/v1/instance" >/dev/null 2>&1; then
             return 0
         fi
 
@@ -772,13 +1088,14 @@ migrate_and_create_be_user() {
 
 create_be_token() {
     local username="$1"
+    local scopes="${2:-read write follow push}"
     local app token client_id client_secret
 
     app="$(
         http_form POST "$BE_BASE/api/v1/apps" "" 200 \
             "client_name=${PREFIX}-$username" \
             "redirect_uris=urn:ietf:wg:oauth:2.0:oob" \
-            "scopes=read write follow push admin"
+            "scopes=$scopes"
     )"
     client_id="$(json_get "$app" client_id)"
     client_secret="$(json_get "$app" client_secret)"
@@ -790,7 +1107,7 @@ create_be_token() {
             "password=$PASSWORD" \
             "client_id=$client_id" \
             "client_secret=$client_secret" \
-            "scope=read write follow push admin"
+            "scope=$scopes"
     )"
 
     json_get "$token" access_token
@@ -878,7 +1195,7 @@ create_gts_token() {
     local username="$1"
     local email="$2"
 
-    python3 - "$GTS_BASE" "$username" "$email" "$PASSWORD" <<'PY'
+    gts_api_python "$GTS_BASE" "$username" "$email" "$PASSWORD" <<'PY'
 import json
 import re
 import sys
@@ -1226,10 +1543,17 @@ PY
 }
 
 poll_status_count() {
+    local base="$1"
+    local token="$2"
+    local status_id="$3"
+    local expr="$4"
+    local message="$5"
+
     poll_json_assert \
-        "http_form GET '$1/api/v1/statuses/$3' '$2' 200" \
-        "$4" \
-        "$5" >/dev/null
+        "$base/api/v1/statuses/$status_id" \
+        "$token" \
+        "$expr" \
+        "$message" >/dev/null
 }
 
 poll_relationship_following() {
@@ -1237,9 +1561,13 @@ poll_relationship_following() {
     local token="$2"
     local account_id="$3"
     local message="$4"
+    local encoded_account_id
+
+    encoded_account_id="$(urlencode "$account_id")"
 
     poll_json_assert \
-        "http_form GET '$base/api/v1/accounts/relationships?id[]=$account_id' '$token' 200" \
+        "$base/api/v1/accounts/relationships?id%5B%5D=$encoded_account_id" \
+        "$token" \
         'len(data) >= 1 and data[0].get("following") is True and data[0].get("requested") is not True' \
         "$message" >/dev/null
 }
@@ -1359,7 +1687,7 @@ PY
     printf 'supported: %s imported the Group actor as an account and Unfathomably accepted top-level mention posting into the group\n' "$GTS_LABEL"
 }
 
-check_logs() {
+base_check_logs() {
     local name="$1"
     local label="$2"
     local logs=""
@@ -1391,12 +1719,16 @@ check_logs() {
     fi
 }
 
-run_account_peer_smoke() {
-write_be_secret
+check_logs() {
+    base_check_logs "$@"
+}
+
+base_run_account_peer_smoke() {
+write_be_secret "${GTS_BE_SECRET_MODE:-}"
 write_proxy_configs
 
 log "Creating Docker network"
-docker rm -f \
+docker rm -f -v \
     "$GTS_PROXY_CONTAINER" \
     "$GTS_CONTAINER" \
     "$BE_PROXY_CONTAINER" \
@@ -1404,7 +1736,11 @@ docker rm -f \
     "$BE_DB_CONTAINER" >/dev/null 2>&1 || true
 docker network rm "$NETWORK" >/dev/null 2>&1 || true
 docker volume rm "$GTS_VOLUME" >/dev/null 2>&1 || true
-docker network create "$NETWORK" >/dev/null
+local network_args=()
+if [ "$SMOKE_INTERNAL_NETWORK" = "1" ]; then
+    network_args+=(--internal)
+fi
+docker network create "${network_args[@]}" "$NETWORK" >/dev/null
 
 log "Starting databases and stock $GTS_LABEL"
 docker run -d \
@@ -1558,6 +1894,10 @@ Covered against stock $GTS_LABEL:
 * $GROUP_SUMMARY
 * not_supported: $GTS_LABEL cannot report that a remote server defederated it
 EOF
+}
+
+run_account_peer_smoke() {
+    base_run_account_peer_smoke "$@"
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then

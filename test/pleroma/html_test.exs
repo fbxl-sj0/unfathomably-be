@@ -153,6 +153,15 @@ defmodule Pleroma.HTMLTest do
   end
 
   describe "default scrubber" do
+    test "post and profile policies reject script URL schemes" do
+      for scrubber <- [Pleroma.HTML.Scrubber.Default, Pleroma.HTML.Scrubber.LinksOnly],
+          href <- ["javascript:alert(1)", "java&#x73;cript:alert(1)"] do
+        html = ~s(<a href="#{href}">unsafe link</a>)
+
+        refute HTML.filter_tags(html, scrubber) =~ "href="
+      end
+    end
+
     test "normalizes HTML as expected" do
       expected = """
         <b>this is in bold</b>
@@ -216,6 +225,23 @@ defmodule Pleroma.HTMLTest do
   end
 
   describe "extract_first_external_url_from_object" do
+    test "skips unsafe HTML links and returns the first web URL" do
+      object = %{
+        data: %{
+          "content" =>
+            ~s|<a href="javascript:alert(1)">bad</a><a href="data:text/html,hi">bad</a><a href="https://example.com/good">good</a>|
+        }
+      }
+
+      assert HTML.extract_first_external_url_from_object(object) == "https://example.com/good"
+    end
+
+    test "returns nil when content contains only unsafe links" do
+      object = %{data: %{"content" => ~s|<a href="javascript:alert(1)">bad</a>|}}
+
+      assert HTML.extract_first_external_url_from_object(object) == nil
+    end
+
     test "extracts the url" do
       user = insert(:user)
 
@@ -316,6 +342,19 @@ defmodule Pleroma.HTMLTest do
               ]
             }
           ]
+        }
+      }
+
+      assert HTML.extract_first_external_url_from_object(object) == destination
+    end
+
+    test "prefers an attached ActivityPub Link over an earlier URL in content" do
+      destination = "https://articles.example/explicit-link"
+
+      object = %Object{
+        data: %{
+          "content" => ~s|<a href="https://content.example/first">first link</a>|,
+          "attachment" => [%{"type" => "Link", "href" => destination}]
         }
       }
 

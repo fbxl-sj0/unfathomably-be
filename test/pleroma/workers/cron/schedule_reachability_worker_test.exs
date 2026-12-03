@@ -2,6 +2,11 @@
 # Copyright (C) 2017-2026 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: schedule_reachability_worker_test.exs
+# Purpose: Verify that the scheduler queues due probes and trims dormant work.
+# Responsibilities: Use isolated instance and job records to check scheduling.
+# Remote probe behavior is covered by ReachabilityWorkerTest.
+
 defmodule Pleroma.Workers.Cron.ScheduleReachabilityWorkerTest do
   use Pleroma.DataCase, async: false
   use Oban.Testing, repo: Pleroma.Repo
@@ -9,10 +14,12 @@ defmodule Pleroma.Workers.Cron.ScheduleReachabilityWorkerTest do
   import Ecto.Query
 
   alias Pleroma.Instances
+  alias Pleroma.Instances.Instance
   alias Pleroma.Repo
   alias Pleroma.Workers.BackgroundWorker
   alias Pleroma.Workers.Cron.ScheduleReachabilityWorker
   alias Pleroma.Workers.PublisherWorker
+  alias Pleroma.Workers.ReachabilityWorker
 
   setup do
     clear_config([:instance, :federation_reachability_timeout_days], 1)
@@ -55,12 +62,73 @@ defmodule Pleroma.Workers.Cron.ScheduleReachabilityWorkerTest do
     assert reachability_job_exists?("maybe-back.example")
   end
 
+  test "preserves a suspended reachability probe without scheduling a duplicate" do
+    domain = "suspended-probe.example"
+    Instances.set_unreachable(domain, Instances.reachability_datetime_threshold())
+
+    existing_job =
+      ReachabilityWorker.new(%{"domain" => domain})
+      |> insert_job(state: "suspended")
+
+    assert 0 = ScheduleReachabilityWorker.schedule_reachability_checks()
+
+    assert [existing_job.id] ==
+             Repo.all(
+               from(job in Oban.Job,
+                 where: job.worker == "Pleroma.Workers.ReachabilityWorker",
+                 where: fragment("?->>'domain' = ?", job.args, ^domain),
+                 select: job.id
+               )
+             )
+  end
+
   test "does not schedule reachability checks while a host is still backed off" do
     Instances.set_unreachable("backed-off.example", Instances.reachability_datetime_threshold())
     Instances.record_failure("backed-off.example", :timeout, source: "test")
 
     assert 0 = ScheduleReachabilityWorker.schedule_reachability_checks()
     refute reachability_job_exists?("backed-off.example")
+  end
+
+  test "throttles only recent failed probes for dormant peers without recorded success" do
+    dormant_since = NaiveDateTime.add(Instances.dormant_datetime_threshold(), -86_400, :second)
+    recently_unreachable = NaiveDateTime.add(Instances.reachability_datetime_threshold(), -60)
+    probe_failed = "reachability:probe_failed"
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+    recent_failure = DateTime.add(now, -2 * 86_400, :second)
+    older_failure = DateTime.add(now, -8 * 86_400, :second)
+
+    dormant = [
+      {"recent-probe.example", recent_failure, nil, probe_failed},
+      {"overdue-probe.example", older_failure, nil, probe_failed},
+      {"previously-healthy.example", recent_failure, older_failure, probe_failed},
+      {"unprobed.example", recent_failure, nil, "publisher:timeout"}
+    ]
+
+    Enum.each(dormant, fn {host, failed_at, success_at, reason} ->
+      insert_probe_state(host, dormant_since, failed_at, success_at, reason)
+    end)
+
+    insert_probe_state(
+      "recent-outage.example",
+      recently_unreachable,
+      recent_failure,
+      nil,
+      probe_failed
+    )
+
+    assert Enum.any?(
+             Instances.get_consistently_unreachable(),
+             fn {host, _} -> host == "recent-probe.example" end
+           )
+
+    assert 4 = ScheduleReachabilityWorker.schedule_reachability_checks()
+    refute reachability_job_exists?("recent-probe.example")
+
+    for host <-
+          ~w(overdue-probe.example previously-healthy.example unprobed.example recent-outage.example) do
+      assert reachability_job_exists?(host)
+    end
   end
 
   test "only discards incomplete publish_one jobs" do
@@ -92,6 +160,20 @@ defmodule Pleroma.Workers.Cron.ScheduleReachabilityWorkerTest do
 
     assert 0 = ScheduleReachabilityWorker.discard_dormant_delivery_jobs()
     assert %Oban.Job{state: "retryable", discarded_at: nil} = Repo.get(Oban.Job, delivery_job.id)
+  end
+
+  defp insert_probe_state(host, unreachable_since, failed_at, success_at, reason) do
+    %Instance{}
+    |> Instance.changeset(%{
+      host: host,
+      unreachable_since: unreachable_since,
+      metadata: %{
+        last_failure_at: failed_at,
+        last_success_at: success_at,
+        last_failure_reason: reason
+      }
+    })
+    |> Repo.insert!()
   end
 
   defp insert_delivery_job(inbox, opts) do
@@ -142,3 +224,5 @@ defmodule Pleroma.Workers.Cron.ScheduleReachabilityWorkerTest do
     )
   end
 end
+
+# end of schedule_reachability_worker_test.exs

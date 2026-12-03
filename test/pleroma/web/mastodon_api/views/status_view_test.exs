@@ -1,3 +1,9 @@
+# Unfathomably BE
+# File: status_view_test.exs
+# Purpose: Qualify current API authority and workflow contracts.
+# Responsibilities: Private fixtures and explicit security regressions.
+# Does not bypass privacy checks or operate on production test data.
+
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -14,15 +20,18 @@ defmodule Pleroma.Web.MastodonAPI.StatusViewTest do
   alias Pleroma.HTML
   alias Pleroma.Object
   alias Pleroma.Repo
+  alias Pleroma.ThreadMute
   alias Pleroma.UnstubbedConfigMock, as: ConfigMock
   alias Pleroma.User
   alias Pleroma.UserRelationship
+  alias Pleroma.Web.ActivityPub.Visibility
   alias Pleroma.Web.CommonAPI
   alias Pleroma.Web.MastodonAPI.AccountView
   alias Pleroma.Web.MastodonAPI.StatusView
   alias Pleroma.Web.RichMedia.Card
 
   import Mox
+  import Mock, only: [mock_modules: 1, with_mock: 4]
   import OpenApiSpex.TestAssertions
   import Pleroma.Factory
   import Tesla.Mock
@@ -33,6 +42,160 @@ defmodule Pleroma.Web.MastodonAPI.StatusViewTest do
     mock(fn env -> apply(HttpRequestMock, :request, [env]) end)
     clear_config([:instance, :federating], true)
     :ok
+  end
+
+  test "an index page renders the same author once for its reader" do
+    author = insert(:user)
+    {:ok, first} = CommonAPI.post(author, %{status: "First"})
+    {:ok, second} = CommonAPI.post(author, %{status: "Second"})
+    {:ok, private} = CommonAPI.post(author, %{status: "Private", visibility: "private"})
+
+    with_mock AccountView, [:passthrough],
+      render: fn template, assigns -> :meck.passthrough([template, assigns]) end do
+      assert [%{id: first_id, account: account}, %{id: second_id, account: second_account}] =
+               StatusView.render("index.json", %{
+                 activities: [first, private, second],
+                 as: :activity
+               })
+
+      assert first_id == first.id
+      assert second_id == second.id
+      assert second_account == account
+      assert account.id == author.id
+      assert :meck.num_calls(AccountView, :render, ["show.json", :_]) == 1
+    end
+  end
+
+  test "an author batch retains visibility for missing actors and checks both stored authors" do
+    reader = insert(:user)
+    author = insert(:user)
+    suspended = insert(:user, is_active: false)
+    absent_actor = "https://absent.example/users/archived"
+    {:ok, first} = CommonAPI.post(author, %{status: "Visible"})
+    {:ok, second} = CommonAPI.post(author, %{status: "Also visible"})
+    {:ok, private} = CommonAPI.post(author, %{status: "Restricted", visibility: "private"})
+    first = Activity.get_by_id_with_object(first.id)
+    second = Activity.get_by_id_with_object(second.id)
+    private = Activity.get_by_id_with_object(private.id)
+    owner_object = %{first.object | data: Map.put(first.object.data, "actor", suspended.ap_id)}
+    wrapped = %{first | object: owner_object}
+    remote_object = %{first.object | data: Map.put(first.object.data, "actor", absent_actor)}
+    retained = %{first | object: remote_object}
+    private_wrapper = %{first | object: private.object}
+
+    reference = make_ref()
+    event = (Repo.config()[:telemetry_prefix] || [:pleroma, :repo]) ++ [:query]
+    ids = [author.ap_id, suspended.ap_id, absent_actor]
+
+    :ok =
+      :telemetry.attach(
+        reference,
+        event,
+        &__MODULE__.observe_author_batch/4,
+        {self(), reference, ids}
+      )
+
+    try do
+      authors = Visibility.load_publication_authors([first, second, wrapped, retained])
+      assert %{^absent_actor => nil} = authors
+      assert Visibility.visible_for_user?(retained, reader, [], authors)
+      refute Visibility.visible_for_user?(wrapped, reader, [], authors)
+      assert Visibility.visible_for_user?(wrapped, suspended, [], authors)
+      refute Visibility.visible_for_user?(private_wrapper, reader, [], authors)
+      assert_receive {^reference, :batch_author_query}
+      refute_received {^reference, :batch_author_query}
+      refute_received {^reference, :single_author_query}
+
+      rendered =
+        StatusView.render("index.json", %{
+          activities: [first, wrapped, second, private_wrapper],
+          for: reader,
+          following: [],
+          as: :activity
+        })
+
+      assert Enum.map(rendered, & &1.id) == [first.id, second.id]
+      assert_receive {^reference, :batch_author_query}
+      refute_received {^reference, :batch_author_query}
+      refute_received {^reference, :single_author_query}
+    after
+      :telemetry.detach(reference)
+    end
+  end
+
+  def observe_author_batch(_event, _measurements, metadata, {owner, reference, ids}) do
+    if self() == owner and metadata.source == "users" do
+      case metadata.params do
+        [values] when is_list(values) ->
+          if Enum.any?(ids, &(&1 in values)) and
+               String.contains?(metadata.query, ~s|u0."ap_id" = ANY|) do
+            send(owner, {reference, :batch_author_query})
+          end
+
+        [value] when is_binary(value) ->
+          if value in ids and String.contains?(metadata.query, ~s|WHERE (u0."ap_id" = $|) do
+            send(owner, {reference, :single_author_query})
+          end
+
+        _ ->
+          :ok
+      end
+    end
+  end
+
+  test "a timeline batches missing reader state and reuses already loaded fields" do
+    reader = insert(:user)
+    author = insert(:user)
+    {:ok, saved} = CommonAPI.post(author, %{status: "Saved"})
+    {:ok, other} = CommonAPI.post(author, %{status: "Other"})
+    {:ok, _} = Bookmark.create(reader.id, saved.id)
+    {:ok, _} = ThreadMute.add_mute(reader.id, saved.data["context"])
+    {:ok, _} = Bookmark.create(author.id, other.id)
+    activities = Enum.map([saved, other], &Activity.get_by_id_with_object(&1.id))
+    prefetched = Activity.status_reader_state(activities, reader)
+    loaded = Enum.map(activities, &Activity.apply_status_reader_state(&1, prefetched))
+
+    reference = make_ref()
+    event = (Repo.config()[:telemetry_prefix] || [:pleroma, :repo]) ++ [:query]
+
+    :ok =
+      :telemetry.attach(
+        reference,
+        event,
+        &__MODULE__.observe_timeline_reader_state/4,
+        {self(), reference}
+      )
+
+    try do
+      options = %{activities: activities, for: reader, following: [], as: :activity}
+      [first, second] = StatusView.render("index.json", options)
+      assert %{bookmarked: true, pleroma: %{thread_muted: true}} = first
+      assert %{bookmarked: false, pleroma: %{thread_muted: false}} = second
+      assert_receive {^reference, :reader_state_batch}
+      refute_received {^reference, :reader_state_batch}
+      refute_received {^reference, :per_status_reader_state}
+      assert StatusView.render("index.json", %{options | activities: loaded}) == [first, second]
+      refute_received {^reference, :reader_state_batch}
+      refute_received {^reference, :per_status_reader_state}
+    after
+      :telemetry.detach(reference)
+    end
+  end
+
+  def observe_timeline_reader_state(_event, _measurements, metadata, {owner, reference}) do
+    if self() == owner do
+      cond do
+        metadata.source in ["bookmarks", "thread_mutes"] ->
+          send(owner, {reference, :per_status_reader_state})
+
+        String.contains?(metadata.query, ~s(LEFT OUTER JOIN "bookmarks")) and
+            String.contains?(metadata.query, ~s(LEFT OUTER JOIN "thread_mutes")) ->
+          send(owner, {reference, :reader_state_batch})
+
+        true ->
+          :ok
+      end
+    end
   end
 
   test "renders named objects with non-string url values and nil content" do
@@ -285,7 +448,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusViewTest do
   test "returns a temporary ap_id based user for activities missing db users" do
     user = insert(:user)
 
-    {:ok, activity} = CommonAPI.post(user, %{status: "Hey @shp!", visibility: "direct"})
+    {:ok, activity} = CommonAPI.post(user, %{status: "Hey @shp!", visibility: "public"})
 
     Repo.delete(user)
     User.invalidate_cache(user)
@@ -315,7 +478,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusViewTest do
   test "tries to get a user by nickname if fetching by ap_id doesn't work" do
     user = insert(:user)
 
-    {:ok, activity} = CommonAPI.post(user, %{status: "Hey @shp!", visibility: "direct"})
+    {:ok, activity} = CommonAPI.post(user, %{status: "Hey @shp!", visibility: "public"})
 
     {:ok, user} =
       user
@@ -534,6 +697,80 @@ defmodule Pleroma.Web.MastodonAPI.StatusViewTest do
     assert status.in_reply_to_id == to_string(note.id)
   end
 
+  test "status history includes a viewer-visible cached quote from an earlier revision" do
+    author = insert(:user)
+    viewer = insert(:user)
+    quote_activity = insert(:note_activity)
+    quote_object = Object.normalize(quote_activity, fetch: false)
+    activity = insert(:note_activity, user: author)
+    object = Object.normalize(activity, fetch: false)
+
+    earlier_revision =
+      object.data
+      |> Map.put("content", "<p>Earlier revision</p>")
+      |> Map.put("quoteUrl", quote_object.data["id"])
+
+    updated_data =
+      Map.put(object.data, "formerRepresentations", %{
+        "type" => "OrderedCollection",
+        "orderedItems" => [earlier_revision],
+        "totalItems" => 1
+      })
+
+    object
+    |> Ecto.Changeset.change(data: updated_data)
+    |> Repo.update!()
+
+    activity = Activity.get_by_id_with_object(activity.id)
+    history = StatusView.render("history.json", %{activity: activity, for: viewer})
+
+    assert Enum.any?(history, fn
+             %{content: content, quote: %{id: quote_id}} ->
+               String.contains?(content, "Earlier revision") and
+                 quote_id == to_string(quote_activity.id)
+
+             _ ->
+               false
+           end)
+  end
+
+  test "status history omits inaccessible and unresolved quotes without fetching them" do
+    viewer = insert(:user)
+    private_quote = insert(:followers_only_note_activity)
+    private_object = Object.normalize(private_quote, fetch: false)
+    activity = insert(:note_activity)
+    object = Object.normalize(activity, fetch: false)
+
+    earlier_revisions =
+      [private_object.data["id"], "https://missing.example/objects/history-quote"]
+      |> Enum.map(fn quote_url ->
+        object.data
+        |> Map.put("content", "<p>Earlier private quote revision</p>")
+        |> Map.put("quoteUrl", quote_url)
+      end)
+
+    updated_data =
+      Map.put(object.data, "formerRepresentations", %{
+        "type" => "OrderedCollection",
+        "orderedItems" => earlier_revisions,
+        "totalItems" => length(earlier_revisions)
+      })
+
+    object
+    |> Ecto.Changeset.change(data: updated_data)
+    |> Repo.update!()
+
+    activity = Activity.get_by_id_with_object(activity.id)
+    history = StatusView.render("history.json", %{activity: activity, for: viewer})
+
+    assert Enum.count(history, fn item ->
+             String.contains?(item.content, "Earlier private quote revision") and
+               is_nil(item.quote)
+           end) == 2
+
+    refute_enqueued(worker: Pleroma.Workers.RemoteFetcherWorker)
+  end
+
   test "a quote post" do
     post = insert(:note_activity)
     user = insert(:user)
@@ -611,6 +848,34 @@ defmodule Pleroma.Web.MastodonAPI.StatusViewTest do
     assert status.pleroma.quote_visible
   end
 
+  test "does not expose a private quoted object through a public Create envelope" do
+    author = insert(:user)
+    viewer = insert(:user)
+    private = insert(:followers_only_note_activity, user: author)
+    private_object = Object.normalize(private)
+
+    private
+    |> Ecto.Changeset.change(data: Map.put(private.data, "to", [Pleroma.Constants.as_public()]))
+    |> Repo.update!()
+
+    quote =
+      insert(:note_activity,
+        note: insert(:note, data: %{"quoteUrl" => private_object.data["id"]})
+      )
+
+    for reader <- [nil, viewer] do
+      status = StatusView.render("show.json", %{activity: quote, for: reader})
+
+      refute status.pleroma.quote
+      refute status.pleroma.quote_visible
+      assert is_nil(status.pleroma.quote_id)
+    end
+
+    status = StatusView.render("show.json", %{activity: quote, for: author})
+    assert status.pleroma.quote.id == to_string(private.id)
+    assert status.pleroma.quote_visible
+  end
+
   test "quoted direct message" do
     # Insert a direct message
     direct = insert(:direct_note_activity)
@@ -655,7 +920,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusViewTest do
   end
 
   test "create mentions from the 'to' field" do
-    %User{ap_id: recipient_ap_id} = insert(:user)
+    %User{ap_id: recipient_ap_id} = recipient = insert(:user)
     cc = insert_pair(:user) |> Enum.map(& &1.ap_id)
 
     object =
@@ -674,7 +939,8 @@ defmodule Pleroma.Web.MastodonAPI.StatusViewTest do
 
     assert length(activity.recipients) == 3
 
-    %{mentions: [mention] = mentions} = StatusView.render("show.json", %{activity: activity})
+    %{mentions: [mention] = mentions} =
+      StatusView.render("show.json", %{activity: activity, for: recipient})
 
     assert length(mentions) == 1
     assert mention.url == recipient_ap_id
@@ -927,9 +1193,97 @@ defmodule Pleroma.Web.MastodonAPI.StatusViewTest do
     assert represented.card.image == preview
   end
 
+  test "renders Link attachments with a declared image, video or audio MIME type as media" do
+    user = insert(:user)
+    image_url = "https://media.example/image.png"
+    video_url = "https://videos.example/video.mp4"
+    audio_url = "https://audio.example/track.ogg"
+
+    object =
+      insert(:note,
+        user: user,
+        data: %{
+          "attachment" => [
+            %{
+              "type" => "Link",
+              "url" => [%{"type" => "Link", "href" => image_url, "mediaType" => "image/png"}]
+            },
+            %{
+              "type" => "Link",
+              "url" => [%{"type" => "Link", "href" => video_url, "mimeType" => "video/mp4"}]
+            },
+            %{"type" => "Link", "href" => audio_url, "mediaType" => "audio/ogg"}
+          ]
+        }
+      )
+
+    activity = insert(:note_activity, user: user, note: object)
+    represented = StatusView.render("show.json", %{activity: activity})
+
+    assert Enum.map(represented.media_attachments, &{&1.type, &1.remote_url}) == [
+             {"image", image_url},
+             {"video", video_url},
+             {"audio", audio_url}
+           ]
+  end
+
+  test "prefers an attachment URL matching its declared media type" do
+    user = insert(:user)
+    html_url = "https://music.example/track"
+    audio_url = "https://cdn.music.example/track.mp3"
+
+    object =
+      insert(:note,
+        user: user,
+        data: %{
+          "attachment" => [
+            %{
+              "type" => "Document",
+              "mediaType" => "audio/mpeg",
+              "url" => [
+                %{"type" => "Link", "mediaType" => "text/html", "href" => html_url},
+                %{"type" => "Link", "mediaType" => "audio/mpeg", "href" => audio_url}
+              ]
+            }
+          ]
+        }
+      )
+
+    activity = insert(:note_activity, user: user, note: object)
+    represented = StatusView.render("show.json", %{activity: activity})
+    [attachment] = represented.media_attachments
+
+    assert attachment.remote_url == audio_url
+    assert attachment.pleroma.mime_type == "audio/mpeg"
+  end
+
+  test "ignores malformed entries in a legacy object's attachment list" do
+    user = insert(:user)
+
+    object =
+      insert(:note,
+        user: user,
+        data: %{
+          "attachment" => [
+            nil,
+            "not an attachment",
+            %{
+              "type" => "Document",
+              "url" => [%{"href" => "https://example.com/image.jpg", "mediaType" => "image/jpeg"}]
+            }
+          ]
+        }
+      )
+
+    activity = insert(:note_activity, user: user, note: object)
+    represented = StatusView.render("show.json", %{activity: activity})
+
+    assert length(represented.media_attachments) == 1
+  end
+
   test "put the url advertised in the Activity in to the url attribute" do
     id = "https://wedistribute.org/wp-json/pterotype/v1/object/85810"
-    [activity] = Activity.search(nil, id)
+    [activity] = Activity.search(nil, id, resolve: true)
 
     status = StatusView.render("show.json", %{activity: activity})
 
@@ -949,6 +1303,26 @@ defmodule Pleroma.Web.MastodonAPI.StatusViewTest do
     assert represented[:reblog][:id] == to_string(activity.id)
     assert represented[:emojis] == []
     assert_schema(represented, "Status", Pleroma.Web.ApiSpec.spec())
+  end
+
+  test "a reblog keeps the original content warning on its envelope" do
+    author = insert(:user)
+    sharer = insert(:user)
+
+    {:ok, activity} =
+      CommonAPI.post(author, %{
+        status: "Sensitive content",
+        sensitive: true,
+        spoiler_text: "spoiler"
+      })
+
+    {:ok, reblog} = CommonAPI.repeat(activity.id, sharer)
+    represented = StatusView.render("show.json", %{for: sharer, activity: reblog})
+
+    assert represented[:sensitive]
+    assert represented[:spoiler_text] == "spoiler"
+    assert represented[:reblog][:sensitive]
+    assert represented[:reblog][:spoiler_text] == "spoiler"
   end
 
   test "a peertube video" do
@@ -1031,7 +1405,10 @@ defmodule Pleroma.Web.MastodonAPI.StatusViewTest do
       page_url = "https://example.com"
 
       {:ok, card} =
-        Card.create(page_url, %{image: page_url <> "/example.jpg", title: "Example website"})
+        Card.create(page_url, %{
+          "image" => page_url <> "/example.jpg",
+          "title" => "Example website"
+        })
 
       %{provider_name: "example.com"} = StatusView.render("card.json", card)
     end
@@ -1111,6 +1488,40 @@ defmodule Pleroma.Web.MastodonAPI.StatusViewTest do
       assert String.match?(og["audio"], ~r/\/proxy\//)
       assert String.match?(og["video"], ~r/\/proxy\//)
     end
+
+    test "a rich media card proxies whitelisted browser media" do
+      clear_config([:media_proxy, :enabled], true)
+      clear_config([:media_proxy, :whitelist], ["https://cdn.example.com"])
+      clear_config([:media_preview_proxy, :enabled])
+
+      ConfigMock
+      |> stub_with(Pleroma.Test.StaticConfig)
+
+      page_url = "https://publisher.example.com/story"
+      image_url = "https://cdn.example.com/image.jpg"
+      thumbnail_url = "https://cdn.example.com/thumbnail.jpg"
+      audio_url = "https://cdn.example.com/audio.ogg"
+      video_url = "https://cdn.example.com/video.mp4"
+
+      {:ok, card} =
+        Card.create(page_url, %{
+          "url" => page_url,
+          "image" => image_url,
+          "thumbnail_url" => thumbnail_url,
+          "audio" => audio_url,
+          "video" => video_url
+        })
+
+      %{image: image, pleroma: %{opengraph: og}} = StatusView.render("card.json", card)
+
+      assert String.match?(image, ~r/\/proxy\//)
+      assert String.match?(og["image"], ~r/\/proxy\//)
+      assert String.match?(og["thumbnail_url"], ~r/\/proxy\//)
+      assert String.match?(og["audio"], ~r/\/proxy\//)
+      assert String.match?(og["video"], ~r/\/proxy\//)
+      refute og["thumbnail_url"] == thumbnail_url
+      refute image == image_url
+    end
   end
 
   test "does not embed a relationship in the account" do
@@ -1153,7 +1564,8 @@ defmodule Pleroma.Web.MastodonAPI.StatusViewTest do
 
     {:ok, activity} = CommonAPI.post(user, %{status: "foobar", visibility: "list:#{list.id}"})
 
-    status = StatusView.render("show.json", activity: activity)
+    assert is_nil(StatusView.render("show.json", activity: activity))
+    status = StatusView.render("show.json", activity: activity, for: user)
 
     assert status.visibility == "list"
   end
@@ -1165,7 +1577,21 @@ defmodule Pleroma.Web.MastodonAPI.StatusViewTest do
     {:ok, invisible} = CommonAPI.post(poster, %{status: "hey", visibility: "private"})
 
     {:ok, visible} =
-      CommonAPI.post(poster, %{status: "hey", visibility: "private", in_reply_to_id: invisible.id})
+      CommonAPI.post(poster, %{
+        status: "hey @#{user.nickname}",
+        visibility: "private",
+        in_reply_to_id: invisible.id
+      })
+
+    # A local private reply cannot enlarge its protected parent audience.
+    assert is_nil(StatusView.render("show.json", activity: visible, for: user))
+
+    # A remote public child can still refer to an inaccessible parent.
+    # Model that envelope without bypassing the local composer safeguards.
+    {:ok, public_child} = CommonAPI.post(poster, %{status: "Public child"})
+    object = Pleroma.Object.normalize(public_child, fetch: false)
+    object = %{object | data: Map.put(object.data, "inReplyTo", invisible.data["object"])}
+    visible = %{public_child | object: object}
 
     status = StatusView.render("show.json", activity: visible, for: user)
     refute status.pleroma.parent_visible
@@ -1225,3 +1651,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusViewTest do
     end
   end
 end
+
+# End of status_view_test.exs
+
+# end of status_view_test.exs

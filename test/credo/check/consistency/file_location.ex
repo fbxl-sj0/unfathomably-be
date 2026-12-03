@@ -164,7 +164,9 @@ defmodule Credo.Check.Consistency.FileLocation do
 
     replacements =
       %{
+        "activity_pub_document" => "activitypub_document",
         "at_proto" => "atproto",
+        "peer_tube_video_update" => "peertube_video_update",
         "d_po_p" => "dpop",
         "h_card" => "hcard"
       }

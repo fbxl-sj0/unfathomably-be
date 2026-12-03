@@ -398,7 +398,7 @@ Environment="PATH=/var/lib/pleroma/bin:/var/lib/pleroma/.asdf/shims:/usr/local/s
 WorkingDirectory=/opt/pleroma
 ExecStart=/var/lib/pleroma/.asdf/shims/mix phx.server
 ExecReload=/bin/kill $MAINPID
-KillMode=process
+KillMode=control-group
 Restart=on-failure
 RestartSec=5
 PrivateTmp=true
@@ -658,6 +658,10 @@ Complete [Optional Feature Enablement](FEATURE_ENABLEMENT.md) before advertising
 those capabilities. The guide includes configuration, secret handling, reverse
 proxy requirements, account linking, and verification steps.
 
+For a future two-node deployment, complete the single-node installation first,
+then follow [High Availability and Load Sharing](administration/high_availability.md).
+Do not enable HA mode until PostgreSQL fencing and redundant media are in place.
+
 ## 13. Smoke Checks
 
 Run these checks after nginx is live:
@@ -667,6 +671,8 @@ curl -I "https://$DOMAIN/"
 curl -s "https://$DOMAIN/.well-known/nodeinfo" | python3 -m json.tool
 curl -s "https://$DOMAIN/api/v1/instance" | python3 -m json.tool | head
 curl -s "https://$DOMAIN/api/v2/instance" | python3 -m json.tool | head
+curl -s "https://$DOMAIN/healthz" | python3 -m json.tool
+curl -s "https://$DOMAIN/readyz" | python3 -m json.tool
 curl -s http://127.0.0.1:5000/languages | python3 -m json.tool | head
 sudo journalctl -u pleroma -n 200 --no-pager
 ```

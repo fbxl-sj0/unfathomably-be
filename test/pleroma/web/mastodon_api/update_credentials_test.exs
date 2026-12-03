@@ -77,10 +77,11 @@ defmodule Pleroma.Web.MastodonAPI.UpdateCredentialsTest do
                  "soapbox_fe" => %{"themeMode" => "blub"}
                }
 
-      assert_enqueued(worker: Pleroma.Workers.ProfileUpdateWorker, args: %{user_id: user.id})
+      refute_enqueued(worker: Pleroma.Workers.ProfileUpdateWorker, args: %{user_id: user.id})
     end
 
     test "updates the user's bio", %{conn: conn} do
+      clear_config([:instance, :federating], true)
       user2 = insert(:user)
 
       raw_bio = "I drink #cofe with @#{user2.nickname}\n\nsuya.."
@@ -97,6 +98,7 @@ defmodule Pleroma.Web.MastodonAPI.UpdateCredentialsTest do
       user = Repo.get(User, user_data["id"])
 
       assert user.raw_bio == raw_bio
+      assert_enqueued(worker: Pleroma.Workers.ProfileUpdateWorker, args: %{user_id: user.id})
     end
 
     test "updating bio honours bio limit", %{conn: conn} do
@@ -314,6 +316,36 @@ defmodule Pleroma.Web.MastodonAPI.UpdateCredentialsTest do
 
       user = User.get_by_id(user.id)
       assert user.avatar == nil
+    end
+
+    test "rejects non-image profile artwork despite an image content type", %{
+      user: user,
+      conn: conn
+    } do
+      for field <- ["avatar", "header", "pleroma_background_image"] do
+        path =
+          Path.join(
+            System.tmp_dir!(),
+            "unf-profile-artwork-#{System.unique_integer([:positive])}.txt"
+          )
+
+        File.write!(path, "This is not an image.")
+        on_exit(fn -> File.rm(path) end)
+
+        upload = %Plug.Upload{
+          content_type: "image/jpeg",
+          path: path,
+          filename: "profile.jpg"
+        }
+
+        response = patch(conn, "/api/v1/accounts/update_credentials", %{field => upload})
+        assert %{"error" => _} = json_response_and_validate_schema(response, 400)
+      end
+
+      updated_user = User.get_by_id(user.id)
+      assert updated_user.avatar == user.avatar
+      assert updated_user.banner == user.banner
+      assert updated_user.background == user.background
     end
 
     test "updates the user's avatar, upload_limit, returns a HTTP 413", %{conn: conn, user: user} do

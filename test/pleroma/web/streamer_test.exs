@@ -1,12 +1,24 @@
+# Unfathomably streaming regression suite
+# File: streamer_test.exs
+# Purpose: Check topic access, audiences and delivery lifecycle.
+# This suite does not prove remote peer or HA websocket wire delivery.
+# Project: Unfathomably live streaming
+# File: streamer_test.exs
+# Purpose: Exercise authenticated topics, wire events and filtering.
+# Responsibilities: Runtime registration, committed effects and visibility.
+# Protocol parsing and production traffic generation do not belong here.
+#
 # Pleroma: A lightweight social networking server
 # Copyright Ãƒâ€šÃ‚Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
 defmodule Pleroma.Web.StreamerTest do
   use Pleroma.DataCase
+  use Oban.Testing, repo: Pleroma.Repo
 
   import Pleroma.Factory
 
+  alias Pleroma.Activity
   alias Pleroma.Chat
   alias Pleroma.Chat.MessageReference
   alias Pleroma.Conversation.Participation
@@ -16,10 +28,17 @@ defmodule Pleroma.Web.StreamerTest do
   alias Pleroma.Web.CommonAPI
   alias Pleroma.Web.Streamer
   alias Pleroma.Web.StreamerView
+  alias Pleroma.Workers.AnnounceStreamWorker
 
   @moduletag needs_streamer: true, capture_log: true
 
   setup do: clear_config([:instance, :skip_thread_containment])
+
+  defp deliver_announce(activity) do
+    assert_enqueued(worker: AnnounceStreamWorker, args: %{activity_id: activity.id})
+    assert :ok = perform_job(AnnounceStreamWorker, %{activity_id: activity.id})
+    Activity.get_by_id_with_object(activity.id)
+  end
 
   describe "get_topic/_ (unauthenticated)" do
     test "allows no stream" do
@@ -160,6 +179,11 @@ defmodule Pleroma.Web.StreamerTest do
       %{token: read_statuses_token} = oauth_access(["read:statuses"], user: user)
       %{token: badly_scoped_token} = oauth_access(["irrelevant:scope"], user: user)
 
+      %{token: combined_token} =
+        oauth_access(["read:statuses", "read:notifications"], user: user)
+
+      %{token: chat_token} = oauth_access(["read:chats"], user: user)
+
       expected_user_topic = "user:#{user.id}"
       expected_notification_topic = "user:notification:#{user.id}"
       expected_groups_topic = "user:groups:#{user.id}"
@@ -168,8 +192,6 @@ defmodule Pleroma.Web.StreamerTest do
       expected_pleroma_chat_topic = "user:pleroma_chat:#{user.id}"
 
       for valid_user_token <- [read_oauth_token, read_statuses_token] do
-        assert {:ok, ^expected_user_topic} = Streamer.get_topic("user", user, valid_user_token)
-
         assert {:ok, ^expected_groups_topic} =
                  Streamer.get_topic("user:groups", user, valid_user_token)
 
@@ -178,9 +200,19 @@ defmodule Pleroma.Web.StreamerTest do
 
         assert {:ok, ^expected_direct_topic} =
                  Streamer.get_topic("direct", user, valid_user_token)
+      end
 
+      for token <- [read_oauth_token, combined_token] do
+        assert {:ok, ^expected_user_topic} = Streamer.get_topic("user", user, token)
+      end
+
+      for token <- [read_oauth_token, chat_token] do
         assert {:ok, ^expected_pleroma_chat_topic} =
-                 Streamer.get_topic("user:pleroma_chat", user, valid_user_token)
+                 Streamer.get_topic("user:pleroma_chat", user, token)
+      end
+
+      for topic <- ["user", "user:pleroma_chat"] do
+        assert {:error, :unauthorized} = Streamer.get_topic(topic, user, read_statuses_token)
       end
 
       for invalid_user_token <- [read_notifications_token, badly_scoped_token],
@@ -219,19 +251,23 @@ defmodule Pleroma.Web.StreamerTest do
       assert {:error, _} = Streamer.get_topic("direct:#{another_user.id}", user, read_oauth_token)
     end
 
-    test "allows list stream that are owned by the user (with `read` or `read:lists` scopes)", %{
+    test "list streams require status-read scope and an owned list", %{
       user: user,
       token: read_oauth_token
     } do
       %{token: read_lists_token} = oauth_access(["read:lists"], user: user)
+      %{token: read_statuses_token} = oauth_access(["read:statuses"], user: user)
       %{token: invalid_token} = oauth_access(["irrelevant:scope"], user: user)
       {:ok, list} = List.create("Test", user)
 
       assert {:error, _} = Streamer.get_topic("list:#{list.id}", user, read_oauth_token)
 
-      for valid_token <- [read_oauth_token, read_lists_token] do
+      for valid_token <- [read_oauth_token, read_statuses_token] do
         assert {:ok, _} = Streamer.get_topic("list", user, valid_token, %{"list" => list.id})
       end
+
+      assert {:error, :unauthorized} =
+               Streamer.get_topic("list", user, read_lists_token, %{"list" => list.id})
 
       assert {:error, _} = Streamer.get_topic("list", user, invalid_token, %{"list" => list.id})
     end
@@ -299,9 +335,22 @@ defmodule Pleroma.Web.StreamerTest do
       other_user = insert(:user)
       {:ok, activity} = CommonAPI.post(other_user, %{status: "hey"})
       {:ok, announce} = CommonAPI.repeat(activity.id, user)
+      announce = deliver_announce(announce)
 
       assert_receive {:render_with_user, Pleroma.Web.StreamerView, "update.json", ^announce, _}
       refute Streamer.filtered_by_user?(user, announce)
+    end
+
+    test "it filters announces when the viewer blocks the original author", %{user: user} do
+      original_author = insert(:user)
+      booster = insert(:user)
+
+      {:ok, post} = CommonAPI.post(original_author, %{status: "original post"})
+      {:ok, announce} = CommonAPI.repeat(post.id, booster)
+
+      refute Streamer.filtered_by_user?(user, announce)
+      assert {:ok, _relationship} = Pleroma.User.block(user, original_author)
+      assert Streamer.filtered_by_user?(user, announce)
     end
 
     test "it does not stream announces of the user's own posts in the 'user' stream", %{
@@ -345,13 +394,16 @@ defmodule Pleroma.Web.StreamerTest do
       {:ok, activity} = CommonAPI.post(other_user, %{status: "hey"})
 
       data =
-        File.read!("test/fixtures/mastodon-announce.json")
+        "test/fixtures/mastodon-announce.json"
+        |> File.read!()
         |> Jason.decode!()
         |> Map.put("object", activity.data["object"])
         |> Map.put("actor", user.ap_id)
 
       {:ok, %Pleroma.Activity{data: _data, local: false} = announce} =
         Pleroma.Web.ActivityPub.Transmogrifier.handle_incoming(data)
+
+      announce = deliver_announce(announce)
 
       assert_receive {:render_with_user, Pleroma.Web.StreamerView, "update.json", ^announce, _}
       refute Streamer.filtered_by_user?(user, announce)
@@ -450,7 +502,8 @@ defmodule Pleroma.Web.StreamerTest do
       {:ok, create_activity} = CommonAPI.post_chat_message(other_user, user, "hey")
 
       notify =
-        Repo.get_by(Pleroma.Notification, user_id: user.id, activity_id: create_activity.id)
+        Pleroma.Notification
+        |> Repo.get_by(user_id: user.id, activity_id: create_activity.id)
         |> Repo.preload(:activity)
 
       Streamer.get_topic_and_add_socket("user:notification", user, oauth_token)
@@ -545,26 +598,9 @@ defmodule Pleroma.Web.StreamerTest do
       other_user_id = other_user.id
 
       Streamer.get_topic_and_add_socket("user", user, oauth_token)
+      # An unlocked local follow is accepted inside the same pipeline
+      # transaction. Only its committed state belongs on the user stream.
       {:ok, _follower, _followed, _follow_activity} = CommonAPI.follow(user, other_user)
-
-      assert_receive {:text, event}
-
-      assert %{"event" => "pleroma:follow_relationships_update", "payload" => payload} =
-               Jason.decode!(event)
-
-      assert %{
-               "follower" => %{
-                 "follower_count" => 0,
-                 "following_count" => 0,
-                 "id" => ^user_id
-               },
-               "following" => %{
-                 "follower_count" => 0,
-                 "following_count" => 0,
-                 "id" => ^other_user_id
-               },
-               "state" => "follow_pending"
-             } = Jason.decode!(payload)
 
       assert_receive {:text, event}
 
@@ -584,6 +620,33 @@ defmodule Pleroma.Web.StreamerTest do
                },
                "state" => "follow_accept"
              } = Jason.decode!(payload)
+
+      refute_receive {:text, _event}
+    end
+
+    test "it streams the committed pending state for a locked account", %{
+      user: user,
+      token: oauth_token
+    } do
+      user_id = user.id
+      other_user = insert(:user, is_locked: true)
+      other_user_id = other_user.id
+
+      Streamer.get_topic_and_add_socket("user", user, oauth_token)
+      {:ok, _follower, _followed, _follow_activity} = CommonAPI.follow(user, other_user)
+
+      assert_receive {:text, event}
+
+      assert %{"event" => "pleroma:follow_relationships_update", "payload" => payload} =
+               Jason.decode!(event)
+
+      assert %{
+               "follower" => %{"following_count" => 0, "id" => ^user_id},
+               "following" => %{"follower_count" => 0, "id" => ^other_user_id},
+               "state" => "follow_pending"
+             } = Jason.decode!(payload)
+
+      refute_receive {:text, _event}
     end
 
     test "it streams edits in the 'user' stream", %{user: user, token: oauth_token} do
@@ -594,7 +657,7 @@ defmodule Pleroma.Web.StreamerTest do
 
       Streamer.get_topic_and_add_socket("user", user, oauth_token)
       {:ok, edited} = CommonAPI.update(sender, activity, %{status: "mew mew"})
-      create = Pleroma.Activity.get_create_by_object_ap_id_with_object(activity.object.data["id"])
+      create = Activity.get_create_by_object_ap_id_with_object(activity.object.data["id"])
 
       assert_receive {:render_with_user, _, "status_update.json", ^create, _}
       refute Streamer.filtered_by_user?(user, edited)
@@ -605,7 +668,7 @@ defmodule Pleroma.Web.StreamerTest do
 
       Streamer.get_topic_and_add_socket("user", user, oauth_token)
       {:ok, edited} = CommonAPI.update(user, activity, %{status: "mew mew"})
-      create = Pleroma.Activity.get_create_by_object_ap_id_with_object(activity.object.data["id"])
+      create = Activity.get_create_by_object_ap_id_with_object(activity.object.data["id"])
 
       assert_receive {:render_with_user, _, "status_update.json", ^create, _}
       refute Streamer.filtered_by_user?(user, edited)
@@ -662,9 +725,9 @@ defmodule Pleroma.Web.StreamerTest do
 
       {:ok, edited} = CommonAPI.update(sender, activity, %{status: "mew mew"})
 
-      edited = Pleroma.Activity.normalize(edited)
+      edited = Activity.normalize(edited)
 
-      %{id: activity_id} = Pleroma.Activity.get_create_by_object_ap_id(edited.object.data["id"])
+      %{id: activity_id} = Activity.get_create_by_object_ap_id(edited.object.data["id"])
 
       assert_receive {:text, event}
       assert %{"event" => "status.update", "payload" => payload} = Jason.decode!(event)
@@ -681,9 +744,9 @@ defmodule Pleroma.Web.StreamerTest do
 
       {:ok, edited} = CommonAPI.update(sender, activity, %{status: "mew mew"})
 
-      edited = Pleroma.Activity.normalize(edited)
+      edited = Activity.normalize(edited)
 
-      %{id: activity_id} = Pleroma.Activity.get_create_by_object_ap_id(edited.object.data["id"])
+      %{id: activity_id} = Activity.get_create_by_object_ap_id(edited.object.data["id"])
 
       assert_receive {:text, event}
       assert %{"event" => "status.update", "payload" => payload} = Jason.decode!(event)
@@ -692,9 +755,9 @@ defmodule Pleroma.Web.StreamerTest do
 
       {:ok, edited} = CommonAPI.update(sender, activity, %{status: "mew mew 2"})
 
-      edited = Pleroma.Activity.normalize(edited)
+      edited = Activity.normalize(edited)
 
-      %{id: activity_id} = Pleroma.Activity.get_create_by_object_ap_id(edited.object.data["id"])
+      %{id: activity_id} = Activity.get_create_by_object_ap_id(edited.object.data["id"])
       assert_receive {:text, event}
       assert %{"event" => "status.update", "payload" => payload} = Jason.decode!(event)
       assert %{"id" => ^activity_id, "content" => "mew mew 2"} = Jason.decode!(payload)
@@ -885,6 +948,7 @@ defmodule Pleroma.Web.StreamerTest do
 
       Streamer.get_topic_and_add_socket("user", user1, user1_token)
       {:ok, announce_activity} = CommonAPI.repeat(create_activity.id, user2)
+      announce_activity = deliver_announce(announce_activity)
       assert_receive {:render_with_user, _, _, ^announce_activity, _}
       assert Streamer.filtered_by_user?(user1, announce_activity)
     end
@@ -989,7 +1053,6 @@ defmodule Pleroma.Web.StreamerTest do
       refute_receive _
     end
 
-    @tag :erratic
     test "it sends conversation update to the 'direct' stream when a message is deleted", %{
       user: user,
       token: oauth_token
@@ -1010,6 +1073,10 @@ defmodule Pleroma.Web.StreamerTest do
           visibility: "direct"
         })
 
+      # Conversation events render account cards in separate streamer workers.
+      # Drain those workers instead of racing a cold render against 100 ms.
+      assert :ok = Streamer.wait_for_test_streams(self())
+
       assert_receive {:render_with_user, _, _, ^create_activity, _}
       assert_receive {:render_with_user, _, _, ^create_activity2, _}
       assert_receive {:text, received_conversation1}
@@ -1019,13 +1086,21 @@ defmodule Pleroma.Web.StreamerTest do
 
       {:ok, _} = CommonAPI.delete(create_activity2.id, another_user)
 
-      assert_receive {:text, received_event}
-      assert %{"event" => "delete", "payload" => _} = Jason.decode!(received_event)
+      assert :ok = Streamer.wait_for_test_streams(self())
 
-      assert_receive {:text, received_event}
+      # Deletion and conversation snapshots use parallel workers. Assert both
+      # events and their identities, not an ordering the transport does not promise.
+      events =
+        Enum.map(1..2, fn _index ->
+          assert_receive {:text, received_event}
+          Jason.decode!(received_event)
+        end)
 
-      assert %{"event" => "conversation", "payload" => received_payload} =
-               Jason.decode!(received_event)
+      assert %{"payload" => deleted_id} = Enum.find(events, &(&1["event"] == "delete"))
+      assert deleted_id == to_string(create_activity2.id)
+
+      assert %{"payload" => received_payload} =
+               Enum.find(events, &(&1["event"] == "conversation"))
 
       assert %{"last_status" => last_status} = Jason.decode!(received_payload)
       assert last_status["id"] == to_string(create_activity.id)
@@ -1207,7 +1282,7 @@ defmodule Pleroma.Web.StreamerTest do
           recipients: ["https://www.w3.org/ns/activitystreams#Public", group.ap_id]
         )
 
-      topics = Pleroma.Activity.Ir.Topics.get_activity_topics(activity)
+      topics = Activity.Ir.Topics.get_activity_topics(activity)
 
       assert "group:#{group.id}" in topics
       assert "source:#{source.id}" in topics
@@ -1347,10 +1422,12 @@ defmodule Pleroma.Web.StreamerTest do
           recipients: [group.ap_id]
         )
 
-      topics = Pleroma.Activity.Ir.Topics.get_activity_topics(activity)
+      topics = Activity.Ir.Topics.get_activity_topics(activity)
 
       refute "group:#{group.id}" in topics
       refute "source:#{source.id}" in topics
     end
   end
 end
+
+# end of streamer_test.exs

@@ -12,6 +12,7 @@ defmodule Pleroma.Web.Feed.UserController do
   alias Pleroma.Web.Feed.FeedView
 
   plug(Pleroma.Web.Plugs.SetFormatPlug when action in [:feed_redirect])
+  plug(Pleroma.Web.Plugs.RateLimiter, [name: :feed] when action == :feed)
 
   action_fallback(:errors)
 
@@ -63,7 +64,8 @@ defmodule Pleroma.Web.Feed.UserController do
       activities =
         %{
           type: ["Create"],
-          actor_id: user.ap_id
+          actor_id: user.ap_id,
+          limit: feed_limit(params)
         }
         |> Pleroma.Maps.put_if_present(:max_id, params["max_id"])
         |> ActivityPub.fetch_public_or_unlisted_activities()
@@ -91,6 +93,15 @@ defmodule Pleroma.Web.Feed.UserController do
   def errors(conn, _) do
     render_error(conn, :internal_server_error, "Something went wrong")
   end
+
+  defp feed_limit(%{"limit" => limit}) when is_binary(limit) do
+    case Integer.parse(limit) do
+      {limit, ""} -> limit |> max(1) |> min(100)
+      _ -> 20
+    end
+  end
+
+  defp feed_limit(_params), do: 20
 
   defp remote_profile_path?(%{path_info: ["@" <> nickname]}) do
     String.contains?(nickname, "@")

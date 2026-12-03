@@ -47,13 +47,17 @@ defmodule Pleroma.FederatedTargetCuration do
     |> unique_constraint(:target_id)
   end
 
+  # Positions are deliberately sparse: deletion does not renumber other rows.
+  # Equal positions and second-resolution timestamps still need a permanent
+  # tie-breaker so PostgreSQL cannot shuffle the catalogue between requests.
   @doc "Return the bounded administration list, including disabled entries."
   def list do
     __MODULE__
     |> order_by([curation],
       desc: curation.enabled,
       asc: curation.position,
-      asc: curation.inserted_at
+      asc: curation.inserted_at,
+      asc: curation.id
     )
     |> limit(^@max_entries)
     |> preload(:target)
@@ -71,7 +75,8 @@ defmodule Pleroma.FederatedTargetCuration do
     )
     |> order_by([_target, curation],
       asc: curation.position,
-      asc: curation.inserted_at
+      asc: curation.inserted_at,
+      asc: curation.id
     )
     |> limit(^@max_entries)
     |> Repo.all()

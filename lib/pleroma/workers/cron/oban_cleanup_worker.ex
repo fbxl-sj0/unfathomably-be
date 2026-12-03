@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright (C) 2017-2026 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: oban_cleanup_worker.ex
+# Purpose: Retire bounded obsolete jobs and repair recurring queue amplification.
+# Responsibilities: Safe batched cleanup, retry budgets and maintenance diagnostics.
+# Does not discard executing work or treat temporary DNS failure as immediate refusal.
 
 defmodule Pleroma.Workers.Cron.ObanCleanupWorker do
   @moduledoc """
@@ -21,6 +25,7 @@ defmodule Pleroma.Workers.Cron.ObanCleanupWorker do
   import Ecto.Query
 
   alias Pleroma.Config
+  alias Pleroma.Helpers.MediaStageLease
   alias Pleroma.Instances
   alias Pleroma.QuoteAuthorization
   alias Pleroma.Repo
@@ -41,15 +46,22 @@ defmodule Pleroma.Workers.Cron.ObanCleanupWorker do
     "Pleroma.Workers.SignatureRetryWorker"
   ]
   @stale_federator_workers @incoming_workers ++ ["Pleroma.Workers.PublisherWorker"]
-  @terminal_publisher_status_pattern "status[^0-9]*(301|308|400|403|404|405|406|410|501)"
-  @persistent_publisher_server_error_pattern "status[^0-9]*5[0-9][0-9]"
-  @persistent_publisher_server_error_attempts 12
+  # Delivery errors include both legacy Tesla status records and the shared
+  # transport's {:http, status} tuples. Neither shape should escape cleanup.
+  @terminal_publisher_status_pattern "(status[^0-9]*|:http,[[:space:]]*)" <>
+                                       "(301|308|400|403|404|405|406|410|501)([^0-9]|$)"
+  @persistent_publisher_server_error_pattern "(status[^0-9]*|:http,[[:space:]]*)" <>
+                                               "5[0-9][0-9]([^0-9]|$)"
+  # Keep transient peer outages retryable for the configured outbound window.
+  @persistent_publisher_server_error_attempts 21
   @terminal_incoming_status_pattern "http[^0-9]*(400|401|403|404|405|406|410|501)"
   @persistent_receiver_server_error_attempts 12
   @terminal_remote_fetch_status_pattern "http[^0-9]*(400|403|404|405|406|410|501)"
   @receiver_worker "Pleroma.Workers.ReceiverWorker"
+  @database_exception_pattern "(DBConnection\\.ConnectionError|Postgrex\\.Error)"
+  # A DNS failure is recoverable before this budget, not an obsolete job.
   @receiver_transport_retry_limit 3
-  @receiver_retry_limited_transport_pattern "(recv_response_timeout|connect_timeout|econnrefused|ehostunreach|handshake_failure|enetunreach|nxdomain|timeout|unreachable_host)"
+  @receiver_retry_limited_transport_pattern "(recv_response_timeout|connect_timeout|econnrefused|ehostunreach|handshake_failure|enetunreach|nxdomain|unresolvable_address|timeout|unreachable_host)"
   @receiver_terminal_certificate_pattern "(bad_certificate|certificate_expired|unknown_ca)"
   @receiver_native_nostr_retry_limit 3
   @receiver_native_nostr_retry_pattern "(native_nostr_not_found|native_nostr_lookup_failed)"
@@ -95,9 +107,13 @@ defmodule Pleroma.Workers.Cron.ObanCleanupWorker do
   @impl Oban.Worker
   def perform(%Oban.Job{}) do
     steps = [
+      {:deleted_expired_reauthentication_buckets,
+       &Pleroma.Security.ReauthenticationLimiter.cleanup/0},
+      {:reclaimed_orphaned_media_transforms, &MediaStageLease.cleanup_cluster/0},
       {:collapsed_duplicate_remote_fetch_jobs, &collapse_duplicate_remote_fetch_jobs/0},
       {:collapsed_triggered_remote_reply_jobs, &collapse_triggered_remote_reply_jobs/0},
       {:collapsed_duplicate_incoming_jobs, &collapse_duplicate_incoming_jobs/0},
+      {:collapsed_duplicate_user_refresh_jobs, &collapse_duplicate_user_refresh_jobs/0},
       {:requeued_stranded_quote_authorizations,
        &QuoteAuthorization.requeue_stranded_remote_authorizations/0},
       {:discarded_exhausted_receiver_transport_retries,
@@ -148,6 +164,48 @@ defmodule Pleroma.Workers.Cron.ObanCleanupWorker do
     kind, reason ->
       Logger.warning("Oban cleanup step #{name} stopped: #{inspect({kind, reason})}")
       {:error, inspect({kind, reason})}
+  end
+
+  def collapse_duplicate_user_refresh_jobs do
+    # Older five-minute uniqueness windows admitted another refresh while an
+    # actor's first job was still retrying. Keep executing work untouched and
+    # retain the oldest retry so a peer outage cannot reset its backoff clock.
+    %{num_rows: count} =
+      Repo.query!(
+        """
+        WITH ranked AS MATERIALIZED (
+          SELECT
+            id,
+            row_number() OVER (
+              PARTITION BY args->>'ap_id'
+              ORDER BY
+                CASE state
+                  WHEN 'executing' THEN 0
+                  WHEN 'retryable' THEN 1
+                  WHEN 'available' THEN 2
+                  WHEN 'scheduled' THEN 3
+                  ELSE 4
+                END,
+                id
+            ) AS duplicate_rank
+          FROM oban_jobs
+          WHERE worker = $1
+            AND args->>'op' = 'refresh'
+            AND coalesce(args->>'ap_id', '') <> ''
+            AND state IN ('available', 'scheduled', 'executing', 'retryable', 'suspended')
+        )
+        UPDATE oban_jobs AS jobs
+        SET state = 'cancelled', cancelled_at = now()
+        FROM ranked
+        WHERE jobs.id = ranked.id
+          AND ranked.duplicate_rank > 1
+          AND jobs.state IN ('available', 'scheduled', 'retryable', 'suspended')
+        """,
+        [@user_refresh_worker],
+        timeout: 30_000
+      )
+
+    count
   end
 
   def collapse_duplicate_remote_fetch_jobs do
@@ -360,16 +418,17 @@ defmodule Pleroma.Workers.Cron.ObanCleanupWorker do
       |> where([job], job.queue == "federator_incoming")
       |> where([job], job.worker == ^@receiver_worker)
       |> where([job], job.state == "retryable")
+      |> protect_current_database_failure()
       |> where(
         [job],
         (job.attempt >= ^@receiver_transport_retry_limit and
            fragment(
-             "?::text ~* ?",
+             "coalesce(to_jsonb(?) -> -1 ->> 'error', '') ~* ?",
              job.errors,
              ^@receiver_retry_limited_transport_pattern
            )) or
           fragment(
-            "?::text ~* ?",
+            "coalesce(to_jsonb(?) -> -1 ->> 'error', '') ~* ?",
             job.errors,
             ^@receiver_terminal_certificate_pattern
           )
@@ -383,10 +442,15 @@ defmodule Pleroma.Workers.Cron.ObanCleanupWorker do
       |> where([job], job.queue == "federator_incoming")
       |> where([job], job.worker == ^@receiver_worker)
       |> where([job], job.state == "retryable")
+      |> protect_current_database_failure()
       |> where([job], job.attempt >= ^@receiver_native_nostr_retry_limit)
       |> where(
         [job],
-        fragment("?::text ~* ?", job.errors, ^@receiver_native_nostr_retry_pattern)
+        fragment(
+          "coalesce(to_jsonb(?) -> -1 ->> 'error', '') ~* ?",
+          job.errors,
+          ^@receiver_native_nostr_retry_pattern
+        )
       )
     )
   end
@@ -397,7 +461,15 @@ defmodule Pleroma.Workers.Cron.ObanCleanupWorker do
       |> where([job], job.queue == "background")
       |> where([job], job.worker == ^@user_refresh_worker)
       |> where([job], job.state == "retryable")
-      |> where([job], fragment("?::text ILIKE ?", job.errors, "%content_type%"))
+      |> protect_current_database_failure()
+      |> where(
+        [job],
+        fragment(
+          "coalesce(to_jsonb(?) -> -1 ->> 'error', '') ILIKE ?",
+          job.errors,
+          "%content_type%"
+        )
+      )
     )
   end
 
@@ -466,12 +538,17 @@ defmodule Pleroma.Workers.Cron.ObanCleanupWorker do
       |> where([job], job.queue == "federator_outgoing")
       |> where([job], job.worker == "Pleroma.Workers.PublisherWorker")
       |> where([job], job.state == "retryable")
+      |> protect_current_database_failure()
       |> where(
         [job],
-        fragment("?::text ~ ?", job.errors, ^@terminal_publisher_status_pattern) or
+        fragment(
+          "coalesce(to_jsonb(?) -> -1 ->> 'error', '') ~ ?",
+          job.errors,
+          ^@terminal_publisher_status_pattern
+        ) or
           (job.attempt >= ^@persistent_publisher_server_error_attempts and
              fragment(
-               "?::text ~ ?",
+               "coalesce(to_jsonb(?) -> -1 ->> 'error', '') ~ ?",
                job.errors,
                ^@persistent_publisher_server_error_pattern
              ))
@@ -489,13 +566,22 @@ defmodule Pleroma.Workers.Cron.ObanCleanupWorker do
       |> where([job], job.queue == "federator_incoming")
       |> where([job], job.worker in ^@incoming_workers)
       |> where([job], job.state == "retryable")
+      |> protect_current_database_failure()
       |> where(
         [job],
-        fragment("?::text ILIKE ANY(?)", job.errors, ^@fixed_federation_error_patterns) or
-          fragment("?::text ~ ?", job.errors, ^@terminal_incoming_status_pattern) or
+        fragment(
+          "coalesce(to_jsonb(?) -> -1 ->> 'error', '') ILIKE ANY(?)",
+          job.errors,
+          ^@fixed_federation_error_patterns
+        ) or
+          fragment(
+            "coalesce(to_jsonb(?) -> -1 ->> 'error', '') ~ ?",
+            job.errors,
+            ^@terminal_incoming_status_pattern
+          ) or
           (job.attempt >= ^@persistent_receiver_server_error_attempts and
              fragment(
-               "CAST(substring(?::text from 'http[^0-9]*([0-9]{3})') AS integer) BETWEEN 500 AND 599",
+               "CAST(substring(coalesce(to_jsonb(?) -> -1 ->> 'error', '') from 'http[^0-9]*([0-9]{3})') AS integer) BETWEEN 500 AND 599",
                job.errors
              ))
       )
@@ -508,10 +594,19 @@ defmodule Pleroma.Workers.Cron.ObanCleanupWorker do
       |> where([job], job.queue == "remote_fetcher")
       |> where([job], job.worker == ^@remote_fetch_worker)
       |> where([job], job.state == "retryable")
+      |> protect_current_database_failure()
       |> where(
         [job],
-        fragment("?::text ILIKE ANY(?)", job.errors, ^@fixed_remote_fetch_error_patterns) or
-          fragment("?::text ~ ?", job.errors, ^@terminal_remote_fetch_status_pattern)
+        fragment(
+          "coalesce(to_jsonb(?) -> -1 ->> 'error', '') ILIKE ANY(?)",
+          job.errors,
+          ^@fixed_remote_fetch_error_patterns
+        ) or
+          fragment(
+            "coalesce(to_jsonb(?) -> -1 ->> 'error', '') ~ ?",
+            job.errors,
+            ^@terminal_remote_fetch_status_pattern
+          )
       )
     )
   end
@@ -576,6 +671,21 @@ defmodule Pleroma.Workers.Cron.ObanCleanupWorker do
     end
   end
 
+  # Oban 2.24 appends errors using ||, supporting both SQL arrays and JSONB.
+  # to_jsonb normalizes either layout before selecting the newest entry. An
+  # older remote failure is not evidence about a later database outage.
+  defp protect_current_database_failure(query) do
+    where(
+      query,
+      [job],
+      not fragment(
+        "coalesce(to_jsonb(?) -> -1 ->> 'error', '') ~ ?",
+        job.errors,
+        ^@database_exception_pattern
+      )
+    )
+  end
+
   defp discard_jobs(query) do
     now = DateTime.utc_now()
     job_ids = bounded_job_ids(query)
@@ -624,3 +734,5 @@ defmodule Pleroma.Workers.Cron.ObanCleanupWorker do
     end
   end
 end
+
+# end of oban_cleanup_worker.ex

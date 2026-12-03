@@ -126,7 +126,13 @@ defmodule Pleroma.Web.MastodonAPI.Admin.ReportController do
     end
   end
 
+  # Both filters together request all reports. Keep the no-filter case as-is
+  # for clients that relied on this endpoint's existing default.
+  defp restrict_state(opts, %{resolved: true, unresolved: true}), do: opts
+
   defp restrict_state(opts, %{resolved: true}), do: Map.put(opts, :state, "resolved")
+
+  defp restrict_state(opts, %{unresolved: true}), do: Map.put(opts, :state, "open")
 
   defp restrict_state(opts, %{resolved: false}), do: Map.put(opts, :state, "open")
 

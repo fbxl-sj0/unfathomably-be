@@ -1,11 +1,14 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: subscription.ex. Stores per-token push endpoints and enforces account capacity.
+# Delivery scheduling and outbound HTTP policy are handled by the push worker and HTTP adapter.
 
 defmodule Pleroma.Web.Push.Subscription do
   use Ecto.Schema
 
   import Ecto.Changeset
+  import Ecto.Query
 
   alias Pleroma.HTTP.PublicAddress
   alias Pleroma.Repo
@@ -14,6 +17,12 @@ defmodule Pleroma.Web.Push.Subscription do
   alias Pleroma.Web.Push.Subscription
 
   @type t :: %__MODULE__{}
+
+  # Keep the delivery budget large enough for existing browsers and devices.
+  # Existing records above this limit can still be managed by their owners.
+  @account_limit 20
+
+  def account_limit, do: @account_limit
 
   schema "push_subscriptions" do
     belongs_to(:user, User, type: FlakeId.Ecto.CompatType)
@@ -54,18 +63,48 @@ defmodule Pleroma.Web.Push.Subscription do
           }
         } = params
       ) do
-    %Subscription{user_id: user.id, token_id: token.id}
-    |> changeset(%{
-      endpoint: endpoint,
-      key_auth: ensure_base64_urlsafe(key_auth),
-      key_p256dh: ensure_base64_urlsafe(key_p256dh),
-      data: alerts(params)
-    })
-    |> Repo.insert(
-      on_conflict: {:replace, [:endpoint, :key_auth, :key_p256dh, :data, :updated_at]},
-      conflict_target: [:user_id, :token_id],
-      returning: true
-    )
+    registration =
+      changeset(%Subscription{user_id: user.id, token_id: token.id}, %{
+        endpoint: endpoint,
+        key_auth: ensure_base64_urlsafe(key_auth),
+        key_p256dh: ensure_base64_urlsafe(key_p256dh),
+        data: alerts(params)
+      })
+
+    if registration.valid? do
+      Repo.transact(fn ->
+        # Separate HA nodes can register different tokens for the same user.
+        # Hold the account row lock through the capacity check and insert.
+        account =
+          from(u in User, where: u.id == ^user.id, select: u.id, lock: "FOR NO KEY UPDATE")
+
+        subscriptions = from(s in Subscription, where: s.user_id == ^user.id)
+
+        with id when not is_nil(id) <- Repo.one(account),
+             :ok <- check_capacity(subscriptions, token.id) do
+          Repo.insert(registration,
+            on_conflict: {:replace, [:endpoint, :key_auth, :key_p256dh, :data, :updated_at]},
+            conflict_target: [:user_id, :token_id],
+            returning: true
+          )
+        else
+          nil -> {:error, :not_found}
+          {:error, _reason} = error -> error
+        end
+      end)
+    else
+      {:error, %{registration | action: :insert}}
+    end
+  end
+
+  defp check_capacity(subscriptions, token_id) do
+    refreshing? = Repo.exists?(where(subscriptions, token_id: ^token_id))
+
+    if refreshing? or not Repo.exists?(offset(subscriptions, ^(@account_limit - 1))) do
+      :ok
+    else
+      {:error, :subscription_limit}
+    end
   end
 
   def changeset(%Subscription{} = subscription, attrs) do
@@ -128,3 +167,5 @@ defmodule Pleroma.Web.Push.Subscription do
 
   defp validate_endpoint(:endpoint, _endpoint), do: [endpoint: "must be a public HTTPS URL"]
 end
+
+# end of subscription.ex

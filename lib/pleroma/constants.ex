@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: constants.ex
+# Purpose: Define shared protocol vocabulary and immutable application constants.
+# Responsibilities: Keep validation and side-effect type sets consistent.
+# Excludes: Runtime configuration and object persistence.
 
 defmodule Pleroma.Constants do
   use Const
@@ -37,9 +41,11 @@ defmodule Pleroma.Constants do
     ]
   )
 
+  # Release notes are mutable static text. Serving them through the same static
+  # allowlist prevents the frontend fallback from returning its HTML shell.
   const(static_only_files,
     do:
-      ~w(index.html robots.txt static static-fe finmoji emoji packs sounds images instance sw.js sw.mjs sw-pleroma.js manifest.webmanifest favicon.png schemas doc embed.js embed.css crypto-random-uuid.js)
+      ~w(index.html robots.txt changelog.txt static static-fe finmoji emoji packs sounds images instance sw.js sw.mjs sw-pleroma.js manifest.webmanifest favicon.png schemas doc embed.js embed.css crypto-random-uuid.js)
   )
 
   const(status_updatable_fields,
@@ -57,10 +63,12 @@ defmodule Pleroma.Constants do
       "language",
       "startTime",
       "endTime",
+      "joinMode",
       "location",
       "location_id",
       "location_provider",
-      "name"
+      "name",
+      "url"
     ]
   )
 
@@ -82,6 +90,7 @@ defmodule Pleroma.Constants do
       "Question",
       "Audio",
       "Video",
+      "Image",
       "Event",
       "Article",
       "Page"
@@ -196,3 +205,5 @@ defmodule Pleroma.Constants do
     do: ["public", "public:local", "public:media", "public:local:media"]
   )
 end
+
+# end of constants.ex

@@ -1,6 +1,7 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: http_request_mock.ex. Provide deterministic HTTP fixtures for backend tests. Does not issue production network requests or define production federation policy.
 
 defmodule HttpRequestMock do
   require Logger
@@ -977,6 +978,16 @@ defmodule HttpRequestMock do
     {:ok, %Tesla.Env{status: 200, body: File.read!("test/fixtures/rich_media/ogp.html")}}
   end
 
+  def get("https://example.com/ogp-nul", _, _, _) do
+    body =
+      "test/fixtures/rich_media/ogp.html"
+      |> File.read!()
+      |> String.replace("The Rock", "The" <> <<0>> <> " Rock")
+      |> String.replace("Directed by", "Directed" <> <<0>> <> " by")
+
+    {:ok, %Tesla.Env{status: 200, body: body}}
+  end
+
   def get("https://example.com/error", _, _, _), do: {:error, :overload}
 
   def get("https://example.com/ogp-missing-title", _, _, _) do
@@ -1174,7 +1185,7 @@ defmodule HttpRequestMock do
   end
 
   def get(
-        "https://zetsubou.xn--q9jyb4c/.well-known/webfinger?resource=acct:https://zetsubou.xn--q9jyb4c/users/lain",
+        "https://zetsubou.xn--q9jyb4c/.well-known/webfinger?resource=https://zetsubou.xn--q9jyb4c/users/lain",
         _,
         _,
         [{"accept", "application/jrd+json, application/json, application/xrd+xml;q=0.9"}]
@@ -1354,8 +1365,39 @@ defmodule HttpRequestMock do
     {:ok, %Tesla.Env{status: 200, body: File.read!("test/fixtures/rel_me_link.html")}}
   end
 
+  def get("http://example.com/rel_me/header", _, _, _) do
+    {:ok,
+     %Tesla.Env{
+       status: 200,
+       body: "",
+       headers: [
+         {"link",
+          "<https://example.org/unrelated>; rel=author, <https://social.example.org/users/lain>; title=\"account, primary\"; rel=\"me noopener\""}
+       ]
+     }}
+  end
+
+  def get("http://example.com/rel_me/header_spoof", _, _, _) do
+    {:ok,
+     %Tesla.Env{
+       status: 200,
+       body: "",
+       headers: [
+         {"link",
+          "<https://example.org/unrelated>; title=\"fake, <https://social.example.org/users/lain>; rel=me\""}
+       ]
+     }}
+  end
+
   def get("http://example.com/rel_me/profile-uri", _, _, _) do
     {:ok, %Tesla.Env{status: 200, body: File.read!("test/fixtures/rel_me_profile_uri.html")}}
+  end
+
+  def get("http://example.com/rel_me/legacy_frontend", _, _, _) do
+    profile_url = "#{Pleroma.Web.Endpoint.url()}/lain"
+    body = ~s(<a rel="me" href="#{profile_url}">Profile</a>)
+
+    {:ok, %Tesla.Env{status: 200, body: body}}
   end
 
   def get("http://example.com/rel_me/null", _, _, _) do
@@ -1588,7 +1630,7 @@ defmodule HttpRequestMock do
   end
 
   def get(
-        "https://nominatim.openstreetmap.org/lookup?format=geocodejson&osm_ids=N3726208425,R3726208425,W3726208425&accept-language=en&addressdetails=1&namedetails=1",
+        "https://nominatim.openstreetmap.org/lookup?format=geocodejson&osm_ids=N3726208425%2CR3726208425%2CW3726208425&accept-language=en&addressdetails=1&namedetails=1",
         _,
         _,
         _
@@ -1831,6 +1873,7 @@ defmodule HttpRequestMock do
     "https://example.com/oembed",
     "https://example.com/oembed.json",
     "https://example.com/ogp",
+    "https://example.com/ogp-nul",
     "https://example.com/ogp-missing-data",
     "https://example.com/ogp-missing-title",
     "https://example.com/twitter-card",
@@ -1864,3 +1907,5 @@ defmodule HttpRequestMock do
      "Mock response not implemented for HEAD #{inspect(url)}, #{query}, #{inspect(body)}, #{inspect(headers)}"}
   end
 end
+
+# end of http_request_mock.ex

@@ -8,8 +8,8 @@
 #
 # Purpose:
 #
-#   Run a pinned Bonfire Cooperation and ValueFlows reference instance against
-#   Unfathomably while reporting its source provenance honestly.
+#   Dispatch the stock qualification by default and keep the explicit
+#   Bonfire Cooperation and ValueFlows reference fixture available.
 #
 # Responsibilities:
 #
@@ -30,6 +30,13 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The release and wide-matrix entry points exercise the published image. The
+# reference source build remains available for explicit diagnostic runs.
+if [ "${BONFIRE_RUN_REFERENCE:-0}" != "1" ] && [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    exec bash "$SCRIPT_DIR/unfathomably-bonfire-valueflows-stock.sh"
+fi
+
+
 FAMILY_HARNESS="$SCRIPT_DIR/unfathomably-gotosocial-smoke.sh"
 NATIVE_BROWSER_HELPER="$SCRIPT_DIR/unfathomably-native-workflow-browser.sh"
 COORDINATION_BROWSER_DRIVER="$SCRIPT_DIR/unfathomably-coordination-workflow-browser.cjs"
@@ -80,7 +87,7 @@ BONFIRE_API_GRAPHQL_SOURCE_URL="${BONFIRE_API_GRAPHQL_SOURCE_URL:-https://github
 BONFIRE_API_GRAPHQL_SOURCE_COMMIT="${BONFIRE_API_GRAPHQL_SOURCE_COMMIT:-fec8803bdff4effda40d411f0fd9943fce87d2f0}"
 BONFIRE_VALUEFLOWS_API_SCHEMA_SOURCE_URL="${BONFIRE_VALUEFLOWS_API_SCHEMA_SOURCE_URL:-https://github.com/bonfire-networks/bonfire_valueflows_api_schema.git}"
 BONFIRE_VALUEFLOWS_API_SCHEMA_SOURCE_COMMIT="${BONFIRE_VALUEFLOWS_API_SCHEMA_SOURCE_COMMIT:-485e00d88743a54eba9f48fa7092a345ba6bec3e}"
-BONFIRE_IMAGE="${BONFIRE_IMAGE:-unfathomably-bonfire-cooperation-reference:${BONFIRE_APP_SOURCE_COMMIT:0:8}-${BONFIRE_COOPERATION_SOURCE_COMMIT:0:8}-${BONFIRE_VALUEFLOWS_SOURCE_COMMIT:0:8}-${BONFIRE_UI_VALUEFLOWS_SOURCE_COMMIT:0:8}-${BONFIRE_SHARED_USER_SOURCE_COMMIT:0:8}-${BONFIRE_OPEN_ID_SOURCE_COMMIT:0:8}-graphql10}"
+BONFIRE_IMAGE="${BONFIRE_IMAGE:-unfathomably-bonfire-cooperation-reference:${BONFIRE_APP_SOURCE_COMMIT:0:8}-${BONFIRE_COOPERATION_SOURCE_COMMIT:0:8}-${BONFIRE_VALUEFLOWS_SOURCE_COMMIT:0:8}-${BONFIRE_UI_VALUEFLOWS_SOURCE_COMMIT:0:8}-${BONFIRE_SHARED_USER_SOURCE_COMMIT:0:8}-${BONFIRE_OPEN_ID_SOURCE_COMMIT:0:8}-${BONFIRE_API_GRAPHQL_SOURCE_COMMIT:0:8}-${BONFIRE_VALUEFLOWS_API_SCHEMA_SOURCE_COMMIT:0:8}-graphql10}"
 BONFIRE_PEER_PROVENANCE="patched_reference"
 BONFIRE_POSTGIS_IMAGE="${BONFIRE_POSTGIS_IMAGE:-postgis/postgis:17-3.5-alpine}"
 BONFIRE_ELIXIR_IMAGE="${BONFIRE_ELIXIR_IMAGE:-hexpm/elixir:1.20.3-erlang-29.0.5-alpine-3.23.5}"
@@ -113,7 +120,7 @@ cleanup_bonfire_valueflows_smoke() {
         exit "$status"
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$BONFIRE_FE_CONTAINER" \
         "$GTS_PROXY_CONTAINER" \
         "$GTS_CONTAINER" \
@@ -154,6 +161,7 @@ apply_bonfire_build_compatibility() {
     local migration_copy migration_rewrite
     local assets_copy assets_rewrite assets_package_rewrite
     local runtime_anchor runtime_loader runtime_config runtime_rewrite
+    local compile_anchor
     local rewritten_dockerfile
 
     translate_guard='  defp to_AP_deep_remap(type, "__typename") when is_in(type, @types_to_translate) do'
@@ -335,6 +343,23 @@ apply_bonfire_build_compatibility() {
     runtime_anchor='FROM builder as final-builder'
     runtime_loader='Bonfire.Common.Config.LoadExtensionsConfig.load_configs([Bonfire.RuntimeConfig])'
     runtime_config='config :activity_pub, :instance, federating: federate?'
+
+    # The release Dockerfile compiles in MIX_ENV=prod, where Bonfire enables
+    # every CLDR locale by default. The pinned smoke build generated five
+    # configured or discovered locales; compiling all 131 adds a large module
+    # without improving federation coverage. This
+    # setting is confined to the disposable builder stages.
+    compile_anchor='RUN MIX_ENV=prod mix compile'
+    [ "$(grep -Fxc "$compile_anchor" "$dockerfile")" = "1" ] || \
+        fail "Pinned Bonfire Dockerfile no longer has the expected app compile step"
+    ! grep -Fq 'ENV COMPILE_ALL_LOCALES=false' "$dockerfile" || \
+        fail "Pinned Bonfire Dockerfile already contains the smoke locale limit"
+    sed -i \
+        '/^RUN MIX_ENV=prod mix compile$/i ENV COMPILE_ALL_LOCALES=false' \
+        "$dockerfile"
+    [ "$(grep -Fxc 'ENV COMPILE_ALL_LOCALES=false' "$dockerfile")" = "1" ] || \
+        fail "Bonfire smoke locale limit did not apply"
+
     [ "$(grep -Fxc "$runtime_anchor" "$dockerfile")" = "1" ] || \
         fail "Pinned Bonfire Dockerfile no longer has the expected final builder"
     [ "$(grep -Fxc "$runtime_loader" "$BONFIRE_SOURCE_DIR/config/runtime.exs")" = "1" ] || \
@@ -505,6 +530,14 @@ prepare_bonfire_image() {
 
     apply_bonfire_build_compatibility
 
+    grep -Fq 'ARG CLONES_PATH_TO_COPY' "$BONFIRE_SOURCE_DIR/Dockerfile.release" || \
+        fail "Pinned Bonfire Dockerfile no longer declares CLONES_PATH_TO_COPY"
+    grep -Fq 'COPY --link ${CLONES_PATH_TO_COPY} ./${CLONES_PATH_TO_COPY}' \
+        "$BONFIRE_SOURCE_DIR/Dockerfile.release" || \
+        fail "Pinned Bonfire Dockerfile no longer copies its configured extension source tree"
+    [ -f "$BONFIRE_SOURCE_DIR/extensions/bonfire_valueflows_api_schema/mix.exs" ] || \
+        fail "Pinned ValueFlows GraphQL schema extension is missing from the image build context"
+
     log "Building pinned Bonfire Cooperation and ValueFlows reference image"
 
     #
@@ -522,7 +555,7 @@ prepare_bonfire_image() {
         --build-arg ALPINE_VERSION="$BONFIRE_ALPINE_VERSION" \
         --build-arg ELIXIR_DOCKER_IMAGE="$BONFIRE_ELIXIR_IMAGE" \
         --build-arg RUSTLER_BUILD_ALL=false \
-        --build-arg FORKS_TO_COPY_PATH=extensions \
+        --build-arg CLONES_PATH_TO_COPY=extensions \
         -t "$BONFIRE_IMAGE" \
         -f "$BONFIRE_SOURCE_DIR/Dockerfile.release" \
         "$BONFIRE_SOURCE_DIR"
@@ -1293,6 +1326,7 @@ user = Bonfire.Me.Users.by_username!(\"$GTS_USERNAME\")
 attrs = %{
   name: \"$name\",
   type: :group,
+  character: %{username: \"unfathomably#{System.unique_integer([:positive])}\"},
   boundary: %{preset: \"public_local_community\"}
 }
 
@@ -1764,7 +1798,7 @@ run_bonfire_valueflows_smoke() {
     prepare_bonfire_image
 
     log "Creating isolated Bonfire ValueFlows federation network"
-    docker rm -f \
+    docker rm -f -v \
         "$GTS_PROXY_CONTAINER" \
         "$GTS_CONTAINER" \
         "$BONFIRE_DB_CONTAINER" \
@@ -2018,7 +2052,7 @@ PY
         commitment_uri="$(json_get "$commitment_result" commitmentUri)"
         commitment_state="$(poll_json_assert \
             "bonfire_commitment_delivery_state '$commitment_uri'" \
-            "data.get('local_record') is True and 'Intent' in (data.get('local_type') or '') and data.get('native_commitment_count') == 0 and data.get('types') == ['ValueFlows:Commitment', 'ValueFlows:Intent', 'Note'] and data.get('public') is False and data.get('target') == '$stock_offer_uri' and data.get('satisfies') == '$stock_offer_intent_uri' and data.get('provider') == '$alice_ap_id' and data.get('receiver') == '$bonfire_actor'" \
+            "data.get('local_record') is True and 'Intent' in (data.get('local_type') or '') and data.get('native_commitment_count') == 0 and data.get('types') == ['ValueFlows:Commitment', 'ValueFlows:Intent', 'Note'] and data.get('public') is False and data.get('target') == '$stock_offer_uri' and data.get('satisfies') == ['$stock_offer_intent_uri'] and data.get('provider') == '$bonfire_actor' and data.get('receiver') == '$alice_ap_id'" \
             "Bonfire did not materialize the private ValueFlows response through its native Intent adapter")"
         json_assert "$commitment_state" \
             "data.get('local_record') is True and 'Intent' in (data.get('local_type') or '') and data.get('native_commitment_count') == 0" \

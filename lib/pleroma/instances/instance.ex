@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: lib/pleroma/instances/instance.ex
+# Purpose: Persist remote instance metadata, reachability and delivery health.
+# Responsibilities: Bound remote probes and coordinate shared health updates.
+# This file does not deliver activities or decide federation authorization.
+
 defmodule Pleroma.Instances.Instance do
   @moduledoc "Instance."
 
@@ -16,6 +21,18 @@ defmodule Pleroma.Instances.Instance do
   alias Pleroma.Workers.ReachabilityWorker
 
   @favicon_refresh_interval_seconds 86_400
+  @dormant_probe_interval_seconds 7 * 24 * 60 * 60
+  @max_nodeinfo_document_bytes 1_048_576
+  # Share one deadline across discovery and the advertised document.
+  @nodeinfo_timeout_ms 10_000
+  @max_favicon_html_bytes 1_048_576
+  @default_delivery_failure_threshold 5
+  @default_delivery_backoff_base_seconds 3_600
+  @default_delivery_backoff_max_seconds 86_400
+  @default_delivery_failed_after_days 7
+  # The lease covers one publisher request and coordinates probes through PostgreSQL.
+  @default_delivery_probe_lease_seconds 90
+  @health_lock_prefix "pleroma:instance-health:"
 
   use Ecto.Schema
 
@@ -43,6 +60,11 @@ defmodule Pleroma.Instances.Instance do
       field(:redirect_target, :string)
       field(:gone_at, :utc_datetime)
       field(:delivery_endpoints, {:array, :map}, default: [])
+      field(:delivery_failure_count, :integer, default: 0)
+      field(:delivery_down_since, :utc_datetime)
+      field(:delivery_failed_at, :utc_datetime)
+      field(:delivery_next_after, :utc_datetime)
+      field(:delivery_probe_until, :utc_datetime)
     end
 
     field(:metadata_updated_at, :utc_datetime)
@@ -74,7 +96,12 @@ defmodule Pleroma.Instances.Instance do
       :backoff_until,
       :redirect_target,
       :gone_at,
-      :delivery_endpoints
+      :delivery_endpoints,
+      :delivery_failure_count,
+      :delivery_down_since,
+      :delivery_failed_at,
+      :delivery_next_after,
+      :delivery_probe_until
     ])
   end
 
@@ -285,10 +312,73 @@ defmodule Pleroma.Instances.Instance do
 
   def record_delivery_success(_, _), do: {:error, nil}
 
+  def record_delivery_response(url, status, opts \\ [])
+
+  def record_delivery_response(url, status, opts)
+      when is_binary(url) and is_integer(status) and status >= 100 and status < 500 do
+    update_instance_health(url, opts, fn instance, _now ->
+      if delivery_circuit_active?(instance) do
+        %{metadata: merge_metadata(instance, delivery_circuit_reset())}
+      else
+        :unchanged
+      end
+    end)
+  end
+
+  def record_delivery_response(_, _, _), do: {:error, nil}
+
+  # A signature-verified inbound request proves a peer recovered even when
+  # outbound delivery has been suppressed long enough to mark it failed.
+  def record_delivery_inbound(url, opts \\ [])
+
+  def record_delivery_inbound(url, opts) when is_binary(url) do
+    update_instance_health(url, opts, fn instance, now ->
+      if delivery_circuit_failed?(instance, now) do
+        %{metadata: merge_metadata(instance, delivery_circuit_reset())}
+      else
+        :unchanged
+      end
+    end)
+  end
+
+  def record_delivery_inbound(_, _), do: {:error, nil}
+
+  @doc "Clears only the terminal delivery circuit state for an operator-approved retry."
+  def reset_delivery_circuit(url_or_host, opts \\ [])
+
+  def reset_delivery_circuit(url_or_host, opts) when is_binary(url_or_host) do
+    update_instance_health(url_or_host, opts, fn instance, _now ->
+      if delivery_circuit_active?(instance) do
+        %{metadata: merge_metadata(instance, delivery_circuit_reset())}
+      else
+        :unchanged
+      end
+    end)
+  end
+
+  def reset_delivery_circuit(_, _), do: {:error, nil}
+
   def record_delivery_failure(url, reason \\ :failure, opts \\ [])
 
   def record_delivery_failure(url, reason, opts) when is_binary(url) do
-    update_delivery_health(url, :failure, reason, opts)
+    result = update_delivery_health(url, :failure, reason, opts)
+
+    # An HTTP response means the host answered. Keep the inbox failure in
+    # delivery history without treating an activity-specific rejection as a
+    # host outage that suppresses later federation jobs.
+    if is_integer(Keyword.get(opts, :status)) do
+      case result do
+        {:ok, _instance} ->
+          update_instance_health(url, opts, fn _instance, _now ->
+            %{unreachable_since: nil}
+          end)
+
+        _ ->
+          result
+      end
+    else
+      result
+    end
   end
 
   def record_delivery_failure(_, _, _), do: {:error, nil}
@@ -350,19 +440,49 @@ defmodule Pleroma.Instances.Instance do
   end
 
   def get_consistently_unreachable do
-    reachability_datetime_threshold = Instances.reachability_datetime_threshold()
-
-    query =
-      from(i in Instance,
-        where: ^reachability_datetime_threshold > i.unreachable_since,
-        order_by: i.unreachable_since
-      )
-
-    query
-    |> Repo.all()
-    |> Enum.filter(&backoff_due?/1)
+    consistently_unreachable_instances()
     |> Enum.map(&{&1.host, &1.unreachable_since})
   end
+
+  def scheduled_reachability_hosts do
+    dormant_since = Instances.dormant_datetime_threshold()
+    probe_due_since = DateTime.add(DateTime.utc_now(), -@dormant_probe_interval_seconds, :second)
+
+    consistently_unreachable_instances()
+    |> Enum.reject(&recently_probed_dormant?(&1, dormant_since, probe_due_since))
+    |> Enum.map(& &1.host)
+  end
+
+  defp consistently_unreachable_instances do
+    reachability_datetime_threshold = Instances.reachability_datetime_threshold()
+
+    Instance
+    |> where([i], ^reachability_datetime_threshold > i.unreachable_since)
+    |> order_by([i], i.unreachable_since)
+    |> Repo.all()
+    |> Enum.filter(&backoff_due?/1)
+  end
+
+  # Allow more time between cron probes when the instance is already dormant,
+  # there is no recorded success, and its latest failure was a real probe.
+  # A publisher or manually requested recovery still uses the ordinary policy.
+  defp recently_probed_dormant?(
+         %Instance{
+           unreachable_since: %NaiveDateTime{} = unreachable_since,
+           metadata: %{
+             last_success_at: nil,
+             last_failure_reason: "reachability:probe_failed",
+             last_failure_at: %DateTime{} = last_failure_at
+           }
+         },
+         dormant_since,
+         probe_due_since
+       ) do
+    NaiveDateTime.compare(unreachable_since, dormant_since) != :gt and
+      DateTime.compare(last_failure_at, probe_due_since) == :gt
+  end
+
+  defp recently_probed_dormant?(_instance, _dormant_since, _probe_due_since), do: false
 
   def backoff_due?(%Instance{} = instance) do
     case metadata_value(instance, :backoff_until) do
@@ -387,6 +507,20 @@ defmodule Pleroma.Instances.Instance do
   end
 
   def delivery_backoff_seconds(_), do: 0
+
+  @doc """
+  Returns whether delivery may proceed, must wait, or can claim the next
+  half-open host probe. The probe lease uses the same database lock as health
+  updates, so social-a and social-b cannot both claim the same retry window.
+  """
+  def delivery_circuit_status(url_or_host) when is_binary(url_or_host) do
+    case normalize_host(url_or_host) do
+      host when is_binary(host) -> claim_delivery_probe(host)
+      _ -> :closed
+    end
+  end
+
+  def delivery_circuit_status(_), do: :closed
 
   defp parse_datetime(datetime) when is_binary(datetime) do
     case NaiveDateTime.from_iso8601(datetime) do
@@ -413,20 +547,75 @@ defmodule Pleroma.Instances.Instance do
 
   defp instance_unique_host_error?(_), do: false
 
+  @doc "Captures stored health before a reachability probe performs network I/O."
+  def health_observation(url_or_host) do
+    with host when is_binary(host) <- normalize_host(url_or_host) do
+      {host, raw_health_state(host, false)}
+    end
+  end
+
+  # Compare stored JSON, not an embed with defaults filled in by Ecto.
+  # SQL NULL, JSON null, and missing fields are different observations.
+  defp raw_health_state(host, lock?) do
+    lock = if lock?, do: " FOR UPDATE", else: ""
+
+    Repo.query!(
+      "SELECT id, unreachable_since, metadata::text FROM instances WHERE host = $1" <> lock,
+      [host]
+    ).rows
+  end
+
+  defp insert_health_change(%{data: %{id: nil}} = changeset, observation)
+       when not is_nil(observation) do
+    # A legacy writer may insert the absent host without the advisory lock.
+    # Never apply this probe's precomputed changes to that winning row.
+    case Repo.insert(changeset, on_conflict: :nothing, conflict_target: :host) do
+      {:ok, %{id: nil}} -> Repo.rollback(:stale_probe)
+      result -> result
+    end
+  end
+
+  defp insert_health_change(changeset, _observation), do: insert_or_update(changeset)
+
   defp update_instance_health(url_or_host, opts, fun) when is_function(fun, 2) do
     with host when is_binary(host) <- normalize_host(url_or_host) do
-      instance = Repo.get_by(Instance, %{host: host}) || %Instance{host: host}
+      # Health lives in one JSON embed. A stale read can replace another
+      # worker's counters or endpoint history, including across HA nodes.
+      # A transaction-scoped, namespaced lock also covers first contact,
+      # when there is no row to lock. Never perform network I/O here.
+      result =
+        Repo.transaction(fn ->
+          Repo.query!("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", [
+            @health_lock_prefix <> host
+          ])
 
-      case fun.(instance, now()) do
-        :unchanged ->
-          {:ok, instance}
+          observation = Keyword.get(opts, :health_observation)
 
-        changes ->
-          instance
-          |> changeset(Map.put_new(changes, :host, host))
-          |> insert_or_update()
+          if observation && observation != {host, raw_health_state(host, true)} do
+            Repo.rollback(:stale_probe)
+          end
+
+          instance = Repo.get_by(Instance, %{host: host}) || %Instance{host: host}
+
+          case fun.(instance, now()) do
+            :unchanged ->
+              {:ok, instance}
+
+            changes ->
+              instance
+              |> changeset(Map.put_new(changes, :host, host))
+              |> insert_health_change(observation)
+          end
+        end)
+
+      case result do
+        {:ok, result} ->
+          result
           |> tap_cache_update()
           |> tap_log_health_update(host, opts)
+
+        {:error, reason} ->
+          {:error, reason}
       end
     else
       _ -> {:error, nil}
@@ -460,13 +649,17 @@ defmodule Pleroma.Instances.Instance do
     %{
       unreachable_since: nil,
       metadata:
-        merge_metadata(instance, %{
-          failure_count: 0,
-          last_success_at: now,
-          last_status: metadata_status(opts, "reachable"),
-          backoff_until: nil,
-          gone_at: nil
-        })
+        merge_metadata(
+          instance,
+          %{
+            failure_count: 0,
+            last_success_at: now,
+            last_status: metadata_status(opts, "reachable"),
+            backoff_until: nil,
+            gone_at: nil
+          }
+          |> Map.merge(delivery_circuit_reset())
+        )
     }
   end
 
@@ -476,13 +669,17 @@ defmodule Pleroma.Instances.Instance do
     %{
       unreachable_since: instance.unreachable_since || DateTime.to_naive(now),
       metadata:
-        merge_metadata(instance, %{
-          failure_count: failure_count,
-          last_failure_at: now,
-          last_failure_reason: metadata_reason(reason, opts),
-          last_status: metadata_status(opts, "unreachable"),
-          backoff_until: backoff_until(now, failure_count)
-        })
+        merge_metadata(
+          instance,
+          %{
+            failure_count: failure_count,
+            last_failure_at: now,
+            last_failure_reason: metadata_reason(reason, opts),
+            last_status: metadata_status(opts, "unreachable"),
+            backoff_until: backoff_until(now, failure_count)
+          }
+          |> Map.merge(delivery_circuit_failure_changes(instance, now, opts))
+        )
     }
   end
 
@@ -522,6 +719,7 @@ defmodule Pleroma.Instances.Instance do
     metadata_integer(instance, :failure_count) == 0 and
       is_nil(metadata_value(instance, :backoff_until)) and
       is_nil(metadata_value(instance, :gone_at)) and
+      not delivery_circuit_active?(instance) and
       Enum.any?(metadata_value(instance, :delivery_endpoints) || [], fn entry ->
         Map.get(entry, "url") == endpoint and
           Map.get(entry, "failure_count") == 0 and
@@ -681,6 +879,229 @@ defmodule Pleroma.Instances.Instance do
     DateTime.add(now, minutes * 60, :second)
   end
 
+  defp claim_delivery_probe(host) do
+    result =
+      Repo.transaction(fn ->
+        Repo.query!("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", [
+          @health_lock_prefix <> host
+        ])
+
+        case Repo.get_by(Instance, %{host: host}) do
+          nil ->
+            :closed
+
+          %Instance{} = instance ->
+            now = now()
+
+            case delivery_circuit_decision(instance, now) do
+              :mark_failed ->
+                instance
+                |> changeset(%{
+                  metadata:
+                    merge_metadata(instance, %{
+                      delivery_failed_at: now,
+                      delivery_next_after: nil,
+                      delivery_probe_until: nil
+                    })
+                })
+                |> Repo.update!()
+
+                Logger.warning("Federation delivery circuit marked host failed host=#{host}")
+                :failed
+
+              :probe ->
+                instance
+                |> changeset(%{
+                  metadata:
+                    merge_metadata(instance, %{
+                      delivery_probe_until:
+                        DateTime.add(now, delivery_probe_lease_seconds(), :second)
+                    })
+                })
+                |> Repo.update!()
+
+                :probe
+
+              status ->
+                status
+            end
+        end
+      end)
+
+    case result do
+      {:ok, status} ->
+        status
+
+      {:error, reason} ->
+        # Do not let a database error turn a half-open retry into a probe burst.
+        Logger.warning(
+          "Could not claim federation delivery probe host=#{host} reason=#{inspect(reason)}"
+        )
+
+        {:open, delivery_probe_lease_seconds()}
+    end
+  rescue
+    error ->
+      Logger.warning(
+        "Could not claim federation delivery probe host=#{host} error=#{inspect(error.__struct__)}"
+      )
+
+      {:open, delivery_probe_lease_seconds()}
+  end
+
+  defp delivery_circuit_decision(instance, now) do
+    cond do
+      not is_nil(metadata_value(instance, :delivery_failed_at)) ->
+        :failed
+
+      delivery_failure_count(instance) < delivery_failure_threshold() ->
+        :closed
+
+      delivery_failed_long?(instance, now) ->
+        :mark_failed
+
+      match?(%DateTime{}, metadata_value(instance, :delivery_next_after)) and
+          DateTime.compare(metadata_value(instance, :delivery_next_after), now) == :gt ->
+        {:open, remaining_seconds(metadata_value(instance, :delivery_next_after), now)}
+
+      match?(%DateTime{}, metadata_value(instance, :delivery_probe_until)) and
+          DateTime.compare(metadata_value(instance, :delivery_probe_until), now) == :gt ->
+        {:open, remaining_seconds(metadata_value(instance, :delivery_probe_until), now)}
+
+      true ->
+        :probe
+    end
+  end
+
+  defp delivery_circuit_failure_changes(instance, now, opts) do
+    status = Keyword.get(opts, :status)
+
+    cond do
+      not is_nil(metadata_value(instance, :delivery_failed_at)) ->
+        %{}
+
+      is_integer(status) and status < 500 ->
+        delivery_circuit_reset()
+
+      true ->
+        failure_count = delivery_failure_count(instance) + 1
+
+        if failure_count < delivery_failure_threshold() do
+          %{delivery_failure_count: failure_count}
+        else
+          down_since = metadata_value(instance, :delivery_down_since) || now
+
+          if DateTime.diff(now, down_since, :second) >= delivery_failed_after_days() * 86_400 do
+            %{
+              delivery_failure_count: failure_count,
+              delivery_down_since: down_since,
+              delivery_failed_at: now,
+              delivery_next_after: nil,
+              delivery_probe_until: nil
+            }
+          else
+            %{
+              delivery_failure_count: failure_count,
+              delivery_down_since: down_since,
+              delivery_failed_at: nil,
+              delivery_next_after:
+                DateTime.add(now, delivery_circuit_backoff_seconds(failure_count), :second),
+              delivery_probe_until: nil
+            }
+          end
+        end
+    end
+  end
+
+  defp delivery_circuit_reset do
+    %{
+      delivery_failure_count: 0,
+      delivery_down_since: nil,
+      delivery_failed_at: nil,
+      delivery_next_after: nil,
+      delivery_probe_until: nil
+    }
+  end
+
+  defp delivery_circuit_active?(instance) do
+    delivery_failure_count(instance) > 0 or
+      not is_nil(metadata_value(instance, :delivery_down_since)) or
+      not is_nil(metadata_value(instance, :delivery_failed_at)) or
+      not is_nil(metadata_value(instance, :delivery_next_after)) or
+      not is_nil(metadata_value(instance, :delivery_probe_until))
+  end
+
+  defp delivery_circuit_failed?(instance, now) do
+    not is_nil(metadata_value(instance, :delivery_failed_at)) or
+      (delivery_failure_count(instance) >= delivery_failure_threshold() and
+         delivery_failed_long?(instance, now))
+  end
+
+  defp delivery_failed_long?(instance, now) do
+    case metadata_value(instance, :delivery_down_since) do
+      %DateTime{} = down_since ->
+        DateTime.diff(now, down_since, :second) >= delivery_failed_after_days() * 86_400
+
+      _ ->
+        false
+    end
+  end
+
+  defp delivery_failure_count(instance), do: metadata_integer(instance, :delivery_failure_count)
+
+  defp delivery_failure_threshold do
+    Config.get([:instances, :delivery_failure_threshold], @default_delivery_failure_threshold)
+    |> normalize_positive_integer(@default_delivery_failure_threshold)
+    |> min(100)
+  end
+
+  defp delivery_failed_after_days do
+    Config.get([:instances, :delivery_failed_after_days], @default_delivery_failed_after_days)
+    |> normalize_positive_integer(@default_delivery_failed_after_days)
+    |> min(3_650)
+  end
+
+  defp delivery_probe_lease_seconds do
+    Config.get(
+      [:instances, :delivery_probe_lease_seconds],
+      @default_delivery_probe_lease_seconds
+    )
+    |> normalize_positive_integer(@default_delivery_probe_lease_seconds)
+    |> min(600)
+  end
+
+  defp delivery_circuit_backoff_seconds(failure_count) do
+    max_seconds =
+      Config.get(
+        [:instances, :delivery_backoff_max_seconds],
+        @default_delivery_backoff_max_seconds
+      )
+      |> normalize_positive_integer(@default_delivery_backoff_max_seconds)
+      |> min(@default_delivery_backoff_max_seconds)
+
+    excess = max(failure_count - delivery_failure_threshold(), 0)
+
+    capped_backoff_seconds(
+      @default_delivery_backoff_base_seconds,
+      max_seconds,
+      min(excess, 16)
+    )
+  end
+
+  defp capped_backoff_seconds(seconds, max_seconds, _remaining)
+       when seconds >= max_seconds,
+       do: max_seconds
+
+  defp capped_backoff_seconds(seconds, _max_seconds, remaining) when remaining <= 0,
+    do: seconds
+
+  defp capped_backoff_seconds(seconds, max_seconds, remaining) do
+    capped_backoff_seconds(min(seconds * 2, max_seconds), max_seconds, remaining - 1)
+  end
+
+  defp remaining_seconds(%DateTime{} = deadline, now),
+    do: max(DateTime.diff(deadline, now, :second), 1)
+
   defp capped_backoff_minutes(minutes, max_minutes, _remaining)
        when minutes >= max_minutes,
        do: max_minutes
@@ -807,8 +1228,13 @@ defmodule Pleroma.Instances.Instance do
   defp scrape_favicon(%URI{} = instance_uri) do
     try do
       with {_, true} <- {:reachable, reachable_from_database?(instance_uri.host)},
-           {:ok, %Tesla.Env{body: html}} <-
-             Pleroma.HTTP.get(to_string(instance_uri), [{"accept", "text/html"}], pool: :media),
+           {:ok, %Tesla.Env{body: html}}
+           when is_binary(html) and byte_size(html) <= @max_favicon_html_bytes <-
+             Pleroma.HTTP.get(to_string(instance_uri), [{"accept", "text/html"}],
+               public_only: true,
+               pool: :media,
+               adapter: [max_body: @max_favicon_html_bytes]
+             ),
            {_, [favicon_rel | _]} when is_binary(favicon_rel) <-
              {:parse,
               html |> Floki.parse_document!() |> Floki.attribute("link[rel=icon]", "href")},
@@ -860,23 +1286,27 @@ defmodule Pleroma.Instances.Instance do
       if fresh_metadata?(existing_record, now) do
         existing_record.metadata
       else
-        metadata =
-          case scrape_metadata(instance_uri) do
-            nil -> existing_metadata(existing_record)
-            metadata -> metadata
-          end
+        metadata = scrape_metadata(instance_uri)
 
-        if existing_record do
-          existing_record
-          |> changeset(%{metadata: metadata, metadata_updated_at: now})
-          |> Repo.update()
-        else
-          %Instance{}
-          |> changeset(%{host: host, metadata: metadata, metadata_updated_at: now})
-          |> insert_or_update()
+        # The probe may outlive a delivery failure or recovery. Merge only
+        # its software fields into the current row after the network work,
+        # never the health snapshot from before that request. Failed probes
+        # update the negative-cache timestamp without restoring stale data.
+        result =
+          update_instance_health(host, [], fn instance, _health_now ->
+            changes = %{metadata_updated_at: now}
+
+            if is_map(metadata) do
+              Map.put(changes, :metadata, merge_metadata(instance, metadata))
+            else
+              changes
+            end
+          end)
+
+        case result do
+          {:ok, instance} -> metadata || instance.metadata
+          {:error, _reason} -> metadata || existing_metadata(existing_record)
         end
-
-        metadata
       end
     end)
   end
@@ -956,25 +1386,8 @@ defmodule Pleroma.Instances.Instance do
   defp scrape_metadata(%URI{} = instance_uri) do
     try do
       with {_, true} <- {:reachable, reachable_from_database?(instance_uri.host)},
-           {:ok, %Tesla.Env{body: well_known_body}} <-
-             instance_uri
-             |> URI.merge("/.well-known/nodeinfo")
-             |> to_string()
-             |> Pleroma.HTTP.get([{"accept", "application/json"}]),
-           {:ok, well_known_json} <- Jason.decode(well_known_body),
-           {:ok, nodeinfo_uri} <- get_nodeinfo_uri(well_known_json),
-           {:ok, %Tesla.Env{body: nodeinfo_body}} <-
-             Pleroma.HTTP.get(nodeinfo_uri, [{"accept", "application/json"}]),
-           {:ok, nodeinfo} <- Jason.decode(nodeinfo_body) do
-        # Can extract more metadata from NodeInfo but need to be careful about it's size,
-        # can't just dump the entire thing
-        software = Map.get(nodeinfo, "software", %{})
-
-        %{
-          software_name: software["name"],
-          software_version: software["version"]
-        }
-        |> Maps.put_if_present(:software_repository, software["repository"])
+           {:ok, metadata} <- scrape_nodeinfo_metadata(instance_uri) do
+        metadata
       else
         {:reachable, false} ->
           Logger.debug(
@@ -994,6 +1407,52 @@ defmodule Pleroma.Instances.Instance do
 
         nil
     end
+  end
+
+  defp scrape_nodeinfo_metadata(%URI{} = instance_uri) do
+    discovery_uri =
+      instance_uri
+      |> URI.merge("/.well-known/nodeinfo")
+      |> to_string()
+
+    Pleroma.HTTP.DocumentBudget.run(
+      fn budget ->
+        with :ok <- Pleroma.HTTP.DocumentBudget.start(budget, discovery_uri),
+             {:ok, %Tesla.Env{body: well_known_body}} <-
+               Pleroma.HTTP.RemoteDocument.get(
+                 discovery_uri,
+                 [{"accept", "application/json"}],
+                 document_budget: budget,
+                 adapter: [max_body: @max_nodeinfo_document_bytes]
+               ),
+             {:ok, well_known_json} <- Jason.decode(well_known_body),
+             {:ok, nodeinfo_uri} <- get_nodeinfo_uri(well_known_json),
+             # Both stages and their redirects share one visited URL set.
+             :ok <- Pleroma.HTTP.DocumentBudget.follow(budget, nodeinfo_uri),
+             {:ok, %Tesla.Env{body: nodeinfo_body}} <-
+               Pleroma.HTTP.RemoteDocument.get(
+                 nodeinfo_uri,
+                 [{"accept", "application/json"}],
+                 document_budget: budget,
+                 adapter: [max_body: @max_nodeinfo_document_bytes]
+               ),
+             {:ok, nodeinfo} <- Jason.decode(nodeinfo_body) do
+          # Can extract more metadata from NodeInfo but need to be careful about it's size,
+          # can't just dump the entire thing
+          software = Map.get(nodeinfo, "software", %{})
+
+          metadata =
+            %{
+              software_name: software["name"],
+              software_version: software["version"]
+            }
+            |> Maps.put_if_present(:software_repository, software["repository"])
+
+          {:ok, metadata}
+        end
+      end,
+      timeout: @nodeinfo_timeout_ms
+    )
   end
 
   @doc """
@@ -1024,3 +1483,5 @@ defmodule Pleroma.Instances.Instance do
     :ok
   end
 end
+
+# end of lib/pleroma/instances/instance.ex

@@ -64,7 +64,9 @@ defmodule Pleroma.ATProto.BlobsTest do
       "height" => 480
     }
 
-    session = %{pds_url: @pds_url, authorization: {:bearer, "access-token"}}
+    # Password-linked sessions store the access token as a binary. Client
+    # methods normalize it to a Bearer header at the request boundary.
+    session = %{pds_url: @pds_url, authorization: "access-token"}
 
     assert {:ok,
             %{
@@ -77,6 +79,25 @@ defmodule Pleroma.ATProto.BlobsTest do
                 }
               ]
             }, []} = Blobs.prepare([attachment], session)
+  end
+
+  test "rejects a trusted media host redirect into a private network" do
+    mock(fn
+      %{method: :get, url: @media_url} ->
+        %Tesla.Env{
+          status: 302,
+          headers: [{"location", "http://127.0.0.1/private"}],
+          body: ""
+        }
+
+      %{url: "http://127.0.0.1/private"} ->
+        flunk("the private redirect target reached the HTTP adapter")
+    end)
+
+    attachment = %{"mediaType" => "image/jpeg", "url" => [%{"href" => @media_url}]}
+    session = %{pds_url: @pds_url, authorization: {:bearer, "access-token"}}
+
+    assert {:error, :atproto_blob_fetch_failed} = Blobs.prepare([attachment], session)
   end
 
   test "rejects arbitrary media hosts before fetching them" do

@@ -1,3 +1,8 @@
+# Unfathomably Mastodon-compatible hashtag API
+# File: tag_controller.ex
+# Purpose: Serve hashtag lookup and follow routes.
+# Responsibilities: Show tags, manage follows, and list followed hashtags.
+# This file does not implement hashtag persistence or pagination internals.
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -10,6 +15,7 @@ defmodule Pleroma.Web.MastodonAPI.TagController do
   alias Pleroma.Pagination
   alias Pleroma.User
 
+  import Ecto.Query, only: [exclude: 2]
   import Pleroma.Web.ControllerHelper, only: [add_link_headers: 2]
 
   plug(Pleroma.Web.ApiSpec.CastAndValidate)
@@ -45,7 +51,16 @@ defmodule Pleroma.Web.MastodonAPI.TagController do
          {:ok, _} <- User.follow_hashtag(user, hashtag) do
       render(conn, "show.json", tag: hashtag, for_user: user)
     else
-      _ -> render_error(conn, :not_found, "Hashtag not found")
+      {:error, :follow_limit_reached} ->
+        render_error(
+          conn,
+          :unprocessable_entity,
+          "Cannot follow more than %{max} hashtags",
+          %{max: User.HashtagFollow.max_follows()}
+        )
+
+      _ ->
+        render_error(conn, :not_found, "Hashtag not found")
     end
   end
 
@@ -66,6 +81,9 @@ defmodule Pleroma.Web.MastodonAPI.TagController do
       hashtags =
         user
         |> User.HashtagFollow.followed_hashtags_query()
+        # The helper is newest-first for nonpaginated callers. Pagination must
+        # select its own ascending min_id window before restoring display order.
+        |> exclude(:order_by)
         |> Pagination.fetch_paginated(params)
 
       conn
@@ -74,3 +92,5 @@ defmodule Pleroma.Web.MastodonAPI.TagController do
     end
   end
 end
+
+# end of tag_controller.ex

@@ -79,6 +79,28 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.EventHandlingTest do
     assert [%{href: ^image_url}] = attachment.url
   end
 
+  test "unknown Event extension fields do not reject supported event data" do
+    actor_url = "https://events.example/organizer"
+    insert(:user, local: false, ap_id: actor_url)
+
+    event = %{
+      "id" => "https://events.example/events/extension-field",
+      "type" => "Event",
+      "actor" => actor_url,
+      "attributedTo" => actor_url,
+      "context" => "https://events.example/events/extension-field",
+      "to" => [Pleroma.Constants.as_public()],
+      "name" => "Federated gathering",
+      "https://example.invalid/ns#customField" => %{"value" => "not required to render"}
+    }
+
+    changeset = EventValidator.cast_and_validate(event)
+
+    assert changeset.valid?
+    assert {:ok, normalized} = Ecto.Changeset.apply_action(changeset, :insert)
+    assert normalized.name == "Federated gathering"
+  end
+
   test "Gancio Event object with a string place address" do
     # This test verifies Event normalization. Streaming is a separate concern,
     # and the real streamer performs cache lookups from its own process, outside

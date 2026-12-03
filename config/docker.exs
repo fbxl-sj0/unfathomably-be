@@ -1,5 +1,70 @@
 import Config
 
+parse_positive_integer = fn value, default ->
+  case Integer.parse(value || "") do
+    {integer, ""} when integer > 0 -> integer
+    _ -> default
+  end
+end
+
+cluster_nodes =
+  System.get_env("UNFATHOMABLY_CLUSTER_NODES", "")
+  |> String.split(",", trim: true)
+  |> Enum.map(&String.trim/1)
+  |> Enum.reject(&(&1 == ""))
+
+media_storage =
+  case System.get_env("UNFATHOMABLY_MEDIA_STORAGE", "single_node") do
+    "shared" -> :shared
+    "replicated" -> :replicated
+    "object_storage" -> :object_storage
+    _ -> :single_node
+  end
+
+config :pleroma, Pleroma.HighAvailability,
+  enabled: System.get_env("UNFATHOMABLY_HA_ENABLED", "false") == "true",
+  node_id: System.get_env("UNFATHOMABLY_NODE_ID"),
+  drain_file: System.get_env("UNFATHOMABLY_DRAIN_FILE", "/var/lib/pleroma/node.draining"),
+  expected_nodes: parse_positive_integer.(System.get_env("UNFATHOMABLY_EXPECTED_NODES"), 1),
+  readiness_timeout:
+    parse_positive_integer.(System.get_env("UNFATHOMABLY_READINESS_TIMEOUT"), 2_000),
+  media_storage: media_storage
+
+config :pleroma, Pleroma.ClusterConnector, nodes: cluster_nodes
+
+infrastructure_sources =
+  System.get_env("UNFATHOMABLY_ALERT_SOURCES", "")
+  |> String.split(",", trim: true)
+  |> Enum.map(&String.trim/1)
+  |> Enum.reject(&(&1 == ""))
+
+infrastructure_nodes =
+  System.get_env("UNFATHOMABLY_ALERT_NODES", "")
+  |> String.split(",", trim: true)
+  |> Enum.map(&String.trim/1)
+  |> Enum.reject(&(&1 == ""))
+
+config :pleroma, Pleroma.AdminAlertNotifier,
+  infrastructure_token: System.get_env("UNFATHOMABLY_INFRASTRUCTURE_ALERT_TOKEN"),
+  infrastructure_sources: infrastructure_sources,
+  infrastructure_nodes: infrastructure_nodes
+
+config :pleroma, Pleroma.ClusterHealthMonitor,
+  enabled: System.get_env("UNFATHOMABLY_HA_ALERTS_ENABLED", "false") == "true"
+
+config :pleroma, Pleroma.DatabaseAuthorityMonitor,
+  enabled: System.get_env("UNFATHOMABLY_HA_ALERTS_ENABLED", "false") == "true",
+  identity_file:
+    System.get_env(
+      "UNFATHOMABLY_POSTGRES_IDENTITY_FILE",
+      "/var/lib/pleroma/postgres-writer.identity"
+    ),
+  maintenance_file:
+    System.get_env(
+      "UNFATHOMABLY_POSTGRES_MAINTENANCE_FILE",
+      "/var/lib/pleroma/postgres-failover.maintenance"
+    )
+
 config :pleroma, Pleroma.Web.Endpoint,
   url: [host: System.get_env("DOMAIN", "localhost"), scheme: "https", port: 443],
   http: [ip: {0, 0, 0, 0}, port: System.get_env("PORT", "5000")]

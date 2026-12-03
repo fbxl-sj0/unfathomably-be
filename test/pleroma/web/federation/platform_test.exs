@@ -106,6 +106,14 @@ defmodule Pleroma.Web.Federation.PlatformTest do
            } = Platform.classify(payload)
   end
 
+  test "classifies Smithereen native photo vocabulary" do
+    assert %{platform: "smithereen", family: :photo} =
+             Platform.classify(%{"type" => "Photo", "image" => [%{"type" => "Image"}]})
+
+    assert %{platform: "smithereen", family: :photo} =
+             Platform.classify(%{"type" => "PhotoAlbum", "totalItems" => 3})
+  end
+
   test "prefers NodeInfo software over actor and fallback hints" do
     payload = %{
       "nodeinfo" => %{"software" => %{"name" => "mastodon"}},
@@ -142,6 +150,16 @@ defmodule Pleroma.Web.Federation.PlatformTest do
 
     assert %{platform: "flohmarkt", family: :marketplace, confidence: :software} =
              Platform.classify(payload)
+  end
+
+  test "classifies explicit native object types independently of server software" do
+    payload = %{
+      "type" => "Review",
+      "nodeinfo" => %{"software" => %{"name" => "mastodon"}}
+    }
+
+    assert %{platform: "bookwyrm", family: :books, confidence: :object} =
+             Platform.classify_object(payload)
   end
 
   test "falls back to ActivityPub object type when software is unknown" do

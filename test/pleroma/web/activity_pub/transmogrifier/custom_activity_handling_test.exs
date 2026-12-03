@@ -128,6 +128,8 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.CustomActivityHandlingTest do
   end
 
   test "unwraps an Ibis Group Announce around an Edit activity" do
+    clear_config([:instance, :federating], true)
+
     group =
       insert(:user,
         local: false,
@@ -159,11 +161,21 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.CustomActivityHandlingTest do
       "type" => "Edit"
     }
 
+    edit_id = edit["id"]
+
+    Tesla.Mock.mock(fn %{method: :get, url: ^edit_id} ->
+      %Tesla.Env{
+        status: 200,
+        body: Jason.encode!(edit),
+        headers: [{"content-type", "application/activity+json"}]
+      }
+    end)
+
     announce = %{
       "actor" => group.ap_id,
       "cc" => ["https://ibis.example/followers"],
       "id" => "https://ibis.example/activity/announce-edit-1",
-      "object" => edit,
+      "object" => put_in(edit, ["object", "content"], "tampered by the group"),
       "to" => [Pleroma.Constants.as_public()],
       "type" => "Announce"
     }
@@ -172,6 +184,46 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.CustomActivityHandlingTest do
     assert stored_edit.data["id"] == edit["id"]
     assert stored_edit.data["type"] == "Edit"
     assert stored_edit.data["object"]["type"] == "Patch"
+    assert stored_edit.data["object"]["content"] == edit["object"]["content"]
+    assert Activity.get_by_ap_id(announce["id"]) == nil
+  end
+
+  test "rejects a group Announce that attributes a process activity to another origin" do
+    group =
+      insert(:user,
+        local: false,
+        actor_type: "Group",
+        ap_id: "https://ibis.example/",
+        follower_address: nil
+      )
+
+    victim =
+      insert(:user,
+        local: false,
+        ap_id: "https://victim.example/users/editor",
+        follower_address: nil
+      )
+
+    edit = %{
+      "actor" => victim.ap_id,
+      "id" => "https://ibis.example/activity/forged-edit",
+      "object" => "https://ibis.example/article/Alien_Wiki",
+      "type" => "Edit"
+    }
+
+    announce = %{
+      "actor" => group.ap_id,
+      "cc" => [],
+      "id" => "https://ibis.example/activity/forged-announce",
+      "object" => edit,
+      "to" => [Pleroma.Constants.as_public()],
+      "type" => "Announce"
+    }
+
+    assert {:error, {:reject, :group_activity_origin_mismatch}} =
+             Transmogrifier.handle_incoming(announce)
+
+    assert Activity.get_by_ap_id(edit["id"]) == nil
     assert Activity.get_by_ap_id(announce["id"]) == nil
   end
 

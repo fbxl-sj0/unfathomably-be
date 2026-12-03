@@ -1,0 +1,1 @@
+Reject buffered outbound responses whose Content-Length or delivered byte count exceeds the configured maximum.

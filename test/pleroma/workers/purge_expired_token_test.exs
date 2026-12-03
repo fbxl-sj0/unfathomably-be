@@ -12,7 +12,7 @@ defmodule Pleroma.Workers.PurgeExpiredTokenTest do
 
   test "purges expired oauth token" do
     user = insert(:user)
-    app = insert(:oauth_app)
+    app = insert(:oauth_app, scopes: ["read", "write"])
 
     {:ok, %{id: id}} = Pleroma.Web.OAuth.Token.create(app, user)
 

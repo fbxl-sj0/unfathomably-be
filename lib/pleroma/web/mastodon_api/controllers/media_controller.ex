@@ -10,6 +10,8 @@ defmodule Pleroma.Web.MastodonAPI.MediaController do
   alias Pleroma.Web.ActivityPub.ActivityPub
   alias Pleroma.Web.Plugs.OAuthScopesPlug
 
+  @media_object_types ~w(Document Image Audio Video)
+
   action_fallback(Pleroma.Web.MastodonAPI.FallbackController)
   plug(Majic.Plug, [pool: Pleroma.MajicPool] when action in [:create, :create2])
   plug(Pleroma.Web.ApiSpec.CastAndValidate)
@@ -84,13 +86,22 @@ defmodule Pleroma.Web.MastodonAPI.MediaController do
 
   defp update_description(conn, user, id, description) do
     with %Object{} = object <- Object.get_by_id(id),
-         :ok <- Object.authorize_access(object, user),
+         :ok <- authorize_media_update(object, user),
          {:ok, %Object{data: data}} <- Object.update_data(object, %{"name" => description}) do
       attachment_data = Map.put(data, "id", object.id)
 
       render(conn, "attachment.json", %{attachment: attachment_data})
     end
   end
+
+  defp authorize_media_update(
+         %Object{data: %{"actor" => actor, "type" => type}},
+         %User{ap_id: ap_id}
+       )
+       when actor == ap_id and type in @media_object_types,
+       do: :ok
+
+  defp authorize_media_update(%Object{}, %User{}), do: {:error, :forbidden}
 
   @doc "GET /api/v1/media/:id"
   def show(%{assigns: %{user: user}} = conn, %{id: id}) do

@@ -2,6 +2,11 @@
 # Copyright Ã‚Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: lib/pleroma/web/admin_api/controllers/user_controller.ex
+# Purpose: Serve authorized account administration requests.
+# Responsibilities: Validate targets and report actual moderation outcomes.
+# This file does not define ActivityPub ownership or execute slow cleanup jobs.
+
 # credo:disable-for-this-file Credo.Check.Readability.PredicateFunctionNames
 
 defmodule Pleroma.Web.AdminAPI.UserController do
@@ -64,24 +69,49 @@ defmodule Pleroma.Web.AdminAPI.UserController do
     nicknames = body_param(conn, :nicknames) || []
     users = Enum.map(nicknames, &User.get_cached_by_nickname/1)
 
-    if Enum.all?(users, &is_higher_role(admin, &1)) do
-      Enum.each(users, fn user ->
-        {:ok, delete_data, _} = Builder.delete(admin, user.ap_id)
-        Pipeline.common_pipeline(delete_data, local: true)
-      end)
+    cond do
+      Enum.any?(users, &is_nil/1) ->
+        {:error, :not_found}
 
-      ModerationLog.insert_log(%{
-        actor: admin,
-        subject: users,
-        action: "delete"
-      })
+      not Enum.all?(users, &is_higher_role(admin, &1)) ->
+        {:error, :forbidden}
 
-      json(conn, nicknames)
-    else
-      conn
-      |> put_status(:forbidden)
-      |> json(%{error: dgettext("errors", "Forbidden")})
+      true ->
+        case delete_users(admin, users) do
+          {:ok, deleted_users} ->
+            log_deleted_users(admin, deleted_users)
+            json(conn, nicknames)
+
+          {:error, deleted_users} ->
+            log_deleted_users(admin, deleted_users)
+            {:error, dgettext("errors", "Could not delete all requested accounts")}
+        end
     end
+  end
+
+  # Each pipeline commits its own deletion and can enqueue federation work.
+  # Preserve that existing per-account behavior rather than rolling back a
+  # surrounding batch after streams or caches have already changed. Stop at
+  # the first failure and retain an audit trail for completed removals only.
+  defp delete_users(admin, users) do
+    users
+    |> Enum.reduce_while({:ok, []}, fn user, {:ok, deleted_users} ->
+      with {:ok, delete_data, _} <- Builder.delete(admin, user.ap_id),
+           {:ok, _activity, _meta} <- Pipeline.common_pipeline(delete_data, local: true) do
+        {:cont, {:ok, [user | deleted_users]}}
+      else
+        _ -> {:halt, {:error, deleted_users}}
+      end
+    end)
+    |> case do
+      {result, deleted_users} -> {result, Enum.reverse(deleted_users)}
+    end
+  end
+
+  defp log_deleted_users(_admin, []), do: :ok
+
+  defp log_deleted_users(admin, users) do
+    ModerationLog.insert_log(%{actor: admin, subject: users, action: "delete"})
   end
 
   # true if actor is greater OR EQUAL in role to target
@@ -333,3 +363,5 @@ defmodule Pleroma.Web.AdminAPI.UserController do
     Map.get(map, key) || Map.get(map, Atom.to_string(key))
   end
 end
+
+# end of lib/pleroma/web/admin_api/controllers/user_controller.ex

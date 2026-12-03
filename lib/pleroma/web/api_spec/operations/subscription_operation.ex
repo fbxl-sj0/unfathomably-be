@@ -1,6 +1,8 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: subscription_operation.ex. Defines the public push subscription API contract.
+# The push modules manage storage and delivery.
 
 defmodule Pleroma.Web.ApiSpec.SubscriptionOperation do
   alias OpenApiSpex.Operation
@@ -20,14 +22,16 @@ defmodule Pleroma.Web.ApiSpec.SubscriptionOperation do
       tags: ["Push subscriptions"],
       summary: "Subscribe to push notifications",
       description:
-        "Add a Web Push API subscription to receive notifications. Each access token can have one push subscription. If you create a new subscription, the old subscription is deleted.",
+        "Add or replace the Web Push subscription for this access token. When the account has reached its subscription limit, only existing subscriptions can be replaced.",
       operationId: "SubscriptionController.create",
       security: [%{"oAuth" => ["push"]}],
       requestBody: Helpers.request_body("Parameters", create_request(), required: true),
       responses: %{
         200 => Operation.response("Push subscription", "application/json", PushSubscription),
         400 => Operation.response("Error", "application/json", ApiError),
-        403 => Operation.response("Error", "application/json", ApiError)
+        403 => Operation.response("Error", "application/json", ApiError),
+        409 =>
+          Operation.response("Account subscription limit reached", "application/json", ApiError)
       }
     }
   end
@@ -245,3 +249,5 @@ defmodule Pleroma.Web.ApiSpec.SubscriptionOperation do
     }
   end
 end
+
+# end of subscription_operation.ex

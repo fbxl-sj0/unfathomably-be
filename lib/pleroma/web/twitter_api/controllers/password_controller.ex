@@ -18,6 +18,34 @@ defmodule Pleroma.Web.TwitterAPI.PasswordController do
   alias Pleroma.Web.TwitterAPI.TwitterAPI
 
   plug(Pleroma.Web.Plugs.RateLimiter, [name: :request] when action == :request)
+  plug(:assign_reset_identity when action == :request)
+
+  plug(
+    Pleroma.Web.Plugs.RateLimiter,
+    [name: :password_reset, identity: :params, params: ["reset_identity"]]
+    when action == :request
+  )
+
+  plug(
+    Pleroma.Web.Plugs.RateLimiter,
+    [name: :password_reset, bucket_name: :password_reset_completion]
+    when action == :do_reset
+  )
+
+  defp assign_reset_identity(conn, _opts) do
+    params = if is_map(conn.params), do: conn.params, else: %{}
+
+    identity =
+      Enum.find([params["email"], params["nickname"]], fn value ->
+        is_binary(value) and String.trim(value) != ""
+      end)
+
+    # The rate limiter hashes parameter identities. Keep empty requests scoped
+    # to their client address instead of assigning every client one bucket.
+    identity = if identity, do: String.trim(identity), else: "invalid:#{inspect(conn.remote_ip)}"
+
+    %{conn | params: Map.put(params, "reset_identity", identity)}
+  end
 
   defp json_response(conn, status, json), do: ControllerHelper.json_response(conn, status, json)
 

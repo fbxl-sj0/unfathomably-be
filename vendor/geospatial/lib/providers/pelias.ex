@@ -1,3 +1,8 @@
+# Project: Geospatial, Unfathomably fork
+# File: pelias.ex
+# Purpose: Resolve provider locations without logging private lookup URLs.
+# Responsibilities: Provider search data and query-private diagnostics.
+# Does not implement the HTTP transport or application event workflows.
 # This file is derived from Mobilizon:
 # SPDX-License-Identifier: AGPL-3.0-only
 # Upstream: https://framagit.org/framasoft/mobilizon/-/blob/main/lib/service/geospatial/pelias.ex
@@ -79,14 +84,14 @@ defmodule Geospatial.Providers.Pelias do
 
   @spec fetch_features(String.t()) :: list(Address.t())
   defp fetch_features(url) do
-    Logger.debug("Asking pelias with #{url}")
+    Geospatial.ProviderLog.request(__MODULE__, :request)
 
     with {:ok, %{status: 200, body: body}} <- HTTP.get(url),
          %{"features" => features} <- body do
       process_data(features)
     else
       _ ->
-        Logger.error("Asking pelias with #{url}")
+        Geospatial.ProviderLog.failure(__MODULE__, :request, :provider_failure)
         []
     end
   end
@@ -172,3 +177,5 @@ defmodule Geospatial.Providers.Pelias do
 end
 
 # end of lib/providers/pelias.ex
+
+# end of pelias.ex

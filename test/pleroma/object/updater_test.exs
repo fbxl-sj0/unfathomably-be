@@ -45,6 +45,84 @@ defmodule Pleroma.Object.UpdaterTest do
   end
 
   describe "make_new_object_data_from_update_object/2" do
+    test "an omitted URL withdraws a previously stored link URL" do
+      original_data = %{
+        "id" => "https://example.test/posts/link-post",
+        "type" => "Page",
+        "published" => "2026-06-29T00:00:00Z",
+        "name" => "Interesting article",
+        "url" => "https://articles.example/story"
+      }
+
+      update_object =
+        original_data
+        |> Map.delete("url")
+        |> Map.put("updated", "2026-06-29T00:01:00Z")
+
+      %{updated_data: updated_data, updated: true} =
+        Updater.make_new_object_data_from_update_object(original_data, update_object)
+
+      refute Map.has_key?(updated_data, "url")
+    end
+
+    test "an explicit null location withdraws previously stored event place data" do
+      original_data = %{
+        "id" => "https://example.test/events/hike",
+        "type" => "Event",
+        "published" => "2026-06-29T00:00:00Z",
+        "content" => "Trail cleanup",
+        "location" => %{
+          "type" => "Place",
+          "name" => "Old park",
+          "latitude" => 43.6532,
+          "longitude" => -79.3832
+        }
+      }
+
+      update_object =
+        original_data
+        |> Map.put("location", nil)
+        |> Map.put("updated", "2026-06-29T00:01:00Z")
+
+      %{updated_data: updated_data, updated: true} =
+        Updater.make_new_object_data_from_update_object(original_data, update_object)
+
+      assert is_nil(Map.get(updated_data, "location"))
+    end
+
+    test "an explicit quote withdrawal clears its stored target and authorization" do
+      original_data = %{
+        "id" => "https://example.test/objects/quote",
+        "type" => "Note",
+        "published" => "2026-06-29T00:00:00Z",
+        "content" => "A quoted post",
+        "quoteUrl" => "https://example.test/objects/quoted",
+        "quoteAuthorization" => "https://example.test/objects/authorization"
+      }
+
+      withdrawal =
+        original_data
+        |> Map.put("quoteUrl", nil)
+        |> Map.put("updated", "2026-06-29T00:01:00Z")
+
+      %{updated_data: updated_data, updated: updated} =
+        Updater.make_new_object_data_from_update_object(original_data, withdrawal)
+
+      assert updated
+      refute Map.has_key?(updated_data, "quoteUrl")
+      refute Map.has_key?(updated_data, "quoteAuthorization")
+
+      %{updated_data: partial_update} =
+        Updater.make_new_object_data_from_update_object(
+          original_data,
+          original_data
+          |> Map.delete("quoteUrl")
+          |> Map.put("updated", "2026-06-29T00:01:00Z")
+        )
+
+      assert partial_update["quoteUrl"] == original_data["quoteUrl"]
+    end
+
     test "it reuses formerRepresentations if it exists" do
       %{data: original_data} = insert(:note)
 

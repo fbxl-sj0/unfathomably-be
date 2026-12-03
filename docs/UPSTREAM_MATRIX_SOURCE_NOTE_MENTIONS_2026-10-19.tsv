@@ -1,0 +1,54 @@
+project	repository	branch	source_refresh_note_mentions	note_files
+ActivityPods	assemblee-virtuelle/activitypods	master	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH7.md
+Bonfire	bonfire-networks/bonfire-app	main	2	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH5.md;UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH8.md
+BookWyrm	bookwyrm-social/bookwyrm	main	3	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH5.md;UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH8.md;UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH9.md
+Castling.club	stephank/castling.club	main	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH6.md
+Discourse	discourse/discourse	main	0	
+Discourse ActivityPub	discourse/discourse-activity-pub	main	0	
+dokieli	linkeddata/dokieli	main	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md
+FediGroups	MightyPork/group-actor	master	4	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md;UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH4.md;UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH5.md;UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH6.md
+Flohmarkt	flohmarkt/flohmarkt	master	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH5.md
+Forgejo	forgejo/forgejo	forgejo	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md
+Friendica	friendica/friendica	develop	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md
+Friendica addons	friendica/friendica-addons	develop	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md
+Funkwhale	funkwhale/funkwhale	develop	3	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md;UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH4.md;UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH5.md
+Gancio	les/gancio	main	0	
+GoToSocial	superseriousbusiness/gotosocial	main	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH4.md
+Hubzilla	hubzilla/core	master	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH4.md
+Hubzilla addons	hubzilla/addons	master	0	
+Ibis	Nutomic/ibis	master	0	
+Iceshrimp JS	iceshrimp/iceshrimp	dev	2	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md;UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH6.md
+Lemmy	LemmyNet/lemmy	main	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md
+Manyfold	manyfold3d/manyfold	main	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH5.md
+Mastodon	mastodon/mastodon	main	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH5.md
+Mbin	MbinOrg/mbin	main	0	
+Misskey	misskey-dev/misskey	develop	0	
+Mitra	silverpill/mitra	main	0	
+Mobilizon	kaihuri/mobilizon	main	4	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH4.md;UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH5.md;UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH8.md;UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH9.md
+Mutual-aid Shape Trees	reconnexion/mutual-aid.app	master	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md
+NeoDB	neodb-social/neodb	main	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH5.md
+NodeBB	NodeBB/NodeBB	master	2	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md;UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH4.md
+Official Nostr NIPs	nostr-protocol/nips	master	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md
+Owncast	owncast/owncast	develop	2	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md;UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH5.md
+PeerTube	Chocobozzz/PeerTube	develop	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH5.md
+PieFed	rimu/pyfedi	main	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md
+Pixelfed	pixelfed/pixelfed	dev	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md
+Postmarks	ckolderup/postmarks	main	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md
+Sharkey	TransFem-org/Sharkey	develop	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md
+snac2	grunfink/snac2	master	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH5.md
+WAFRN	wafrn/wafrn	main	0	
+Wanderer	open-wanderer/wanderer	main	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH5.md
+WordPress ActivityPub	Automattic/wordpress-activitypub	trunk	2	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH5.md;UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH8.md
+WriteFreely	writefreely/writefreely	develop	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md
+XWiki ActivityPub	xwiki-contrib/application-activitypub	master	0	
+ZenPub	dyne/zenpub	flavour/zenpub	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md
+Fedify	fedify-dev/fedify	main	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md
+Ghost ActivityPub	TryGhost/ActivityPub	main	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH5.md
+Streams	streams/streams	release	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md
+Takahe	jointakahe/takahe	main	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md
+Hollo	fedify-dev/hollo	main	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH3.md
+Loops	joinloops/loops-server	main	0	
+microblog.pub	~tsileo/microblog.pub	v2	0	
+Vervis	forgefed/vervis	main	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH6.md
+Pleroma	pleroma/pleroma	develop	2	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH5.md;UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH7.md
+Iceshrimp.NET	iceshrimp/Iceshrimp.NET	dev	1	UPSTREAM_MATRIX_SOURCE_REFRESH_2026-10-19_BATCH6.md

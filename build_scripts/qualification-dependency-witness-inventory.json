@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "suites": [
+    {
+      "id": "private-dependency-witness",
+      "type": "cases",
+      "cases": [
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test a missing dependency witness requires a full check",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test unchanged dependency inputs and artifacts retain the witness",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test dependency source changes invalidate reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test security vendored source changes invalidate reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test corrupt dependency beams invalidate reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test deleted dependency artifacts invalidate reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test an additional dependency build invalidates reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test project dependency declarations invalidate reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test lockfile changes invalidate reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test configuration changes invalidate reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test selected tool version changes invalidate reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test application source edits still allow dependency reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test application artifacts do not masquerade as dependency artifacts",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test application compiler manifests do not invalidate dependency identity",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test unknown compiler environment values invalidate reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test native compiler flags invalidate reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test qualification result paths do not invalidate dependency identity",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test selected compiler executables invalidate reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test compiler module changes invalidate reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test reported VM and compiler versions invalidate reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test an unknown witness schema cannot authorize reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test a truncated witness cannot authorize reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test expired witnesses require a fresh full dependency check",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test future witness times cannot authorize reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test a changed witness fingerprint cannot authorize reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test witnesses cannot be moved to another source root",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test internal dependency build links remain usable",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test retargeted internal dependency links invalidate reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test external dependency links are refused rather than hashed incompletely",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test nonregular dependency files fail without blocking on reads",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test missing required project inputs refuse reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test an interrupted reused build cannot leave an eligible witness",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test mtime only changes do not pretend content changed",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test dependency compiler manifests are bound alongside beams",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test a failed selected tool probe cannot authorize reuse",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test actual compiler launchers behind stable shims are bound",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test default Mix archive content is bound alongside compiler modules",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test external build roots remain refused rather than bypassed",
+        "Elixir.Pleroma.QualificationDependencyWitnessTest:test external archive overrides remain refused rather than bypassed"
+      ],
+      "files": [
+        "test/pleroma/qualification_dependency_witness_test.exs"
+      ]
+    }
+  ]
+}

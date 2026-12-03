@@ -2,6 +2,10 @@
 # Copyright © 2017-2021 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably moderation qualification
+# File: nsfw_api_policy_test.exs
+# Purpose: Verify classifier boundaries and attachment moderation behavior.
+# Does not contact a real classifier or change production moderation settings.
 defmodule Pleroma.Web.ActivityPub.MRF.NsfwApiPolicyTest do
   use Pleroma.DataCase
 
@@ -9,6 +13,7 @@ defmodule Pleroma.Web.ActivityPub.MRF.NsfwApiPolicyTest do
   import Pleroma.Factory
 
   alias Pleroma.Constants
+  alias Pleroma.HTTP
   alias Pleroma.Web.ActivityPub.MRF.NsfwApiPolicy
 
   require Pleroma.Constants
@@ -18,6 +23,9 @@ defmodule Pleroma.Web.ActivityPub.MRF.NsfwApiPolicyTest do
   @sfw_url "https://kittens.co/kitty.gif"
   @nsfw_url "https://b00bies.com/nsfw.jpg"
   @timeout_url "http://time.out/i.jpg"
+  @sfw_request "http://127.0.0.1:5000/?url=" <> URI.encode_www_form(@sfw_url)
+  @nsfw_request "http://127.0.0.1:5000/?url=" <> URI.encode_www_form(@nsfw_url)
+  @timeout_request "http://127.0.0.1:5000/?url=" <> URI.encode_www_form(@timeout_url)
 
   setup_all do
     clear_config(@policy,
@@ -32,15 +40,15 @@ defmodule Pleroma.Web.ActivityPub.MRF.NsfwApiPolicyTest do
   setup do
     Tesla.Mock.mock(fn
       # NSFW URL
-      %{method: :get, url: "http://127.0.0.1:5000/?url=#{@nsfw_url}"} ->
+      %{method: :get, url: @nsfw_request} ->
         %Tesla.Env{status: 200, body: ~s({"score":0.99772077798843384,"url":"#{@nsfw_url}"})}
 
       # SFW URL
-      %{method: :get, url: "http://127.0.0.1:5000/?url=#{@sfw_url}"} ->
+      %{method: :get, url: @sfw_request} ->
         %Tesla.Env{status: 200, body: ~s({"score":0.00011714912398019806,"url":"#{@sfw_url}"})}
 
       # Timeout URL
-      %{method: :get, url: "http://127.0.0.1:5000/?url=#{@timeout_url}"} ->
+      %{method: :get, url: @timeout_request} ->
         {:error, :timeout}
 
       # Fallback URL
@@ -56,22 +64,38 @@ defmodule Pleroma.Web.ActivityPub.MRF.NsfwApiPolicyTest do
 
   describe "build_request_url/1" do
     test "it works" do
-      expected = "http://127.0.0.1:5000/?url=https://b00bies.com/nsfw.jpg"
+      expected = @nsfw_request
       assert NsfwApiPolicy.build_request_url(@nsfw_url) == expected
     end
 
     test "it adds a trailing slash" do
       clear_config([@policy, :url], "http://localhost:5000")
 
-      expected = "http://localhost:5000/?url=https://b00bies.com/nsfw.jpg"
+      expected = "http://localhost:5000/?url=" <> URI.encode_www_form(@nsfw_url)
       assert NsfwApiPolicy.build_request_url(@nsfw_url) == expected
     end
 
     test "it adds a trailing slash preserving the path" do
       clear_config([@policy, :url], "http://localhost:5000/nsfw_api")
 
-      expected = "http://localhost:5000/nsfw_api/?url=https://b00bies.com/nsfw.jpg"
+      expected = "http://localhost:5000/nsfw_api/?url=" <> URI.encode_www_form(@nsfw_url)
       assert NsfwApiPolicy.build_request_url(@nsfw_url) == expected
+    end
+
+    test "keeps signed media queries and fragments inside a single URL parameter" do
+      media_url = "https://media.example/image.jpg?token=a+b&size=2#poster"
+      request = NsfwApiPolicy.build_request_url(media_url) |> URI.parse()
+
+      assert URI.decode_query(request.query) == %{"url" => media_url}
+      assert request.fragment == nil
+      assert request.host == "127.0.0.1"
+    end
+
+    test "preserves service parameters while replacing a configured URL parameter" do
+      clear_config([@policy, :url], "http://localhost:5000/?key=private&url=obsolete")
+      request = NsfwApiPolicy.build_request_url(@sfw_url) |> URI.parse()
+
+      assert URI.decode_query(request.query) == %{"key" => "private", "url" => @sfw_url}
     end
   end
 
@@ -90,6 +114,98 @@ defmodule Pleroma.Web.ActivityPub.MRF.NsfwApiPolicyTest do
       capture_log(fn ->
         assert {:error, _} = NsfwApiPolicy.parse_url(@timeout_url)
       end)
+    end
+
+    test "uses a non-redirecting trusted service request without weakening federation" do
+      Tesla.Mock.mock(fn %{method: :get, url: @nsfw_request, opts: options} ->
+        assert options[:pool] == :default
+        assert options[:public_only] == false
+        assert options[:adapter][:follow_redirect] == false
+        assert options[:adapter][:force_redirect] == false
+        %Tesla.Env{status: 200, body: ~s({"score":0.9})}
+      end)
+
+      assert NsfwApiPolicy.parse_url(@nsfw_url) == {:ok, %{"score" => 0.9}}
+
+      assert {:error, :private_network_address} =
+               HTTP.get("http://127.0.0.1:5000/", [], pool: :federation, public_only: false)
+    end
+
+    test "does not follow a classifier redirect to an untrusted media URL" do
+      Tesla.Mock.mock(fn
+        %{method: :get, url: @nsfw_request} ->
+          %Tesla.Env{
+            status: 302,
+            headers: [{"location", "http://127.0.0.1:9999/private"}],
+            body: ""
+          }
+
+        _ ->
+          flunk("The classifier private-network exception followed a redirect")
+      end)
+
+      capture_log(fn ->
+        assert NsfwApiPolicy.parse_url(@nsfw_url) == {:error, {:http_status, 302}}
+      end)
+    end
+
+    test "does not interpret a failed HTTP response as a successful score" do
+      Tesla.Mock.mock(fn _ -> %Tesla.Env{status: 503, body: ~s({"score":0.99})} end)
+
+      capture_log(fn ->
+        assert NsfwApiPolicy.parse_url(@nsfw_url) == {:error, {:http_status, 503}}
+      end)
+    end
+
+    test "rejects non-numeric and out-of-range scores" do
+      for score <- [nil, true, "0.9", %{}, [], -0.01, 1.01] do
+        Tesla.Mock.mock(fn _ ->
+          %Tesla.Env{status: 200, body: Jason.encode!(%{"score" => score})}
+        end)
+
+        capture_log(fn ->
+          assert NsfwApiPolicy.parse_url(@nsfw_url) == {:error, :invalid_score}
+
+          assert NsfwApiPolicy.check_url_nsfw(@nsfw_url) ==
+                   {:sfw, %{url: @nsfw_url, score: nil, threshold: 0.7}}
+        end)
+      end
+    end
+
+    test "accepts numeric scores at both ends of the supported range" do
+      for score <- [0, 1] do
+        Tesla.Mock.mock(fn _ ->
+          %Tesla.Env{status: 200, body: Jason.encode!(%{"score" => score})}
+        end)
+
+        assert NsfwApiPolicy.parse_url(@nsfw_url) == {:ok, %{"score" => score}}
+      end
+    end
+
+    test "rejects malformed JSON and non-binary response bodies" do
+      Tesla.Mock.mock(fn _ -> %Tesla.Env{status: 200, body: "not JSON"} end)
+
+      capture_log(fn ->
+        assert NsfwApiPolicy.parse_url(@nsfw_url) == {:error, :invalid_json}
+      end)
+
+      Tesla.Mock.mock(fn _ -> %Tesla.Env{status: 200, body: %{score: 1}} end)
+
+      capture_log(fn ->
+        assert NsfwApiPolicy.parse_url(@nsfw_url) == {:error, :invalid_response_body}
+      end)
+    end
+
+    test "invalid classifier configuration fails without invoking transport" do
+      Tesla.Mock.mock(fn _ -> flunk("Invalid classifier configuration reached transport") end)
+
+      for base <- [nil, 42, "file:///tmp/classifier", "http:///missing-host"] do
+        clear_config([@policy, :url], base)
+
+        capture_log(fn ->
+          assert NsfwApiPolicy.parse_url(@nsfw_url) == {:error, :invalid_api_url}
+        end)
+      end
     end
   end
 
@@ -115,6 +231,15 @@ defmodule Pleroma.Web.ActivityPub.MRF.NsfwApiPolicyTest do
     test "works with map URL" do
       expected = {:nsfw, %{url: @nsfw_url, score: 0.99772077798843384, threshold: 0.7}}
       assert NsfwApiPolicy.check_url_nsfw(%{"href" => @nsfw_url}) == expected
+    end
+
+    test "invalid thresholds use the documented numeric default" do
+      for threshold <- [nil, -1, 2, "0.7"] do
+        clear_config([@policy, :threshold], threshold)
+
+        assert NsfwApiPolicy.check_url_nsfw(@nsfw_url) ==
+                 {:nsfw, %{url: @nsfw_url, score: 0.99772077798843384, threshold: 0.7}}
+      end
     end
   end
 
@@ -295,3 +420,5 @@ defmodule Pleroma.Web.ActivityPub.MRF.NsfwApiPolicyTest do
     end
   end
 end
+
+# end of nsfw_api_policy_test.exs

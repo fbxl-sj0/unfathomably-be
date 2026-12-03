@@ -1,3 +1,8 @@
+# Project: Unfathomably captcha service tests
+# File: captcha_test.exs
+# Purpose: Cover generator output, answer validation and wrapper behavior.
+# Responsibilities: Native GIF and malformed-input regressions, with mocked HTTP.
+# Does not register users or make production requests.
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -65,13 +70,21 @@ defmodule Pleroma.CaptchaTest do
                answer_data: answer,
                token: token,
                type: :native,
-               url: "data:image/png;base64," <> _,
+               url: "data:image/gif;base64," <> encoded_image,
                seconds_valid: 300
              } = new
 
       assert is_binary(answer)
+      # Check the actual generator bytes, not just the claimed media type.
+      assert <<"GIF89a", _image::binary>> = Base.decode64!(encoded_image)
       assert :ok = Native.validate(token, answer, answer)
       assert {:error, :invalid} == Native.validate(token, answer, answer <> "foobar")
+    end
+
+    test "matching malformed values are not native captcha answers" do
+      for answer <- [nil, "", false, true, 1, [], %{}] do
+        assert {:error, :invalid} = Native.validate("native-input-regression", answer, answer)
+      end
     end
   end
 
@@ -123,3 +136,5 @@ defmodule Pleroma.CaptchaTest do
     end
   end
 end
+
+# end of captcha_test.exs

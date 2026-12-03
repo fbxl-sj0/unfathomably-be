@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: webhook_test.exs
+# Purpose: Verify webhook filtering and encrypted signing-secret ownership.
+# Responsibilities: Exercise CRUD, event selection, and secret rotation.
+# This file does not deliver webhooks to external services.
+
 defmodule Pleroma.WebhookTest do
   use Pleroma.DataCase, async: true
 
@@ -43,7 +48,12 @@ defmodule Pleroma.WebhookTest do
 
     Webhook.set_enabled(disabled, false)
 
-    assert [%{id: ^id1}, %{id: ^id2}] = Webhook.get_by_type(:"report.created")
+    # Event selection has no database ordering contract.
+    assert [id1, id2] ==
+             :"report.created"
+             |> Webhook.get_by_type()
+             |> Enum.map(& &1.id)
+             |> Enum.sort()
   end
 
   test "change webhook state" do
@@ -74,3 +84,5 @@ defmodule Pleroma.WebhookTest do
              Crypto.decrypt(first.secret, second.id)
   end
 end
+
+# end of webhook_test.exs

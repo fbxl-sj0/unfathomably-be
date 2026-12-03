@@ -73,7 +73,7 @@ defmodule Pleroma.FrontendTest do
     assert File.exists?(Path.join([@dir, "frontends", "unknown", "baka", "test.txt"]))
   end
 
-  test "unzip/2 skips archive entries that resolve to existing directories" do
+  test "unzip/2 rejects conflicting file and directory entries without a partial installation" do
     dest = Path.join(@dir, "directory_entry_frontend")
 
     {:ok, {_filename, zip}} =
@@ -86,8 +86,8 @@ defmodule Pleroma.FrontendTest do
         [:memory]
       )
 
-    assert :ok = Frontend.unzip(zip, dest)
-    assert File.read!(Path.join([dest, "dist", "test.txt"])) == "ok"
+    assert {:error, _reason} = Frontend.unzip(zip, dest)
+    refute File.exists?(dest)
   end
 
   test "merge/2 only overrides nil values" do

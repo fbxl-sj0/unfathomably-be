@@ -96,7 +96,8 @@ defmodule Pleroma.Pagination do
     |> restrict(:limit, options, table_binding)
   end
 
-  defp cast_params(params) do
+  @doc false
+  def cast_params(params) do
     param_types = %{
       min_id: params[:id_type] || :string,
       since_id: params[:id_type] || :string,

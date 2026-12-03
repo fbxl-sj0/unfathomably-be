@@ -1,3 +1,8 @@
+# Project: Unfathomably request protection
+# File: rate_limiter.ex
+# Purpose: Enforce bounded request buckets using their actual caller identity.
+# Responsibilities: Counter ownership, expiry and explicit throttled responses.
+# Does not authenticate users or establish trust in forwarded client headers.
 # Pleroma: A lightweight social networking server
 # Copyright (c) 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -45,6 +50,11 @@ defmodule Pleroma.Web.Plugs.RateLimiter do
       * `params` appends values of specified request params (e.g. ["id"]) to bucket name
       * `identity: :params` keys a bucket only by the selected normalized params
 
+  A bucket is charged once on the returned connection, even if a later plug
+  checks it again. Separate HTTP connections still consume separate credits.
+  Caller-bound limit headers use private, non-storable responses. Cachex
+  preserves the first insertion's expiry when updating the counter.
+
   Inside a controller:
 
       plug(Pleroma.Web.Plugs.RateLimiter, [name: :one] when action == :one)
@@ -90,28 +100,63 @@ defmodule Pleroma.Web.Plugs.RateLimiter do
   defp handle(conn, nil), do: conn
 
   defp handle(conn, action_settings) do
-    if disabled?(conn) do
+    if disabled?(conn, action_settings.opts) do
       warn_disabled_once()
       conn
     else
-      action_settings
-      |> incorporate_conn_info(conn)
-      |> check_rate()
-      |> case do
-        {:ok, _count} ->
-          conn
+      action_settings = incorporate_conn_info(action_settings, conn)
 
-        {:error, _count} ->
-          render_throttled_error(conn)
+      # Private connection state belongs to one server request, not its
+      # caller's parameters or a process-wide permission callback cache.
+      # Bind the receipt to the actual counter and configured policy so
+      # changing account, target, bucket or limits cannot reuse its credit.
+      request_key =
+        {make_bucket_name(action_settings), make_key_name(action_settings),
+         action_settings.limits}
+
+      counters = Map.get(conn.private, :pleroma_rate_limiter, %{})
+
+      result =
+        case Map.fetch(counters, request_key) do
+          {:ok, count} -> {:ok, count}
+          :error -> check_rate(action_settings)
+        end
+
+      case result do
+        {:ok, count} ->
+          conn
+          |> put_private(:pleroma_rate_limiter, Map.put(counters, request_key, count))
+          |> put_limit_headers(action_settings, count)
+
+        {:error, count} ->
+          # Both headers describe one expiry snapshot, even across a second boundary.
+          reset = retry_after_seconds(action_settings)
+
+          conn
+          |> put_limit_headers(action_settings, count, reset)
+          |> put_resp_header("retry-after", reset)
+          |> render_throttled_error()
       end
     end
   end
 
-  def disabled?(conn) do
-    if Map.has_key?(conn.assigns, :remote_ip_found),
-      do: !conn.assigns.remote_ip_found,
-      else: false
+  def disabled?(conn, plug_opts \\ []) do
+    # Account and parameter buckets do not use an IP address as their key.
+    # Missing proxy metadata must not turn off those independent protections.
+    if independent_identity?(conn, plug_opts) do
+      false
+    else
+      if Map.has_key?(conn.assigns, :remote_ip_found),
+        do: !conn.assigns.remote_ip_found,
+        else: false
+    end
   end
+
+  defp independent_identity?(%{assigns: %{user: %User{id: user_id}}}, _plug_opts)
+       when is_binary(user_id) and user_id != "",
+       do: true
+
+  defp independent_identity?(_conn, plug_opts), do: Keyword.get(plug_opts, :identity) == :params
 
   @disabled_warned_key {__MODULE__, :disabled_warned}
 
@@ -176,7 +221,8 @@ defmodule Pleroma.Web.Plugs.RateLimiter do
 
       :error ->
         default_limits =
-          Holder.default_config(:pleroma, :rate_limit)
+          :pleroma
+          |> Holder.default_config(:rate_limit)
           |> get_default_limits(limiter_name)
 
         case normalize_limits(default_limits) do
@@ -255,7 +301,8 @@ defmodule Pleroma.Web.Plugs.RateLimiter do
   defp incorporate_conn_info(action_settings, %{
          assigns: %{user: %User{id: user_id}},
          params: params
-       }) do
+       })
+       when is_binary(user_id) and user_id != "" do
     Map.merge(action_settings, %{
       mode: :user,
       conn_params: params,
@@ -264,10 +311,17 @@ defmodule Pleroma.Web.Plugs.RateLimiter do
   end
 
   defp incorporate_conn_info(action_settings, %{params: params} = conn) do
+    # Parameter-only buckets do not consume the client IP. This also keeps
+    # them usable when a proxy has not supplied trusted address metadata.
+    conn_info =
+      if Keyword.get(action_settings.opts, :identity) == :params,
+        do: "",
+        else: "#{ip(conn)}"
+
     Map.merge(action_settings, %{
       mode: :anon,
       conn_params: params,
-      conn_info: "#{ip(conn)}"
+      conn_info: conn_info
     })
   end
 
@@ -283,11 +337,44 @@ defmodule Pleroma.Web.Plugs.RateLimiter do
     |> halt()
   end
 
+  defp put_limit_headers(conn, action_settings, count) do
+    put_limit_headers(conn, action_settings, count, retry_after_seconds(action_settings))
+  end
+
+  defp put_limit_headers(conn, action_settings, count, reset) do
+    limit = get_limits(action_settings)
+    remaining = max(limit - count, 0)
+
+    conn
+    |> put_resp_header("ratelimit-limit", Integer.to_string(limit))
+    |> put_resp_header("ratelimit-remaining", Integer.to_string(remaining))
+    |> put_resp_header("ratelimit-reset", reset)
+    |> put_resp_header("cache-control", "private, no-store")
+  end
+
+  # Cachex reports a bucket's remaining lifetime in milliseconds. A refused
+  # request may race its expiry, in which case retrying after one second is
+  # safer than telling the caller to wait another full window.
+  defp retry_after_seconds(action_settings) do
+    bucket_name = make_bucket_name(action_settings)
+    key_name = make_key_name(action_settings)
+
+    case Cachex.ttl(bucket_name, key_name) do
+      {:ok, ttl_ms} when is_integer(ttl_ms) and ttl_ms > 0 ->
+        ttl_ms
+        |> Kernel.+(999)
+        |> div(1_000)
+        |> Integer.to_string()
+
+      _ ->
+        "1"
+    end
+  end
+
   defp make_key_name(action_settings) do
     if Keyword.get(action_settings.opts, :identity) == :params do
-      digest =
-        :crypto.hash(:sha256, selected_params(action_settings))
-        |> Base.url_encode64(padding: false)
+      params = selected_params(action_settings)
+      digest = Base.url_encode64(:crypto.hash(:sha256, params), padding: false)
 
       "params:#{digest}"
     else
@@ -329,12 +416,21 @@ defmodule Pleroma.Web.Plugs.RateLimiter do
     |> Enum.sort()
     |> Enum.map_join(":", fn key ->
       conn_params
-      |> Map.get(key, "")
-      |> to_string()
-      |> String.trim()
-      |> String.downcase()
+      |> Map.get(key)
+      |> normalize_selected_param()
     end)
   end
+
+  defp normalize_selected_param(value) when is_binary(value) do
+    value
+    |> String.trim()
+    |> String.downcase()
+  end
+
+  defp normalize_selected_param(value) when is_number(value), do: to_string(value)
+
+  # Unexpected structured parameters share one bucket instead of raising before throttling.
+  defp normalize_selected_param(_value), do: ""
 
   defp initialize_buckets!(%{name: name, limits: limits}) do
     {:ok, _pid} =
@@ -355,3 +451,5 @@ defmodule Pleroma.Web.Plugs.RateLimiter do
   defp user_bucket_name(bucket_name_root), do: "user:#{bucket_name_root}" |> String.to_atom()
   defp anon_bucket_name(bucket_name_root), do: "anon:#{bucket_name_root}" |> String.to_atom()
 end
+
+# end of rate_limiter.ex

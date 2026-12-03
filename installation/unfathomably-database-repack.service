@@ -1,0 +1,17 @@
+# Unfathomably PostgreSQL online bloat repair service.
+# This unit is primary-safe because the maintenance script refuses standby use.
+
+[Unit]
+Description=Unfathomably online PostgreSQL bloat repair
+After=postgresql.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/unfathomably-database-repack
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+TimeoutStartSec=infinity
+
+# end of unfathomably-database-repack.service

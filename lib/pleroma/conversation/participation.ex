@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: participation.ex
+# Purpose: Own conversation membership, read state and visible inbox projections.
+# Responsibilities: Share visibility between pagination, unread counts and streams.
+# Does not authorize subscriptions or publish federation activities.
 
 defmodule Pleroma.Conversation.Participation do
   use Ecto.Schema
@@ -152,23 +156,55 @@ defmodule Pleroma.Conversation.Participation do
   end
 
   def for_user_with_last_activity_id(user, params \\ %{}) do
-    for_user(user, params)
-    |> Enum.map(fn participation ->
-      activity_id =
-        ActivityPub.fetch_latest_direct_activity_id_for_context(
-          participation.conversation.ap_id,
-          %{
-            user: user,
-            blocking_user: user
-          }
-        )
+    visible_query(user)
+    |> order_by([p], desc: p.updated_at)
+    |> preload(conversation: [:users])
+    |> select_merge([latest_activity: latest], %{last_activity_id: latest.id})
+    |> restrict_recipients(user, params)
+    |> Pleroma.Pagination.fetch_paginated(params)
+  end
 
-      %{
-        participation
-        | last_activity_id: activity_id
-      }
-    end)
-    |> Enum.reject(&is_nil(&1.last_activity_id))
+  # Apply visibility before pagination. One latest eligible Create prevents
+  # a busy thread from multiplying its participation or unread count. Reuse the
+  # context renderer's policy, not public-timeline bot/invisible-user exclusions:
+  # service actors can deliver important private administrative alarms.
+  defp visible_query(user) do
+    latest =
+      ActivityPub.fetch_direct_activity_visibility_query(%{
+        user: user,
+        blocking_user: user,
+        skip_preload: true
+      })
+      |> exclude(:select)
+      |> exclude(:preload)
+      |> exclude(:order_by)
+      # Correlate before sorting: a global grouped scan can examine the whole
+      # federation history before discovering that a user has few conversations.
+      # UUID ordering is supported, unlike max(uuid), and needs no text cast.
+      |> where(
+        [a],
+        fragment("?->>'context' = ?", a.data, parent_as(:conversation).ap_id)
+      )
+      |> order_by([a], desc: a.id)
+      |> limit(1)
+      |> select([a], %{id: a.id})
+
+    from(p in __MODULE__,
+      join: c in Conversation,
+      as: :conversation,
+      on: c.id == p.conversation_id,
+      inner_lateral_join: latest in subquery(latest),
+      as: :latest_activity,
+      on: true,
+      where: p.user_id == ^user.id
+    )
+  end
+
+  def latest_visible_activity_id(%__MODULE__{id: id}, %User{} = user) do
+    visible_query(user)
+    |> where([p], p.id == ^id)
+    |> select([latest_activity: latest], latest.id)
+    |> Repo.one()
   end
 
   def get(_, _ \\ [])
@@ -214,20 +250,21 @@ defmodule Pleroma.Conversation.Participation do
   end
 
   @spec unread_count(User.t()) :: integer()
-  def unread_count(%User{id: user_id}) do
-    from(q in __MODULE__, where: q.user_id == ^user_id and q.read == false)
+  def unread_count(%User{} = user) do
+    visible_query(user)
+    |> where([p], not p.read)
     |> Repo.aggregate(:count, :id)
   end
 
   def unread_conversation_count_for_user(user) do
-    from(p in __MODULE__,
-      where: p.user_id == ^user.id,
-      where: not p.read,
-      select: %{count: count(p.id)}
-    )
+    visible_query(user)
+    |> where([p], not p.read)
+    |> select([p], %{count: count(p.id)})
   end
 
   def delete(%__MODULE__{} = participation) do
     Repo.delete(participation)
   end
 end
+
+# end of participation.ex

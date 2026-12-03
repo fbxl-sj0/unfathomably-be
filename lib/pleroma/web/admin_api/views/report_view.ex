@@ -2,6 +2,10 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: report_view.ex
+# Purpose: Render staff report evidence and moderation notes.
+# Does not relax public status visibility or authorize incoming HTTP requests.
+
 defmodule Pleroma.Web.AdminAPI.ReportView do
   use Pleroma.Web, :view
 
@@ -16,12 +20,12 @@ defmodule Pleroma.Web.AdminAPI.ReportView do
 
   defdelegate merge_account_views(user), to: AdminAPI.AccountView
 
-  def render("index.json", %{reports: reports}) do
+  def render("index.json", %{reports: reports, for: reviewer}) do
     %{
       reports:
         reports[:items]
         |> Enum.map(&Report.extract_report_info/1)
-        |> Enum.map(&render(__MODULE__, "show.json", &1)),
+        |> Enum.map(&render(__MODULE__, "show.json", Map.put(&1, :for, reviewer))),
       total: reports[:total]
     }
   end
@@ -31,6 +35,7 @@ defmodule Pleroma.Web.AdminAPI.ReportView do
         user: user,
         account: account,
         statuses: statuses,
+        for: reviewer,
         assigned_account: assigned_account
       }) do
     created_at = Utils.to_masto_date(report.data["published"])
@@ -56,10 +61,9 @@ defmodule Pleroma.Web.AdminAPI.ReportView do
       content: content,
       created_at: created_at,
       statuses:
-        StatusView.render("index.json", %{
-          activities: statuses,
-          as: :activity
-        }),
+        statuses
+        |> Enum.map(&StatusView.render("staff_snapshot.json", %{activity: &1, for: reviewer}))
+        |> Enum.reject(&is_nil/1),
       state: report.data["state"],
       notes: render(__MODULE__, "index_notes.json", %{notes: report.report_notes}),
       assigned_account: assigned_account,
@@ -99,3 +103,5 @@ defmodule Pleroma.Web.AdminAPI.ReportView do
     |> render_many(InstanceView, "rule.json", as: :rule)
   end
 end
+
+# end of report_view.ex

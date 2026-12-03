@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "suites": [
+    {
+      "id": "private-file-selection",
+      "type": "cases",
+      "cases": [
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test accepts one explicitly pinned test",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test preserves explicit selection order",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses a non-array selection",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses an empty selection",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses duplicate selected files",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses non-string selected files",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses malformed selection JSON",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses absolute selected paths",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses option-shaped selected paths",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses parent traversal",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses dot segments",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses empty path segments",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses glob-shaped selected paths",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses non-test selected paths",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses non-script selected files",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses oversized selection JSON",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses excessive selected file counts",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses existing files absent from the foundation",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses changed selected source",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses missing selected source",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses symlinked selected files",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses symlinked selected directories",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses a symlinked selection root",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses malformed manifest digests",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses duplicate manifest owners",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses oversized selected source",
+        "Elixir.Pleroma.Qualification.SelectedFilesTest:test refuses oversized source manifests"
+      ],
+      "files": [
+        "test/qualification/selected_files_test.exs"
+      ]
+    }
+  ]
+}

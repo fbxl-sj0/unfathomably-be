@@ -68,4 +68,17 @@ defmodule Pleroma.Emails.UserEmailTest do
     email = UserEmail.approval_pending_email(user)
     assert email.subject == "Your account is awaiting approval"
   end
+
+  test "sanitizes email HTML independently of the instance markup policy" do
+    clear_config([:markup, :scrub_policy], [])
+
+    html =
+      UserEmail.sanitize_email_html(
+        ~s|<p>safe</p><script>alert(1)</script><img src="x" onerror="alert(1)">|
+      )
+
+    assert html =~ "<p>safe</p>"
+    refute html =~ "<script"
+    refute html =~ "onerror"
+  end
 end

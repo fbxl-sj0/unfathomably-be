@@ -5,7 +5,7 @@
 defmodule Pleroma.Web.MastodonAPI.FederatedSourceTimelineController do
   use Pleroma.Web, :controller
 
-  import Ecto.Query, only: [where: 3]
+  import Ecto.Query
 
   alias Pleroma.Activity
   alias Pleroma.Pagination
@@ -15,6 +15,10 @@ defmodule Pleroma.Web.MastodonAPI.FederatedSourceTimelineController do
   alias Pleroma.Web.FederatedTarget
   alias Pleroma.Web.MastodonAPI.StatusView
   alias Pleroma.Web.Plugs.OAuthScopesPlug
+
+  # Pagination returns at most 40 rows per source. Bound this optimization
+  # to 320 candidate IDs and keep the ordinary actor filter for larger lists.
+  @max_sources_for_ordered_page 8
 
   plug(OAuthScopesPlug, %{scopes: ["read:statuses"], fallback: :proceed_unauthenticated})
 
@@ -32,12 +36,12 @@ defmodule Pleroma.Web.MastodonAPI.FederatedSourceTimelineController do
       |> Map.put(:reply_filtering_user, user)
       |> Map.put(:announce_filtering_user, user)
 
-    source_ap_ids = FederatedTarget.followed_source_ap_ids(user)
+    source_ap_ids = followed_source_ap_ids(user, params)
 
     activities =
       []
       |> ActivityPub.fetch_activities_query(activity_params)
-      |> where([activity], activity.actor in ^source_ap_ids)
+      |> restrict_source_page(source_ap_ids, activity_params)
       |> Pagination.fetch_paginated(activity_params)
       |> unique_source_activities()
 
@@ -53,6 +57,45 @@ defmodule Pleroma.Web.MastodonAPI.FederatedSourceTimelineController do
   end
 
   def index(conn, _params), do: render_error(conn, :unauthorized, "authorization required")
+
+  # Limit each source after applying the same visibility, block, mute and
+  # cursor rules as the final page. A row past that source's page size cannot
+  # be in a global page of the same size and order. The outer query still
+  # owns the normal preload, pagination and result order.
+  defp restrict_source_page(query, sources, params)
+       when length(sources) in 1..@max_sources_for_ordered_page do
+    page = Pagination.cast_params(params)
+
+    per_source =
+      query
+      |> exclude(:preload)
+      |> exclude(:select)
+      |> where([activity], activity.actor == parent_as(:feed_source).ap_id)
+      |> select([activity], %{id: activity.id})
+      |> Pagination.paginate(page)
+
+    ids =
+      from(source in fragment("SELECT unnest(?::varchar[]) AS ap_id", ^sources),
+        as: :feed_source,
+        inner_lateral_join: candidate in subquery(per_source),
+        on: true,
+        select: candidate.id
+      )
+
+    where(query, [activity], activity.id in subquery(ids))
+  end
+
+  defp restrict_source_page(query, sources, _params) do
+    where(query, [activity], activity.actor in ^sources)
+  end
+
+  defp followed_source_ap_ids(user, %{"source_profile" => "rss_feed"}) do
+    FederatedTarget.followed_rss_source_ap_ids(user)
+  end
+
+  defp followed_source_ap_ids(user, _params) do
+    FederatedTarget.followed_source_ap_ids(user)
+  end
 
   defp pagination_params(params) do
     [:limit, :max_id, :min_id, :since_id, :only_media, :with_muted, :with_replies]

@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 defmodule Pleroma.Web.TwitterAPI.TwitterAPI do
+  import Ecto.Query
   import Pleroma.Web.Gettext
 
   alias Pleroma.Emails.Mailer
@@ -35,17 +36,38 @@ defmodule Pleroma.Web.TwitterAPI.TwitterAPI do
     end
   end
 
-  defp create_user_with_invite(params, opts) do
-    with %{token: token} when is_binary(token) <- params,
-         %UserInviteToken{} = invite <- Repo.get_by(UserInviteToken, %{token: token}),
-         true <- UserInviteToken.valid_invite?(invite) do
-      UserInviteToken.update_usage!(invite)
-      create_user(params, opts)
-    else
-      nil -> {:error, "Invalid token"}
-      _ -> {:error, "Expired token"}
+  defp create_user_with_invite(%{token: token} = params, opts) when is_binary(token) do
+    # Hold the invite row until registration commits so a failed signup cannot
+    # consume it and concurrent signups cannot exceed its use limit.
+    case Repo.transaction(fn ->
+           invite =
+             from(i in UserInviteToken, where: i.token == ^token, lock: "FOR UPDATE")
+             |> Repo.one()
+
+           cond do
+             is_nil(invite) ->
+               Repo.rollback("Invalid token")
+
+             not UserInviteToken.valid_invite?(invite) ->
+               Repo.rollback("Expired token")
+
+             true ->
+               case create_user(params, opts) do
+                 {:ok, user} ->
+                   UserInviteToken.update_usage!(invite)
+                   user
+
+                 {:error, reason} ->
+                   Repo.rollback(reason)
+               end
+           end
+         end) do
+      {:ok, user} -> {:ok, user}
+      {:error, reason} -> {:error, reason}
     end
   end
+
+  defp create_user_with_invite(_, _), do: {:error, "Expired token"}
 
   defp create_user(params, opts) do
     changeset = User.register_changeset(%User{}, params, opts)

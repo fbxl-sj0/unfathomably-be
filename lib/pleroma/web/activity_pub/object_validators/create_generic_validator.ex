@@ -2,6 +2,12 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: create_generic_validator.ex
+# Purpose: Cast Create envelopes and verify their object identity and audience.
+# Responsibilities: Normalize compatible delivery partitions without changing
+# an explicitly private object's audience. Embedded object storage and HTTP
+# signature verification belong to their respective pipeline stages.
+
 # Code based on CreateChatMessageValidator
 # NOTES
 # - doesn't embed, will only get the object id
@@ -14,6 +20,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CreateGenericValidator do
   alias Pleroma.Web.ActivityPub.ObjectValidators.CommonFixes
   alias Pleroma.Web.ActivityPub.ObjectValidators.CommonValidations
   alias Pleroma.Web.ActivityPub.Transmogrifier
+  alias Pleroma.Web.ActivityPub.Utils
 
   import Ecto.Changeset
 
@@ -61,13 +68,11 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CreateGenericValidator do
     |> cast(data, __schema__(:fields))
   end
 
-  # Wanderer puts a public Trail's audience on the outer Create only.  The
-  # inbox controller may then splice its local recipient into the embedded
-  # object before validation, together with the producer's existing outer cc.
-  # Copy the outer audience into an absent, empty, or trusted-delivery-only
-  # object audience before the object is cast, but keep only public and
-  # producer-owned recipients.  Arbitrary remote actors must still be rejected
-  # by the ordinary Create addressing comparison.
+  # Wanderer puts a public Trail's audience on the outer Create only. Inherit
+  # that audience before the inbox adds local delivery hints, and only when
+  # the object has no recipients. A local actor or followers collection is a
+  # valid private audience, not evidence that an object may be made public.
+  # Keep arbitrary extra recipients subject to ordinary Create validation.
   def inherit_public_object_addressing(object, activity)
       when is_map(object) and is_map(activity) do
     if inheritable_object_addressing?(object) and public_activity?(activity) do
@@ -145,7 +150,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CreateGenericValidator do
   # producer-owned members/followers collection.  Arbitrary remote actors and
   # private objects remain strict failures.  The narrowly bounded absent or
   # local-only object case is handled before casting by
-  # inherit_public_object_addressing/2.
+  # inherit_public_object_addressing/2 before delivery hints are added.
   defp fix_public_local_delivery_recipients(data, object) do
     activity_recipients = public_recipient_set(data)
     object_recipients = public_recipient_set(object)
@@ -177,11 +182,14 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CreateGenericValidator do
     producers =
       [object["actor"], object["attributedTo"]]
       |> Enum.flat_map(&List.wrap/1)
+      |> Enum.map(&Utils.get_ap_id/1)
       |> Enum.filter(&is_binary/1)
+      |> Enum.uniq()
 
     contexts =
       object["context"]
       |> List.wrap()
+      |> Enum.map(&Utils.get_ap_id/1)
       |> Enum.filter(&is_binary/1)
 
     producer_hosts =
@@ -193,25 +201,37 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CreateGenericValidator do
     recipient_host = uri_host(ap_id)
     producer_actor = ap_id in producers
     producer_context = ap_id in contexts
-    producer_collection = String.ends_with?(ap_id, ["/followers", "/members"])
+    same_origin_contexts = Enum.filter(contexts, &MapSet.member?(producer_hosts, uri_host(&1)))
 
-    is_binary(recipient_host) and MapSet.member?(producer_hosts, recipient_host) and
-      (producer_actor or producer_context or producer_collection)
+    # Sharing a host does not make another actor's followers ours. Preserve
+    # canonical actor/context collection paths and advertised follower IRIs,
+    # including opaque or separate-host collections, without fetching them.
+    producer_collection =
+      Enum.any?(producers ++ same_origin_contexts, &canonical_delivery_collection?(ap_id, &1)) or
+        Enum.any?(producers, &advertised_follower_collection?(ap_id, &1))
+
+    is_binary(recipient_host) and
+      (producer_collection or
+         (MapSet.member?(producer_hosts, recipient_host) and
+            (producer_actor or producer_context)))
   end
 
   defp producer_delivery_recipient?(_ap_id, _object), do: false
 
-  defp inheritable_object_addressing?(object) do
-    Enum.all?(@addressing_fields, fn field ->
-      object
-      |> Map.get(field)
-      |> List.wrap()
-      |> Enum.all?(&trusted_existing_object_delivery_recipient?(&1, object))
-    end)
+  defp canonical_delivery_collection?(recipient, owner) do
+    owner = String.trim_trailing(owner, "/")
+    recipient in [owner <> "/followers", owner <> "/members"]
   end
 
-  defp trusted_existing_object_delivery_recipient?(recipient, object) do
-    local_actor?(recipient) or producer_delivery_recipient?(recipient, object)
+  defp advertised_follower_collection?(recipient, actor) do
+    case User.get_cached_by_ap_id(actor) do
+      %User{follower_address: ^recipient} -> true
+      _ -> false
+    end
+  end
+
+  defp inheritable_object_addressing?(object) do
+    Enum.all?(@addressing_fields, &(Map.get(object, &1) in [nil, []]))
   end
 
   defp public_activity?(activity) do
@@ -254,17 +274,12 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CreateGenericValidator do
   end
 
   def validate_object_containment(cng) do
-    actor = get_field(cng, :actor)
-
     cng
-    |> validate_change(:object, fn :object, object_id ->
-      object_id_host = uri_host(object_id)
-      actor_host = uri_host(actor)
-
-      if is_binary(object_id_host) and object_id_host == actor_host do
+    |> validate_change(:object, fn :object, _object_id ->
+      if CommonValidations.same_domain?(cng, [:actor, :object]) do
         []
       else
-        [{:object, "The host of the object id doesn't match with the host of the actor"}]
+        [{:object, "The origin of the object id doesn't match with the origin of the actor"}]
       end
     end)
   end
@@ -331,3 +346,5 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CreateGenericValidator do
 
   defp uri_host(_), do: nil
 end
+
+# end of create_generic_validator.ex

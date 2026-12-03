@@ -20,7 +20,10 @@
 ### Options
 - `--name <name>` - the user's display name
 - `--bio <bio>` - the user's bio
-- `--password <password>` - the user's password
+- `--password <password>` - the user's password. This remains supported, but the value can be exposed in shell history or process arguments. Confirmation output never prints it.
+- `--password-stdin` - read one password from standard input instead of process arguments. Use a protected pipe or file, and `--assume-yes` for non-interactive creation. LF, CRLF, and EOF without a final newline are supported; surrounding spaces are preserved. Input is limited to 4096 UTF-8 bytes and cannot contain NUL. This option does not provide hidden terminal input and cannot be combined with `--password`.
+
+If neither password option is supplied, the existing generated-password and reset-link workflow is unchanged.
 - `--moderator`/`--no-moderator` - whether the user should be a moderator
 - `--admin`/`--no-admin` - whether the user should be an admin
 - `-y`, `--assume-yes`/`--no-assume-yes` - whether to assume yes to all questions

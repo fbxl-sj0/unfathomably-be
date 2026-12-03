@@ -18,7 +18,7 @@ defmodule Pleroma.Web.AdminAPI.ConfigView do
     map = %{
       key: ConfigDB.to_json_types(config.key),
       group: ConfigDB.to_json_types(config.group),
-      value: ConfigDB.to_json_types(config.value)
+      value: Pleroma.ConfigDB.SecretRedactor.redact_json(ConfigDB.to_json_types(config.value))
     }
 
     if config.db != [] do

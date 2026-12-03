@@ -79,7 +79,49 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CustomActivityValidator do
       "Resolve" -> require_reference(activity, "object")
       "Apply" -> validate_apply(activity)
       "Offer" -> validate_offer(activity)
+      "TopicCreationRequest" -> validate_topic_creation_request(activity)
+      "TopicRenameRequest" -> validate_topic_rename_request(activity)
     end
+  end
+
+  defp validate_topic_creation_request(activity) do
+    with :ok <- require_bounded_name(activity),
+         [target] <- non_public_recipients(activity),
+         %{"type" => "Note"} = object <- activity["object"],
+         :ok <- CustomObjectValidator.validate_safety(object),
+         actor when is_binary(actor) <- activity["actor"],
+         ^actor <- reference_id(object["attributedTo"] || object["actor"]),
+         object_id when is_binary(object_id) <- reference_id(object["id"]),
+         :ok <- Containment.contain_origin(object_id, %{"actor" => actor}),
+         content when is_binary(content) and byte_size(content) in 1..100_000 <- object["content"],
+         true <- target == reference_id(activity["target"]) or is_nil(activity["target"]) do
+      :ok
+    else
+      _other -> error(:invalid_topic_creation_request)
+    end
+  end
+
+  defp validate_topic_rename_request(activity) do
+    with :ok <- require_bounded_name(activity),
+         :ok <- require_reference(activity, "object"),
+         [_target] <- non_public_recipients(activity) do
+      :ok
+    else
+      _other -> error(:invalid_topic_rename_request)
+    end
+  end
+
+  defp require_bounded_name(%{"name" => name})
+       when is_binary(name) and byte_size(name) in 1..500,
+       do: :ok
+
+  defp require_bounded_name(_activity), do: error(:invalid_name)
+
+  defp non_public_recipients(activity) do
+    activity
+    |> Map.get("to")
+    |> recipient_list()
+    |> Enum.reject(&(&1 == Pleroma.Constants.as_public()))
   end
 
   defp validate_push(activity) do

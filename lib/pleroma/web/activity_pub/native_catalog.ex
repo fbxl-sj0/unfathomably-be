@@ -18,8 +18,9 @@
 defmodule Pleroma.Web.ActivityPub.NativeCatalog do
   @moduledoc false
 
+  alias Pleroma.BookShelfEntry
   alias Pleroma.Config
-  alias Pleroma.HTTP
+  alias Pleroma.HTTP.RemoteDocument, as: HTTP
   alias Pleroma.Web.ActivityPub.NativeDiscovery
 
   require Logger
@@ -111,24 +112,23 @@ defmodule Pleroma.Web.ActivityPub.NativeCatalog do
   def search("culture", query, category) do
     with {:ok, query} <- normalize_query(query),
          {:ok, remote_category} <- culture_category(category) do
-      {:ok, connected_neodb_candidates(query, category || "film", remote_category)}
+      connected_neodb_candidates(query, category || "film", remote_category)
     end
   end
 
   def search(_template, _query, _category), do: {:error, :unsupported_template}
 
   defp normalize_query(query) when is_binary(query) do
-    query = String.trim(query)
+    if String.valid?(query) do
+      query = String.trim(query)
 
-    cond do
-      not String.valid?(query) ->
-        {:error, :invalid_query}
-
-      String.length(query) < 2 or String.length(query) > 100 ->
-        {:error, :invalid_query}
-
-      true ->
+      if String.length(query) in 2..100 do
         {:ok, normalize_isbn(query)}
+      else
+        {:error, :invalid_query}
+      end
+    else
+      {:error, :invalid_query}
     end
   end
 
@@ -175,7 +175,7 @@ defmodule Pleroma.Web.ActivityPub.NativeCatalog do
 
         case fetch_open_library(query) do
           {:ok, results} = result ->
-            _ = @cachex.put(@cache, cache_key, results, ttl: @cache_ttl)
+            _ = @cachex.put(@cache, cache_key, results, expire: @cache_ttl)
             result
 
           error ->
@@ -204,7 +204,7 @@ defmodule Pleroma.Web.ActivityPub.NativeCatalog do
       Process.sleep(wait_ms)
     end
 
-    _ = @cachex.put(@cache, key, System.system_time(:millisecond), ttl: @cache_ttl)
+    _ = @cachex.put(@cache, key, System.system_time(:millisecond), expire: @cache_ttl)
   end
 
   defp cached_musicbrainz_search(query) do
@@ -238,7 +238,7 @@ defmodule Pleroma.Web.ActivityPub.NativeCatalog do
 
         case fetch_musicbrainz(query) do
           {:ok, results} = result ->
-            _ = @cachex.put(@cache, cache_key, results, ttl: @cache_ttl)
+            _ = @cachex.put(@cache, cache_key, results, expire: @cache_ttl)
             result
 
           error ->
@@ -258,7 +258,15 @@ defmodule Pleroma.Web.ActivityPub.NativeCatalog do
     url = "https://musicbrainz.org/ws/2/recording?" <> query_string
     headers = [{"accept", "application/json"}, {"user-agent", provider_user_agent()}]
 
-    case HTTP.get(url, headers, pool: :default, recv_timeout: 5_000) do
+    # Catalog responses are untrusted even though the initial URL is fixed.
+    # Reject private redirect targets and bound the body before decoding it.
+    case HTTP.get(url, headers,
+           pool: :default,
+           public_only: true,
+           public_only: true,
+           recv_timeout: 5_000,
+           adapter: [max_body: @max_response_bytes]
+         ) do
       {:ok, %{status: 200, body: body}} when is_binary(body) ->
         decode_musicbrainz(body)
 
@@ -374,9 +382,15 @@ defmodule Pleroma.Web.ActivityPub.NativeCatalog do
     url = "https://openlibrary.org/search.json?" <> query_string
     headers = [{"accept", "application/json"}, {"user-agent", provider_user_agent()}]
 
-    case HTTP.get(url, headers, pool: :default, recv_timeout: 5_000) do
+    case HTTP.get(url, headers,
+           pool: :default,
+           public_only: true,
+           public_only: true,
+           recv_timeout: 5_000,
+           adapter: [max_body: @max_response_bytes]
+         ) do
       {:ok, %{status: 200, body: body}} when is_binary(body) ->
-        decode_open_library(body)
+        decode_open_library(body, query)
 
       {:ok, %{status: status}} when status in [408, 425, 429, 500, 502, 503, 504] ->
         Logger.info("Open Library catalog search deferred after HTTP #{status}")
@@ -392,10 +406,11 @@ defmodule Pleroma.Web.ActivityPub.NativeCatalog do
     end
   end
 
-  defp decode_open_library(body) when byte_size(body) <= @max_response_bytes do
+  defp decode_open_library(body, query) when byte_size(body) <= @max_response_bytes do
     case Jason.decode(body) do
       {:ok, %{"docs" => docs}} when is_list(docs) ->
-        {:ok, docs |> Enum.take(@result_limit) |> Enum.flat_map(&open_library_candidate/1)}
+        {:ok,
+         docs |> Enum.take(@result_limit) |> Enum.flat_map(&open_library_candidate(&1, query))}
 
       _ ->
         Logger.warning("Open Library catalog search returned malformed JSON")
@@ -403,15 +418,17 @@ defmodule Pleroma.Web.ActivityPub.NativeCatalog do
     end
   end
 
-  defp decode_open_library(_body) do
+  defp decode_open_library(_body, _query) do
     Logger.warning("Open Library catalog search exceeded the response size limit")
     {:error, :provider_unavailable}
   end
 
-  defp open_library_candidate(doc) when is_map(doc) do
-    edition = preferred_edition(doc)
+  defp open_library_candidate(doc, query) when is_map(doc) do
+    isbn_query = if valid_isbn?(query), do: query
+    edition = preferred_edition(doc, isbn_query)
 
-    with {provider_id, source_url} <- source_identity(edition, doc),
+    with true <- is_nil(isbn_query) or catalog_has_isbn?(doc, isbn_query),
+         {provider_id, source_url} <- source_identity(edition, doc),
          title when title != "" <- candidate_title(edition, doc) do
       authors = safe_strings(doc["author_name"], 3, 100)
       publication = publication_label(edition, doc)
@@ -420,12 +437,17 @@ defmodule Pleroma.Web.ActivityPub.NativeCatalog do
         %{}
         |> maybe_put("author", Enum.join(authors, ", "))
         |> maybe_put("edition", publication)
-        |> maybe_put("isbn", preferred_isbn(edition, doc))
+        |> maybe_put("isbn", preferred_isbn(edition, doc, isbn_query))
         |> maybe_put("language", preferred_language(edition, doc))
 
       [
         %{
           federatable: false,
+          book_kind:
+            if(String.starts_with?(source_url, "https://openlibrary.org/books/"),
+              do: "edition",
+              else: "work"
+            ),
           id: "open_library:" <> provider_id,
           provider: "open_library",
           provider_label: "Open Library",
@@ -441,13 +463,22 @@ defmodule Pleroma.Web.ActivityPub.NativeCatalog do
     end
   end
 
-  defp open_library_candidate(_doc), do: []
+  defp open_library_candidate(_doc, _query), do: []
 
   defp connected_bookwyrm_candidates(query) do
-    %{"family" => "catalog", "category" => "book", "q" => query, "limit" => "8"}
-    |> NativeDiscovery.search()
-    |> Map.get(:items, [])
-    |> Enum.flat_map(&bookwyrm_candidate/1)
+    items =
+      %{"family" => "catalog", "category" => "book", "q" => query, "limit" => "8"}
+      |> NativeDiscovery.search()
+      |> Map.get(:items, [])
+
+    # Provider HTML labels every result Book, so retain the stored concrete
+    # type without an object/cache lookup for each returned candidate.
+    book_kinds =
+      items
+      |> Enum.map(&discovery_value(&1, :url))
+      |> BookShelfEntry.federatable_book_kinds()
+
+    Enum.flat_map(items, &bookwyrm_candidate(&1, book_kinds))
   rescue
     _ -> []
   catch
@@ -455,20 +486,48 @@ defmodule Pleroma.Web.ActivityPub.NativeCatalog do
   end
 
   defp connected_neodb_candidates(query, category, remote_category) do
-    %{
-      "family" => "catalog",
-      "category" => remote_category,
-      "q" => query,
-      "limit" => Integer.to_string(@result_limit)
-    }
-    |> NativeDiscovery.search()
-    |> Map.get(:items, [])
-    |> Enum.flat_map(&neodb_candidate(&1, category))
-    |> Enum.take(@result_limit)
+    result =
+      %{
+        "family" => "catalog",
+        "category" => remote_category,
+        "q" => query,
+        "limit" => Integer.to_string(@result_limit)
+      }
+      |> NativeDiscovery.search()
+
+    candidates =
+      result
+      |> Map.get(:items, [])
+      |> Enum.flat_map(&neodb_candidate(&1, category))
+      |> Enum.take(@result_limit)
+
+    # Discovery preserves provider failures alongside any useful results.
+    # An empty item list alone cannot distinguish no matches from an outage.
+    if candidates == [] and unavailable_neodb_provider?(result) do
+      Logger.warning("Connected NeoDB catalog search has an unavailable provider")
+      {:error, :provider_unavailable}
+    else
+      {:ok, candidates}
+    end
   rescue
-    _ -> []
+    error ->
+      # A failed lookup is not proof that the catalog has no matching works.
+      # Log only the failure class, not provider payloads or user searches.
+      Logger.warning("Connected NeoDB catalog search failed: #{inspect(error.__struct__)}")
+      {:error, :provider_unavailable}
   catch
-    _, _ -> []
+    kind, _reason ->
+      Logger.warning("Connected NeoDB catalog search failed: #{kind}")
+      {:error, :provider_unavailable}
+  end
+
+  defp unavailable_neodb_provider?(result) do
+    result
+    |> Map.get(:providers, [])
+    |> Enum.any?(fn provider ->
+      discovery_value(provider, :type) == "neodb" and
+        discovery_value(provider, :status) != "ready"
+    end)
   end
 
   defp neodb_candidate(item, category) when is_map(item) do
@@ -478,22 +537,7 @@ defmodule Pleroma.Web.ActivityPub.NativeCatalog do
     source_host = bounded_string(discovery_value(item, :source_host), 255)
     year = bounded_string(discovery_value(item, :year), 20)
 
-    credits =
-      case discovery_value(item, :credits) do
-        values when is_list(values) ->
-          values
-          |> Enum.flat_map(fn credit ->
-            case bounded_string(discovery_value(credit, :name), 100) do
-              "" -> []
-              name -> [name]
-            end
-          end)
-          |> Enum.uniq()
-          |> Enum.take(4)
-
-        _ ->
-          []
-      end
+    credits = neodb_credit_names(discovery_value(item, :credits))
 
     if is_binary(id) and String.starts_with?(id, "neodb:") and title != "" and
          valid_http_url?(source_url) do
@@ -528,35 +572,22 @@ defmodule Pleroma.Web.ActivityPub.NativeCatalog do
 
   defp culture_category(_category), do: {:error, :invalid_category}
 
-  defp bookwyrm_candidate(item) when is_map(item) do
+  defp bookwyrm_candidate(item, book_kinds) when is_map(item) do
     id = discovery_value(item, :id)
     title = bounded_string(discovery_value(item, :title), 300)
     source_url = discovery_value(item, :url)
     source_host = bounded_string(discovery_value(item, :source_host), 255)
     credits = discovery_value(item, :credits)
 
-    authors =
-      if is_list(credits) do
-        credits
-        |> Enum.flat_map(fn credit ->
-          if discovery_value(credit, :role) == "author" do
-            case bounded_string(discovery_value(credit, :name), 100) do
-              "" -> []
-              name -> [name]
-            end
-          else
-            []
-          end
-        end)
-        |> Enum.take(4)
-      else
-        []
-      end
+    authors = bookwyrm_author_names(credits)
 
     year = bounded_string(discovery_value(item, :year), 20)
 
-    if is_binary(id) and title != "" and valid_http_url?(source_url) and
-         Pleroma.BookShelfEntry.federatable_book_uri?(source_url) do
+    book_kind =
+      if valid_http_url?(source_url),
+        do: Map.get(book_kinds, String.trim(source_url))
+
+    if is_binary(id) and title != "" and is_binary(book_kind) do
       fields =
         %{}
         |> maybe_put("author", Enum.join(authors, ", "))
@@ -567,6 +598,7 @@ defmodule Pleroma.Web.ActivityPub.NativeCatalog do
       [
         %{
           federatable: true,
+          book_kind: book_kind,
           fields: fields,
           id: id,
           provider: "bookwyrm",
@@ -583,7 +615,32 @@ defmodule Pleroma.Web.ActivityPub.NativeCatalog do
     end
   end
 
-  defp bookwyrm_candidate(_item), do: []
+  defp bookwyrm_candidate(_item, _book_kinds), do: []
+
+  defp neodb_credit_names(values) when is_list(values) do
+    values
+    |> Enum.flat_map(&credit_names/1)
+    |> Enum.uniq()
+    |> Enum.take(4)
+  end
+
+  defp neodb_credit_names(_values), do: []
+
+  defp bookwyrm_author_names(values) when is_list(values) do
+    values
+    |> Enum.filter(&(discovery_value(&1, :role) == "author"))
+    |> Enum.flat_map(&credit_names/1)
+    |> Enum.take(4)
+  end
+
+  defp bookwyrm_author_names(_values), do: []
+
+  defp credit_names(credit) do
+    case bounded_string(discovery_value(credit, :name), 100) do
+      "" -> []
+      name -> [name]
+    end
+  end
 
   defp series_name(value) when is_binary(value), do: bounded_string(value, 160)
 
@@ -606,7 +663,7 @@ defmodule Pleroma.Web.ActivityPub.NativeCatalog do
   defp series_number(value) when is_integer(value), do: Integer.to_string(value)
 
   defp series_number(value) when is_float(value),
-    do: :erlang.float_to_binary(value, decimals: 3) |> bounded_string(80)
+    do: value |> :erlang.float_to_binary(decimals: 3) |> bounded_string(80)
 
   defp series_number(value) when is_binary(value), do: bounded_string(value, 80)
   defp series_number(_value), do: nil
@@ -633,10 +690,39 @@ defmodule Pleroma.Web.ActivityPub.NativeCatalog do
 
   defp valid_http_url?(_value), do: false
 
-  defp preferred_edition(%{"editions" => %{"docs" => [edition | _]}}) when is_map(edition),
-    do: edition
+  # Search returns a work and its preferred edition, which may not be the ISBN
+  # the reader entered. Use the matching edition or keep the work link instead.
+  defp preferred_edition(%{"editions" => %{"docs" => editions}}, isbn)
+       when is_list(editions) and is_binary(isbn) do
+    Enum.find(editions, fn edition ->
+      is_map(edition) and isbn_in?(edition["isbn"], isbn)
+    end) || %{}
+  end
 
-  defp preferred_edition(_doc), do: %{}
+  defp preferred_edition(%{"editions" => %{"docs" => [edition | _]}}, nil)
+       when is_map(edition),
+       do: edition
+
+  defp preferred_edition(_doc, _isbn), do: %{}
+
+  defp catalog_has_isbn?(doc, isbn) do
+    isbn_in?(doc["isbn"], isbn) or
+      case doc["editions"] do
+        %{"docs" => editions} when is_list(editions) ->
+          Enum.any?(editions, fn edition ->
+            is_map(edition) and isbn_in?(edition["isbn"], isbn)
+          end)
+
+        _ ->
+          false
+      end
+  end
+
+  defp isbn_in?(values, isbn) when is_list(values),
+    do: Enum.any?(values, &isbn_in?(&1, isbn))
+
+  defp isbn_in?(value, isbn) when is_binary(value), do: normalize_isbn(value) == isbn
+  defp isbn_in?(_value, _isbn), do: false
 
   defp source_identity(edition, doc) do
     case open_library_id(edition["key"], "books", "M") do
@@ -660,7 +746,9 @@ defmodule Pleroma.Web.ActivityPub.NativeCatalog do
   defp open_library_id(_value, _collection, _suffix), do: nil
 
   defp candidate_title(edition, doc) do
-    bounded_string(edition["title"], 300) |> fallback_string(bounded_string(doc["title"], 300))
+    edition["title"]
+    |> bounded_string(300)
+    |> fallback_string(bounded_string(doc["title"], 300))
   end
 
   defp publication_label(edition, doc) do
@@ -669,78 +757,23 @@ defmodule Pleroma.Web.ActivityPub.NativeCatalog do
     |> fallback_string(year_string(doc["first_publish_year"]))
   end
 
-  defp preferred_isbn(edition, doc) do
+  defp preferred_isbn(_edition, _doc, isbn) when is_binary(isbn), do: isbn
+
+  defp preferred_isbn(edition, doc, nil) do
     (safe_strings(edition["isbn"], 20, 32) ++ safe_strings(doc["isbn"], 20, 32))
     |> Enum.map(&normalize_isbn/1)
     |> Enum.find(&valid_isbn?/1)
   end
 
-  defp valid_isbn?(<<prefix::binary-size(3), _rest::binary>> = isbn)
-       when prefix in ["978", "979"] and byte_size(isbn) == 13 do
-    with {:ok, digits} <- decimal_digits(isbn),
-         {body, [check_digit]} <- Enum.split(digits, 12) do
-      weighted_sum =
-        body
-        |> Enum.with_index()
-        |> Enum.reduce(0, fn {digit, index}, sum ->
-          multiplier = if rem(index, 2) == 0, do: 1, else: 3
-          sum + digit * multiplier
-        end)
-
-      rem(weighted_sum + check_digit, 10) == 0
-    else
-      _ -> false
-    end
-  end
-
-  defp valid_isbn?(isbn) when byte_size(isbn) == 10 do
-    {body, check_character} = String.split_at(isbn, 9)
-
-    with {:ok, digits} <- decimal_digits(body),
-         {:ok, check_digit} <- isbn_10_check_digit(check_character) do
-      weighted_sum =
-        digits
-        |> Enum.zip(10..2//-1)
-        |> Enum.reduce(0, fn {digit, multiplier}, sum ->
-          sum + digit * multiplier
-        end)
-
-      rem(weighted_sum + check_digit, 11) == 0
-    else
-      _ -> false
-    end
-  end
-
-  defp valid_isbn?(_isbn), do: false
-
-  defp decimal_digits(value) do
-    value
-    |> String.to_charlist()
-    |> Enum.reduce_while({:ok, []}, fn
-      character, {:ok, digits} when character in ?0..?9 ->
-        {:cont, {:ok, [character - ?0 | digits]}}
-
-      _character, _accumulator ->
-        {:halt, :error}
-    end)
-    |> case do
-      {:ok, digits} -> {:ok, Enum.reverse(digits)}
-      :error -> :error
-    end
-  end
-
-  defp isbn_10_check_digit("X"), do: {:ok, 10}
-
-  defp isbn_10_check_digit(character) do
-    case decimal_digits(character) do
-      {:ok, [digit]} -> {:ok, digit}
-      _ -> :error
-    end
-  end
+  @doc "Checks the digits and checksum of an ISBN-10 or ISBN-13."
+  @spec valid_isbn?(term()) :: boolean()
+  def valid_isbn?(isbn), do: Pleroma.ISBN.valid?(isbn)
 
   defp preferred_language(edition, doc) do
     code =
-      first_string(edition["language"], 12) |> fallback_string(first_string(doc["language"], 12))
+      edition["language"]
+      |> first_string(12)
+      |> fallback_string(first_string(doc["language"], 12))
 
     Map.get(@language_names, code, code)
   end
@@ -771,7 +804,13 @@ defmodule Pleroma.Web.ActivityPub.NativeCatalog do
   defp first_string(value, length), do: bounded_string(value, length)
 
   defp bounded_string(value, length) when is_binary(value) do
-    if String.valid?(value), do: value |> String.trim() |> String.slice(0, length), else: ""
+    # Provider text can become part of a published JSONB object after a user
+    # selects a catalog candidate. PostgreSQL cannot store U+0000 in JSONB.
+    if String.valid?(value) and :binary.match(value, <<0>>) == :nomatch do
+      value |> String.trim() |> String.slice(0, length)
+    else
+      ""
+    end
   end
 
   defp bounded_string(_value, _length), do: ""

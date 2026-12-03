@@ -176,6 +176,25 @@ defmodule Pleroma.Web.ActivityPub.BuilderTest do
       refute Pleroma.Constants.as_public() in (data["to"] ++ data["cc"])
     end
 
+    test "uses the canonical object ID instead of the human-facing URL" do
+      actor = insert(:user)
+      canonical_id = "https://activitypods.example/alice/objects/offer-2"
+
+      object = %Pleroma.Object{
+        data: %{
+          "id" => canonical_id,
+          "url" => "https://activitypods.example/alice/offers/offer-2",
+          "actor" => "https://activitypods.example/alice",
+          "type" => "Offer",
+          "to" => [actor.ap_id],
+          "cc" => [Pleroma.Constants.as_public()]
+        }
+      }
+
+      assert {:ok, data, []} = Builder.like(actor, object)
+      assert data["object"] == canonical_id
+    end
+
     test "addresses an alien resource authority when it has no actor field" do
       actor = insert(:user)
       remote_author = "https://activitypods.example/alice"
@@ -226,7 +245,7 @@ defmodule Pleroma.Web.ActivityPub.BuilderTest do
 
       draft = %ActivityDraft{
         user: user,
-        params: %{name: "Community picnic"},
+        params: %{name: "Community picnic", timezone: "America/Toronto"},
         location: location,
         location_id: "place-7",
         location_provider: "openstreetmap",
@@ -240,6 +259,7 @@ defmodule Pleroma.Web.ActivityPub.BuilderTest do
       assert data["location_provider"] == "openstreetmap"
       assert data["startTime"] == "2026-08-28T16:00:00Z"
       assert data["endTime"] == "2026-08-28T18:00:00Z"
+      assert data["timezone"] == "America/Toronto"
     end
   end
 

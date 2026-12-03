@@ -2,6 +2,12 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably BE
+# File: priv/scrubbers/media_proxy.ex
+# Purpose: Route remote inline image sources through the media proxy.
+# Responsibilities: Normalize protocol-relative image URLs and proxy HTTP(S) sources.
+# This file does not fetch image bytes or decide whether remote hosts are trusted.
+
 defmodule Pleroma.HTML.Transform.MediaProxy do
   @moduledoc "Transforms inline image URIs to use MediaProxy."
 
@@ -15,6 +21,10 @@ defmodule Pleroma.HTML.Transform.MediaProxy do
       |> MediaProxy.url()
 
     {"src", media_url}
+  end
+
+  def scrub_attribute(:img, {"src", "//" <> target}) do
+    scrub_attribute(:img, {"src", "https://" <> target})
   end
 
   def scrub_attribute(_tag, attribute), do: attribute
@@ -34,3 +44,5 @@ defmodule Pleroma.HTML.Transform.MediaProxy do
   def scrub({_tag, children}), do: children
   def scrub(text), do: text
 end
+
+# end of media_proxy.ex

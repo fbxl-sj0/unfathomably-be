@@ -82,7 +82,39 @@ defmodule Pleroma.Web.Plugs.UploadedMediaPlugTest do
     conn = get(build_conn(), "/media/#{filename}")
 
     assert get_resp_header(conn, "content-type") == ["image/png"]
-    assert get_resp_header(conn, "content-security-policy") == ["sandbox"]
+
+    assert get_resp_header(conn, "content-security-policy") == [
+             "sandbox; default-src 'none'; style-src 'unsafe-inline'"
+           ]
+  end
+
+  @tag skip: match?({:win32, _}, :os.type())
+  test "does not serve media through a symlink outside the upload root" do
+    context = %{module: __MODULE__, case: __MODULE__}
+    Pleroma.DataCase.ensure_local_uploader(context)
+
+    upload_root = Path.expand(Pleroma.Uploaders.Local.upload_path())
+    File.mkdir_p!(upload_root)
+
+    suffix = System.unique_integer([:positive])
+    filename = "outside-symlink-#{suffix}.txt"
+    link_path = Path.join(upload_root, filename)
+    outside_dir = Path.join(Path.dirname(upload_root), "outside-media-#{suffix}")
+    outside_path = Path.join(outside_dir, "private.txt")
+
+    File.mkdir_p!(outside_dir)
+    File.write!(outside_path, "private media data")
+    assert :ok = File.ln_s(outside_path, link_path)
+
+    on_exit(fn ->
+      File.rm(link_path)
+      File.rm(outside_path)
+      File.rmdir(outside_dir)
+    end)
+
+    conn = get(build_conn(), "/media/#{filename}")
+
+    assert response(conn, 404) == "Not found"
   end
 
   test "does not trust dangerous content in extension-neutral local media" do
@@ -96,7 +128,10 @@ defmodule Pleroma.Web.Plugs.UploadedMediaPlugTest do
     conn = get(build_conn(), "/media/#{filename}")
 
     assert get_resp_header(conn, "content-type") == ["application/octet-stream"]
-    assert get_resp_header(conn, "content-security-policy") == ["sandbox"]
+
+    assert get_resp_header(conn, "content-security-policy") == [
+             "sandbox; default-src 'none'; style-src 'unsafe-inline'"
+           ]
   end
 
   test "returns not found when the uploader cannot resolve a media path" do

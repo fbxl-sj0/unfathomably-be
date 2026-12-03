@@ -7,14 +7,31 @@ defmodule Pleroma.Workers.LogAuditRegressionTest do
   use Pleroma.DataCase
   use Oban.Testing, repo: Pleroma.Repo
 
+  import Ecto.Query
   import Mock
   import Pleroma.Factory
 
   alias Pleroma.ATProto
   alias Pleroma.ATProto.Bridge
+  alias Pleroma.ATProto.Link
   alias Pleroma.ATProto.Links
+  alias Pleroma.Repo
   alias Pleroma.Web.ActivityPub.Pipeline
+  alias Pleroma.Web.CommonAPI
+  alias Pleroma.Workers.ATProtoPublishWorker
   alias Pleroma.Workers.ATProtoSyncWorker
+
+  test "database repack isolates its control transaction without killing application backends" do
+    script =
+      __DIR__
+      |> Path.join("../../../build_scripts/unfathomably-database-repack.sh")
+      |> Path.expand()
+      |> File.read!()
+
+    assert script =~ "PGAPPNAME=pg_repack"
+    assert script =~ "PGOPTIONS='-c idle_in_transaction_session_timeout=0'"
+    assert script =~ "--no-kill-backend"
+  end
 
   test "permanent provisioning rejection keeps a durable daily retry" do
     clear_config([ATProto, :enabled], true)
@@ -83,6 +100,45 @@ defmodule Pleroma.Workers.LogAuditRegressionTest do
 
     assert_enqueued(worker: ATProtoSyncWorker, args: %{"provision_user_id" => second.id})
     assert length(all_enqueued(worker: ATProtoSyncWorker)) == 2
+  end
+
+  test "the scheduler repairs a public base post created before account linking" do
+    clear_config([ATProto, :enabled], true)
+    clear_config([ATProto, :auto_provision_local_accounts], false)
+    user = insert(:user, actor_type: "Person")
+
+    assert {:ok, activity} = CommonAPI.post(user, %{status: "Repair this Bluesky base post"})
+
+    assert_enqueued(worker: ATProtoPublishWorker, args: %{"id" => to_string(activity.id)})
+
+    Repo.delete_all(
+      from(job in Oban.Job,
+        where: job.worker == "Pleroma.Workers.ATProtoPublishWorker"
+      )
+    )
+
+    refute_enqueued(worker: ATProtoPublishWorker, args: %{"id" => to_string(activity.id)})
+
+    assert {:ok, %Link{}} =
+             %Link{}
+             |> Link.changeset(%{
+               user_id: user.id,
+               did: "did:plc:ewvi7nxzyoun6zhxrhs64oiz",
+               handle: "repair.example.com",
+               pds_url: "https://pds.example.com",
+               access_token_ciphertext: "encrypted-access-token",
+               refresh_token_ciphertext: "encrypted-refresh-token",
+               session_updated_at: DateTime.utc_now(),
+               managed: true,
+               auth_method: "password"
+             })
+             |> Repo.insert()
+
+    with_mock Bridge, [:passthrough], followed_identities: fn -> [] end do
+      assert :ok = ATProtoSyncWorker.perform(%Oban.Job{args: %{}})
+    end
+
+    assert_enqueued(worker: ATProtoPublishWorker, args: %{"id" => to_string(activity.id)})
   end
 
   test "reply and quote mutations take a complete sorted lock set" do

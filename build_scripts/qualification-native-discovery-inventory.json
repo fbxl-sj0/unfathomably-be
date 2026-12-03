@@ -1,0 +1,88 @@
+{
+  "schema": 1,
+  "suites": [
+    {
+      "id": "native-discovery-fixtures",
+      "type": "cases",
+      "cases": [
+        "Elixir.Pleroma.Web.MastodonAPI.HashtagCursorContractTest:test the first page uses activity order rather than reversed object order",
+        "Elixir.Pleroma.Web.MastodonAPI.HashtagCursorContractTest:test max_id visits every matching activity once across adjacent pages",
+        "Elixir.Pleroma.Web.MastodonAPI.HashtagCursorContractTest:test min_id returns the adjacent newer page rather than the latest page",
+        "Elixir.Pleroma.Web.MastodonAPI.HashtagCursorContractTest:test repeated min_id advances without repeating or skipping activities",
+        "Elixir.Pleroma.Web.MastodonAPI.HashtagCursorContractTest:test since_id selects the latest matching activities above its bound",
+        "Elixir.Pleroma.Web.MastodonAPI.HashtagCursorContractTest:test min_id and max_id share the same activity identity",
+        "Elixir.Pleroma.Web.MastodonAPI.HashtagCursorContractTest:test overlapping any tags do not duplicate or reorder a page",
+        "Elixir.Pleroma.Web.MastodonAPI.HashtagCursorContractTest:test a required tag retains adjacent cursor ordering",
+        "Elixir.Pleroma.Web.MastodonAPI.HashtagCursorContractTest:test negative membership filtering does not change the cursor key",
+        "Elixir.Pleroma.Workers.RemoteRepliesBatchGateTest:test scoped identities remain distinct when the physical origin is reused",
+        "Elixir.Pleroma.Workers.RemoteRepliesBatchGateTest:test scoped paths reject targets which could escape their identity",
+        "Elixir.Pleroma.Workers.RemoteRepliesBatchGateTest:test a root 429 stops without starting pages or scheduling another refresh",
+        "Elixir.Pleroma.Workers.RemoteRepliesBatchGateTest:test a first-page 429 prevents every later page and downstream reply job",
+        "Elixir.Pleroma.Workers.RemoteRepliesBatchGateTest:test an independent 500 stays retryable but does not leak partial batch work",
+        "Elixir.Pleroma.Workers.RemoteRepliesBatchGateTest:test a successful batch enqueues unique replies and only then its next refresh",
+        "Elixir.Pleroma.Workers.RemoteRepliesBatchGateTest:test a collection cooldown cannot poison another namespace on the same origin",
+        "Elixir.Pleroma.Workers.RemoteRepliesBatchGateTest:test a repeated rate-limited batch uses its cooldown without another wire request"
+      ],
+      "files": [
+        "test/pleroma/web/mastodon_api/controllers/hashtag_cursor_contract_test.exs",
+        "test/pleroma/workers/remote_replies_batch_gate_test.exs"
+      ]
+    },
+    {
+      "id": "native-admin-cursor-exhaustion",
+      "type": "cases",
+      "cases": [
+        "Elixir.Pleroma.Web.MastodonAPI.Admin.AccountCursorTerminationTest:test short admin pages omit next while preserving previous filters",
+        "Elixir.Pleroma.Web.MastodonAPI.Admin.AccountCursorTerminationTest:test full admin pages continue to their final short page exactly once",
+        "Elixir.Pleroma.Web.MastodonAPI.Admin.AccountCursorTerminationTest:test empty filtered admin pages expose no pagination cursors",
+        "Elixir.Pleroma.Web.MastodonAPI.Admin.AccountCursorTerminationTest:test exactly full terminal pages retain the legitimate empty-page probe"
+      ],
+      "files": [
+        "test/pleroma/web/mastodon_api/admin/controllers/account_cursor_termination_test.exs"
+      ]
+    },
+    {
+      "id": "native-cultural-discovery-boundaries",
+      "type": "cases",
+      "cases": [
+        "Elixir.Pleroma.Web.ActivityPub.NativeDiscoveryTest:test normalizes legacy NeoDB title and description maps at the catalog boundary",
+        "Elixir.Pleroma.Web.ActivityPub.NativeDiscoveryTest:test falls back to usable NeoDB text without retaining malformed catalog rows",
+        "Elixir.Pleroma.Web.ActivityPub.NativeDiscoveryTest:test bounds decoded NeoDB text and reads legacy strings without evaluation",
+        "Elixir.Pleroma.Web.ActivityPub.NativeDiscoveryTest:test repaired NeoDB catalog text reaches a draft without inserting objects",
+        "Elixir.Pleroma.Web.ActivityPub.NativeCulturalDiscoveryPageTest:test public cultural discovery requires a public Create envelope",
+        "Elixir.Pleroma.Web.ActivityPub.NativeCulturalDiscoveryPageTest:test legacy Create duplicates do not produce a phantom next page",
+        "Elixir.Pleroma.Web.ActivityPub.NativeCulturalDiscoveryPageTest:test cultural pages keep activity ordering while selecting one envelope per object",
+        "Elixir.Pleroma.Web.ActivityPub.NativeCulturalDiscoveryPageTest:test a private duplicate cannot suppress a public cultural post",
+        "Elixir.Pleroma.Web.ActivityPub.NativeCulturalDiscoveryPageTest:test authenticated cultural discovery hides a blocked author"
+      ],
+      "files": [
+        "test/pleroma/web/activity_pub/native_discovery_test.exs",
+        "test/pleroma/web/activity_pub/native_cultural_discovery_page_test.exs"
+      ]
+    },
+    {
+      "id": "native-compound-publication",
+      "type": "cases",
+      "cases": [
+        "Elixir.Pleroma.Web.ActivityPub.NativeCreationTransactionTest:test model provisioning refusal rolls back all publication rows",
+        "Elixir.Pleroma.Web.ActivityPub.NativeCreationTransactionTest:test model link refusal rolls back the uncommitted actor without a Delete",
+        "Elixir.Pleroma.Web.ActivityPub.NativeCreationTransactionTest:test late publisher refusal rolls back objects actors and reserved jobs",
+        "Elixir.Pleroma.Web.ActivityPub.NativeCreationTransactionTest:test model metadata is complete before delivery and live rendering",
+        "Elixir.Pleroma.Web.ActivityPub.NativeCreationTransactionTest:test outer rollback discards successful native creates and commit effects",
+        "Elixir.Pleroma.Web.ActivityPub.NativeCreationTransactionTest:test outer commit publishes effects only after native rows exist",
+        "Elixir.Pleroma.Web.ActivityPub.NativeCreationTransactionTest:test required request failure rolls back the Smithereen root",
+        "Elixir.Pleroma.Web.ActivityPub.NativeCreationTransactionTest:test required request failure rolls back a ForgeFed Ticket",
+        "Elixir.Pleroma.Web.ActivityPub.NativeCreationTransactionTest:test required request rejection remains a client error",
+        "Elixir.Pleroma.Web.ActivityPub.NativeCreationTransactionTest:test root policy rejection does not commit a native draft",
+        "Elixir.Pleroma.Web.ActivityPub.NativeCreationTransactionTest:test remote model objects cannot request local companion provisioning",
+        "Elixir.Pleroma.Web.ActivityPub.NativeCreationTransactionTest:test wire-shaped owner properties never enable a local model actor",
+        "Elixir.Pleroma.Web.ActivityPub.NativeCreationTransactionTest:test companion owner must match the persisted local Create actor",
+        "Elixir.Pleroma.Web.ActivityPub.NativeCreationTransactionTest:test successful compound requests commit with their root post",
+        "Elixir.Pleroma.Web.ActivityPub.NativeCreationTransactionTest:test unlisted models retain their discovery boundary after atomic creation"
+      ],
+      "files": [
+        "test/pleroma/web/activity_pub/native_creation_transaction_test.exs"
+      ]
+    }
+  ]
+}

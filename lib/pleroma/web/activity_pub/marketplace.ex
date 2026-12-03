@@ -376,10 +376,12 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
   end
 
   defp fep0837_proposal(object, actor, item_id, coordinates, currency_resource) do
+    proposal_id = String.replace(item_id, "/items/", "/proposals/")
+
     %{
       "attributedTo" => actor,
       "content" => scalar(object["content"]),
-      "id" => String.replace(item_id, "/items/", "/proposals/"),
+      "id" => proposal_id,
       "location" => %{
         "latitude" => coordinates.latitude,
         "longitude" => coordinates.longitude,
@@ -389,6 +391,7 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
       "published" => object["published"],
       "publishes" => %{
         "action" => "transfer",
+        "id" => proposal_id <> "#primary",
         "resourceQuantity" => %{
           "hasNumericalValue" => scalar(object["quantity"]) || "1",
           "hasUnit" => "one"
@@ -398,10 +401,11 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
       "purpose" => "offer",
       "reciprocal" => %{
         "action" => "transfer",
+        "id" => proposal_id <> "#reciprocal",
         "resourceConformsTo" => currency_resource,
         "resourceQuantity" => %{
           "hasNumericalValue" => scalar(object["price"]),
-          "hasUnit" => scalar(object["priceCurrency"])
+          "hasUnit" => "one"
         },
         "type" => "Intent"
       },
@@ -410,10 +414,12 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
     }
   end
 
-  # FEP-0837 models the requested currency as a resource URI. Stock Flohmarkt
-  # resolves Wikidata entities to display symbols, so keep the mapping explicit
-  # and fall back to its native payload for codes we cannot identify safely.
+  # FEP-0837 identifies currencies as resources. Keep familiar currency codes
+  # mapped to stable Wikidata identifiers; accept an explicit absolute URL for
+  # custom currencies, but do not turn display names into guessed identifiers.
   defp currency_resource(currency) when is_binary(currency) do
+    currency = String.trim(currency)
+
     qid =
       case String.upcase(currency) do
         "AED" -> "Q200294"
@@ -450,10 +456,27 @@ defmodule Pleroma.Web.ActivityPub.Marketplace do
         _ -> nil
       end
 
-    if qid, do: "https://www.wikidata.org/entity/" <> qid
+    if qid do
+      "https://www.wikidata.org/entity/" <> qid
+    else
+      currency_resource_url(currency)
+    end
   end
 
   defp currency_resource(_currency), do: nil
+
+  defp currency_resource_url(value) do
+    case URI.parse(value) do
+      %URI{scheme: scheme, host: host, userinfo: nil}
+      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+        if String.contains?(value, [" ", "\r", "\n", "\t"]), do: nil, else: value
+
+      _ ->
+        nil
+    end
+  rescue
+    _ -> nil
+  end
 
   defp activity_context do
     [

@@ -68,6 +68,7 @@ NGINX_IMAGE="${NGINX_IMAGE:-nginx:1.27-alpine}"
 ICESHRIMP_IMAGE="${ICESHRIMP_IMAGE:-iceshrimp.dev/iceshrimp/iceshrimp.net:dev}"
 PASSWORD="${SMOKE_PASSWORD:-correct horse battery staple 12345}"
 KEEP_CONTAINERS="${KEEP_CONTAINERS:-0}"
+ICESHRIMP_LOG_LEVEL="${ICESHRIMP_LOG_LEVEL:-Information}"
 WORK_DIR="${SMOKE_WORK_DIR:-}"
 
 if [ -z "$WORK_DIR" ]; then
@@ -110,7 +111,7 @@ cleanup() {
         exit "$status"
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$ICESHRIMP_PROXY_CONTAINER" \
         "$ICESHRIMP_CONTAINER" \
         "$ICESHRIMP_DB_CONTAINER" \
@@ -234,7 +235,7 @@ http_form() {
     shift 4
 
     local headers=(-H 'Accept: application/json')
-    local args=(-k -sS -X "$method" -w '\n%{http_code}')
+    local args=(--connect-timeout 5 --max-time 30 -k -sS -X "$method" -w '\n%{http_code}')
 
     if [ -n "$token" ]; then
         headers+=(-H "Authorization: Bearer $token")
@@ -469,6 +470,11 @@ EOF
 }
 
 write_iceshrimp_config() {
+    case "$ICESHRIMP_LOG_LEVEL" in
+        Information|Debug) ;;
+        *) fail "ICESHRIMP_LOG_LEVEL must be Information or Debug" ;;
+    esac
+
     mkdir -p "$(dirname "$ICESHRIMP_CONFIG")" "$ICESHRIMP_MEDIA"
     chmod 0777 "$ICESHRIMP_MEDIA" >/dev/null 2>&1 || true
 
@@ -520,7 +526,7 @@ BackfillUser = 4
 
 [Logging:LogLevel]
 Default = Information
-Iceshrimp = Information
+Iceshrimp = $ICESHRIMP_LOG_LEVEL
 Microsoft.AspNetCore = Warning
 Microsoft.EntityFrameworkCore = Warning
 EOF
@@ -645,6 +651,18 @@ prepare_be_database() {
 }
 
 start_be() {
+    case "$ICESHRIMP_HOST" in
+        ""|*[!A-Za-z0-9.-]*)
+            printf '%s\n' "Invalid Iceshrimp test hostname for the private-address allowlist" >&2
+            exit 2
+            ;;
+    esac
+
+    # The isolated peer resolves to Docker's private bridge. Keep the
+    # production SSRF guard enabled and trust only this exact smoke hostname.
+    printf 'config :pleroma, :http, private_address_allowlist: ["%s"]\n' \
+        "$ICESHRIMP_HOST" >> "$BE_SECRET"
+
     docker run -d \
         --name "$BE_CONTAINER" \
         --hostname "$BE_APP_HOST" \
@@ -675,7 +693,13 @@ start_be_proxy() {
 }
 
 wait_be() {
-    for _ in $(seq 1 160); do
+    local timeout_seconds="${BE_STARTUP_TIMEOUT_SECONDS:-600}"
+
+    if [[ ! "$timeout_seconds" =~ ^[1-9][0-9]{0,2}$ ]] || ((timeout_seconds > 900)); then
+        fail "BE_STARTUP_TIMEOUT_SECONDS must be an integer between 1 and 900"
+    fi
+
+    for _ in $(seq 1 "$timeout_seconds"); do
         if curl -k -fsS "$BE_BASE/api/v1/instance" >/dev/null 2>&1; then
             return 0
         fi
@@ -703,7 +727,7 @@ create_be_token() {
         http_form POST "$BE_BASE/api/v1/apps" "" 200 \
             "client_name=iceshrimp-smoke-$username" \
             "redirect_uris=urn:ietf:wg:oauth:2.0:oob" \
-            "scopes=read write follow push admin"
+            "scopes=read write follow push"
     )"
     client_id="$(json_get "$app" client_id)"
     client_secret="$(json_get "$app" client_secret)"
@@ -715,7 +739,7 @@ create_be_token() {
             "password=$PASSWORD" \
             "client_id=$client_id" \
             "client_secret=$client_secret" \
-            "scope=read write follow push admin"
+            "scope=read write follow push"
     )"
 
     json_get "$token" access_token
@@ -826,15 +850,26 @@ SQL
 }
 
 start_iceshrimp() {
+    # The JSON-LD loader needs public roots as well as the local smoke CA.
+    local system_ca_bundle=/etc/ssl/certs/ca-certificates.crt
+    if [[ ! -s "$system_ca_bundle" ]]; then
+        system_ca_bundle=/etc/ssl/cert.pem
+    fi
+    if [[ ! -s "$system_ca_bundle" ]]; then
+        fail "No system CA bundle available for Iceshrimp JSON-LD resolution"
+    fi
+    local ca_bundle="$CA_CERT.bundle"
+    cat "$system_ca_bundle" "$CA_CERT" > "$ca_bundle"
+
     docker run -d \
         --name "$ICESHRIMP_CONTAINER" \
         --hostname "$ICESHRIMP_APP_HOST" \
         --network "$NETWORK" \
         --network-alias "$ICESHRIMP_APP_HOST" \
-        -e SSL_CERT_FILE=/smoke-ca/smoke-ca.crt \
+        -e SSL_CERT_FILE=/smoke-ca/ca-bundle.crt \
         -v "$ICESHRIMP_CONFIG:/app/configuration.ini:ro" \
         -v "$ICESHRIMP_MEDIA:/media" \
-        -v "$CA_CERT:/smoke-ca/smoke-ca.crt:ro" \
+        -v "$ca_bundle:/smoke-ca/ca-bundle.crt:ro" \
         "$ICESHRIMP_IMAGE" >/dev/null
 }
 
@@ -868,9 +903,10 @@ resolve_account_id() {
     local token="$2"
     local acct="$3"
     local message="$4"
-    local result id
+    local result id lookup_result lookup_id webfinger_result actor_status
+    local deadline=$((SECONDS + 120))
 
-    for _ in $(seq 1 90); do
+    while [ "$SECONDS" -lt "$deadline" ]; do
         result="$(http_form GET "$base/api/v2/search?q=$(urlencode "$acct")&resolve=true&type=accounts&limit=5" "$token" 200 || true)"
         id="$(json_get_optional "$result" accounts.0.id)"
 
@@ -881,6 +917,37 @@ resolve_account_id() {
 
         sleep 2
     done
+
+    if [ "$acct" = "alice@$BE_HOST" ]; then
+        webfinger_result="$(
+            curl --connect-timeout 5 --max-time 15 -k -sS \
+                --resolve "$BE_HOST:$BE_PORT:127.0.0.1" \
+                -H 'Accept: application/jrd+json' \
+                -w '\n%{http_code}' \
+                "https://$BE_HOST:$BE_PORT/.well-known/webfinger?resource=$(urlencode "acct:$acct")" || true
+        )"
+        printf 'Direct BE WebFinger response for %s: %s\n' "$acct" "$webfinger_result" >&2
+        actor_status="$(
+            curl --connect-timeout 5 --max-time 15 -k -sS \
+                --resolve "$BE_HOST:$BE_PORT:127.0.0.1" \
+                -H 'Accept: application/activity+json' \
+                -o /dev/null -w '%{http_code} %{content_type}' \
+                "https://$BE_HOST:$BE_PORT/users/alice" || true
+        )"
+        printf 'Direct BE actor response for %s: %s\n' "$acct" "$actor_status" >&2
+        docker logs "$BE_PROXY_CONTAINER" 2>&1 \
+            | grep -E '"GET /(\.well-known/webfinger|users/alice)(\?| )' \
+            | tail -n 10 | cut -c1-300 >&2 || true
+    fi
+
+    lookup_result="$(http_form GET "$base/api/v1/accounts/lookup?acct=$(urlencode "$acct")" "$token" 200 || true)"
+    lookup_id="$(json_get_optional "$lookup_result" id)"
+
+    if [ -n "$lookup_id" ]; then
+        printf 'Account search returned no result for %s; cached lookup found ID %s\n' "$acct" "$lookup_id" >&2
+    else
+        printf 'Account search returned no result for %s; cached lookup response: %s\n' "$acct" "$lookup_result" >&2
+    fi
 
     printf '%s\n' "$result" >&2
     fail "$message"
@@ -1217,7 +1284,7 @@ write_iceshrimp_config
 write_proxy_configs
 
 log "Creating Docker network"
-docker rm -f \
+docker rm -f -v \
     "$ICESHRIMP_PROXY_CONTAINER" \
     "$ICESHRIMP_CONTAINER" \
     "$ICESHRIMP_DB_CONTAINER" \

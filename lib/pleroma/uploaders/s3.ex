@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: s3.ex
+# Purpose: Store and resolve media through the operator-selected S3 bucket.
+# Owns legacy key mapping and request dispatch, not avatar or HA policy.
+# Local copies are not removed by this adapter.
+
 defmodule Pleroma.Uploaders.S3 do
   @behaviour Pleroma.Uploaders.Uploader
   require Logger
@@ -14,7 +19,7 @@ defmodule Pleroma.Uploaders.S3 do
   @impl true
   def get_file(file) do
     url =
-      [Pleroma.Upload.base_url(), strict_encode(URI.decode(file))]
+      [Pleroma.Upload.base_url(__MODULE__), strict_encode(URI.decode(file))]
       |> Path.join()
       |> maybe_proxy_url()
 
@@ -27,45 +32,86 @@ defmodule Pleroma.Uploaders.S3 do
     bucket = Keyword.get(config, :bucket)
     streaming = Keyword.get(config, :streaming_enabled)
 
-    s3_name = strict_encode(upload.path)
-
-    op =
-      if streaming do
-        op =
-          upload.tempfile
-          |> ExAws.S3.Upload.stream_file()
-          |> ExAws.S3.upload(bucket, s3_name, [
-            {:acl, :public_read},
-            {:content_type, upload.content_type}
-          ])
-
-        if Application.get_env(:tesla, :adapter) == Tesla.Adapter.Gun do
-          # set s3 upload timeout to respect :upload pool timeout
-          # timeout should be slightly larger, so s3 can retry upload on fail
-          timeout = Pleroma.HTTP.AdapterHelper.Gun.pool_timeout(:upload) + 1_000
-          opts = Keyword.put(op.opts, :timeout, timeout)
-          Map.put(op, :opts, opts)
-        else
-          op
-        end
-      else
-        {:ok, file_data} = File.read(upload.tempfile)
-
-        ExAws.S3.put_object(bucket, s3_name, file_data, [
-          {:acl, :public_read},
-          {:content_type, upload.content_type}
-        ])
-      end
-
-    case ex_aws().request(op) do
-      {:ok, _} ->
-        {:ok, file_spec(s3_name)}
-
+    with {:ok, s3_name} <- file_key(upload.path),
+         :ok <- regular_source(upload.tempfile),
+         {:ok, operation} <- upload_operation(upload, bucket, s3_name, streaming),
+         {:ok, _result} <- ex_aws().request(operation) do
+      {:ok, file_spec(s3_name)}
+    else
       error ->
         Logger.error("#{__MODULE__}: #{inspect(error)}")
         {:error, "S3 Upload failed"}
     end
   end
+
+  defp upload_operation(upload, bucket, s3_name, true) do
+    operation =
+      upload.tempfile
+      |> ExAws.S3.Upload.stream_file()
+      |> ExAws.S3.upload(bucket, s3_name,
+        acl: :public_read,
+        content_type: upload.content_type
+      )
+
+    operation =
+      if Application.get_env(:tesla, :adapter) == Tesla.Adapter.Gun do
+        # Leave one second beyond the upload pool timeout for the S3 retry path.
+        timeout = Pleroma.HTTP.AdapterHelper.Gun.pool_timeout(:upload) + 1_000
+        %{operation | opts: Keyword.put(operation.opts, :timeout, timeout)}
+      else
+        operation
+      end
+
+    {:ok, operation}
+  end
+
+  defp upload_operation(upload, bucket, s3_name, _streaming) do
+    with {:ok, bytes} <- File.read(upload.tempfile) do
+      {:ok,
+       ExAws.S3.put_object(bucket, s3_name, bytes,
+         acl: :public_read,
+         content_type: upload.content_type
+       )}
+    end
+  end
+
+  defp regular_source(path) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :regular}} -> :ok
+      {:error, _reason} = error -> error
+      _other -> {:error, :einval}
+    end
+  end
+
+  # S3's legacy sanitizer is deliberately retained for existing media URLs.
+  # New uploads return the actual stored key. Migration cannot accept a lossy
+  # transformation, because original local URLs must remain distinct/readable.
+  @impl true
+  def supports_migration_path?(path) do
+    case file_key(path) do
+      {:ok, ^path} -> true
+      _other -> false
+    end
+  end
+
+  defp file_key(path) when is_binary(path) do
+    parts = String.split(path, "/")
+
+    if String.valid?(path) and not String.contains?(path, ["\\", <<0>>]) and
+         Enum.all?(parts, fn part ->
+           part not in ["", ".", ".."] and
+             not Pleroma.Uploaders.LocalStore.reserved_name?(part)
+         end) do
+      key = strict_encode(path)
+
+      # AWS S3 limits an object key to 1,024 UTF-8 bytes, not characters.
+      if byte_size(key) in 1..1024, do: {:ok, key}, else: {:error, :einval}
+    else
+      {:error, :einval}
+    end
+  end
+
+  defp file_key(_path), do: {:error, :einval}
 
   @impl true
   def delete_file(file) do
@@ -87,7 +133,7 @@ defmodule Pleroma.Uploaders.S3 do
   defp file_spec(s3_name) do
     if force_media_proxy?() do
       url =
-        [Pleroma.Upload.base_url(), s3_name]
+        [Pleroma.Upload.base_url(__MODULE__), s3_name]
         |> Path.join()
         |> MediaProxy.url()
 
@@ -110,3 +156,5 @@ defmodule Pleroma.Uploaders.S3 do
     String.replace(name, @regex, "-")
   end
 end
+
+# end of s3.ex

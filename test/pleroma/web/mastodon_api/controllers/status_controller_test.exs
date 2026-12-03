@@ -1,3 +1,9 @@
+# Unfathomably BE
+# File: status_controller_test.exs
+# Purpose: Qualify current API authority and workflow contracts.
+# Responsibilities: Private fixtures and explicit security regressions.
+# Does not bypass privacy checks or operate on production test data.
+
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -690,7 +696,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusControllerTest do
       assert error == "Poll options cannot be longer than #{limit} characters each"
     end
 
-    test "local poll options are normalized to unique plain text", %{conn: conn} do
+    test "local poll options preserve literal markup as plain text", %{conn: conn} do
       conn =
         conn
         |> put_req_header("content-type", "application/json")
@@ -704,7 +710,8 @@ defmodule Pleroma.Web.MastodonAPI.StatusControllerTest do
 
       response = json_response_and_validate_schema(conn, 200)
 
-      assert Enum.map(response["poll"]["options"], & &1["title"]) == ["Cats", "Dogs"]
+      assert Enum.map(response["poll"]["options"], & &1["title"]) ==
+               ["<b>Cats</b>", "Cats", "<i>Dogs</i>"]
     end
 
     test "minimal date limit is enforced", %{conn: conn} do
@@ -764,9 +771,39 @@ defmodule Pleroma.Web.MastodonAPI.StatusControllerTest do
         })
         |> json_response_and_validate_schema(200)
 
+      scheduled = Repo.get!(ScheduledActivity, scheduled_id)
+
+      original_epoch =
+        scheduled.scheduled_at |> NaiveDateTime.truncate(:second) |> NaiveDateTime.to_iso8601()
+
+      assert {:snooze, seconds} =
+               perform_job(ScheduledActivityWorker, %{
+                 activity_id: scheduled_id,
+                 scheduled_at: original_epoch
+               })
+
+      assert seconds > 0
+      assert Repo.get!(ScheduledActivity, scheduled_id).scheduled_at == scheduled.scheduled_at
+
+      # Move only this private fixture's SQL deadline, without disabling the
+      # worker's due-time or stale-epoch protections. No wall-clock wait is needed.
+      due =
+        NaiveDateTime.utc_now()
+        |> NaiveDateTime.add(-1, :second)
+        |> NaiveDateTime.truncate(:second)
+
+      scheduled |> Ecto.Changeset.change(scheduled_at: due) |> Repo.update!()
+
+      assert {:cancel, _reason} =
+               perform_job(ScheduledActivityWorker, %{
+                 activity_id: scheduled_id,
+                 scheduled_at: original_epoch
+               })
+
       assert {:ok, %{id: activity_id}} =
                perform_job(ScheduledActivityWorker, %{
-                 activity_id: scheduled_id
+                 activity_id: scheduled_id,
+                 scheduled_at: NaiveDateTime.to_iso8601(due)
                })
 
       refute_enqueued(worker: ScheduledActivityWorker)
@@ -1091,19 +1128,15 @@ defmodule Pleroma.Web.MastodonAPI.StatusControllerTest do
     test "if user is unauthenticated", %{conn: conn, locals: [post_id, _]} do
       res_conn = get(conn, "/api/v1/statuses/#{post_id}/context")
 
-      assert json_response_and_validate_schema(res_conn, 200) == %{
-               "ancestors" => [],
-               "descendants" => []
-             }
+      assert %{"error" => "Record not found"} ==
+               json_response_and_validate_schema(res_conn, 404)
     end
 
     test "if user is unauthenticated reply", %{conn: conn, locals: [_, reply_id]} do
       res_conn = get(conn, "/api/v1/statuses/#{reply_id}/context")
 
-      assert json_response_and_validate_schema(res_conn, 200) == %{
-               "ancestors" => [],
-               "descendants" => []
-             }
+      assert %{"error" => "Record not found"} ==
+               json_response_and_validate_schema(res_conn, 404)
     end
 
     test "if user is authenticated", %{locals: [post_id, reply_id], remote: remote_reply_id} do
@@ -1150,42 +1183,24 @@ defmodule Pleroma.Web.MastodonAPI.StatusControllerTest do
 
     test "if user is unauthenticated", %{
       conn: conn,
-      locals: [post_id, reply_id],
-      remote: remote_reply_id
+      locals: [post_id, _reply_id]
     } do
-      res_conn = get(conn, "/api/v1/statuses/#{post_id}/context")
+      id = post_id
+      res_conn = get(conn, "/api/v1/statuses/#{id}/context")
 
-      %{"ancestors" => [], "descendants" => descendants} =
-        json_response_and_validate_schema(res_conn, 200)
-
-      descendant_ids =
-        descendants
-        |> Enum.map(& &1["id"])
-
-      assert reply_id not in descendant_ids
-      assert remote_reply_id in descendant_ids
+      assert %{"error" => "Record not found"} ==
+               json_response_and_validate_schema(res_conn, 404)
     end
 
     test "if user is unauthenticated reply", %{
       conn: conn,
-      locals: [post_id, reply_id],
-      remote: remote_reply_id
+      locals: [_post_id, reply_id]
     } do
-      res_conn = get(conn, "/api/v1/statuses/#{reply_id}/context")
+      id = reply_id
+      res_conn = get(conn, "/api/v1/statuses/#{id}/context")
 
-      %{"ancestors" => ancestors, "descendants" => descendants} =
-        json_response_and_validate_schema(res_conn, 200)
-
-      ancestor_ids =
-        ancestors
-        |> Enum.map(& &1["id"])
-
-      descendant_ids =
-        descendants
-        |> Enum.map(& &1["id"])
-
-      assert post_id not in ancestor_ids
-      assert remote_reply_id in descendant_ids
+      assert %{"error" => "Record not found"} ==
+               json_response_and_validate_schema(res_conn, 404)
     end
 
     test "if user is authenticated", %{locals: [post_id, reply_id], remote: remote_reply_id} do
@@ -1345,6 +1360,24 @@ defmodule Pleroma.Web.MastodonAPI.StatusControllerTest do
 
       assert %{"error" => "Record not found"} == json_response_and_validate_schema(conn, 404)
 
+      assert Activity.get_by_id(activity.id) == activity
+    end
+
+    test "when trying to delete a cached remote status" do
+      %{conn: conn} = oauth_access(["write:statuses"])
+
+      remote_author =
+        insert(:user,
+          local: false,
+          nickname: "post-owner@remote.example",
+          ap_id: "https://remote.example/users/post-owner"
+        )
+
+      activity = insert(:note_activity, user: remote_author)
+
+      conn = delete(conn, "/api/v1/statuses/#{activity.id}")
+
+      assert %{"error" => "Record not found"} == json_response_and_validate_schema(conn, 404)
       assert Activity.get_by_id(activity.id) == activity
     end
 
@@ -2428,6 +2461,41 @@ defmodule Pleroma.Web.MastodonAPI.StatusControllerTest do
     refute_enqueued(worker: Pleroma.Workers.RemoteRepliesFetcherWorker)
   end
 
+  test "context pages use the reply author's follower audience" do
+    %{conn: conn, user: reader} = oauth_access(["read:statuses"])
+    root_author = insert(:user)
+    reply_author = insert(:user)
+
+    {:ok, reader, root_author} = User.follow(reader, root_author)
+    {:ok, root} = CommonAPI.post(root_author, %{status: "root"})
+
+    {:ok, reply} =
+      CommonAPI.post(reply_author, %{
+        status: "followers-only reply",
+        visibility: "private",
+        in_reply_to_status_id: root.id
+      })
+
+    context = "/api/v1/statuses/#{root.id}/context"
+    assert %{"descendants" => []} = conn |> get(context) |> json_response_and_validate_schema(:ok)
+
+    assert [] =
+             conn
+             |> get(context <> "/descendants?limit=1")
+             |> json_response_and_validate_schema(:ok)
+
+    {:ok, _, _} = User.follow(reader, reply_author)
+    reply_id = reply.id
+
+    assert %{"descendants" => [%{"id" => ^reply_id}]} =
+             conn |> get(context) |> json_response_and_validate_schema(:ok)
+
+    assert [%{"id" => ^reply_id}] =
+             conn
+             |> get(context <> "/descendants?limit=1")
+             |> json_response_and_validate_schema(:ok)
+  end
+
   test "context returns not found for a missing status" do
     build_conn()
     |> get("/api/v1/statuses/#{Ecto.UUID.generate()}/context")
@@ -2983,8 +3051,35 @@ defmodule Pleroma.Web.MastodonAPI.StatusControllerTest do
       assert response == %{
                "content" => "!ćśezC",
                "detected_source_language" => "pl",
+               "poll" => nil,
                "provider" => "TranslationMock",
                "spoiler_text" => ""
+             }
+    end
+
+    test "it translates poll options" do
+      user = insert(:user, language: "fr")
+      %{conn: conn} = oauth_access(["read:statuses"], user: user)
+      another_user = insert(:user)
+
+      {:ok, activity} =
+        CommonAPI.post(another_user, %{
+          status: "Wybierz",
+          visibility: "public",
+          language: "pl",
+          poll: %{options: ["Tak", "Nie"], expires_in: 3_600}
+        })
+
+      question = Object.normalize(activity, fetch: false)
+
+      response =
+        conn
+        |> post("/api/v1/statuses/#{activity.id}/translate")
+        |> json_response_and_validate_schema(200)
+
+      assert response["poll"] == %{
+               "id" => to_string(question.id),
+               "options" => [%{"title" => "kaT"}, %{"title" => "eiN"}]
              }
     end
 
@@ -3041,3 +3136,5 @@ defmodule Pleroma.Web.MastodonAPI.StatusControllerTest do
     end
   end
 end
+
+# End of status_controller_test.exs

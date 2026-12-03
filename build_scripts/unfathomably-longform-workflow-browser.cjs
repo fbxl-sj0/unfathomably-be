@@ -265,7 +265,7 @@ const main = async () => {
 
     const headline = page.getByLabel('Headline', { exact: true });
     await headline.waitFor({ state: 'visible', timeout: 60000 });
-    const articleBody = page.getByLabel('Article', { exact: true });
+    const articleBody = page.getByRole('textbox', { name: 'Article', exact: true });
     const articleEditor = headline.locator('xpath=ancestor::form[1]');
     await audit.requireNaturalInstrument('article editor', articleEditor);
     await audit.requireVisibleControl('Article body', articleBody);

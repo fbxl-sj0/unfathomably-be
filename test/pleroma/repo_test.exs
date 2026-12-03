@@ -8,6 +8,12 @@ defmodule Pleroma.RepoTest do
 
   alias Pleroma.User
 
+  describe "query logging configuration" do
+    test "does not log SQL statements with bound values" do
+      assert Repo.config()[:log] == false
+    end
+  end
+
   describe "find_resource/1" do
     test "returns user" do
       user = insert(:user)

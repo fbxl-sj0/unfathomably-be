@@ -2,6 +2,12 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably media proxy
+# File: reverse_proxy_test.exs
+# Purpose: Verify media proxy responses, limits and stream ownership.
+# Responsibilities: Cover upstream errors, body constraints and client release.
+# Does not exercise production origins or manage live media storage.
+
 defmodule Pleroma.ReverseProxyTest do
   use Pleroma.Web.ConnCase
 
@@ -44,6 +50,7 @@ defmodule Pleroma.ReverseProxyTest do
           :done
       end
     end)
+    |> expect(:close, fn _ -> :ok end)
   end
 
   describe "reverse proxy" do
@@ -55,6 +62,42 @@ defmodule Pleroma.ReverseProxyTest do
 
       assert conn.status == 200
       assert Cachex.get(:failed_proxy_url_cache, url) == {:ok, nil}
+    end
+
+    test "streams a successful transformed representation", %{conn: conn} do
+      url = "/transformed.png"
+      body = "transformed"
+
+      ClientMock
+      |> expect(:request, fn :get, ^url, _, _, _ ->
+        {:ok, 203, [{"content-type", "image/png"}, {"content-length", "11"}], :before}
+      end)
+      |> expect(:stream_body, fn :before -> {:ok, body, :after} end)
+      |> expect(:stream_body, fn :after -> :done end)
+      |> expect(:close, fn :after -> :ok end)
+
+      conn = ReverseProxy.call(conn, url, image_fallback_on_failure: true)
+      assert conn.status == 203
+      assert conn.resp_body == body
+      assert get_resp_header(conn, "content-type") == ["image/png"]
+
+      assert Cachex.get(:failed_proxy_url_cache, {:failed_proxy_request, "GET", url}) ==
+               {:ok, nil}
+    end
+
+    test "does not stream a successful HTML challenge to an image element", %{conn: conn} do
+      url = "/challenge.png"
+
+      ClientMock
+      |> expect(:request, fn :get, ^url, _, _, _ ->
+        {:ok, 203, [{"content-type", "text/html; charset=utf-8"}], :upstream}
+      end)
+      |> expect(:close, fn :upstream -> :ok end)
+
+      conn = ReverseProxy.call(conn, url, image_fallback_on_failure: true)
+      assert conn.status == 200
+      assert get_resp_header(conn, "content-type") == ["image/svg+xml"]
+      assert conn.resp_body =~ "<svg"
     end
   end
 
@@ -120,6 +163,7 @@ defmodule Pleroma.ReverseProxyTest do
     |> expect(:request, fn :get, ^url, _, _, _ -> {:ok, 200, [], %{url: url, body: "ok"}} end)
     |> expect(:stream_body, fn %{body: "ok"} = client -> {:ok, "ok", %{client | body: ""}} end)
     |> expect(:stream_body, fn %{body: ""} -> :done end)
+    |> expect(:close, fn _ -> :ok end)
 
     get_conn = ReverseProxy.call(recycle(conn), url)
     assert get_conn.status == 200
@@ -136,6 +180,7 @@ defmodule Pleroma.ReverseProxyTest do
     |> expect(:request, fn :get, ^url, _, _, _ -> {:ok, 200, [], %{url: url, body: "ok"}} end)
     |> expect(:stream_body, fn %{body: "ok"} = client -> {:ok, "ok", %{client | body: ""}} end)
     |> expect(:stream_body, fn %{body: ""} -> :done end)
+    |> expect(:close, fn _ -> :ok end)
 
     get_conn = ReverseProxy.call(conn, url)
     assert get_conn.status == 200
@@ -165,6 +210,96 @@ defmodule Pleroma.ReverseProxyTest do
 
     assert Conn.get_resp_header(conn, "retry-after") != []
     assert conn.resp_body =~ "<svg"
+  end
+
+  test "media retry follows the origin deadline for the first refused URL", %{conn: conn} do
+    url = "https://media-retry.example/clip.webm"
+    other_url = "https://media-retry.example/other.webm"
+    origin_key = {:media_origin_throttle, {"https", "media-retry.example", 443}}
+    url_key = {:failed_proxy_request, "GET", url}
+
+    on_exit(fn ->
+      Cachex.del(:failed_proxy_url_cache, origin_key)
+      Cachex.del(:failed_proxy_url_cache, url_key)
+    end)
+
+    ClientMock
+    |> expect(:request, fn :get, ^url, _, _, _ ->
+      {:ok, 429, [{"retry-after", "5"}], :refusal}
+    end)
+    |> expect(:close, fn :refusal -> :ok end)
+
+    refused = ReverseProxy.media_call(conn, url)
+    held = ReverseProxy.media_call(recycle(conn), other_url)
+    assert refused.status == 429
+    assert held.status == 429
+    assert Conn.get_resp_header(refused, "retry-after") == ["5"]
+    assert [retry_after] = Conn.get_resp_header(held, "retry-after")
+    assert String.to_integer(retry_after) in 1..5
+
+    # Expire the origin gate without a clock-dependent sleep. The old URL
+    # entry outlived this gate and prevented the same media from recovering.
+    Cachex.del(:failed_proxy_url_cache, origin_key)
+
+    ClientMock
+    |> expect(:request, fn :get, ^url, _, _, _ -> {:ok, 204, []} end)
+
+    assert ReverseProxy.media_call(recycle(conn), url).status == 204
+  end
+
+  test "reuses a peer gateway failure only for the matching media request", %{conn: conn} do
+    url = "https://media-peer-gateway.example/clip.webm"
+    other_url = "https://media-peer-gateway.example/other.webm"
+    key = {:failed_proxy_request, "GET", url}
+    on_exit(fn -> Cachex.del(:failed_proxy_url_cache, key) end)
+
+    deadline = System.system_time(:millisecond) + :timer.seconds(60)
+    assert {:ok, {:ok, true}} = ReverseProxy.store_bad_gateway(key, deadline)
+
+    held = ReverseProxy.media_call(conn, url)
+    assert held.status == 502
+    assert held.resp_body == "Request failed: Bad Gateway"
+
+    ClientMock
+    |> expect(:request, fn :get, ^other_url, _, _, _ -> {:ok, 204, []} end)
+    |> expect(:request, fn :get, ^url, _, _, _ -> {:ok, 204, []} end)
+
+    assert ReverseProxy.media_call(recycle(conn), other_url).status == 204
+    assert {:ok, true} = Cachex.expire(:failed_proxy_url_cache, key, -1)
+    assert ReverseProxy.media_call(recycle(conn), url).status == 204
+  end
+
+  test "a later refusal with a shorter deadline does not reopen the media origin", %{conn: conn} do
+    first_url = "https://media-overlap.example/first.webm"
+    second_url = "https://media-overlap.example/second.webm"
+    next_url = "https://media-overlap.example/next.webm"
+    origin_key = {:media_origin_throttle, {"https", "media-overlap.example", 443}}
+    second_key = {:failed_proxy_request, "GET", second_url}
+
+    on_exit(fn ->
+      Cachex.del(:failed_proxy_url_cache, origin_key)
+      Cachex.del(:failed_proxy_url_cache, second_key)
+    end)
+
+    ClientMock
+    |> expect(:request, fn :get, ^first_url, _, _, _ ->
+      {:ok, 429, [{"retry-after", "90"}], :first_refusal}
+    end)
+    |> expect(:request, fn :get, ^second_url, _, _, _ ->
+      {:ok, 429, [{"retry-after", "4"}], :second_refusal}
+    end)
+    |> expect(:close, 2, fn _ -> :ok end)
+
+    assert ReverseProxy.media_call(conn, first_url).status == 429
+
+    # call/3 starts upstream work without the media admission check. Use it
+    # to deliver a second refusal after the first deadline was already stored.
+    assert ReverseProxy.call(recycle(conn), second_url).status == 429
+
+    held = ReverseProxy.media_call(recycle(conn), next_url)
+    assert held.status == 429
+    assert [deadline] = Conn.get_resp_header(held, "retry-after")
+    assert String.to_integer(deadline) in 80..90
   end
 
   test "uses the image fallback when an opaque media path has an image query name", %{
@@ -222,7 +357,273 @@ defmodule Pleroma.ReverseProxyTest do
     assert conn.status == 504
   end
 
-  defp stream_mock(invokes, with_close? \\ false) do
+  test "closes a fully prefetched image response", %{conn: conn} do
+    url = "https://media.example/files/preview.png"
+    client = %{id: make_ref()}
+
+    ClientMock
+    |> expect(:request, fn :get, ^url, _, _, _ ->
+      {:ok, 200, [{"content-type", "image/png"}, {"content-length", "5"}], client}
+    end)
+    |> expect(:stream_body, fn ^client -> {:ok, "image", client} end)
+    |> expect(:stream_body, fn ^client -> :done end)
+    |> expect(:close, fn ^client -> :ok end)
+
+    conn = ReverseProxy.media_call(conn, url, image_fallback_on_failure: true)
+
+    assert conn.status == 200
+    assert conn.resp_body == "image"
+  end
+
+  test "uses the image fallback when a known-size GIF fails beyond the small buffer", %{
+    conn: conn
+  } do
+    url = "https://media.example/files/interrupted.gif"
+    partial = :binary.copy(<<0>>, 128 * 1024)
+    stream_error = {:closed, {:error, {:connection_error, :stream_closed, "late HEADERS"}}}
+
+    ClientMock
+    |> expect(:request, fn :get, ^url, _, _, _ ->
+      {:ok, 200, [{"content-type", "image/gif"}, {"content-length", "1701116"}], :gif}
+    end)
+    |> expect(:request, fn :get, ^url, _, _, _ ->
+      {:ok, 200, [{"content-type", "image/gif"}, {"content-length", "1701116"}], :retry}
+    end)
+    |> expect(:stream_body, fn :gif -> {:ok, partial, :gif} end)
+    |> expect(:stream_body, fn :gif -> {:error, stream_error} end)
+    |> expect(:stream_body, fn :retry -> {:error, stream_error} end)
+    |> expect(:close, fn :gif -> :ok end)
+    |> expect(:close, fn :retry -> :ok end)
+
+    assert capture_log(fn ->
+             response = ReverseProxy.media_call(conn, url, image_fallback_on_failure: true)
+             assert response.status == 200
+             assert response.state == :sent
+             assert Conn.get_resp_header(response, "content-type") == ["image/svg+xml"]
+             assert response.resp_body =~ "<svg"
+           end) =~ "failed before streaming"
+  end
+
+  test "uses the image fallback when a binary-labeled PNG fails beyond the small buffer", %{
+    conn: conn
+  } do
+    url = "https://media.example/files/interrupted.png"
+    prefix = File.read!("test/fixtures/image.png") |> binary_part(0, 70 * 1024)
+    stream_error = {:closed, {:error, {:connection_error, :stream_closed, "late HEADERS"}}}
+
+    ClientMock
+    |> expect(:request, fn :get, ^url, _, _, _ ->
+      {:ok, 200, [{"content-type", "application/octet-stream"}, {"content-length", "85745"}],
+       :png}
+    end)
+    |> expect(:request, fn :get, ^url, _, _, _ -> {:error, :timeout} end)
+    |> expect(:stream_body, fn :png -> {:ok, prefix, :png} end)
+    |> expect(:stream_body, fn :png -> {:error, stream_error} end)
+    |> expect(:close, fn :png -> :ok end)
+
+    assert capture_log(fn ->
+             response =
+               ReverseProxy.media_call(conn, url,
+                 image_fallback_on_failure: true,
+                 sniff_content_type: true
+               )
+
+             assert response.status == 200
+             assert response.state == :sent
+             assert Conn.get_resp_header(response, "content-type") == ["image/svg+xml"]
+             assert response.resp_body =~ "<svg"
+           end) =~ "failed before streaming"
+  end
+
+  test "retries a retired image stream before committing headers", %{conn: conn} do
+    url = "https://media.example/files/retired-stream.png"
+    body = File.read!("test/fixtures/image.png")
+    prefix = binary_part(body, 0, 70 * 1024)
+
+    headers = [
+      {"content-type", "application/octet-stream"},
+      {"content-length", to_string(byte_size(body))}
+    ]
+
+    stream_error = {:closed, {:error, {:connection_error, :stream_closed, "late HEADERS"}}}
+    caller = self()
+
+    ClientMock
+    |> expect(:request, fn :get, ^url, request_headers, "", opts ->
+      assert {"accept", "image/png"} in request_headers
+      assert opts[:pool] == :media
+      {:ok, 200, headers, :retired}
+    end)
+    |> expect(:request, fn :get, ^url, request_headers, "", opts ->
+      assert {"accept", "image/png"} in request_headers
+      assert opts[:pool] == :media
+      send(caller, {:recovered_in, self()})
+      {:ok, 200, headers, :replacement}
+    end)
+    |> expect(:stream_body, fn :retired -> {:ok, prefix, :retired} end)
+    |> expect(:stream_body, fn :retired -> {:error, stream_error} end)
+    |> expect(:stream_body, fn :replacement -> {:ok, body, :replacement} end)
+    |> expect(:stream_body, fn :replacement -> :done end)
+    |> expect(:close, fn :retired -> :ok end)
+    |> expect(:close, fn :replacement -> :ok end)
+
+    log =
+      capture_log(fn ->
+        response =
+          conn
+          |> Conn.put_req_header("accept", "image/png")
+          |> ReverseProxy.media_call(url,
+            image_fallback_on_failure: true,
+            sniff_content_type: true
+          )
+
+        assert response.status == 200
+        assert response.state == :sent
+        assert Conn.get_resp_header(response, "content-type") == ["image/png"]
+        assert response.resp_body == body
+      end)
+
+    assert_received {:recovered_in, owner}
+    refute owner == caller
+    refute log =~ "failed before streaming"
+  end
+
+  test "does not replace a failed image with a zero-length retry response", %{conn: conn} do
+    url = "https://media.example/files/empty-retry.png"
+    stream_error = {:closed, {:error, {:connection_error, :stream_closed, "late HEADERS"}}}
+
+    ClientMock
+    |> expect(:request, fn :get, ^url, _, "", _ ->
+      {:ok, 200, [{"content-type", "image/png"}, {"content-length", "5"}], :retired}
+    end)
+    |> expect(:request, fn :get, ^url, _, "", _ ->
+      {:ok, 200, [{"content-type", "image/png"}, {"content-length", "0"}], :empty}
+    end)
+    |> expect(:stream_body, fn :retired -> {:error, stream_error} end)
+    |> expect(:close, fn :retired -> :ok end)
+    |> expect(:close, fn :empty -> :ok end)
+
+    assert capture_log(fn ->
+             response = ReverseProxy.media_call(conn, url, image_fallback_on_failure: true)
+
+             assert response.status == 200
+             assert Conn.get_resp_header(response, "content-type") == ["image/svg+xml"]
+             assert response.resp_body =~ "<svg"
+           end) =~ "failed before streaming"
+  end
+
+  test "sends a complete binary-labeled PNG with its detected media type", %{conn: conn} do
+    url = "https://media.example/files/complete-binary.png"
+    body = File.read!("test/fixtures/image.png")
+
+    headers = [
+      {"content-type", "application/octet-stream"},
+      {"content-length", to_string(byte_size(body))}
+    ]
+
+    ClientMock
+    |> expect(:request, fn :get, ^url, _, _, _ -> {:ok, 200, headers, :png} end)
+    |> expect(:stream_body, fn :png -> {:ok, body, :png} end)
+    |> expect(:stream_body, fn :png -> :done end)
+    |> expect(:close, fn :png -> :ok end)
+
+    response =
+      ReverseProxy.media_call(conn, url,
+        image_fallback_on_failure: true,
+        sniff_content_type: true
+      )
+
+    assert response.state == :sent
+    assert Conn.get_resp_header(response, "content-type") == ["image/png"]
+    assert response.resp_body == body
+  end
+
+  test "streams a generic binary with a misleading image name", %{conn: conn} do
+    url = "https://media.example/files/non-image.png"
+    body = :binary.copy(<<0>>, 80 * 1024)
+
+    headers = [
+      {"content-type", "application/octet-stream"},
+      {"content-length", to_string(byte_size(body))}
+    ]
+
+    ClientMock
+    |> expect(:request, fn :get, ^url, _, _, _ -> {:ok, 200, headers, :binary} end)
+    |> expect(:stream_body, fn :binary -> {:ok, body, :binary} end)
+    |> expect(:stream_body, fn :binary -> :done end)
+    |> expect(:close, fn :binary -> :ok end)
+
+    response =
+      ReverseProxy.media_call(conn, url,
+        image_fallback_on_failure: true,
+        sniff_content_type: true
+      )
+
+    assert response.state == :chunked
+    assert Conn.get_resp_header(response, "content-type") == ["application/octet-stream"]
+    assert response.resp_body == body
+  end
+
+  test "sends the complete buffered representation once its declared length is verified", %{
+    conn: conn
+  } do
+    url = "https://media.example/files/complete.gif"
+    body = :binary.copy(<<0>>, 128 * 1024)
+
+    ClientMock
+    |> expect(:request, fn :get, ^url, _, _, _ ->
+      {:ok, 200, [{"content-type", "image/gif"}, {"content-length", "131072"}], :gif}
+    end)
+    |> expect(:stream_body, fn :gif -> {:ok, body, :gif} end)
+    |> expect(:stream_body, fn :gif -> :done end)
+    |> expect(:close, fn :gif -> :ok end)
+
+    response = ReverseProxy.media_call(conn, url, image_fallback_on_failure: true)
+    assert response.state == :sent
+    assert response.resp_body == body
+  end
+
+  test "streams normally when the complete image buffers are occupied", %{conn: conn} do
+    url = "https://media.example/files/no-buffer.gif"
+    body = :binary.copy(<<0>>, 128 * 1024)
+    parent = self()
+
+    holder =
+      Task.async(fn ->
+        locks = for number <- 1..4, do: {{ReverseProxy, :complete_image, number}, self()}
+        assert Enum.all?(locks, &:global.set_lock(&1, [node()], 0))
+        send(parent, :buffers_occupied)
+
+        try do
+          receive do
+            :release_buffers -> :ok
+          end
+        after
+          Enum.each(locks, &:global.del_lock(&1, [node()]))
+        end
+      end)
+
+    try do
+      assert_receive :buffers_occupied
+
+      ClientMock
+      |> expect(:request, fn :get, ^url, _, _, _ ->
+        {:ok, 200, [{"content-type", "image/gif"}, {"content-length", "131072"}], :gif}
+      end)
+      |> expect(:stream_body, fn :gif -> {:ok, body, :gif} end)
+      |> expect(:stream_body, fn :gif -> :done end)
+      |> expect(:close, fn :gif -> :ok end)
+
+      response = ReverseProxy.media_call(conn, url, image_fallback_on_failure: true)
+      assert response.state == :chunked
+      assert response.resp_body == body
+    after
+      send(holder.pid, :release_buffers)
+      Task.await(holder)
+    end
+  end
+
+  defp stream_mock(invokes) do
     ClientMock
     |> expect(:request, fn :get, "/stream-bytes/" <> length, _, _, _ ->
       Registry.register(ClientMock, "/stream-bytes/" <> length, 0)
@@ -249,15 +650,12 @@ defmodule Pleroma.ReverseProxyTest do
       end
     end)
 
-    if with_close? do
-      expect(ClientMock, :close, fn _ -> :ok end)
-    end
+    expect(ClientMock, :close, fn _ -> :ok end)
   end
 
   describe "max_body" do
     test "length returns error if content-length more than option", %{conn: conn} do
       request_mock(0)
-      expect(ClientMock, :close, fn _ -> :ok end)
 
       log =
         capture_log([level: :debug], fn ->
@@ -281,7 +679,7 @@ defmodule Pleroma.ReverseProxyTest do
     end
 
     test "max_body_length returns error if streaming body more than that option", %{conn: conn} do
-      stream_mock(4, true)
+      stream_mock(4)
 
       log =
         capture_log(fn ->
@@ -295,6 +693,29 @@ defmodule Pleroma.ReverseProxyTest do
     end
   end
 
+  describe "max_read_duration" do
+    test "stops requesting chunks after the configured read budget", %{conn: conn} do
+      url = "/slow-stream"
+
+      ClientMock
+      |> expect(:request, fn :get, ^url, _, _, _ -> {:ok, 200, [], %{url: url}} end)
+      |> expect(:stream_body, 1, fn client ->
+        Process.sleep(20)
+        {:ok, "chunk", client}
+      end)
+      |> expect(:close, fn _ -> :ok end)
+
+      log =
+        capture_log(fn ->
+          assert_raise ReverseProxy.StreamError, fn ->
+            ReverseProxy.call(conn, url, max_read_duration: 1)
+          end
+        end)
+
+      assert log =~ "read_duration_exceeded"
+    end
+  end
+
   describe "HEAD requests" do
     test "common", %{conn: conn} do
       ClientMock
@@ -304,6 +725,20 @@ defmodule Pleroma.ReverseProxyTest do
 
       conn = ReverseProxy.call(Map.put(conn, :method, "HEAD"), "/head")
       assert html_response(conn, 200) == ""
+    end
+
+    test "closes a client when the HEAD response includes a reference", %{conn: conn} do
+      url = "/head-with-reference"
+      client = %{url: url}
+
+      ClientMock
+      |> expect(:request, fn :head, ^url, _, _, _ -> {:ok, 200, [], client} end)
+      |> expect(:close, fn ^client -> :ok end)
+
+      conn = ReverseProxy.call(%{conn | method: "HEAD"}, url)
+
+      assert conn.status == 200
+      assert conn.resp_body == ""
     end
   end
 
@@ -368,28 +803,63 @@ defmodule Pleroma.ReverseProxyTest do
       assert ttl > 100_000
     end
 
-    test "204", %{conn: conn} do
+    test "204 completes without a body or a failure cache entry", %{conn: conn} do
       url = "/status/204"
 
       ClientMock
       |> expect(:request, fn :get, _url, _, _, _ -> {:ok, 204, [], %{}} end)
       |> expect(:close, fn %{} -> :ok end)
 
-      assert capture_log(fn ->
-               conn = ReverseProxy.call(conn, url)
-               assert conn.resp_body == "Request failed: No Content"
-               assert conn.halted
-             end) =~
-               "[warning] Elixir.Pleroma.ReverseProxy: request to \"/status/204\" failed with HTTP status 204"
+      conn = ReverseProxy.call(conn, url)
+      assert conn.status == 204
+      assert conn.resp_body == ""
+      assert conn.state == :sent
+      assert conn.halted
 
       assert Cachex.get(:failed_proxy_url_cache, {:failed_proxy_request, "GET", url}) ==
-               {:ok, %{status: 204, body: "Request failed: No Content"}}
-
-      assert {:ok, ttl} =
-               Cachex.ttl(:failed_proxy_url_cache, {:failed_proxy_request, "GET", url})
-
-      assert is_integer(ttl) and ttl > 0 and ttl <= 60_000
+               {:ok, nil}
     end
+  end
+
+  test "304 preserves validators without reading a representation body", %{conn: conn} do
+    headers = [{"etag", "\"cached\""}, {"content-length", "10000000"}]
+
+    ClientMock
+    |> expect(:request, fn :get, "/not-modified", _, _, _ -> {:ok, 304, headers, %{}} end)
+    |> expect(:close, fn %{} -> :ok end)
+
+    conn = ReverseProxy.call(conn, "/not-modified", max_body_length: 1, sniff_content_type: true)
+    assert conn.status == 304
+    assert conn.resp_body == ""
+    assert conn.state == :sent
+    assert Conn.get_resp_header(conn, "etag") == ["\"cached\""]
+    assert Conn.get_resp_header(conn, "content-length") == []
+    assert Conn.get_resp_header(conn, "transfer-encoding") == []
+  end
+
+  test "HEAD 204 removes forbidden length metadata", %{conn: conn} do
+    ClientMock
+    |> expect(:request, fn :head, "/empty-head", _, _, _ ->
+      {:ok, 204, [{"content-length", "1234"}]}
+    end)
+
+    conn = ReverseProxy.call(%{conn | method: "HEAD"}, "/empty-head")
+    assert conn.status == 204
+    assert conn.resp_body == ""
+    assert conn.state == :sent
+    assert Conn.get_resp_header(conn, "content-length") == []
+  end
+
+  test "old cached bodyless failures cannot emit an error body", %{conn: conn} do
+    url = "/old-empty-response"
+    key = {:failed_proxy_request, "GET", url}
+    Cachex.put(:failed_proxy_url_cache, key, %{status: 204, body: "Request failed: No Content"})
+    on_exit(fn -> Cachex.del(:failed_proxy_url_cache, key) end)
+
+    conn = ReverseProxy.call(conn, url)
+    assert conn.status == 204
+    assert conn.resp_body == ""
+    assert conn.halted
   end
 
   test "streaming", %{conn: conn} do
@@ -418,6 +888,7 @@ defmodule Pleroma.ReverseProxyTest do
           :done
       end
     end)
+    |> expect(:close, fn _ -> :ok end)
 
     :ok
   end
@@ -464,6 +935,7 @@ defmodule Pleroma.ReverseProxyTest do
         {:ok, 200, [{"ETag", "some ETag"}], %{}}
       end)
       |> expect(:stream_body, fn _ -> :done end)
+      |> expect(:close, fn _ -> :ok end)
 
       conn = ReverseProxy.call(conn, "/cache")
 
@@ -489,6 +961,7 @@ defmodule Pleroma.ReverseProxyTest do
           :done
       end
     end)
+    |> expect(:close, fn _ -> :ok end)
   end
 
   describe "response content disposition header" do
@@ -559,3 +1032,5 @@ defmodule Pleroma.ReverseProxyTest do
     end
   end
 end
+
+# end of reverse_proxy_test.exs

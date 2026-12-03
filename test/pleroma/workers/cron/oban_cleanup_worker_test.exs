@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright (C) 2017-2026 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: oban_cleanup_worker_test.exs
+# Purpose: Guard cleanup of obsolete and recoverable background jobs.
+# Responsibilities: Keep terminal cleanup from discarding bounded retries.
+# This file intentionally does not contact remote federation peers.
 
 defmodule Pleroma.Workers.Cron.ObanCleanupWorkerTest do
   use Pleroma.DataCase, async: false
@@ -114,11 +118,23 @@ defmodule Pleroma.Workers.Cron.ObanCleanupWorkerTest do
         errors: [%{"error" => "fresh unclassified receiver error"}]
       )
 
+    recoverable_announce =
+      ReceiverWorker.new(%{
+        "op" => "incoming_ap_doc",
+        "activity_key" => "fresh-announce-missing-object",
+        "params" => %{"type" => "Announce"}
+      })
+      |> insert_job(now,
+        state: "retryable",
+        errors: [%{"error" => "{:error, :remote_object_unavailable}"}]
+      )
+
     assert 2 = ObanCleanupWorker.discard_fixed_federation_exception_retries()
 
     assert %Oban.Job{state: "discarded"} = Repo.get(Oban.Job, duplicate_activity.id)
     assert %Oban.Job{state: "discarded"} = Repo.get(Oban.Job, terminal_signature_retry.id)
     assert %Oban.Job{state: "retryable"} = Repo.get(Oban.Job, unknown_error.id)
+    assert %Oban.Job{state: "retryable"} = Repo.get(Oban.Job, recoverable_announce.id)
   end
 
   test "discards exhausted TLS handshake retries" do
@@ -285,7 +301,7 @@ defmodule Pleroma.Workers.Cron.ObanCleanupWorkerTest do
     assert %Oban.Job{state: "retryable"} = Repo.get(Oban.Job, temporary_job.id)
   end
 
-  test "discards persistent publisher server errors after twelve attempts" do
+  test "discards persistent publisher server errors after twenty-one attempts" do
     now = DateTime.utc_now()
 
     persistent_job =
@@ -294,7 +310,7 @@ defmodule Pleroma.Workers.Cron.ObanCleanupWorkerTest do
         state: "retryable",
         errors: [%{"error" => "remote response status: 500"}]
       )
-      |> Ecto.Changeset.change(attempt: 12, max_attempts: 20)
+      |> Ecto.Changeset.change(attempt: 21, max_attempts: 21)
       |> Pleroma.Repo.update!()
 
     recovering_job =
@@ -303,7 +319,7 @@ defmodule Pleroma.Workers.Cron.ObanCleanupWorkerTest do
         state: "retryable",
         errors: [%{"error" => "remote response status: 502"}]
       )
-      |> Ecto.Changeset.change(attempt: 11, max_attempts: 20)
+      |> Ecto.Changeset.change(attempt: 20, max_attempts: 21)
       |> Pleroma.Repo.update!()
 
     assert 1 = ObanCleanupWorker.discard_terminal_publisher_retries()
@@ -411,3 +427,5 @@ defmodule Pleroma.Workers.Cron.ObanCleanupWorkerTest do
     job
   end
 end
+
+# end of oban_cleanup_worker_test.exs

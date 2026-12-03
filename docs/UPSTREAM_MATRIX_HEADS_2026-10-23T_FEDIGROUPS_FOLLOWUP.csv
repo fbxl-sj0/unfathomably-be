@@ -1,0 +1,2 @@
+platform,repository,branch,commit_sha,parent_sha,subject,commit_date,ref_source,patch_source
+FediGroups,MightyPork/group-actor,master,131a59b3b365bc037d7a6eeadc0d3fb6ba542ee0,,"Merge branch 'update-deps'",2025-06-15T17:10:49+02:00,https://git.ondrovo.com/MightyPork/group-actor,https://git.ondrovo.com/MightyPork/group-actor/commit/131a59b3b365bc037d7a6eeadc0d3fb6ba542ee0.patch

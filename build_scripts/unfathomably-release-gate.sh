@@ -14,7 +14,9 @@
 # Responsibilities:
 #
 #   * reject missing, duplicate, or contradictory native workflow results
+#   * validate selections before building smoke images
 #   * run every configured federation smoke test first
+#   * distinguish custom subsets from complete required-lane coverage
 #   * stop immediately and report a federation failure if a smoke test fails
 #   * run backend and frontend unit tests only after federation is green
 #   * reject mismatched backend and frontend release versions
@@ -32,6 +34,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$SCRIPT_DIR/unfathomably-federation-selection.sh"
 BE_ROOT="${BE_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 
 if [ -n "${FE_ROOT:-}" ]; then
@@ -55,6 +58,20 @@ FEDERATION_SCRIPTS_DEFAULT=(
     "build_scripts/two-instance-federation-smoke.sh"
     "build_scripts/be-fe-pleroma-smoke.sh"
     "build_scripts/unfathomably-federation-safety-smoke.sh"
+    "build_scripts/unfathomably-activitypods-smoke.sh"
+    "build_scripts/unfathomably-bookwyrm-smoke.sh"
+    "build_scripts/unfathomably-castling-smoke.sh"
+    "build_scripts/unfathomably-bonfire-valueflows-smoke.sh"
+    "build_scripts/unfathomably-flohmarkt-smoke.sh"
+    "build_scripts/unfathomably-forgefed-smoke.sh"
+    "build_scripts/unfathomably-gancio-smoke.sh"
+    "build_scripts/unfathomably-ghost-smoke.sh"
+    "build_scripts/unfathomably-manyfold-smoke.sh"
+    "build_scripts/unfathomably-mobilizon-smoke.sh"
+    "build_scripts/unfathomably-mutual-aid-smoke.sh"
+    "build_scripts/unfathomably-neodb-smoke.sh"
+    "build_scripts/unfathomably-owncast-smoke.sh"
+    "build_scripts/unfathomably-wanderer-smoke.sh"
     "build_scripts/unfathomably-protocol-bridges-smoke.sh"
     "build_scripts/unfathomably-lemmy-smoke.sh"
     "build_scripts/unfathomably-mbin-smoke.sh"
@@ -70,10 +87,9 @@ FEDERATION_SCRIPTS_DEFAULT=(
     "build_scripts/unfathomably-discourse-smoke.sh"
     "build_scripts/unfathomably-hubzilla-smoke.sh"
     "build_scripts/unfathomably-friendica-smoke.sh"
+    "build_scripts/unfathomably-vervis-smoke.sh"
     "build_scripts/unfathomably-wide-federation-smoke.sh"
 )
-
-mkdir -p "$RELEASE_GATE_LOG_DIR"
 
 log() {
     printf '\n==> %s\n' "$*"
@@ -154,12 +170,86 @@ run_version_alignment_gate() {
 }
 
 parse_federation_scripts() {
+    local line
+    local entries=()
+    FEDERATION_SCRIPTS=()
+
     if [ -n "${RELEASE_GATE_FEDERATION_SCRIPTS:-}" ]; then
-        # shellcheck disable=SC2206
-        FEDERATION_SCRIPTS=($RELEASE_GATE_FEDERATION_SCRIPTS)
+        # Read words without pathname expansion, preserving multiline lists.
+        # A glob must not silently turn a scoped request into another matrix.
+        while IFS= read -r line; do
+            read -r -a entries <<< "$line"
+            FEDERATION_SCRIPTS+=("${entries[@]}")
+        done <<< "$RELEASE_GATE_FEDERATION_SCRIPTS"
     else
         FEDERATION_SCRIPTS=("${FEDERATION_SCRIPTS_DEFAULT[@]}")
     fi
+}
+
+validate_federation_selection() {
+    local setting script earlier required found
+    local selected_paths=()
+    FEDERATION_SELECTION_COMPLETE=0
+
+    for setting in RELEASE_GATE_SKIP_FEDERATION RELEASE_GATE_SKIP_FE RELEASE_GATE_SKIP_PACKAGE_FRESHNESS; do
+        case "${!setting}" in
+            0|1) ;;
+            *)
+                printf '%s must be 0 or 1.\n' "$setting" >&2
+                exit 64
+                ;;
+        esac
+    done
+
+    if [ "$RELEASE_GATE_SKIP_FEDERATION" = "1" ]; then
+        return
+    fi
+
+    parse_federation_scripts
+
+    # Bound declarations before any image build. This is ample for the
+    # established lanes and future peer harnesses, not a concurrency limit.
+    if [ "${#FEDERATION_SCRIPTS[@]}" -eq 0 ] || [ "${#FEDERATION_SCRIPTS[@]}" -gt 128 ]; then
+        printf 'Federation selection must contain 1 to 128 scripts.\n' >&2
+        exit 64
+    fi
+
+    for script in "${FEDERATION_SCRIPTS[@]}"; do
+        case "$script" in
+            /*|..|../*|*/../*|*/..|*\*)
+                printf 'Federation scripts must stay within the backend checkout: %s\n' "$script" >&2
+                exit 64
+                ;;
+        esac
+
+        if [ ! -f "$BE_ROOT/$script" ]; then
+            printf 'FEDERATION FAILURE: missing federation script %s\n' "$BE_ROOT/$script" >&2
+            exit 64
+        fi
+
+        for earlier in "${selected_paths[@]}"; do
+            # -ef compares the actual file, so ./ aliases cannot repeat work.
+            if [ "$BE_ROOT/$script" -ef "$earlier" ]; then
+                printf 'Federation selection repeats script %s.\n' "$script" >&2
+                exit 64
+            fi
+        done
+        selected_paths+=("$BE_ROOT/$script")
+    done
+
+    FEDERATION_SELECTION_COMPLETE=1
+    for required in "${FEDERATION_SCRIPTS_DEFAULT[@]}"; do
+        found=0
+        for script in "${selected_paths[@]}"; do
+            if [ "$script" -ef "$BE_ROOT/$required" ]; then
+                found=1
+                break
+            fi
+        done
+        if [ "$found" = "0" ]; then
+            FEDERATION_SELECTION_COMPLETE=0
+        fi
+    done
 }
 
 run_federation_gate() {
@@ -176,11 +266,9 @@ run_federation_gate() {
         "federation-smoke-image" \
         bash "$BE_ROOT/build_scripts/unfathomably-smoke-image.sh"
 
-    parse_federation_scripts
-
     for script in "${FEDERATION_SCRIPTS[@]}"; do
         local script_path="$BE_ROOT/$script"
-        local script_name
+        local script_name logfile
 
         script_name="$(basename "$script" .sh)"
 
@@ -196,6 +284,15 @@ run_federation_gate() {
 
         if [ "$status" -ne 0 ]; then
             fail_federation "$script" "$status"
+        fi
+
+        # Resolve the selected file by identity, as for complete selections.
+        # Paths with a leading ./ still select the release-required Bonfire lane.
+        if [ "$script_path" -ef "$BE_ROOT/build_scripts/unfathomably-bonfire-valueflows-smoke.sh" ]; then
+            logfile="$RELEASE_GATE_LOG_DIR/federation-$script_name.log"
+            if ! unfathomably_bonfire_stock_provenance "$logfile"; then
+                fail_federation "$script" 1
+            fi
         fi
     done
 }
@@ -276,6 +373,9 @@ run_package_freshness_gate() {
 }
 
 main() {
+    validate_federation_selection
+    mkdir -p "$RELEASE_GATE_LOG_DIR"
+
     log "release gate logs: $RELEASE_GATE_LOG_DIR"
 
     run_version_alignment_gate
@@ -284,6 +384,14 @@ main() {
     run_frontend_unit_gate
     run_compile_warning_gate
     run_package_freshness_gate
+
+    if [ "$FEDERATION_SELECTION_COMPLETE" != "1" ] ||
+       [ "$RELEASE_GATE_SKIP_FEDERATION" != "0" ] ||
+       [ "$RELEASE_GATE_SKIP_FE" != "0" ] ||
+       [ "$RELEASE_GATE_SKIP_PACKAGE_FRESHNESS" != "0" ]; then
+        printf '\nScoped checks passed; release qualification is incomplete.\n' >&2
+        exit 2
+    fi
 
     printf '\nready to release\n'
 }

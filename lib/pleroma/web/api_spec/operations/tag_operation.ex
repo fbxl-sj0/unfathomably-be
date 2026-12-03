@@ -1,3 +1,7 @@
+# Unfathomably Mastodon-compatible hashtag API
+# File: tag_operation.ex
+# Purpose: Describe tag lookup, subscriptions and pagination.
+# This file describes client responses, not subscription storage or locking.
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -38,7 +42,8 @@ defmodule Pleroma.Web.ApiSpec.TagOperation do
       operationId: "TagController.follow",
       responses: %{
         200 => Operation.response("Hashtag", "application/json", Tag),
-        404 => Operation.response("Not Found", "application/json", ApiError)
+        404 => Operation.response("Not Found", "application/json", ApiError),
+        422 => Operation.response("Hashtag follow limit reached", "application/json", ApiError)
       }
     }
   end
@@ -91,6 +96,12 @@ defmodule Pleroma.Web.ApiSpec.TagOperation do
     [
       Operation.parameter(:max_id, :query, :integer, "Return items older than this ID"),
       Operation.parameter(
+        :since_id,
+        :query,
+        :integer,
+        "Return the newest items newer than this ID"
+      ),
+      Operation.parameter(
         :min_id,
         :query,
         :integer,
@@ -105,3 +116,5 @@ defmodule Pleroma.Web.ApiSpec.TagOperation do
     ]
   end
 end
+
+# end of tag_operation.ex

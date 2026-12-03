@@ -63,7 +63,7 @@ cleanup() {
         exit "$status"
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$GTS_PROXY_CONTAINER" \
         "$GTS_CONTAINER" \
         "$BE_PROXY_CONTAINER" \
@@ -221,7 +221,7 @@ write_proxy_configs
 write_wf_config
 
 log "Creating Docker network"
-docker rm -f \
+docker rm -f -v \
     "$GTS_PROXY_CONTAINER" \
     "$GTS_CONTAINER" \
     "$BE_PROXY_CONTAINER" \

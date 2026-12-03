@@ -9,7 +9,7 @@
 # Responsibilities:
 #   - require a matching public 3DModel actor already stored locally
 #   - fetch only the bounded public page associated with that actor
-#   - extract one same-origin STL or OBJ file exposed by Manyfold
+#   - extract one same-origin STL, OBJ, or PLY file exposed by Manyfold
 #   - leave the geometry transfer between Manyfold and the requesting browser
 #
 # This file intentionally does not proxy model files, follow redirects, fetch
@@ -104,12 +104,12 @@ defmodule Pleroma.Web.ActivityPub.ManyfoldModelPreview do
     options = [
       pool: :federation,
       public_only: true,
-      max_body: @maximum_body_bytes,
       redirect_middleware: nil,
       adapter: [
         follow_redirect: false,
         force_redirect: false,
-        recv_timeout: @request_timeout
+        recv_timeout: @request_timeout,
+        max_body: @maximum_body_bytes
       ]
     ]
 
@@ -201,7 +201,7 @@ defmodule Pleroma.Web.ActivityPub.ManyfoldModelPreview do
 
   defp preview_from_card(card, source_uri, model_id) do
     with file_name when is_binary(file_name) <- card_file_name(card),
-         format when format in ["stl", "obj"] <- file_format(file_name),
+         format when format in ["stl", "obj", "ply"] <- file_format(file_name),
          href when is_binary(href) <- model_file_href(card, source_uri, model_id),
          %URI{} = file_uri <- URI.merge(source_uri, href),
          true <- same_origin?(file_uri, source_uri),
@@ -241,6 +241,7 @@ defmodule Pleroma.Web.ActivityPub.ManyfoldModelPreview do
     case file_name |> Path.extname() |> String.downcase() do
       ".stl" -> "stl"
       ".obj" -> "obj"
+      ".ply" -> "ply"
       _extension -> nil
     end
   end
@@ -279,7 +280,8 @@ defmodule Pleroma.Web.ActivityPub.ManyfoldModelPreview do
   defp model_source(_source_url), do: {:error, :not_found}
 
   defp same_origin?(left, right) do
-    left.scheme == right.scheme and
+    is_nil(left.userinfo) and is_nil(right.userinfo) and
+      left.scheme == right.scheme and
       String.downcase(left.host || "") == String.downcase(right.host || "") and
       effective_port(left) == effective_port(right)
   end

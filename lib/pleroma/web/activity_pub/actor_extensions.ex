@@ -22,10 +22,12 @@ defmodule Pleroma.Web.ActivityPub.ActorExtensions do
 
   alias Pleroma.Web.ActivityPub.ObjectValidators.CustomObjectValidator
 
+  # Original publicKey records retain key IDs for incoming signature selection.
+  # merge_into_actor/2 still gives the normalized actor's publicKey precedence.
   @mapped_actor_fields ~w[
     id type preferredUsername name summary inbox outbox followers following
-    featured publicKey endpoints icon image manuallyApprovesFollowers
-    capabilities alsoKnownAs copiedTo webfinger published updated url
+    featured icon image manuallyApprovesFollowers
+    alsoKnownAs copiedTo webfinger published updated url
     discoverable indexable invisible postingRestrictedToMods _misskey_summary
     vcard:bday vcard:Address bto bcc
   ]
@@ -41,6 +43,7 @@ defmodule Pleroma.Web.ActivityPub.ActorExtensions do
       |> retain_unmapped_items("attachment", "VerifiableIdentityStatement")
       |> retain_unmapped_items("tag", "Emoji")
       |> reject_empty_values()
+      |> retain_key_metadata_completeness(actor)
     else
       _error -> %{}
     end
@@ -60,6 +63,11 @@ defmodule Pleroma.Web.ActivityPub.ActorExtensions do
 
   def valid?(_extensions), do: false
 
+  @doc "Returns only an actor's explicit boolean reposting-account declaration."
+  @spec reposter?(term()) :: boolean()
+  def reposter?(%{"reposter" => true}), do: true
+  def reposter?(_extensions), do: false
+
   @doc "Merges preserved extensions into normalized actor JSON without replacing trusted fields."
   @spec merge_into_actor(map(), map()) :: map()
   def merge_into_actor(%{} = actor, %{} = extensions) do
@@ -68,6 +76,8 @@ defmodule Pleroma.Web.ActivityPub.ActorExtensions do
       |> Map.merge(actor)
       |> merge_collection_field("attachment", actor, extensions)
       |> merge_collection_field("tag", actor, extensions)
+      |> merge_map_field("endpoints", actor, extensions)
+      |> merge_map_field("capabilities", actor, extensions)
       |> merge_context(actor, extensions)
     else
       actor
@@ -79,8 +89,18 @@ defmodule Pleroma.Web.ActivityPub.ActorExtensions do
   @doc "Returns bounded actor metadata suitable for Mastodon API clients."
   @spec presentation(map(), String.t()) :: map() | nil
   def presentation(%{} = extensions, canonical_id) when is_binary(canonical_id) do
-    case concrete_type(extensions) do
-      type when is_binary(type) ->
+    cond do
+      smithereen_actor?(extensions) ->
+        %{
+          canonical_id: canonical_id,
+          class: "actor",
+          context: first_reference(extensions["wall"]),
+          controls: ["open", "follow"],
+          fields: smithereen_presentation_fields(extensions),
+          type: "SmithereenActor"
+        }
+
+      type = concrete_type(extensions) ->
         %{
           canonical_id: canonical_id,
           class: presentation_class(type),
@@ -90,7 +110,7 @@ defmodule Pleroma.Web.ActivityPub.ActorExtensions do
           type: type
         }
 
-      _other ->
+      true ->
         nil
     end
   end
@@ -127,6 +147,17 @@ defmodule Pleroma.Web.ActivityPub.ActorExtensions do
 
   def unauthenticated_web_visibility(_extensions), do: nil
 
+  # A fresh modern actor with no legacy publicKey is different from an old cache
+  # that discarded that field. The empty list records the former without adding
+  # a private wire property; normalized actor rendering still wins on publicKey.
+  defp retain_key_metadata_completeness(extensions, actor) do
+    if Map.has_key?(actor, "verificationMethod") or Map.has_key?(actor, "assertionMethod") do
+      Map.put_new(extensions, "publicKey", [])
+    else
+      extensions
+    end
+  end
+
   defp retain_unmapped_items(actor, field, mapped_type) do
     items =
       actor
@@ -157,6 +188,16 @@ defmodule Pleroma.Web.ActivityPub.ActorExtensions do
     if values == [], do: Map.delete(result, field), else: Map.put(result, field, values)
   end
 
+  defp merge_map_field(result, field, actor, extensions) do
+    values =
+      Map.merge(
+        if(is_map(extensions[field]), do: extensions[field], else: %{}),
+        if(is_map(actor[field]), do: actor[field], else: %{})
+      )
+
+    if values == %{}, do: Map.delete(result, field), else: Map.put(result, field, values)
+  end
+
   defp merge_context(result, actor, extensions) do
     contexts =
       List.wrap(extensions["@context"])
@@ -184,6 +225,50 @@ defmodule Pleroma.Web.ActivityPub.ActorExtensions do
     |> put_references(:attribution_domains, extensions["attributionDomains"])
     |> put_license(extensions["spdx:license"])
     |> put_preview(extensions["preview"])
+  end
+
+  defp smithereen_actor?(extensions) do
+    is_binary(extensions["wall"]) and
+      (extensions["supportsFriendRequests"] == true or
+         is_binary(extensions["friends"]) or
+         is_binary(extensions["photoAlbums"]))
+  end
+
+  defp smithereen_presentation_fields(extensions) do
+    %{
+      family: "groups",
+      platform: "smithereen"
+    }
+    |> put_scalar(:supports_friend_requests, extensions["supportsFriendRequests"])
+    |> put_references(:wall, extensions["wall"])
+    |> put_references(:wall_comments, extensions["wallComments"])
+    |> put_references(:friends, extensions["friends"])
+    |> put_references(:groups, extensions["groups"])
+    |> put_references(:photo_albums, extensions["photoAlbums"])
+    |> put_references(:tagged_photos, extensions["taggedPhotos"])
+    |> put_references(:board_topics, extensions["boardTopics"])
+    |> put_references(
+      :collection_query,
+      get_in(extensions, ["endpoints", "collectionSimpleQuery"])
+    )
+    |> put_scalar(:wall_posting, privacy_scope(extensions, "wallPosting"))
+    |> put_scalar(:commenting, privacy_scope(extensions, "commenting"))
+    |> put_scalar(:group_invitations, privacy_scope(extensions, "groupInvitations"))
+  end
+
+  defp privacy_scope(extensions, name) do
+    case get_in(extensions, ["privacySettings", name, "allowedTo"]) do
+      values when is_list(values) ->
+        if Enum.any?(
+             values,
+             &(&1 in ["Public", "as:Public", "https://www.w3.org/ns/activitystreams#Public"])
+           ),
+           do: "public",
+           else: "restricted"
+
+      _other ->
+        nil
+    end
   end
 
   defp put_scalar(fields, key, value)

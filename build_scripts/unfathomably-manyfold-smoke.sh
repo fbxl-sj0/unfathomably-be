@@ -92,7 +92,7 @@ cleanup_manyfold_smoke() {
     fi
 
     if [ "$KEEP_CONTAINERS" != "1" ]; then
-        docker rm -f "$MANYFOLD_FE_CONTAINER" >/dev/null 2>&1 || true
+        docker rm -f -v "$MANYFOLD_FE_CONTAINER" >/dev/null 2>&1 || true
 
         docker run --rm -v "$WORK_DIR:/work" --entrypoint sh "$POSTGRES_IMAGE" \
             -c "chown -R $(id -u):$(id -g) /work" >/dev/null 2>&1 || true
@@ -287,7 +287,10 @@ const main = async () => {
     me: account.url,
   };
 
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({
+    headless: true,
+    args: ['--use-gl=angle', '--use-angle=swiftshader'],
+  });
   const context = await browser.newContext({ ignoreHTTPSErrors: true });
   await context.addInitScript(({ serializedAuth, me }) => {
     localStorage.setItem('soapbox:auth', serializedAuth);
@@ -857,7 +860,7 @@ run_manyfold_smoke() {
     write_proxy_configs
 
     log "Creating isolated Manyfold federation network"
-    docker rm -f \
+    docker rm -f -v \
         "$GTS_PROXY_CONTAINER" \
         "$GTS_CONTAINER" \
         "$BE_PROXY_CONTAINER" \
@@ -1032,7 +1035,8 @@ run_manyfold_smoke() {
         -e "UPDATED_NOTES=$updated_notes" >/dev/null
 
     poll_json_assert \
-        "http_form GET '$BE_BASE/api/v1/accounts/$model_account_id' '$ALICE_TOKEN' 200" \
+        "$BE_BASE/api/v1/accounts/$model_account_id" \
+        "$ALICE_TOKEN" \
         "'$updated_name' == data.get('display_name')" \
         "Unfathomably did not apply the native Manyfold actor Update" >/dev/null
     poll_be_actor_extension "$MANYFOLD_MODEL_ACTOR" \

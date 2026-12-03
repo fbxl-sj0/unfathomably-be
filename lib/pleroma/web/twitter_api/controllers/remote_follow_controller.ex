@@ -13,6 +13,7 @@ defmodule Pleroma.Web.TwitterAPI.RemoteFollowController do
   alias Pleroma.MFA
   alias Pleroma.Object.Fetcher
   alias Pleroma.User
+  alias Pleroma.Web.ActivityPub.NativeObjectResolver
   alias Pleroma.Web.Auth.TOTPAuthenticator
   alias Pleroma.Web.Auth.WrapperAuthenticator
   alias Pleroma.Web.CommonAPI
@@ -20,6 +21,7 @@ defmodule Pleroma.Web.TwitterAPI.RemoteFollowController do
   @status_types ["Article", "Event", "Note", "Video", "Page", "Question"]
 
   plug(Pleroma.Web.Plugs.FederatingPlug)
+  plug(Pleroma.Web.Plugs.RemoteFollowRateLimiter when action == :follow)
 
   # Note: follower can submit the form (with password auth) not being signed in (having no token)
   plug(
@@ -37,13 +39,16 @@ defmodule Pleroma.Web.TwitterAPI.RemoteFollowController do
     end
   end
 
-  defp follow_status(conn, _user, acct) do
+  defp follow_status(conn, user, acct) do
     with {:ok, object} <- Fetcher.fetch_object_from_id(acct),
          %Activity{id: activity_id} <- Activity.get_create_by_object_ap_id(object.data["id"]) do
-      redirect(conn, to: Routes.o_status_path(conn, :notice, activity_id))
+      redirect(conn, to: "/posts/#{activity_id}")
     else
       error ->
-        handle_follow_error(conn, error)
+        case resolve_post_redirect(conn, user, acct) do
+          {:ok, conn} -> conn
+          :error -> handle_follow_error(conn, error)
+        end
     end
   end
 
@@ -52,9 +57,25 @@ defmodule Pleroma.Web.TwitterAPI.RemoteFollowController do
       render(conn, follow_template(user), %{error: false, followee: followee, acct: acct})
     else
       {:error, _reason} ->
-        render(conn, follow_template(user), %{error: :error})
+        case resolve_post_redirect(conn, user, acct) do
+          {:ok, conn} -> conn
+          :error -> render(conn, follow_template(user), %{error: :error})
+        end
     end
   end
+
+  defp resolve_post_redirect(conn, %User{} = user, acct) do
+    case NativeObjectResolver.resolve(user, acct) do
+      {:ok, {:status, %Activity{id: activity_id}}}
+      when is_binary(activity_id) and activity_id != "" ->
+        {:ok, redirect(conn, to: "/posts/#{activity_id}")}
+
+      _ ->
+        :error
+    end
+  end
+
+  defp resolve_post_redirect(_conn, _user, _acct), do: :error
 
   defp follow_template(%User{} = _user), do: "follow.html"
   defp follow_template(_), do: "follow_login.html"

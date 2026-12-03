@@ -59,7 +59,9 @@ defmodule Pleroma.Workers.BackgroundWorker do
 
     case {origin, target} do
       {%User{} = origin, %User{} = target} ->
-        Pleroma.FollowingRelationship.move_following(origin, target)
+        with :ok <- Pleroma.UserRelationshipMove.copy_reblog_mutes(origin, target) do
+          Pleroma.FollowingRelationship.move_following(origin, target)
+        end
 
       {nil, _} ->
         {:cancel, :origin_not_found}

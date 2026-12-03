@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "suites": [
+    {
+      "id": "runner-barriers",
+      "type": "tap",
+      "cases": [
+        "source identity deduplicates repeated files",
+        "source identity changes with input bytes",
+        "source input at the per-file limit is accepted",
+        "oversized individual source inputs are refused",
+        "aggregate source bytes are bounded",
+        "source file count is bounded",
+        "directory traversal depth is bounded",
+        "empty source files are accepted at an exhausted byte budget",
+        "source budgets cannot raise global bounds",
+        "invalid source budgets fail before execution",
+        "nonzero exit expectations require refusal evidence",
+        "test jobs cannot claim intentional refusal",
+        "refusal exit expectations must agree",
+        "out-of-range refusal exit codes are rejected",
+        "refusal phase declarations must be unique and ordered",
+        "refusal postconditions must be explicit",
+        "an exact intended refusal passes evidence checks",
+        "an earlier unrelated failure cannot pass a refusal",
+        "a second failed phase cannot pass a refusal",
+        "work after the refusal cannot be reported as not run",
+        "missing reordered or extra phases are refused",
+        "unexpected process exit codes are refused",
+        "timeouts signals and process errors cannot pass refusal",
+        "failed-phase exit status must match the process",
+        "missing mismatched or extra postconditions are refused",
+        "intentional refusal runs with before and after source identities",
+        "unexpected failures retain their stage and block dependent jobs",
+        "successful exit cannot masquerade as expected refusal",
+        "source mutation is detected even when a child exits unsuccessfully",
+        "source budgets are enforced before a tool probe can start",
+        "unchanged refusal evidence is reused without another child run",
+        "tampered refusal evidence is rerun rather than accepted"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,1 @@
+Use filtered system trust roots for mail TLS and retain peer and hostname verification without a TLS 1.2-only pin.

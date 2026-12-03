@@ -83,7 +83,7 @@ cleanup_zenpub_smoke() {
         cleanup "$status"
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$GTS_PROXY_CONTAINER" \
         "$GTS_CONTAINER" \
         "$ZENPUB_DB_CONTAINER" >/dev/null 2>&1 || true
@@ -671,8 +671,9 @@ zenpub_expect_group_follow_unsupported() {
 
     #
     # Unfathomably attributes a Group to its moderators collection. Stock
-    # ZenPub recursively resolves that URL as though it were another actor,
-    # then rejects the returned OrderedCollection in format_remote_actor/1.
+    # ZenPub resolves that collection as though it were another Character;
+    # depending on its adapter path, it rejects the OrderedCollection in
+    # format_remote_actor/1 or passes the moderators URI to a scalar lookup.
     # Keep this as an asserted capability boundary instead of fabricating a
     # remote Character record that the real application could not discover.
     #
@@ -680,9 +681,20 @@ zenpub_expect_group_follow_unsupported() {
         fail "Stock ZenPub unexpectedly followed an Unfathomably Group"
     fi
 
-    printf '%s\n' "$output" | \
-        grep -Fq 'ActivityPub.Actor.format_remote_actor/1' || \
+    if printf '%s\n' "$output" | \
+        grep -Fq 'ActivityPub.Actor.format_remote_actor/1'; then
+        :
+    elif printf '%s\n' "$output" | \
+        grep -Fq 'CommonsPub.ActivityPub.Utils.get_raw_character_by_ap_id/1' && \
+        printf '%s\n' "$output" | \
+            grep -Fq "$uri/collections/moderators" && \
+        printf '%s\n' "$output" | grep -Fq 'FunctionClauseError'; then
+        :
+    else
+        printf 'Unexpected ZenPub reverse Group Follow response:\n%s\n' \
+            "$output" >&2
         fail "ZenPub's Group Follow failed outside the known actor formatter boundary"
+    fi
     printf '%s\n' "$output" | \
         grep -Fq "$uri/collections/moderators" || \
         fail "ZenPub's Group Follow no longer failed on the moderators collection"
@@ -1224,7 +1236,7 @@ run_zenpub_smoke() {
     prepare_zenpub_image
 
     log "Creating isolated ZenPub federation network"
-    docker rm -f \
+    docker rm -f -v \
         "$GTS_PROXY_CONTAINER" \
         "$GTS_CONTAINER" \
         "$ZENPUB_DB_CONTAINER" \
@@ -1421,7 +1433,7 @@ run_zenpub_smoke() {
     resource_status="$(http_form GET "$BE_BASE/api/v1/statuses/$resource_status_id" \
         "$ALICE_TOKEN" 200)"
     json_assert "$resource_status" \
-        "data.get('uri') == '$resource_uri' and data.get('pleroma', {}).get('native', {}).get('type') == 'Document' and data.get('pleroma', {}).get('native', {}).get('class') == 'status' and data.get('pleroma', {}).get('native', {}).get('controls') == ['open'] and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('platform') == 'zenpub' and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('resource_url') == '$content_url' and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('license') == 'CC-BY-SA-4.0' and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('author') == 'ZenPub smoke publisher' and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('subject') == 'federation' and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('level') == 'advanced' and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('language') == 'English'" \
+        "data.get('uri') == '$resource_uri' and data.get('pleroma', {}).get('native', {}).get('type') == 'Document' and data.get('pleroma', {}).get('native', {}).get('class') == 'status' and data.get('pleroma', {}).get('native', {}).get('controls') == ['open', 'download'] and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('platform') == 'zenpub' and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('resource_url') == '$content_url' and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('license') == 'CC-BY-SA-4.0' and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('author') == 'ZenPub smoke publisher' and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('subject') == 'federation' and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('level') == 'advanced' and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('language') == 'English'" \
         "Unfathomably did not expose the bounded ZenPub publishing presentation"
 
     resource_object="$(be_object_json "$resource_uri")"

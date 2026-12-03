@@ -10,6 +10,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AudioImageVideoValidator do
   alias Pleroma.Web.ActivityPub.ObjectValidators.CommonFixes
   alias Pleroma.Web.ActivityPub.ObjectValidators.CommonValidations
   alias Pleroma.Web.ActivityPub.Transmogrifier
+  alias Pleroma.Web.ActivityPub.VideoCommentPolicy
 
   import Ecto.Changeset
 
@@ -33,6 +34,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AudioImageVideoValidator do
     field(:replies_collection, ObjectValidators.ObjectID)
     field(:embedUrl, ObjectValidators.ObjectID)
     field(:isLiveBroadcast, :boolean, default: false)
+    field(:commentsPolicy, :integer)
     field(:schedules, {:array, :map}, default: [])
   end
 
@@ -473,6 +475,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AudioImageVideoValidator do
   defp validate_data(data_cng) do
     data_cng
     |> validate_inclusion(:type, ~w[Audio Image Video])
+    |> validate_inclusion(:commentsPolicy, VideoCommentPolicy.values())
     |> validate_required([:id, :actor, :attributedTo, :type, :context])
     |> CommonValidations.validate_any_presence([:cc, :to])
     |> CommonValidations.validate_fields_match([:actor, :attributedTo])

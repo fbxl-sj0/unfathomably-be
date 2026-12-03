@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright (C) 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: standard_object_extensions_test.exs
+# Purpose: Exercise bounded native extensions through incoming federation.
+# Responsibilities: Create, Update, export, and presentation regressions.
+# Excludes: Production traffic and platform-specific UI interaction tests.
 
 defmodule Pleroma.Web.ActivityPub.Transmogrifier.StandardObjectExtensionsTest do
   @moduledoc """
@@ -23,6 +27,7 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.StandardObjectExtensionsTest do
   alias Pleroma.Web.ActivityPub.CustomObject
   alias Pleroma.Web.ActivityPub.ObjectValidator
   alias Pleroma.Web.ActivityPub.Transmogrifier
+  alias Pleroma.Web.ActivityPub.Utils
   alias Pleroma.Web.MastodonAPI.StatusView
 
   import Pleroma.Factory
@@ -214,6 +219,10 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.StandardObjectExtensionsTest do
   end
 
   test "preserves the Group Announce around an initial Ibis Article Update", %{actor: actor} do
+    # This test exercises the federation pipeline, including its enabled gate.
+    # clear_config restores the value after this isolated database test.
+    clear_config([:instance, :federating], true)
+
     group =
       insert(:user,
         actor_type: "Group",
@@ -232,6 +241,20 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.StandardObjectExtensionsTest do
       |> Map.put("updated", timestamp)
 
     update = activity("Update", article, actor, "announced-initial-update")
+
+    # A group cannot vouch for another actor's embedded Update on its own.
+    # Keep the production canonical-fetch check and supply only that exact
+    # origin response, rather than allowing arbitrary HTTP calls in the test.
+    update_id = update["id"]
+
+    Tesla.Mock.mock(fn
+      %{method: :get, url: ^update_id} ->
+        %Tesla.Env{
+          status: 200,
+          headers: [{"content-type", "application/activity+json"}],
+          body: Jason.encode!(update)
+        }
+    end)
 
     announce = %{
       "actor" => group.ap_id,
@@ -462,6 +485,7 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.StandardObjectExtensionsTest do
       "context" => object_id,
       "id" => object_id,
       "published" => "2026-07-17T20:00:00Z",
+      "summary" => "Chapter one",
       "relatedWith" => %{
         "content" => "A native NeoDB review.",
         "href" => review_id,
@@ -505,7 +529,8 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.StandardObjectExtensionsTest do
                catalog_item: ^catalog_id,
                catalog_type: "Movie",
                platform: "neodb",
-               review: ^review_id
+               review: ^review_id,
+               title: "Chapter one"
              }
            } = rendered.pleroma.native
   end
@@ -533,9 +558,8 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.StandardObjectExtensionsTest do
         }
       ],
       "attributedTo" => actor.ap_id,
-      # The inbox controller copies these outer delivery recipients into the
-      # object before validation. Stock Wanderer itself omits the Trail audience.
-      "cc" => [local_recipient.ap_id, actor.follower_address],
+      # Stock Wanderer omits the Trail audience. Exercise our real delivery
+      # preparation below instead of manufacturing an already-spliced object.
       "content" => "<h1>Alien escarpment route</h1>",
       "id" => trail_id,
       "location" => %{
@@ -568,7 +592,11 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.StandardObjectExtensionsTest do
       "type" => "Create"
     }
 
-    assert {:ok, %Activity{} = stored_activity} = Transmogrifier.handle_incoming(create)
+    assert {:ok, %Activity{} = stored_activity} =
+             create
+             |> then(&Utils.maybe_splice_recipient(local_recipient.ap_id, &1))
+             |> Transmogrifier.handle_incoming()
+
     assert %Object{} = object = Object.get_by_ap_id(trail_id)
 
     assert object.data["location"] == trail["location"]
@@ -634,7 +662,11 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.StandardObjectExtensionsTest do
       "type" => "Update"
     }
 
-    assert {:ok, %Activity{}} = Transmogrifier.handle_incoming(update)
+    assert {:ok, %Activity{}} =
+             update
+             |> then(&Utils.maybe_splice_recipient(local_recipient.ap_id, &1))
+             |> Transmogrifier.handle_incoming()
+
     assert %Object{} = revised_object = Object.get_by_ap_id(trail_id)
     assert revised_object.data["content"] == "Alien escarpment route revised"
     assert revised_object.data["updated"] == update_timestamp
@@ -670,7 +702,11 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.StandardObjectExtensionsTest do
       )
       |> Map.put("object", same_second_trail)
 
-    assert {:ok, %Activity{}} = Transmogrifier.handle_incoming(same_second_update)
+    assert {:ok, %Activity{}} =
+             same_second_update
+             |> then(&Utils.maybe_splice_recipient(local_recipient.ap_id, &1))
+             |> Transmogrifier.handle_incoming()
+
     assert %Object{} = final_object = Object.get_by_ap_id(trail_id)
     assert final_object.data["content"] == "Alien escarpment route final"
 
@@ -719,6 +755,8 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.StandardObjectExtensionsTest do
   end
 
   test "preserves and presents a stock Castling.club chess Note" do
+    recipient = insert(:user)
+
     actor =
       insert(:user,
         local: false,
@@ -749,7 +787,7 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.StandardObjectExtensionsTest do
       "id" => object_id,
       "published" => "2026-07-18T08:00:00Z",
       "san" => "e4",
-      "to" => ["https://unfathomably.example/users/alice"],
+      "to" => [recipient.ap_id],
       "type" => "Note"
     }
 
@@ -766,7 +804,8 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.StandardObjectExtensionsTest do
     assert Enum.sort(~w[@context fen game san]) ==
              object.data |> CustomObject.standard_extension_fields() |> Enum.sort()
 
-    rendered = StatusView.render("show.json", activity: stored_activity)
+    assert StatusView.render("show.json", activity: stored_activity) == nil
+    rendered = StatusView.render("show.json", activity: stored_activity, for: recipient)
 
     assert %{
              fields: %{

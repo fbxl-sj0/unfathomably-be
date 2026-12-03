@@ -9,7 +9,7 @@
 # Responsibilities:
 #   - validate object identifiers, families, workflow states, and progress
 #   - keep personal progress and notes private unless explicitly shared
-#   - provide bounded current-user and public-profile listings
+#   - provide bounded cursor pages for current-user and public-profile listings
 #   - update start and finish timestamps as workflow state changes
 #
 # This file intentionally does not publish ActivityPub activities or alter the
@@ -55,6 +55,8 @@ defmodule Pleroma.WorldObjectState do
   @started_states ~w[listening watching reading progress going active printing contacted planned helping]
   @finished_states ~w[listened watched finished complete attended completed printed closed]
   @presentation_keys ~w[title subtitle author image media_url source_host duration]
+  # Bound cursor decoding before parsing any client-supplied state.
+  @max_cursor_bytes 128
 
   schema "world_object_states" do
     belongs_to(:user, User, type: FlakeId.Ecto.CompatType)
@@ -78,7 +80,10 @@ defmodule Pleroma.WorldObjectState do
   def allowed_states(family), do: Map.get(@states, family, [])
 
   def get(%User{id: user_id}, object_uri) when is_binary(object_uri) do
-    Repo.get_by(WorldObjectState, user_id: user_id, object_uri: String.trim(object_uri))
+    case workspace_uri(object_uri) do
+      {:ok, object_uri} -> Repo.get_by(WorldObjectState, user_id: user_id, object_uri: object_uri)
+      :error -> nil
+    end
   end
 
   def get(%User{}, _object_uri), do: nil
@@ -89,10 +94,20 @@ defmodule Pleroma.WorldObjectState do
     WorldObjectState
     |> where(user_id: ^user_id)
     |> maybe_filter_family(params["family"] || params[:family])
+    |> Pleroma.WorldObjectState.Search.filter(params["q"] || params[:q])
     |> maybe_filter_state(params["state"] || params[:state])
     |> order_by([entry], desc: entry.updated_at, desc: entry.id)
     |> limit(^limit)
     |> Repo.all()
+  end
+
+  def list_page(%User{id: user_id}, params \\ %{}) do
+    WorldObjectState
+    |> where(user_id: ^user_id)
+    |> maybe_filter_family(params["family"] || params[:family])
+    |> Pleroma.WorldObjectState.Search.filter(params["q"] || params[:q])
+    |> maybe_filter_state(params["state"] || params[:state])
+    |> page(params)
   end
 
   def list_public(%User{id: user_id}, params \\ %{}) do
@@ -101,10 +116,20 @@ defmodule Pleroma.WorldObjectState do
     WorldObjectState
     |> where(user_id: ^user_id, public: true)
     |> maybe_filter_family(params["family"] || params[:family])
+    |> Pleroma.WorldObjectState.Search.filter(params["q"] || params[:q])
     |> maybe_filter_state(params["state"] || params[:state])
     |> order_by([entry], desc: entry.updated_at, desc: entry.id)
     |> limit(^limit)
     |> Repo.all()
+  end
+
+  def list_public_page(%User{id: user_id}, params \\ %{}) do
+    WorldObjectState
+    |> where(user_id: ^user_id, public: true)
+    |> maybe_filter_family(params["family"] || params[:family])
+    |> Pleroma.WorldObjectState.Search.filter(params["q"] || params[:q])
+    |> maybe_filter_state(params["state"] || params[:state])
+    |> page(params)
   end
 
   def public_counts(%User{id: user_id}) do
@@ -118,14 +143,23 @@ defmodule Pleroma.WorldObjectState do
 
   def put(%User{} = user, attrs) when is_map(attrs) do
     attrs = stringify_keys(attrs)
+
+    case workspace_uri(attrs["object_uri"]) do
+      {:ok, object_uri} -> put_entry(user, Map.put(attrs, "object_uri", object_uri))
+      :error -> {:error, invalid_uri_changeset()}
+    end
+  end
+
+  defp put_entry(user, attrs) do
     object_uri = attrs["object_uri"]
 
     Repo.transaction(fn ->
+      lock_user_object(user, object_uri)
       previous = get_for_update(user, object_uri)
 
       with :ok <- validate_expected_updated_at(previous, attrs) do
-        family = attrs["family"] || previous_family(previous)
-        state = attrs["state"] || previous_state(previous)
+        family = supplied_or_existing(attrs, "family", previous)
+        state = supplied_or_existing(attrs, "state", previous)
         {started_at, finished_at} = workflow_dates(previous, state, DateTime.utc_now())
 
         changes = %{
@@ -157,7 +191,17 @@ defmodule Pleroma.WorldObjectState do
   def remove(user, object_uri, expected_updated_at \\ nil)
 
   def remove(%User{} = user, object_uri, expected_updated_at) when is_binary(object_uri) do
+    case workspace_uri(object_uri) do
+      {:ok, object_uri} -> remove_entry(user, object_uri, expected_updated_at)
+      :error -> {:error, :invalid_object_uri}
+    end
+  end
+
+  def remove(%User{}, _object_uri, _expected_updated_at), do: {:error, :invalid_object_uri}
+
+  defp remove_entry(user, object_uri, expected_updated_at) do
     Repo.transaction(fn ->
+      lock_user_object(user, object_uri)
       entry = get_for_update(user, object_uri)
 
       with :ok <- validate_expected_updated_at(entry, expected_updated_at) do
@@ -177,8 +221,6 @@ defmodule Pleroma.WorldObjectState do
     end)
   end
 
-  def remove(%User{}, _object_uri, _expected_updated_at), do: {:error, :invalid_object_uri}
-
   def changeset(entry, attrs) do
     entry
     |> cast(attrs, [
@@ -197,9 +239,11 @@ defmodule Pleroma.WorldObjectState do
       :finished_at
     ])
     |> update_change(:object_uri, &String.trim/1)
-    |> validate_required([:user_id, :object_uri, :family, :state])
+    |> validate_required([:user_id, :object_uri, :family, :state, :public, :presentation])
     |> validate_length(:object_uri, max: 2_048)
     |> validate_length(:note, max: 5_000)
+    |> validate_change(:note, &validate_text/2)
+    |> validate_change(:presentation, &validate_presentation_text/2)
     |> validate_inclusion(:family, @families)
     |> validate_inclusion(:progress_unit, @progress_units)
     |> validate_number(:progress, greater_than_or_equal_to: 0)
@@ -221,6 +265,49 @@ defmodule Pleroma.WorldObjectState do
   end
 
   defp get_for_update(%User{}, _object_uri), do: nil
+
+  # Row locks cannot serialize first inserts because no matching row exists yet.
+  # Hold a transaction-scoped key across lookup and write for this user's object.
+  defp lock_user_object(%User{id: user_id}, object_uri) when is_binary(object_uri) do
+    key = "world_object_state:#{user_id}:#{String.trim(object_uri)}"
+    Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [key])
+    :ok
+  end
+
+  defp lock_user_object(%User{}, _object_uri), do: :ok
+
+  # PostgreSQL text and JSONB cannot represent NUL, even when JSON decoding
+  # accepted it. Guard the URI before using it in a lookup, not only on insert.
+  # The lookup byte budget is four times the schema's 2,048-character limit.
+  defp workspace_uri(value) when is_binary(value) and byte_size(value) <= 8_192 do
+    if valid_text?(value) do
+      uri = String.trim(value)
+      if uri != "" and String.length(uri) <= 2_048, do: {:ok, uri}, else: :error
+    else
+      :error
+    end
+  end
+
+  defp workspace_uri(_value), do: :error
+
+  defp invalid_uri_changeset do
+    %WorldObjectState{}
+    |> change()
+    |> add_error(:object_uri, "must be bounded valid text without NUL bytes")
+  end
+
+  defp valid_text?(value),
+    do: is_binary(value) and String.valid?(value) and :binary.match(value, <<0>>) == :nomatch
+
+  defp validate_text(field, value) do
+    if valid_text?(value), do: [], else: [{field, "must be valid text without NUL bytes"}]
+  end
+
+  defp validate_presentation_text(field, values) do
+    if Enum.all?(values, fn {_key, value} -> valid_text?(value) end),
+      do: [],
+      else: [{field, "must contain valid text without NUL bytes"}]
+  end
 
   defp validate_expected_updated_at(previous, attrs) when is_map(attrs) do
     case Map.fetch(attrs, "expected_updated_at") do
@@ -313,6 +400,56 @@ defmodule Pleroma.WorldObjectState do
 
   defp bounded_limit(_value), do: 100
 
+  defp page(query, params) do
+    case apply_cursor(query, params["cursor"] || params[:cursor]) do
+      {:ok, query} ->
+        limit = bounded_limit(params["limit"] || params[:limit])
+        query_limit = limit + 1
+
+        entries =
+          query
+          |> order_by([entry], desc: entry.updated_at, desc: entry.id)
+          |> limit(^query_limit)
+          |> Repo.all()
+
+        has_more = length(entries) > limit
+        states = Enum.take(entries, limit)
+        next_cursor = if has_more, do: encode_cursor(List.last(states)), else: nil
+
+        {:ok, %{states: states, has_more: has_more, next_cursor: next_cursor}}
+
+      {:error, :invalid_cursor} ->
+        {:error, :invalid_cursor}
+    end
+  end
+
+  defp apply_cursor(query, nil), do: {:ok, query}
+
+  defp apply_cursor(query, cursor)
+       when is_binary(cursor) and byte_size(cursor) <= @max_cursor_bytes do
+    with {:ok, decoded} <- Base.url_decode64(cursor, padding: false),
+         [updated_at, raw_id] <- String.split(decoded, "|", parts: 2),
+         {:ok, updated_at} <- NaiveDateTime.from_iso8601(updated_at),
+         {:ok, id} <- Ecto.Type.cast(WorldObjectState.__schema__(:type, :id), raw_id) do
+      {:ok,
+       where(
+         query,
+         [entry],
+         entry.updated_at < ^updated_at or
+           (entry.updated_at == ^updated_at and entry.id < ^id)
+       )}
+    else
+      _error -> {:error, :invalid_cursor}
+    end
+  end
+
+  defp apply_cursor(_query, _cursor), do: {:error, :invalid_cursor}
+
+  defp encode_cursor(%WorldObjectState{id: id, updated_at: updated_at}) do
+    "#{NaiveDateTime.to_iso8601(updated_at)}|#{id}"
+    |> Base.url_encode64(padding: false)
+  end
+
   defp supplied_or_existing(attrs, key, previous, default \\ nil)
 
   defp supplied_or_existing(attrs, key, %WorldObjectState{} = previous, default) do
@@ -322,11 +459,6 @@ defmodule Pleroma.WorldObjectState do
   end
 
   defp supplied_or_existing(attrs, key, nil, default), do: Map.get(attrs, key, default)
-
-  defp previous_family(%WorldObjectState{family: family}), do: family
-  defp previous_family(nil), do: nil
-  defp previous_state(%WorldObjectState{state: state}), do: state
-  defp previous_state(nil), do: nil
 
   defp workflow_dates(nil, state, now) when state in @finished_states, do: {now, now}
   defp workflow_dates(nil, state, now) when state in @started_states, do: {now, nil}
@@ -347,8 +479,22 @@ defmodule Pleroma.WorldObjectState do
     old = if previous, do: previous.presentation || %{}, else: %{}
 
     case Map.fetch(attrs, "presentation") do
-      {:ok, presentation} -> Map.merge(old, sanitize_presentation(presentation))
-      :error -> old
+      {:ok, presentation} when is_map(presentation) ->
+        # These are flat, advisory display fields belonging to this user's
+        # workspace. Omitted keys survive; an explicit null removes one cached
+        # value. Never use this rule to merge author-controlled AP documents.
+        Enum.reduce(sanitize_presentation(presentation), old, fn
+          {key, nil}, cache -> Map.delete(cache, key)
+          {key, value}, cache -> Map.put(cache, key, value)
+        end)
+
+      {:ok, invalid} ->
+        # Preserve an invalid container for the changeset to reject rather than
+        # silently treating it as an empty update or violating a NOT NULL column.
+        invalid
+
+      :error ->
+        old
     end
   end
 
@@ -356,11 +502,12 @@ defmodule Pleroma.WorldObjectState do
     presentation
     |> stringify_keys()
     |> Map.take(@presentation_keys)
-    |> Enum.reject(fn {_key, value} -> not is_binary(value) or byte_size(value) > 2_048 end)
+    |> Enum.reject(fn {_key, value} ->
+      not is_nil(value) and (not is_binary(value) or byte_size(value) > 2_048)
+    end)
     |> Map.new()
   end
 
-  defp sanitize_presentation(_presentation), do: %{}
   defp stringify_keys(map), do: Map.new(map, fn {key, value} -> {to_string(key), value} end)
 end
 

@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: user_email.ex
+# Purpose: Build transactional and digest email messages.
+# Responsibilities: Render message bodies and select addressed recipients.
+# Does not deliver messages or grant access to activities.
 
 defmodule Pleroma.Emails.UserEmail do
   @moduledoc "User emails"
@@ -25,9 +29,73 @@ defmodule Pleroma.Emails.UserEmail do
     |> Phoenix.Swoosh.render_body(template, assigns)
   end
 
+  def sanitize_email_html(content) when is_binary(content) do
+    HTML.filter_tags(content, Pleroma.HTML.Scrubber.Default)
+  end
+
+  def sanitize_email_html(_content), do: ""
+
   defp recipient(email, nil), do: email
   defp recipient(email, name), do: {name, email}
   defp recipient(%User{} = user), do: recipient(user.email, user.name)
+
+  defp plain_text_body(html_body) do
+    sanitized_html = HTML.filter_tags(html_body, Pleroma.HTML.Scrubber.Default)
+
+    case Floki.parse_fragment(sanitized_html) do
+      {:ok, fragment} ->
+        text = Floki.text(fragment)
+
+        links =
+          fragment
+          |> Floki.find("a[href]")
+          |> Enum.flat_map(&actionable_link/1)
+          |> Enum.uniq()
+          |> Enum.reject(fn {_label, url} -> String.contains?(text, url) end)
+
+        case links do
+          [] ->
+            text
+
+          links ->
+            link_lines = Enum.map(links, fn {label, url} -> "#{label}: #{url}" end)
+            text <> "\n\n" <> Enum.join(link_lines, "\n")
+        end
+
+      _ ->
+        HTML.strip_tags(html_body)
+    end
+  end
+
+  defp actionable_link({"a", attributes, children}) do
+    with {"href", url} when is_binary(url) <- List.keyfind(attributes, "href", 0),
+         true <- safe_actionable_url?(url) do
+      label =
+        children
+        |> Floki.text()
+        |> String.replace(~r/[\r\n\t]+/, " ")
+        |> String.trim()
+
+      [{if(label == "", do: "Link", else: label), url}]
+    else
+      _ -> []
+    end
+  end
+
+  defp actionable_link(_node), do: []
+
+  defp safe_actionable_url?(url) do
+    case URI.parse(url) do
+      %URI{scheme: scheme, host: host, userinfo: nil}
+      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+        not String.contains?(url, "\r") and not String.contains?(url, "\n")
+
+      _ ->
+        false
+    end
+  rescue
+    URI.Error -> false
+  end
 
   @spec welcome(User.t(), map()) :: Swoosh.Email.t()
   def welcome(user, opts \\ %{}) do
@@ -99,7 +167,7 @@ defmodule Pleroma.Emails.UserEmail do
         Gettext.dpgettext("static_pages", "password reset email subject", "Password reset")
       )
       |> html_body(html_body)
-      |> text_body(HTML.strip_tags(html_body))
+      |> text_body(plain_text_body(html_body))
     end
   end
 
@@ -143,7 +211,7 @@ defmodule Pleroma.Emails.UserEmail do
         )
       )
       |> html_body(html_body)
-      |> text_body(HTML.strip_tags(html_body))
+      |> text_body(plain_text_body(html_body))
     end
   end
 
@@ -182,7 +250,7 @@ defmodule Pleroma.Emails.UserEmail do
         )
       )
       |> html_body(html_body)
-      |> text_body(HTML.strip_tags(html_body))
+      |> text_body(plain_text_body(html_body))
     end
   end
 
@@ -210,7 +278,7 @@ defmodule Pleroma.Emails.UserEmail do
         )
       )
       |> html_body(html_body)
-      |> text_body(HTML.strip_tags(html_body))
+      |> text_body(plain_text_body(html_body))
     end
   end
 
@@ -241,7 +309,7 @@ defmodule Pleroma.Emails.UserEmail do
         )
       )
       |> html_body(html_body)
-      |> text_body(HTML.strip_tags(html_body))
+      |> text_body(plain_text_body(html_body))
     end
   end
 
@@ -262,7 +330,10 @@ defmodule Pleroma.Emails.UserEmail do
           object = Pleroma.Object.normalize(notification.activity, fetch: false)
 
           if not is_nil(object) do
-            object = update_in(object.data["content"], &format_links/1)
+            object =
+              update_in(object.data["content"], fn content ->
+                object.data |> Pleroma.EventText.html(content) |> format_links()
+              end)
 
             %{
               data: notification,
@@ -394,7 +465,9 @@ defmodule Pleroma.Emails.UserEmail do
         )
       )
       |> html_body(html_body)
-      |> text_body(HTML.strip_tags(html_body))
+      |> text_body(plain_text_body(html_body))
     end
   end
 end
+
+# end of lib/pleroma/emails/user_email.ex

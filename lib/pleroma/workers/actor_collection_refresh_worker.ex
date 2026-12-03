@@ -30,6 +30,8 @@ defmodule Pleroma.Workers.ActorCollectionRefreshWorker do
       keys: [:ap_id, :kind, :collection]
     ]
 
+  import Ecto.Query
+
   alias Pleroma.Object.Fetcher
   alias Pleroma.Repo
   alias Pleroma.User
@@ -46,6 +48,8 @@ defmodule Pleroma.Workers.ActorCollectionRefreshWorker do
     "Object has been deleted"
   ]
   @collection_refresh_timeout_seconds 35
+  @collection_refresh_base_backoff_seconds 60
+  @collection_refresh_max_backoff_seconds 300
   @max_aggregate_feed_members 24
   @aggregate_member_timeout 8_000
 
@@ -114,11 +118,12 @@ defmodule Pleroma.Workers.ActorCollectionRefreshWorker do
        do: :ok
 
   defp ensure_current_collection(
-         %User{attributed_to_address: collection},
+         %User{actor_type: "Group", attributed_to_address: collection},
          "moderators",
          collection
-       ),
-       do: :ok
+       ) do
+    if moderators_collection_url?(collection), do: :ok, else: {:cancel, :stale_collection}
+  end
 
   defp ensure_current_collection(
          %User{actor_type: "Feed", following_address: collection},
@@ -129,6 +134,21 @@ defmodule Pleroma.Workers.ActorCollectionRefreshWorker do
 
   defp ensure_current_collection(%User{}, _kind, _collection),
     do: {:cancel, :stale_collection}
+
+  defp moderators_collection_url?(address) when is_binary(address) do
+    case URI.parse(address) do
+      %URI{scheme: scheme, host: host, path: path}
+      when scheme in ["http", "https"] and is_binary(host) and is_binary(path) ->
+        String.ends_with?(String.trim_trailing(path, "/"), "/moderators")
+
+      _ ->
+        false
+    end
+  rescue
+    URI.Error -> false
+  end
+
+  defp moderators_collection_url?(_address), do: false
 
   defp ensure_actor_unchanged(
          %User{updated_at: updated_at},
@@ -157,9 +177,42 @@ defmodule Pleroma.Workers.ActorCollectionRefreshWorker do
   end
 
   defp persist_collection(user, "featured", pinned_objects) when is_map(pinned_objects) do
-    user
-    |> Ecto.Changeset.change(pinned_objects: pinned_objects)
-    |> User.update_and_set_cache()
+    # Fetch outside the transaction, then recheck collection authority while
+    # holding the same user-row lock as concurrent pin and profile writers.
+    # Cache publication must happen only after this transaction commits.
+    result =
+      Repo.transaction(fn ->
+        current_user =
+          from(current in User, where: current.id == ^user.id, lock: "FOR UPDATE")
+          |> Repo.one()
+
+        with %User{} <- current_user,
+             :ok <- ensure_current_collection(current_user, "featured", user.featured_address),
+             :ok <- ensure_actor_unchanged(user, current_user) do
+          pins =
+            Map.new(pinned_objects, fn {id, fetched_at} ->
+              {id, Map.get(current_user.pinned_objects, id, fetched_at)}
+            end)
+
+          current_user
+          |> Ecto.Changeset.change(pinned_objects: pins)
+          |> Repo.update()
+          |> case do
+            {:ok, updated_user} -> updated_user
+            {:error, reason} -> Repo.rollback(reason)
+          end
+        else
+          nil -> Repo.rollback({:cancel, :actor_not_found})
+          reason -> Repo.rollback(reason)
+        end
+      end)
+
+    case result do
+      {:ok, updated_user} -> User.set_cache(updated_user)
+      {:error, {:cancel, _} = reason} -> reason
+      {:error, {:snooze, _} = reason} -> reason
+      {:error, reason} -> {:error, reason}
+    end
   end
 
   defp persist_collection(user, "moderators", moderator_count)
@@ -276,7 +329,18 @@ defmodule Pleroma.Workers.ActorCollectionRefreshWorker do
   defp effective_port(_scheme, port), do: port
 
   @impl Oban.Worker
-  def backoff(%Job{attempt: attempt}), do: min(300, 60 * max(attempt, 1))
+  def backoff(%Job{attempt: attempt}) do
+    maximum =
+      min(
+        @collection_refresh_max_backoff_seconds,
+        @collection_refresh_base_backoff_seconds * max(attempt, 1)
+      )
+
+    # Keep jitter within 20% of the existing delay so simultaneous failures
+    # spread out without increasing the worker's current retry ceiling.
+    minimum = maximum - div(maximum, 5)
+    minimum + :rand.uniform(maximum - minimum + 1) - 1
+  end
 
   @impl Oban.Worker
   def timeout(_job), do: :timer.seconds(@collection_refresh_timeout_seconds)

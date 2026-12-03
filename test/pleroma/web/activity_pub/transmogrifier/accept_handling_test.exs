@@ -6,6 +6,7 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.AcceptHandlingTest do
   use Pleroma.DataCase, async: true
 
   alias Pleroma.Activity
+  alias Pleroma.FollowingRelationship
   alias Pleroma.Object
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.Transmogrifier
@@ -72,6 +73,105 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.AcceptHandlingTest do
     assert followed.follower_count == 1
   end
 
+  @tag :xwiki_embedded_accept
+  test "it accepts XWiki's embedded Follow for an outstanding remote follow" do
+    follower = insert(:user)
+
+    followed_ap_id =
+      "http://xwiki-ref.test:80/xwiki/activitypub/Person/xwiki%253AXWiki.Alice"
+
+    followed =
+      insert(:user,
+        local: false,
+        is_locked: true,
+        nickname: "Alice@xwiki-ref.test",
+        ap_id: followed_ap_id
+      )
+
+    {:ok, _, _, follow_activity} = CommonAPI.follow(follower, followed)
+
+    accept_data =
+      File.read!("test/fixtures/mastodon-accept-activity.json")
+      |> Jason.decode!()
+      |> Map.merge(%{
+        "id" => followed_ap_id <> "/Accept/test-accept",
+        "actor" => followed_ap_id,
+        "nickname" => "alice",
+        "to" => [follower.ap_id],
+        "object" => %{
+          "@context" => ["https://www.w3.org/ns/activitystreams", "https://w3id.org/security/v1"],
+          "actor" => follower.ap_id,
+          "cc" => [],
+          "id" => follow_activity.data["id"],
+          "object" => followed_ap_id,
+          "to" => [followed_ap_id],
+          "type" => "Follow"
+        }
+      })
+
+    assert {:ok, %Activity{data: %{"object" => accepted_follow_id}}} =
+             Transmogrifier.handle_incoming(accept_data)
+
+    assert accepted_follow_id == follow_activity.data["id"]
+
+    assert %FollowingRelationship{state: :follow_accept} =
+             FollowingRelationship.get(follower, followed)
+  end
+
+  test "it correlates an Accept with an unknown reconstructed Follow IRI" do
+    follower = insert(:user)
+    followed = insert(:user, local: false, is_locked: true)
+
+    {:ok, _, _, follow_activity} = CommonAPI.follow(follower, followed)
+
+    reconstructed_follow_id = followed.ap_id <> "/activities/reconstructed-follow"
+
+    accept_data =
+      File.read!("test/fixtures/mastodon-accept-activity.json")
+      |> Jason.decode!()
+      |> Map.put("id", followed.ap_id <> "/activities/reconstructed-accept")
+      |> Map.put("actor", followed.ap_id)
+      |> Map.put("object", %{
+        "id" => reconstructed_follow_id,
+        "type" => "Follow",
+        "actor" => follower.ap_id,
+        "object" => followed.ap_id
+      })
+
+    assert {:ok, %Activity{data: %{"object" => accepted_follow_id}}} =
+             Transmogrifier.handle_incoming(accept_data)
+
+    assert accepted_follow_id == follow_activity.data["id"]
+
+    assert %FollowingRelationship{state: :follow_accept} =
+             FollowingRelationship.get(follower, followed)
+  end
+
+  test "it does not correlate a reconstructed Follow for a different signer" do
+    follower = insert(:user)
+    followed = insert(:user, local: false, is_locked: true)
+    stranger = insert(:user, local: false)
+
+    {:ok, _, _, _follow_activity} = CommonAPI.follow(follower, followed)
+
+    accept_data =
+      File.read!("test/fixtures/mastodon-accept-activity.json")
+      |> Jason.decode!()
+      |> Map.put("id", followed.ap_id <> "/activities/forged-reconstructed-accept")
+      |> Map.put("actor", stranger.ap_id)
+      |> Map.put("object", %{
+        "id" => followed.ap_id <> "/activities/reconstructed-follow",
+        "type" => "Follow",
+        "actor" => follower.ap_id,
+        "object" => followed.ap_id
+      })
+
+    assert {:error, _} = Transmogrifier.handle_incoming(accept_data)
+
+    assert %FollowingRelationship{state: :follow_pending} =
+             FollowingRelationship.get(follower, followed)
+  end
+
   test "it fails for incoming accepts which cannot be correlated" do
     follower = insert(:user)
     followed = insert(:user, is_locked: true)
@@ -89,6 +189,74 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.AcceptHandlingTest do
     follower = User.get_cached_by_id(follower.id)
 
     refute User.following?(follower, followed) == true
+  end
+
+  test "it accepts an actor document only for an outstanding local Follow to its signer" do
+    follower = insert(:user)
+    followed = insert(:user, local: false, is_locked: true)
+    {:ok, _, _, follow_activity} = CommonAPI.follow(follower, followed)
+
+    accept_data =
+      File.read!("test/fixtures/mastodon-accept-activity.json")
+      |> Jason.decode!()
+      |> Map.put("actor", followed.ap_id)
+      |> Map.put("object", %{"id" => follower.ap_id, "type" => "Person"})
+
+    assert {:ok, %Activity{data: %{"object" => follow_id}}} =
+             Transmogrifier.handle_incoming(accept_data)
+
+    assert follow_id == follow_activity.data["id"]
+
+    assert %FollowingRelationship{state: :follow_accept} =
+             FollowingRelationship.get(follower, followed)
+  end
+
+  test "it rejects an actor-document Accept from someone the local actor did not follow" do
+    follower = insert(:user)
+    followed = insert(:user, local: false, is_locked: true)
+    stranger = insert(:user, local: false)
+    {:ok, _, _, _follow_activity} = CommonAPI.follow(follower, followed)
+
+    accept_data =
+      File.read!("test/fixtures/mastodon-accept-activity.json")
+      |> Jason.decode!()
+      |> Map.put("actor", stranger.ap_id)
+      |> Map.put("object", %{"id" => follower.ap_id, "type" => "Person"})
+
+    assert {:error, _} = Transmogrifier.handle_incoming(accept_data)
+    refute FollowingRelationship.get(follower, stranger)
+
+    assert %FollowingRelationship{state: :follow_pending} =
+             FollowingRelationship.get(follower, followed)
+  end
+
+  test "a library owner's Accept activates the Library follow, not an owner follow" do
+    follower = insert(:user)
+    owner = insert(:user, local: false)
+
+    library =
+      insert(:user,
+        local: false,
+        is_locked: true,
+        actor_type: "Library",
+        attributed_to_address: owner.ap_id
+      )
+
+    {:ok, _, _, follow_activity} = CommonAPI.follow(follower, library)
+
+    accept_data =
+      File.read!("test/fixtures/mastodon-accept-activity.json")
+      |> Jason.decode!()
+      |> Map.put("id", owner.ap_id <> "/accepts/library-follow")
+      |> Map.put("actor", owner.ap_id)
+      |> Map.put("object", follow_activity.data["id"])
+
+    assert {:ok, %Activity{}} = Transmogrifier.handle_incoming(accept_data)
+
+    assert %FollowingRelationship{state: :follow_accept} =
+             FollowingRelationship.get(follower, library)
+
+    refute FollowingRelationship.get(follower, owner)
   end
 
   test "it works for incoming Mobilizon join accepts" do
@@ -116,3 +284,5 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.AcceptHandlingTest do
     assert join_activity.data["state"] == "accept"
   end
 end
+
+# end of test/pleroma/web/activity_pub/transmogrifier/accept_handling_test.exs

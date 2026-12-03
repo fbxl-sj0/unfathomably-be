@@ -30,12 +30,15 @@ defmodule Pleroma.ATProto.Publisher do
   alias Pleroma.Web.ActivityPub.Transmogrifier
 
   @post_collection "app.bsky.feed.post"
+  @public "https://www.w3.org/ns/activitystreams#Public"
+  @maximum_post_graphemes 300
+  @maximum_post_bytes 3_000
 
   @doc false
   def prepare_rich_text(data, fallback_urls \\ [])
 
   def prepare_rich_text(data, fallback_urls) when is_map(data) and is_list(fallback_urls) do
-    content = authored_text(data)
+    content = Pleroma.EventText.plain(data, authored_text(data))
 
     text =
       [content | Enum.filter(fallback_urls, &is_binary/1)]
@@ -53,9 +56,49 @@ defmodule Pleroma.ATProto.Publisher do
 
   def prepare_rich_text(_data, _fallback_urls), do: {"", []}
 
+  @doc false
+  def prepare_post_text(data, fallback_urls \\ [])
+
+  def prepare_post_text(data, fallback_urls) when is_map(data) and is_list(fallback_urls) do
+    prepare_post_text(data, fallback_urls, canonical_permalink(data))
+  end
+
+  def prepare_post_text(_data, _fallback_urls), do: {:error, :atproto_invalid_text}
+
+  defp prepare_post_text(data, fallback_urls, permalink) do
+    {text, facets} = prepare_rich_text(data, fallback_urls)
+
+    cond do
+      not String.valid?(text) ->
+        {:error, :atproto_invalid_text}
+
+      String.length(text) <= @maximum_post_graphemes and
+          byte_size(text) <= @maximum_post_bytes ->
+        {:ok, text, facets}
+
+      true ->
+        text = bounded_post_text(text, permalink)
+        {text, facets} = RichText.outbound(text, [])
+        {:ok, text, facets}
+    end
+  end
+
+  @doc false
+  def exportable_post?(data) when is_map(data) do
+    recipients = List.wrap(data["to"]) ++ List.wrap(data["cc"])
+
+    data["type"] != "ChatMessage" and data["localOnly"] != true and
+      data["unfathomably:atproto_export"] != false and @public in recipients and
+      Pleroma.Web.ActivityPub.Visibility.is_public?(%Object{data: data})
+  end
+
+  def exportable_post?(_data), do: false
+
   def publish(%Activity{} = activity) do
-    with %User{} = actor <- User.get_cached_by_ap_id(activity.data["actor"]),
+    with %User{id: id} when not is_nil(id) <- User.get_cached_by_ap_id(activity.data["actor"]),
+         %User{} = actor <- User.get_by_id(id),
          true <- actor.local,
+         true <- actor.is_active or activity.data["type"] in ["Delete", "Undo", "Update"],
          false <- Identities.mirror?(actor),
          false <- Pleroma.Nostr.Identity.mirror?(actor),
          false <- Pleroma.Diaspora.Identities.mirror?(actor),
@@ -88,7 +131,7 @@ defmodule Pleroma.ATProto.Publisher do
 
       nil ->
         with %Object{} = object <- Object.normalize(activity, fetch: false),
-             false <- object.data["type"] == "ChatMessage",
+             true <- exportable_post?(object.data),
              {:ok, response, session, record} <-
                create_post_record(actor, object, activity) do
           retain_local_record(
@@ -111,8 +154,23 @@ defmodule Pleroma.ATProto.Publisher do
     target = object_id(activity.data["object"])
 
     with %Record{local: true} = existing <- Store.get_by_ap_object_id(target),
-         %Object{} = object <- Object.normalize(activity, fetch: false),
-         {:ok, response, session, record} <- update_post_record(actor, existing, object) do
+         %Object{} = object <- Object.normalize(activity, fetch: false) do
+      # A retained AT record is an independent public artifact. Losing the
+      # object's export grant requires withdrawal, never another public edit.
+      # Disabled owners may finish cleanup but cannot publish new public data.
+      cond do
+        not exportable_post?(object.data) -> delete_record(actor, existing)
+        actor.is_active -> publish_public_update(actor, existing, object, activity)
+        true -> :ok
+      end
+    else
+      nil -> :ok
+      error -> error
+    end
+  end
+
+  defp publish_public_update(actor, existing, object, activity) do
+    with {:ok, response, session, record} <- update_post_record(actor, existing, object) do
       retain_local_record(
         response,
         session,
@@ -121,9 +179,6 @@ defmodule Pleroma.ATProto.Publisher do
         activity,
         object.data["id"]
       )
-    else
-      nil -> :ok
-      error -> error
     end
   end
 
@@ -207,10 +262,14 @@ defmodule Pleroma.ATProto.Publisher do
   defp post_record(object, session) do
     attachments = object.data |> Map.get("attachment", []) |> List.wrap()
 
-    with {:ok, media_embed, fallback_urls} <- Blobs.prepare(attachments, session),
-         {text, facets} <- prepare_rich_text(object.data, fallback_urls),
-         true <- String.valid?(text),
-         true <- String.length(text) <= 300 and byte_size(text) <= 3_000 do
+    with {:ok, reply} <- reply_target(object.data["inReplyTo"]),
+         {:ok, media_embed, fallback_urls} <- Blobs.prepare(attachments, session),
+         {:ok, text, facets} <-
+           prepare_post_text(
+             object.data,
+             fallback_urls ++ reply_urls(reply),
+             reply_permalink(reply, object.data)
+           ) do
       record = %{
         "$type" => @post_collection,
         "text" => text,
@@ -219,13 +278,35 @@ defmodule Pleroma.ATProto.Publisher do
 
       record = if facets == [], do: record, else: Map.put(record, "facets", facets)
 
-      with {:ok, record} <- maybe_put_reply(record, object.data["inReplyTo"]) do
+      with {:ok, record} <- maybe_put_reply(record, reply) do
         {:ok, record |> maybe_put_embed(object) |> merge_media_embed(media_embed)}
       end
-    else
-      _ -> {:error, :atproto_text_too_long}
     end
   end
+
+  defp bounded_post_text(text, permalink) when is_binary(permalink) do
+    suffix = "\n\n" <> permalink
+    available = max(@maximum_post_graphemes - String.length(suffix) - 3, 0)
+
+    text
+    |> String.slice(0, available)
+    |> String.trim_trailing()
+    |> Kernel.<>("..." <> suffix)
+    |> String.slice(0, @maximum_post_graphemes)
+  end
+
+  defp bounded_post_text(text, _permalink) do
+    text
+    |> String.slice(0, @maximum_post_graphemes - 3)
+    |> String.trim_trailing()
+    |> Kernel.<>("...")
+  end
+
+  defp canonical_permalink(%{"id" => "https://" <> _rest = id})
+       when byte_size(id) <= 2_048,
+       do: id
+
+  defp canonical_permalink(_data), do: nil
 
   # Local plain-text source retains authored spacing around formatter-generated
   # mention markup. Other source formats keep the existing sanitized HTML
@@ -245,23 +326,53 @@ defmodule Pleroma.ATProto.Publisher do
     |> String.trim()
   end
 
-  defp maybe_put_reply(record, parent_id) when is_binary(parent_id) do
-    case Store.get_by_ap_object_id(parent_id) do
+  defp reply_target(parent_id) when is_binary(parent_id) do
+    case target_record(parent_id) do
       %Record{} = parent ->
-        root = reply_root(parent) || strong_reference(parent)
-
-        {:ok,
-         Map.put(record, "reply", %{
-           "root" => root,
-           "parent" => strong_reference(parent)
-         })}
+        {:ok, {:mapped, parent}}
 
       nil ->
-        {:error, :atproto_reply_target_not_mapped}
+        # A remote ActivityPub parent cannot acquire an AT record merely by
+        # retrying our export. Keep its URL so the standalone post has context.
+        if String.starts_with?(parent_id, "https://") and byte_size(parent_id) <= 280 and
+             not local_reply_parent?(parent_id) do
+          {:ok, {:external, parent_id}}
+        else
+          {:error, :atproto_reply_target_not_mapped}
+        end
     end
   end
 
-  defp maybe_put_reply(record, _parent_id), do: {:ok, record}
+  defp reply_target(_parent_id), do: {:ok, nil}
+
+  defp local_reply_parent?(parent_id) do
+    String.starts_with?(parent_id, Pleroma.Web.Endpoint.url() <> "/") or
+      case Object.get_by_ap_id(parent_id) do
+        %Object{data: %{"actor" => actor_id}} when is_binary(actor_id) ->
+          match?(%User{local: true}, User.get_cached_by_ap_id(actor_id))
+
+        _ ->
+          false
+      end
+  end
+
+  defp reply_urls({:external, url}), do: [url]
+  defp reply_urls(_reply), do: []
+
+  defp reply_permalink({:external, url}, _data), do: url
+  defp reply_permalink(_reply, data), do: canonical_permalink(data)
+
+  defp maybe_put_reply(record, {:mapped, parent}) do
+    root = reply_root(parent) || strong_reference(parent)
+
+    {:ok,
+     Map.put(record, "reply", %{
+       "root" => root,
+       "parent" => strong_reference(parent)
+     })}
+  end
+
+  defp maybe_put_reply(record, _reply), do: {:ok, record}
 
   defp maybe_put_embed(record, %Object{data: %{"quoteUrl" => quote_url}})
        when is_binary(quote_url) do
@@ -338,7 +449,8 @@ defmodule Pleroma.ATProto.Publisher do
 
   defp update_post_record(actor, %Record{} = existing, object) do
     Links.with_session(actor, fn session ->
-      with {:ok, record} <- post_record(object, session),
+      with true <- existing.author_did == session.did,
+           {:ok, record} <- post_record(object, session),
            {:ok, response} <-
              Client.put_record(
                session.pds_url,
@@ -349,6 +461,9 @@ defmodule Pleroma.ATProto.Publisher do
                record
              ) do
         {:ok, response, session, record}
+      else
+        false -> {:error, :atproto_record_owner_mismatch}
+        error -> error
       end
     end)
   end
@@ -403,14 +518,20 @@ defmodule Pleroma.ATProto.Publisher do
 
   defp delete_record(actor, record) do
     result =
-      Links.with_session(actor, fn session ->
-        Client.delete_record(
-          session.pds_url,
-          session.authorization,
-          session.did,
-          record.collection,
-          record.rkey
-        )
+      Links.with_cleanup_session(actor, fn session ->
+        # Local mapping alone is not ownership of this provider repository.
+        # Denial must preserve the mapping as well as the remote record.
+        if record.author_did == session.did do
+          Client.delete_record(
+            session.pds_url,
+            session.authorization,
+            session.did,
+            record.collection,
+            record.rkey
+          )
+        else
+          {:error, :atproto_record_owner_mismatch}
+        end
       end)
 
     case result do

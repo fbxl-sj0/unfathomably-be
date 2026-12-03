@@ -7,10 +7,57 @@ defmodule Pleroma.Web.ActivityPub.MRFTest do
   use Pleroma.Tests.Helpers
   alias Pleroma.Web.ActivityPub.MRF
 
+  describe "filter/2 recipient collections" do
+    test "normalizes sparse numeric-key objects at the activity and object levels" do
+      message = %{
+        "to" => %{
+          "2" => "https://remote.example/users/second",
+          "0" => "https://remote.example/users/first"
+        },
+        "cc" => %{
+          "3" => "https://remote.example/users/fourth",
+          "1" => "https://remote.example/users/third"
+        },
+        "object" => %{
+          "bcc" => %{
+            "2" => "https://remote.example/users/private-second",
+            "0" => "https://remote.example/users/private-first"
+          }
+        }
+      }
+
+      assert {:ok, normalized} = MRF.filter([], message)
+
+      assert normalized["to"] == [
+               "https://remote.example/users/first",
+               "https://remote.example/users/second"
+             ]
+
+      assert normalized["cc"] == [
+               "https://remote.example/users/third",
+               "https://remote.example/users/fourth"
+             ]
+
+      assert normalized["object"]["bcc"] == [
+               "https://remote.example/users/private-first",
+               "https://remote.example/users/private-second"
+             ]
+    end
+
+    test "preserves ordinary link objects and maps with mixed keys" do
+      message = %{
+        "to" => %{"id" => "https://remote.example/users/recipient"},
+        "cc" => %{"0" => "https://remote.example/users/first", "type" => "Person"}
+      }
+
+      assert {:ok, ^message} = MRF.filter([], message)
+    end
+  end
+
   test "subdomains_regex/1" do
     assert_regexes_equal(MRF.subdomains_regex(["unsafe.tld", "*.unsafe.tld"]), [
-      ~r/^unsafe.tld$/i,
-      ~r/^(.*\.)*unsafe.tld$/i
+      ~r/^unsafe\.tld$/i,
+      ~r/^(.*\.)?unsafe\.tld$/i
     ])
   end
 
@@ -18,7 +65,7 @@ defmodule Pleroma.Web.ActivityPub.MRFTest do
     test "common domains" do
       regexes = MRF.subdomains_regex(["unsafe.tld", "unsafe2.tld"])
 
-      assert_regexes_equal(regexes, [~r/^unsafe.tld$/i, ~r/^unsafe2.tld$/i])
+      assert_regexes_equal(regexes, [~r/^unsafe\.tld$/i, ~r/^unsafe2\.tld$/i])
 
       assert MRF.subdomain_match?(regexes, "unsafe.tld")
       assert MRF.subdomain_match?(regexes, "unsafe2.tld")
@@ -29,7 +76,7 @@ defmodule Pleroma.Web.ActivityPub.MRFTest do
     test "wildcard domains with one subdomain" do
       regexes = MRF.subdomains_regex(["*.unsafe.tld"])
 
-      assert_regexes_equal(regexes, [~r/^(.*\.)*unsafe.tld$/i])
+      assert_regexes_equal(regexes, [~r/^(.*\.)?unsafe\.tld$/i])
 
       assert MRF.subdomain_match?(regexes, "unsafe.tld")
       assert MRF.subdomain_match?(regexes, "sub.unsafe.tld")
@@ -40,7 +87,7 @@ defmodule Pleroma.Web.ActivityPub.MRFTest do
     test "wildcard domains with two subdomains" do
       regexes = MRF.subdomains_regex(["*.unsafe.tld"])
 
-      assert_regexes_equal(regexes, [~r/^(.*\.)*unsafe.tld$/i])
+      assert_regexes_equal(regexes, [~r/^(.*\.)?unsafe\.tld$/i])
 
       assert MRF.subdomain_match?(regexes, "unsafe.tld")
       assert MRF.subdomain_match?(regexes, "sub.sub.unsafe.tld")
@@ -51,7 +98,7 @@ defmodule Pleroma.Web.ActivityPub.MRFTest do
     test "matches are case-insensitive" do
       regexes = MRF.subdomains_regex(["UnSafe.TLD", "UnSAFE2.Tld"])
 
-      assert_regexes_equal(regexes, [~r/^UnSafe.TLD$/i, ~r/^UnSAFE2.Tld$/i])
+      assert_regexes_equal(regexes, [~r/^UnSafe\.TLD$/i, ~r/^UnSAFE2\.Tld$/i])
 
       assert MRF.subdomain_match?(regexes, "UNSAFE.TLD")
       assert MRF.subdomain_match?(regexes, "UNSAFE2.TLD")
@@ -60,6 +107,20 @@ defmodule Pleroma.Web.ActivityPub.MRFTest do
 
       refute MRF.subdomain_match?(regexes, "EXAMPLE.COM")
       refute MRF.subdomain_match?(regexes, "example.com")
+    end
+
+    test "domain syntax stays literal except for the leading wildcard" do
+      regexes = MRF.subdomains_regex(["unsafe.tld", "*.other.tld"])
+
+      refute MRF.subdomain_match?(regexes, "unsafextld")
+      refute MRF.subdomain_match?(regexes, "otherxtld")
+      refute MRF.subdomain_match?(regexes, "sub.otherxtld")
+
+      malformed = MRF.subdomains_regex(["*unsafe.tld", "bad(.tld"])
+
+      refute MRF.subdomain_match?(malformed, "unsafe.tld")
+      refute MRF.subdomain_match?(malformed, "sub.unsafe.tld")
+      refute MRF.subdomain_match?(malformed, "bad.tld")
     end
   end
 
@@ -76,6 +137,32 @@ defmodule Pleroma.Web.ActivityPub.MRFTest do
       expected = ["some.tld", "other.tld"]
 
       assert MRF.instance_list_from_tuples(list) == expected
+    end
+  end
+
+  describe "instance_filter/0" do
+    test "applies accept and reject lists only when SimplePolicy is active" do
+      clear_config([:mrf, :policies], [Pleroma.Web.ActivityPub.MRF.SimplePolicy])
+      clear_config([:mrf_simple, :reject], [{"*.blocked.example", "operator block"}])
+      clear_config([:mrf_simple, :accept], [{"friends.example", "trusted peer"}])
+
+      allowed? = MRF.instance_filter()
+
+      refute allowed?.("blocked.example")
+      refute allowed?.("sub.blocked.example")
+      assert allowed?.("friends.example")
+      refute allowed?.("unknown.example")
+      refute allowed?.(nil)
+    end
+
+    test "does not apply inactive SimplePolicy lists" do
+      clear_config([:mrf, :policies], [])
+      clear_config([:mrf_simple, :reject], [{"blocked.example", "operator block"}])
+      clear_config([:mrf_simple, :accept], [{"friends.example", "trusted peer"}])
+
+      assert MRF.instance_allowed?("blocked.example")
+      assert MRF.instance_allowed?("unknown.example")
+      refute MRF.instance_allowed?(nil)
     end
   end
 

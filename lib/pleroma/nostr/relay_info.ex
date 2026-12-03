@@ -124,8 +124,17 @@ defmodule Pleroma.Nostr.RelayInfo do
   defp positive_integer(value) when is_integer(value) and value > 0, do: value
   defp positive_integer(_value), do: nil
 
-  defp bounded_string(value, maximum) when is_binary(value),
-    do: binary_part(value, 0, min(byte_size(value), maximum))
+  defp bounded_string(value, maximum) when is_binary(value) do
+    prefix = binary_part(value, 0, min(byte_size(value), maximum))
+
+    # Relay metadata is JSON text. A byte limit can split the final UTF-8
+    # character, so keep the complete prefix without exceeding that limit.
+    case :unicode.characters_to_binary(prefix, :utf8, :utf8) do
+      text when is_binary(text) -> text
+      {:incomplete, text, _suffix} -> text
+      {:error, _text, _suffix} -> nil
+    end
+  end
 
   defp bounded_string(_value, _maximum), do: nil
 

@@ -2,6 +2,10 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: following_relationship.ex, Unfathomably follow relationship state.
+# FollowingRelationship owns follow state, counters and relationship queries.
+# Pending request claims belong to the caller's SQL transaction; this module
+# does not construct or deliver ActivityPub response activities.
 defmodule Pleroma.FollowingRelationship do
   use Ecto.Schema
 
@@ -56,6 +60,25 @@ defmodule Pleroma.FollowingRelationship do
     |> Repo.one()
   end
 
+  @doc false
+  def lock_pending_request(%User{} = follower, %User{} = following) do
+    unless Repo.in_transaction?() do
+      raise ArgumentError, "pending follow requests must be claimed inside a transaction"
+    end
+
+    # PostgreSQL rechecks this predicate after waiting for a concurrent update.
+    # An approval that won the row lock must not become a stale rejection.
+    __MODULE__
+    |> where(
+      [relationship],
+      relationship.follower_id == ^follower.id and
+        relationship.following_id == ^following.id and
+        relationship.state == :follow_pending
+    )
+    |> lock("FOR UPDATE")
+    |> Repo.one()
+  end
+
   def update(follower, following, :follow_reject), do: unfollow(follower, following)
 
   def update(%User{} = follower, %User{} = following, state) do
@@ -84,32 +107,112 @@ defmodule Pleroma.FollowingRelationship do
   end
 
   def unfollow(%User{} = follower, %User{} = following) do
-    case get(follower, following) do
-      %__MODULE__{} = following_relationship ->
-        with {:ok, _following_relationship} <- Repo.delete(following_relationship) do
-          after_update(:unfollow, follower, following)
-        end
-
-      _ ->
-        {:ok, nil}
-    end
+    # Delete and claim the transition in one statement. A concurrent remover
+    # must not delete a stale struct or refresh counters for an absent row.
+    __MODULE__
+    |> where(follower_id: ^follower.id, following_id: ^following.id)
+    |> Repo.delete_all()
+    |> after_conditional_update(:unfollow, follower, following)
   end
 
-  defp after_update(state, %User{} = follower, %User{} = following) do
+  @doc """
+  Accept the same pending request selected by a reconciliation snapshot.
+
+  The database rechecks the state after waiting for concurrent updates.
+  A cancellation or replacement must not be recreated by delayed repair.
+  """
+  def accept_if_pending(
+        %User{} = follower,
+        %User{} = following,
+        %__MODULE__{id: id}
+      )
+      when is_integer(id) do
+    changed_at = NaiveDateTime.utc_now() |> NaiveDateTime.truncate(:second)
+
+    __MODULE__
+    |> where(
+      [relationship],
+      relationship.id == ^id and relationship.follower_id == ^follower.id and
+        relationship.following_id == ^following.id and
+        relationship.state == :follow_pending
+    )
+    |> Repo.update_all(set: [state: :follow_accept, updated_at: changed_at])
+    |> after_conditional_update(:follow_accept, follower, following)
+  end
+
+  @doc """
+  Remove only the same accepted relationship last changed before the cutoff.
+
+  Compare-and-delete preserves a replacement, a recent acceptance, and a state
+  transition that wins a concurrent row lock. Counters and cache invalidation
+  run only when a row was actually removed.
+  """
+  def unfollow_if_stale(
+        %User{} = follower,
+        %User{} = following,
+        %__MODULE__{id: id},
+        %NaiveDateTime{} = cutoff
+      )
+      when is_integer(id) do
+    __MODULE__
+    |> where(
+      [relationship],
+      relationship.id == ^id and relationship.follower_id == ^follower.id and
+        relationship.following_id == ^following.id and
+        relationship.state == :follow_accept and relationship.updated_at <= ^cutoff
+    )
+    |> Repo.delete_all()
+    |> after_conditional_update(:unfollow, follower, following)
+  end
+
+  defp after_conditional_update({1, _}, state, follower, following) do
+    after_update(state, follower, following)
+  end
+
+  defp after_conditional_update({0, _}, _state, _follower, _following), do: {:ok, nil}
+
+  defp after_update(_requested_state, %User{} = follower, %User{} = following) do
     User.invalidate_cache(follower)
     User.invalidate_cache(following)
     User.invalidate_following_cache(follower)
+    # A conflict-safe duplicate insert may not have changed the stored state.
+    # Discovery and local events must not pretend a pending row was accepted.
+    state = persisted_state(follower, following)
     maybe_refresh_remote_instance(state, follower, following)
 
     with {:ok, following} <- User.update_follower_count(following),
          {:ok, follower} <- User.update_following_count(follower) do
+      follower_id = follower.id
+      following_id = following.id
+
+      Repo.after_commit_stream({:follow_relationship, follower_id, following_id}, fn ->
+        stream_current_relationship(follower_id, following_id)
+      end)
+
+      {:ok, follower, following}
+    end
+  end
+
+  defp persisted_state(follower, following) do
+    case get(follower, following) do
+      %__MODULE__{state: state} -> state
+      nil -> :unfollow
+    end
+  end
+
+  defp stream_current_relationship(follower_id, following_id) do
+    # The final transaction may update profiles, change the relationship again,
+    # or delete one actor. Reload after cache effects instead of broadcasting a
+    # captured intermediate User struct to local or clustered WebSocket clients.
+    with %User{} = follower <- User.get_by_id(follower_id),
+         %User{} = following <- User.get_by_id(following_id) do
       Pleroma.Web.Streamer.stream("follow_relationship", %{
-        state: state,
+        state: persisted_state(follower, following),
         following: following,
         follower: follower
       })
-
-      {:ok, follower, following}
+    else
+      nil -> :ok
     end
   end
 
@@ -173,14 +276,20 @@ defmodule Pleroma.FollowingRelationship do
   end
 
   def get_follow_requests(%User{id: id}, params \\ %{}) do
+    follow_requests_query([id])
+    |> select([r, f], f)
+    |> Pagination.fetch_paginated(params, :keyset, :requesting_user)
+  end
+
+  # Share request visibility with batched group-card bookkeeping. Callers
+  # choose the projection; inactive and dormant requesters stay excluded.
+  def follow_requests_query(group_ids) when is_list(group_ids) do
     __MODULE__
     |> join(:inner, [r], f in assoc(r, :follower), as: :requesting_user)
     |> where([r], r.state == ^:follow_pending)
-    |> where([r], r.following_id == ^id)
+    |> where([r], r.following_id in ^group_ids)
     |> where([r, f], f.is_active == true)
     |> without_dormant_remote_user()
-    |> select([r, f], f)
-    |> Pagination.fetch_paginated(params, :keyset, :requesting_user)
   end
 
   def get_outgoing_follow_requests(%User{id: id}, params \\ %{}) do
@@ -227,6 +336,25 @@ defmodule Pleroma.FollowingRelationship do
     else
       [user.follower_address | following]
     end
+  end
+
+  @doc "Returns addresses with internal actor dependencies for the following cache."
+  def following_cache_projection(%User{} = user) do
+    # Read dependencies before addresses. A committed deletion between these
+    # queries may leave extra dependencies, never an untracked stale address.
+    # Include dormant peers: their address can be absent now but a later actor
+    # refresh must still invalidate the projection when that origin changes.
+    actor_ap_ids =
+      __MODULE__
+      |> join(:inner, [r], actor in User, on: r.following_id == actor.id)
+      |> where([r], r.follower_id == ^user.id and r.state == ^:follow_accept)
+      |> select([_r, actor], actor.ap_id)
+      |> Repo.all()
+
+    %{
+      addresses: following(user),
+      actor_ap_ids: Enum.uniq([user.ap_id | actor_ap_ids])
+    }
   end
 
   def move_following(origin, target) do
@@ -297,11 +425,14 @@ defmodule Pleroma.FollowingRelationship do
         # Materialize the followed-actor exception once. A plain subselect can
         # be costed per actor rescan and make notifications scan the user table.
         """
-        NOT (ap_id_host(?) = ANY(?)) OR
+        NOT (ap_id_host(?) = ANY(?) OR
+          COALESCE(split_part(lower(?), '@', 2), '') = ANY(?)) OR
           ? = ANY(ARRAY(SELECT ap_id FROM users AS u INNER JOIN following_relationships AS fr
             ON u.id = fr.following_id WHERE fr.follower_id = ? AND fr.state = ?))
         """,
         user_actor.ap_id,
+        ^domain_blocks,
+        user_actor.nickname,
         ^domain_blocks,
         user_actor.ap_id,
         ^User.binary_id(user.id),
@@ -369,3 +500,5 @@ defmodule Pleroma.FollowingRelationship do
     |> Repo.all()
   end
 end
+
+# End of following_relationship.ex.

@@ -2,6 +2,12 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably BE
+# File: util_controller.ex
+# Purpose: Serve client compatibility and account utility endpoints.
+# Responsibilities: Validate requests and render utility API responses.
+# This file does not own account persistence or federation delivery.
+
 defmodule Pleroma.Web.TwitterAPI.UtilController do
   use Pleroma.Web, :controller
 
@@ -50,6 +56,19 @@ defmodule Pleroma.Web.TwitterAPI.UtilController do
     %{scopes: ["read:accounts"]}
     when action in [
            :list_aliases
+         ]
+  )
+
+  plug(
+    Pleroma.Web.Plugs.SensitiveReauthentication,
+    []
+    when action in [
+           :change_email,
+           :change_password,
+           :delete_account,
+           :disable_account,
+           :move_account,
+           :restart_move_account
          ]
   )
 
@@ -240,9 +259,6 @@ defmodule Pleroma.Web.TwitterAPI.UtilController do
           {:error, changeset} ->
             {_, {error, _}} = Enum.at(changeset.errors, 0)
             json(conn, %{error: "Email #{error}."})
-
-          _ ->
-            json(conn, %{error: "Unable to change email."})
         end
 
       {:error, msg} ->
@@ -294,8 +310,25 @@ defmodule Pleroma.Web.TwitterAPI.UtilController do
             |> put_status(429)
             |> json(%{error: "You are within cooldown period."})
 
+          {:error, :invalid_move_target} ->
+            conn
+            |> put_status(422)
+            |> json(%{error: "The source and target accounts must be different."})
+
+          {:error, "Target account must have the origin in `alsoKnownAs`"} ->
+            conn
+            |> put_status(422)
+            |> json(%{error: "The target account must list this account as an alias."})
+
           {:error, error} ->
-            json(conn, %{error: error})
+            :logger.error("Account migration failed for user ~p (reason type ~p)", [
+              user.id,
+              move_error_type(error)
+            ])
+
+            conn
+            |> put_status(500)
+            |> json(%{error: "Account migration failed."})
         end
 
       {:error, msg} ->
@@ -325,10 +358,30 @@ defmodule Pleroma.Web.TwitterAPI.UtilController do
             |> put_status(404)
             |> json(%{error: "Target account not found."})
 
-          {:error, error} ->
+          {:error, :local_account_required} ->
             conn
             |> put_status(400)
-            |> json(%{error: move_error_message(error)})
+            |> json(%{error: "Only local accounts can restart a migration."})
+
+          {:error, :invalid_move_target} ->
+            conn
+            |> put_status(422)
+            |> json(%{error: "The saved migration target is invalid."})
+
+          {:error, "Target account must have the origin in `alsoKnownAs`"} ->
+            conn
+            |> put_status(422)
+            |> json(%{error: "The target account must list this account as an alias."})
+
+          {:error, error} ->
+            :logger.error("Account migration restart failed for user ~p (reason type ~p)", [
+              user.id,
+              move_error_type(error)
+            ])
+
+            conn
+            |> put_status(500)
+            |> json(%{error: "Account migration restart failed."})
         end
 
       {:error, msg} ->
@@ -338,9 +391,10 @@ defmodule Pleroma.Web.TwitterAPI.UtilController do
     end
   end
 
-  defp move_error_message(error) when is_binary(error), do: error
-  defp move_error_message(error) when is_atom(error), do: Atom.to_string(error)
-  defp move_error_message(error), do: inspect(error)
+  defp move_error_type(%{__struct__: module}), do: module
+  defp move_error_type({tag, _}) when is_atom(tag), do: tag
+  defp move_error_type(reason) when is_atom(reason), do: reason
+  defp move_error_type(_), do: :unknown
 
   defp within_cooldown?(%{last_move_at: nil}), do: false
 
@@ -445,3 +499,5 @@ defmodule Pleroma.Web.TwitterAPI.UtilController do
     |> json(info)
   end
 end
+
+# end of util_controller.ex

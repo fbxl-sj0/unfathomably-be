@@ -24,7 +24,7 @@ defmodule Mix.Tasks.Pleroma.Search.Meilisearch do
 
     # The ranking rule syntax was changed but nothing about that is mentioned in the changelog
     if not Version.match?(meili_version, ">= 0.25.0") do
-      raise "Meilisearch <0.24.0 not supported"
+      raise "Meilisearch <0.25.0 not supported"
     end
 
     {:ok, _} =
@@ -46,6 +46,17 @@ defmodule Mix.Tasks.Pleroma.Search.Meilisearch do
         "/indexes/objects/settings/searchable-attributes",
         [
           "content"
+        ]
+      )
+
+    {:ok, _} =
+      meili_put(
+        "/indexes/objects/settings/filterable-attributes",
+        [
+          "is_reply",
+          "sensitive",
+          "has_media",
+          "has_poll"
         ]
       )
 
@@ -91,13 +102,7 @@ defmodule Mix.Tasks.Pleroma.Search.Meilisearch do
               objects
             )
 
-          with {:ok, res} <- result do
-            if not Map.has_key?(res, "uid") do
-              IO.puts("\nFailed to index: #{inspect(result)}")
-            end
-          else
-            e -> IO.puts("\nFailed to index due to network error: #{inspect(e)}")
-          end
+          ensure_index_batch_queued!(result)
         end)
         |> Stream.run()
       end,
@@ -142,4 +147,26 @@ defmodule Mix.Tasks.Pleroma.Search.Meilisearch do
     IO.puts("Number of entries: #{result["numberOfDocuments"]}")
     IO.puts("Indexing? #{result["isIndexing"]}")
   end
+
+  @doc false
+  def ensure_index_batch_queued!(result) do
+    unless index_batch_queued?(result) do
+      raise "Meilisearch did not enqueue an index batch: #{inspect(result)}"
+    end
+
+    :ok
+  end
+
+  # Meilisearch renamed the task identifier from uid to taskUid. An enqueued
+  # receipt confirms acceptance, not completion of the asynchronous task.
+  defp index_batch_queued?({:ok, %{"status" => "enqueued", "taskUid" => uid}})
+       when is_integer(uid) and uid >= 0,
+       do: true
+
+  defp index_batch_queued?({:ok, %{"uid" => uid} = response})
+       when is_integer(uid) and uid >= 0 do
+    not Map.has_key?(response, "status") or response["status"] == "enqueued"
+  end
+
+  defp index_batch_queued?(_result), do: false
 end

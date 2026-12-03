@@ -39,8 +39,8 @@ NGINX_IMAGE="${VERVIS_NGINX_IMAGE:-nginx:1.29-alpine}"
 MAIL_IMAGE="${VERVIS_MAIL_IMAGE:-axllent/mailpit:latest}"
 SMOKE_IMAGE="${UNFATHOMABLY_SMOKE_IMAGE:-unfathomably-elixir-smoke:otp29}"
 PLAYWRIGHT_VERSION="${VERVIS_PLAYWRIGHT_VERSION:-1.62.1}"
-NODE_IMAGE="${VERVIS_NODE_IMAGE:-node:24-bookworm-slim}"
-PREFIX="${VERVIS_SMOKE_PREFIX:-unfathomably-vervis-smoke}-$$"
+NODE_IMAGE="${VERVIS_NODE_IMAGE:-node:26.12.1-bookworm-slim}"
+PREFIX="${VERVIS_SMOKE_PREFIX:-${SMOKE_PREFIX:-unfathomably-vervis-smoke}}-$$"
 NETWORK="$PREFIX"
 WORK_DIR="${VERVIS_WORK_DIR:-/tmp/$PREFIX}"
 VERVIS_HOST="vervis-ref.test"
@@ -63,8 +63,17 @@ log() {
 }
 
 cleanup() {
+    local status="$?"
+
+    # Preserve the failing stock peer as well as BE state when the matrix
+    # requests diagnostics. Normal disposable runs still remove their volumes.
+    if [ "${KEEP_CONTAINERS:-0}" = "1" ]; then
+        printf '\nKEEP_CONTAINERS=1, retaining Vervis stack at %s\n' "$WORK_DIR" >&2
+        return "$status"
+    fi
+
     native_workflow_cleanup_frontend "$FE_WEB"
-    docker rm -f \
+    docker rm -f -v \
         "$BE_PROXY" "$BE_WEB" "$BE_DB" \
         "$VERVIS_PROXY" "$VERVIS_WEB" "$VERVIS_DB" "$VERVIS_MAIL" \
         >/dev/null 2>&1 || true
@@ -80,10 +89,27 @@ cleanup() {
 
 fail() {
     printf 'FAIL: %s\n' "$*" >&2
-    printf '%s\n' '=== Unfathomably log ===' >&2
-    docker logs "$BE_WEB" 2>&1 | tail -n 300 >&2 || true
-    printf '%s\n' '=== Vervis log ===' >&2
-    docker logs "$VERVIS_WEB" 2>&1 | tail -n 300 >&2 || true
+
+    if docker inspect "$BE_WEB" >/dev/null 2>&1; then
+        printf '%s\n' '=== Unfathomably container log ===' >&2
+        docker logs "$BE_WEB" 2>&1 | tail -n 300 >&2 || true
+    fi
+
+    if [ -f "$BE_LOG" ]; then
+        printf '%s\n' '=== Unfathomably one-shot log ===' >&2
+        tail -n 300 "$BE_LOG" >&2 || true
+    fi
+
+    if docker inspect "$VERVIS_WEB" >/dev/null 2>&1; then
+        printf '%s\n' '=== Vervis container log ===' >&2
+        docker logs "$VERVIS_WEB" 2>&1 | tail -n 300 >&2 || true
+    fi
+
+    if [ -f "$VERVIS_LOG" ]; then
+        printf '%s\n' '=== Vervis one-shot log ===' >&2
+        tail -n 300 "$VERVIS_LOG" >&2 || true
+    fi
+
     exit 1
 }
 
@@ -93,13 +119,27 @@ wait_postgres() {
     local database="$3"
 
     for _ in $(seq 1 90); do
-        if docker exec "$container" pg_isready -U "$user" -d "$database" >/dev/null 2>&1; then
+        if docker exec "$container" pg_isready -h 127.0.0.1 -p 5432 -U "$user" -d "$database" >/dev/null 2>&1; then
             return 0
         fi
         sleep 1
     done
 
     fail "PostgreSQL did not become ready in $container"
+}
+
+generate_ca_certificate() {
+    # Strict X.509 clients require an explicit certificate-signing usage on
+    # the trust anchor. Do not rely on the host's openssl.cnf defaults.
+    openssl genrsa -out "$WORK_DIR/tls/ca.key" 2048 >/dev/null 2>&1
+    openssl req -x509 -new -nodes \
+        -key "$WORK_DIR/tls/ca.key" \
+        -sha256 \
+        -days 2 \
+        -subj '/CN=Unfathomably Vervis smoke CA' \
+        -addext 'basicConstraints=critical,CA:TRUE' \
+        -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+        -out "$WORK_DIR/tls/ca.crt" >/dev/null 2>&1
 }
 
 generate_certificate() {
@@ -113,6 +153,8 @@ generate_certificate() {
         -out "$WORK_DIR/tls/$name.csr" >/dev/null 2>&1
     cat >"$WORK_DIR/tls/$name.ext" <<EOF
 subjectAltName=DNS:$host
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
 extendedKeyUsage=serverAuth
 EOF
     openssl x509 -req \
@@ -166,18 +208,13 @@ ssh-keygen \
 # source checkout does not reveal this until the actor-key store is opened.
 VERVIS_UID="$(docker run --rm --entrypoint /bin/sh "$VERVIS_IMAGE" -lc 'id -u')"
 VERVIS_GID="$(docker run --rm --entrypoint /bin/sh "$VERVIS_IMAGE" -lc 'id -g')"
+VERVIS_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$VERVIS_IMAGE")"
 docker run --rm \
     -v "$WORK_DIR/vervis-state:/state" \
     alpine:3.23 \
     chown -R "$VERVIS_UID:$VERVIS_GID" /state
 
-openssl genrsa -out "$WORK_DIR/tls/ca.key" 2048 >/dev/null 2>&1
-openssl req -x509 -new -nodes \
-    -key "$WORK_DIR/tls/ca.key" \
-    -sha256 \
-    -days 2 \
-    -subj '/CN=Unfathomably Vervis smoke CA' \
-    -out "$WORK_DIR/tls/ca.crt" >/dev/null 2>&1
+generate_ca_certificate
 generate_certificate vervis "$VERVIS_HOST"
 generate_certificate be "$BE_HOST"
 cat "$WORK_DIR/tls/vervis.crt" "$WORK_DIR/tls/ca.crt" >"$WORK_DIR/tls/vervis-chain.crt"
@@ -276,6 +313,8 @@ config :pleroma, Pleroma.Web.Endpoint,
   secret_key_base: "$SECRET"
 
 config :pleroma, Pleroma.Web.WebFinger, domain: "$BE_HOST"
+
+config :pleroma, Pleroma.AdminAlertNotifier, enabled: false
 
 config :pleroma, :instance,
   name: "Unfathomably Vervis reference",
@@ -396,14 +435,20 @@ docker run -d \
     "$POSTGRES_17_IMAGE" >/dev/null
 wait_postgres "$BE_DB" postgres pleroma
 
+mkdir -p "$WORK_DIR/mix" "$WORK_DIR/hex"
+
 BE_MOUNTS=(
     -v "$BE_ROOT:/work"
+    -v "$WORK_DIR/mix:/tmp/mix"
+    -v "$WORK_DIR/hex:/tmp/hex"
     -v "$WORK_DIR/be-config/prod.secret.exs:/work/config/prod.secret.exs:ro"
-    -v "$WORK_DIR/tls/ca.crt:/tmp/vervis-smoke-ca.crt:ro"
+    -v "$WORK_DIR/tls/ca.crt:/usr/local/share/ca-certificates/vervis-smoke-ca.crt:ro"
 )
 BE_ENV=(
     -e MIX_ENV=prod
-    -e SSL_CERT_FILE=/tmp/vervis-smoke-ca.crt
+    -e MIX_HOME=/tmp/mix
+    -e HEX_HOME=/tmp/hex
+    -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 )
 docker run --rm \
     --network "$NETWORK" \
@@ -411,14 +456,14 @@ docker run --rm \
     "${BE_ENV[@]}" \
     -w /work \
     "$SMOKE_IMAGE" \
-    bash -lc 'mix ecto.migrate' >>"$BE_LOG" 2>&1 || fail "Unfathomably database migration failed"
+    bash -lc 'set -euo pipefail; update-ca-certificates >/dev/null; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get; mix ecto.migrate' >>"$BE_LOG" 2>&1 || fail "Unfathomably database migration failed"
 docker run --rm \
     --network "$NETWORK" \
     "${BE_MOUNTS[@]}" \
     "${BE_ENV[@]}" \
     -w /work \
     "$SMOKE_IMAGE" \
-    bash -lc 'mix pleroma.user new alice alice@example.test --password NativeIssuePass123 --assume-yes' \
+    bash -lc 'set -euo pipefail; update-ca-certificates >/dev/null; mix local.hex --force >/dev/null; mix pleroma.user new alice alice@example.test --password NativeIssuePass123 --assume-yes' \
     >>"$BE_LOG" 2>&1 || fail "Unfathomably user creation failed"
 docker run -d \
     --name "$BE_WEB" \
@@ -427,7 +472,7 @@ docker run -d \
     "${BE_ENV[@]}" \
     -w /work \
     "$SMOKE_IMAGE" \
-    bash -lc 'mix phx.server' >/dev/null
+    bash -lc 'set -euo pipefail; update-ca-certificates >/dev/null; mix local.hex --force >/dev/null; exec mix phx.server' >/dev/null
 docker run -d \
     --name "$BE_PROXY" \
     --network "$NETWORK" \
@@ -511,10 +556,18 @@ if ! BROWSER_RESULT="$(native_workflow_run_browser \
     CREATE_COUNT="$(docker exec "$VERVIS_DB" psql -U vervis -d vervis_production -Atqc \
         "select count(*) from actor_create_local acl join person p on p.actor=acl.actor where p.username='forgefednative';" | tr -d '\r')"
 
-    if [ "$VERIFIED" = "t" ] && [ "$CREATE_COUNT" -eq 0 ]; then
+    if [ "$VERIFIED" = "t" ] && [ "$CREATE_COUNT" = "0" ]; then
+        # The verified missing actor record prevents the native Factory from
+        # being addressed, so the dependent workflow dimensions are measured
+        # stock limitations rather than untested capabilities.
         printf '%s\n' \
-            'NATIVE_WORKFLOW_RESULT platform=vervis wire_compatibility=not_tested stock_native_state=not_supported human_workflow=not_tested lifecycle=not_tested detail=stock_vervis_0_1_drops_verified_person_create_self'
-        fail "Stock Vervis 0.1 verified the Person but did not publish its required Create-self activity"
+            '* stock_limitation: The pinned Vervis image verified its Person but did not publish the required Create-self activity, so its Factory cannot be discovered or addressed through ActivityPub.' \
+            "VERVIS_PEER_IMAGE id=$VERVIS_IMAGE_ID ref=$VERVIS_IMAGE" \
+            'VERVIS_NATIVE_BOOTSTRAP person_verified=true actor_create_local_count=0' \
+            'NATIVE_WORKFLOW_RESULT platform=vervis wire=unsupported remote_application_state=unsupported human_workflow=unsupported lifecycle=unsupported detail=vervis_drops_verified_person_create_self' \
+            'NATIVE_ORIGINATION_RESULT platform=vervis local_authoring=unsupported stock_application_state=unsupported lifecycle=unsupported' \
+            'RESULT qualified_stock_limitation'
+        exit 0
     fi
 
     fail "The browser-driven Vervis workflow failed"

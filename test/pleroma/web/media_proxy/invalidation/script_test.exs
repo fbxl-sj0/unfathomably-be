@@ -16,14 +16,15 @@ defmodule Pleroma.Web.MediaProxy.Invalidation.ScriptTest do
                         script_path: "./example"
                       )
 
-             assert msg =~ ~r/%ErlangError{original: :enoent(, reason: nil)?}/
+             assert msg == "Media proxy cache invalidation failed"
            end) =~ ~r/Error while cache purge: %ErlangError{original: :enoent(, reason: nil)?}/
 
     capture_log(fn ->
-      assert Invalidation.Script.purge(
-               ["http://example.com/media/example.jpg"],
-               []
-             ) == {:error, "\"not found script path\""}
+      assert {:error, "Media proxy cache invalidation failed"} =
+               Invalidation.Script.purge(
+                 ["http://example.com/media/example.jpg"],
+                 []
+               )
     end)
   end
 

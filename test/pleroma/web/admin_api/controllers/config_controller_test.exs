@@ -262,7 +262,7 @@ defmodule Pleroma.Web.AdminAPI.ConfigControllerTest do
                  %{
                    "group" => ":ueberauth",
                    "key" => "Ueberauth",
-                   "value" => [%{"tuple" => [":consumer_secret", "aaaa"]}],
+                   "value" => [%{"tuple" => [":consumer_secret", ""]}],
                    "db" => [":consumer_secret"]
                  },
                  %{

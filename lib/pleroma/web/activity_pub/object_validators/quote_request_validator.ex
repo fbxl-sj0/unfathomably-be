@@ -1,3 +1,9 @@
+# Project: Unfathomably BE
+# File: quote_request_validator.ex
+# Purpose: Validate QuoteRequest actor, target, and instrument relationships.
+# Responsibilities: Ensure the fetched quote belongs to the requesting actor.
+# This module does not publish or authorize quote side effects.
+#
 # Pleroma: A lightweight social networking server
 # Copyright (C) 2017-2026 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -43,7 +49,8 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.QuoteRequestValidator do
 
     with %Object{} = quote_object <- get_object(instrument),
          %Object{} = quoted_object <- get_object(target),
-         true <- quote_object.data["actor"] == actor,
+         true <- quote_object.data["id"] == instrument,
+         true <- quote_object_owned_by?(quote_object.data, actor),
          true <- quote_object.data["quoteUrl"] == quoted_object.data["id"],
          true <- quoted_object.data["actor"] in List.wrap(get_field(changeset, :to)) do
       changeset
@@ -59,6 +66,22 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.QuoteRequestValidator do
         _ -> nil
       end
   end
+
+  # Reject contradictory attributedTo data without excluding co-authored quotes.
+  defp quote_object_owned_by?(data, actor) do
+    data["actor"] == actor and
+      case data["attributedTo"] do
+        nil -> true
+        authors -> Enum.any?(List.wrap(authors), &attributed_actor?(&1, actor))
+      end
+  end
+
+  defp attributed_actor?(author, actor) when is_binary(author), do: author == actor
+
+  defp attributed_actor?(%{"id" => author}, actor) when is_binary(author),
+    do: author == actor
+
+  defp attributed_actor?(_author, _actor), do: false
 end
 
 # end of quote_request_validator.ex

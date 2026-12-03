@@ -198,6 +198,17 @@ defmodule Pleroma.Web.MastodonAPI.SearchControllerTest do
              ]
     end
 
+    test "extracts hashtags from URLs with mixed-case schemes", %{conn: conn} do
+      results =
+        conn
+        |> get("/api/v2/search?#{URI.encode_query(%{q: "HtTpS://social.example/tag/upper"})}")
+        |> json_response_and_validate_schema(200)
+
+      assert results["hashtags"] == [
+               %{"name" => "upper", "url" => "#{Endpoint.url()}/tag/upper"}
+             ]
+    end
+
     test "supports pagination of hashtags search results", %{conn: conn} do
       results =
         conn
@@ -267,6 +278,52 @@ defmodule Pleroma.Web.MastodonAPI.SearchControllerTest do
   end
 
   describe ".account_search" do
+    test "filters cached actor pointers without an account handle" do
+      %{conn: conn, user: reader} = oauth_access(["read:search"])
+      missing = insert(:user, %{local: false, nickname: nil})
+      named = insert(:user, %{local: false, nickname: "needle@peer.example"})
+
+      assert [] = Pleroma.User.search(missing.ap_id, for_user: reader)
+
+      search_log =
+        capture_log(fn ->
+          results =
+            conn
+            |> get("/api/v2/search?#{URI.encode_query(%{q: missing.ap_id, limit: 4})}")
+            |> json_response_and_validate_schema(200)
+
+          assert results["accounts"] == []
+        end)
+
+      refute search_log =~ "SearchController search error"
+
+      results =
+        conn
+        |> get(
+          "/api/v2/search?#{URI.encode_query(%{q: named.nickname, type: "accounts", limit: 4})}"
+        )
+        |> json_response_and_validate_schema(200)
+
+      assert [%{"id" => account_id}] = results["accounts"]
+      assert account_id == to_string(named.id)
+    end
+
+    test "ranks an exact cached account handle above fuzzy display-name matches" do
+      %{conn: conn} = oauth_access(["read:accounts"])
+      insert(:user, %{name: "reader@books.example"})
+      exact_user = insert(:user, %{local: false, nickname: "reader@books.example"})
+
+      results =
+        conn
+        |> get(
+          "/api/v1/accounts/search?#{URI.encode_query(%{q: "reader@books.example", limit: 1})}"
+        )
+        |> json_response_and_validate_schema(200)
+
+      assert [%{"id" => account_id}] = results
+      assert account_id == to_string(exact_user.id)
+    end
+
     test "account search", %{conn: conn} do
       user_two = insert(:user, %{nickname: "shp@shitposter.club"})
       user_three = insert(:user, %{nickname: "shp@heldscal.la", name: "I love 2hu"})
@@ -399,7 +456,8 @@ defmodule Pleroma.Web.MastodonAPI.SearchControllerTest do
       assert status["id"] == to_string(activity.id)
     end
 
-    test "search fetches remote statuses and prefers them over other results", %{conn: conn} do
+    test "search fetches remote statuses and prefers them over other results" do
+      %{conn: conn} = oauth_access(["read:search"])
       postgres_version_key = {Pleroma.Repo, :postgres_version}
       old_version = :persistent_term.get(postgres_version_key, nil)
 
@@ -421,7 +479,9 @@ defmodule Pleroma.Web.MastodonAPI.SearchControllerTest do
 
         results =
           conn
-          |> get("/api/v1/search?q=http://mastodon.example.org/@admin/99541947525187367")
+          |> get(
+            "/api/v1/search?resolve=true&q=http://mastodon.example.org/@admin/99541947525187367"
+          )
           |> json_response_and_validate_schema(200)
 
         assert [
@@ -429,6 +489,28 @@ defmodule Pleroma.Web.MastodonAPI.SearchControllerTest do
                  %{"id" => ^activity_id}
                ] = results["statuses"]
       end)
+    end
+
+    test "search resolves remote statuses only when requested by an authenticated first-page query",
+         %{conn: anonymous} do
+      %{conn: conn} = oauth_access(["read:search"])
+      url = "http://mastodon.example.org/@admin/99541947525187367"
+
+      for {request_conn, params} <- [
+            {conn, ""},
+            {conn, "&resolve=false"},
+            {conn, "&resolve=true&offset=5"},
+            {anonymous, "&resolve=true"}
+          ] do
+        assert %{"statuses" => []} =
+                 request_conn
+                 |> get("/api/v1/search?q=#{url}#{params}")
+                 |> json_response_and_validate_schema(200)
+      end
+
+      refute Object.get_by_ap_id(
+               "http://mastodon.example.org/users/admin/statuses/99541947525187367"
+             )
     end
 
     test "search doesn't show statuses that it shouldn't", %{conn: conn} do
@@ -450,22 +532,45 @@ defmodule Pleroma.Web.MastodonAPI.SearchControllerTest do
       end)
     end
 
-    test "search fetches remote accounts", %{conn: conn} do
+    test "search v1 and v2 fetch remote accounts", %{conn: conn} do
       user = insert(:user)
+      token = insert(:oauth_token, user: user, scopes: ["read"])
 
-      query = URI.encode_query(%{q: "       mike@osada.macgirvin.com          ", resolve: true})
+      v2_query =
+        URI.encode_query(%{
+          q: "       mike@osada.macgirvin.com          ",
+          resolve: "true",
+          type: "accounts"
+        })
 
-      {results, _log} =
+      v2_results =
         with_log(fn ->
           conn
           |> assign(:user, user)
-          |> assign(:token, insert(:oauth_token, user: user, scopes: ["read"]))
-          |> get("/api/v1/search?#{query}")
+          |> assign(:token, token)
+          |> get("/api/v2/search?#{v2_query}")
           |> json_response_and_validate_schema(200)
         end)
+        |> elem(0)
 
-      [account] = results["accounts"]
-      assert account["acct"] == "mike@osada.macgirvin.com"
+      [v2_account] = v2_results["accounts"]
+      assert v2_account["acct"] == "mike@osada.macgirvin.com"
+
+      v1_query =
+        URI.encode_query(%{
+          q: "       mike@osada.macgirvin.com          ",
+          resolve: true
+        })
+
+      v1_results =
+        conn
+        |> assign(:user, user)
+        |> assign(:token, token)
+        |> get("/api/v1/search?#{v1_query}")
+        |> json_response_and_validate_schema(200)
+
+      [v1_account] = v1_results["accounts"]
+      assert v1_account["acct"] == "mike@osada.macgirvin.com"
     end
 
     test "search doesn't fetch remote accounts if resolve is false", %{conn: conn} do

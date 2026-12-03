@@ -95,6 +95,19 @@ defmodule Pleroma.Web.MediaProxyTest do
       assert nested |> MediaProxy.browser_url() |> decode_result() == target
     end
 
+    test "unwraps multiple nested remote image proxy URLs" do
+      target = "https://images.example/cover.jpg"
+
+      first_hop =
+        "https://forum-one.example/api/v3/image_proxy?url=#{URI.encode_www_form(target)}"
+
+      second_hop =
+        "https://forum-two.example/api/v3/image_proxy?url=#{URI.encode_www_form(first_hop)}"
+
+      assert second_hop |> MediaProxy.url() |> decode_result() == target
+      assert second_hop |> MediaProxy.browser_url() |> decode_result() == target
+    end
+
     test "does not unwrap an insecure or nonstandard remote proxy URL" do
       insecure =
         "https://ani.social/api/v3/image_proxy?url=#{URI.encode_www_form("http://127.0.0.1/private.png")}"

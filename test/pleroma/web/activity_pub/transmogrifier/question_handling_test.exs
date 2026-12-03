@@ -9,6 +9,7 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.QuestionHandlingTest do
   alias Pleroma.Object
   alias Pleroma.Web.ActivityPub.Transmogrifier
   alias Pleroma.Web.CommonAPI
+  alias Pleroma.Web.MastodonAPI.StatusView
 
   import Pleroma.Factory
 
@@ -69,7 +70,7 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.QuestionHandlingTest do
     assert reply_object.data["context"] == object.data["context"]
   end
 
-  test "rejects a remote Question with HTML tags in plaintext options" do
+  test "keeps markup-looking Question options as literal plaintext labels" do
     options = [
       %{
         "type" => "Note",
@@ -98,7 +99,16 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.QuestionHandlingTest do
       |> Jason.decode!()
       |> Kernel.put_in(["object", "oneOf"], options)
 
-    assert {:error, _reason} = Transmogrifier.handle_incoming(data)
+    assert {:ok, %Activity{} = activity} = Transmogrifier.handle_incoming(data)
+    object = Object.normalize(activity, fetch: false)
+    assert object.data["oneOf"] == options
+
+    # Names remain text in both APIs. Rejecting angle brackets here would
+    # contradict the shared Question/Answer label normalization contract.
+    status = StatusView.render("show.json", activity: activity)
+    assert Enum.map(status.poll.options, & &1.title) == Enum.map(options, & &1["name"])
+    assert {:ok, exported} = Transmogrifier.prepare_outgoing(activity.data)
+    assert exported["object"]["oneOf"] == options
   end
 
   test "Mastodon Question activity with custom emojis" do
@@ -176,7 +186,11 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.QuestionHandlingTest do
 
     assert {:ok, %Activity{local: false} = activity} = Transmogrifier.handle_incoming(data)
 
-    assert {:ok, ^activity} = Transmogrifier.handle_incoming(data)
+    assert {:ok, %Activity{} = redelivered} = Transmogrifier.handle_incoming(data)
+    assert Map.delete(redelivered, :object) == Map.delete(activity, :object)
+
+    assert Object.normalize(redelivered, fetch: false).data ==
+             Object.normalize(activity, fetch: false).data
   end
 
   test "accepts a Question with no content" do

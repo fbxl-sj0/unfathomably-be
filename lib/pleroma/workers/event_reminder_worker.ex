@@ -1,3 +1,8 @@
+# Project: Unfathomably BE
+# File: event_reminder_worker.ex
+# Purpose: Schedule and deliver upcoming-event reminders.
+# The worker uses stored Event state. It does not edit events or contact peers.
+#
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -20,9 +25,13 @@ defmodule Pleroma.Workers.EventReminderWorker do
   def perform(%Job{args: %{"op" => "event_reminder", "activity_id" => activity_id}})
       when valid_job_id(activity_id) do
     with %Activity{} = activity <- find_event_activity(activity_id) do
-      activity
-      |> Notification.create_event_notifications()
-      |> handle_notification_result()
+      if reminder_suppressed?(activity.object) do
+        {:cancel, :event_not_scheduled}
+      else
+        activity
+        |> Notification.create_event_notifications()
+        |> handle_notification_result()
+      end
     else
       {:error, :event_activity_not_found} -> {:cancel, :event_activity_not_found}
     end
@@ -31,7 +40,10 @@ defmodule Pleroma.Workers.EventReminderWorker do
   def perform(%Job{}), do: :discard
 
   defp find_event_activity(activity_id) do
-    with nil <- Activity.get_by_id(activity_id) do
+    # A queued job may outlive an edit or cancellation. Read the current
+    # object from PostgreSQL instead of relying on the original job payload.
+    with nil <-
+           Activity.get_by_id(activity_id, filter: [:restrict_deactivated], preload: [:object]) do
       {:error, :event_activity_not_found}
     end
   rescue
@@ -39,8 +51,9 @@ defmodule Pleroma.Workers.EventReminderWorker do
   end
 
   def schedule_event_reminder(%Activity{data: %{"type" => "Create"}, id: activity_id} = activity) do
-    with %Object{data: %{"type" => "Event", "startTime" => start_time}} <-
+    with %Object{data: %{"type" => "Event", "startTime" => start_time}} = event <-
            Object.normalize(activity),
+         false <- reminder_suppressed?(event),
          {:ok, start_time, _} <- DateTime.from_iso8601(start_time),
          :gt <-
            DateTime.compare(
@@ -74,6 +87,12 @@ defmodule Pleroma.Workers.EventReminderWorker do
     {:error, activity}
   end
 
+  defp reminder_suppressed?(%Object{data: %{"type" => "Event"} = data}) do
+    Pleroma.EventStatus.from_object(data) in ["cancelled", "postponed"]
+  end
+
+  defp reminder_suppressed?(_object), do: false
+
   defp handle_notification_result({:ok, _result}), do: :ok
   defp handle_notification_result({:error, reason}), do: {:error, reason}
   defp handle_notification_result(_result), do: :ok
@@ -87,3 +106,5 @@ defmodule Pleroma.Workers.EventReminderWorker do
     |> Oban.cancel_all_jobs()
   end
 end
+
+# end of event_reminder_worker.ex

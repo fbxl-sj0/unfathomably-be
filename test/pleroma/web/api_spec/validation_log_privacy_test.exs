@@ -1,7 +1,7 @@
 # Unfathomably BE
 # File: web/api_spec/validation_log_privacy_test.exs
-# Purpose: Keep rejected API request bodies out of server logs.
-# Responsibilities: Exercise real schema validation and safe diagnostics.
+# Purpose: Verify API validation preserves caller input and protects diagnostics.
+# Responsibilities: Cover successful parameter casts and safe validation logs.
 # This file does not register users or contact remote servers.
 
 defmodule Pleroma.Web.ApiSpec.ValidationLogPrivacyTest do
@@ -12,6 +12,29 @@ defmodule Pleroma.Web.ApiSpec.ValidationLogPrivacyTest do
   alias OpenApiSpex.Plug.PutApiSpec
   alias Pleroma.Web.ApiSpec
   alias Pleroma.Web.ApiSpec.CastAndValidate
+
+  test "permissive validation keeps params when replace_params is false" do
+    clear_config([CastAndValidate, :strict], false)
+
+    params = %{"limit" => "7"}
+
+    conn =
+      Plug.Test.conn(:get, "/api/v1/favourites?limit=7")
+      |> Map.put(:params, params)
+      |> Map.put(:query_params, params)
+      |> PutApiSpec.call(PutApiSpec.init(module: ApiSpec))
+
+    opts =
+      CastAndValidate.init(
+        operation_id: "StatusController.favourites",
+        replace_params: false
+      )
+
+    conn = CastAndValidate.call(conn, opts)
+
+    assert conn.params == params
+    assert conn.private.open_api_spex.params.limit == 7
+  end
 
   test "missing fields do not log passwords or email addresses from the request body" do
     params = %{

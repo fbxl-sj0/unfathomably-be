@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "suites": [
+    {
+      "id": "qualification-cohort",
+      "type": "tap",
+      "cases": [
+        "cohorts merge independent environment-file jobs",
+        "cohorts deduplicate repeated file and case requirements",
+        "cohorts preserve the original input plan",
+        "cohorts keep different families separate",
+        "cohorts keep different command launchers separate",
+        "cohorts keep different environment policies separate",
+        "cohorts keep different command roots separate",
+        "cohorts keep different profiles separate",
+        "cohorts keep different prerequisites separate",
+        "cohorts keep different tool probes separate",
+        "cohorts keep different environment identity keys separate",
+        "cohorts keep different evidence reuse policies separate",
+        "cohorts accept explicit current source identities",
+        "cohorts reject conflicting shared source versions",
+        "cohorts reject before-only source identities",
+        "cohorts reject ambiguous current hash aliases",
+        "cohorts reject unpinned support inputs",
+        "cohorts reject undeclared selected files",
+        "cohorts reject unmaterialized inventories",
+        "cohorts reject non-exact case contracts",
+        "cohorts reject exit-only test evidence",
+        "cohorts never merge browser observation windows",
+        "cohorts reject source path traversal",
+        "cohorts reject option-shaped file arguments",
+        "cohorts reject mismatched environment file selection",
+        "cohorts merge literal argument-file jobs",
+        "cohorts reject commands without an exact file suffix",
+        "cohorts reject case collisions across different file owners",
+        "cohorts reject excessive combined runtime budgets",
+        "cohorts preserve blocked release requirements",
+        "cohorts remap downstream prerequisites without dropping them",
+        "cohorts reject minimums incompatible with exact case counts",
+        "cohorts refuse changed source before any child runs",
+        "cohorts attribute incomplete evidence to every affected finding",
+        "cohorts execute two contracts in one real child runtime",
+        "cohorts detect a modified sealed bundle",
+        "cohorts plan through the CLI contract without overwriting artifacts",
+        "cohorts refuse planning artifacts inside source trees",
+        "cohorts reject malformed and duplicate CLI options",
+        "cohorts preserve unbatched job contracts unchanged"
+      ]
+    }
+  ]
+}

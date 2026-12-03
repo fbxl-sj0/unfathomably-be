@@ -217,13 +217,26 @@ defmodule Pleroma.Nostr do
   def compatibility_relay?(_relay_url), do: false
 
   def allowed_relay?(relay_url) do
+    allowed_relay?(relay_url, relay_policy())
+  end
+
+  def relay_policy do
+    %{
+      local: relay_url(),
+      allowed:
+        MapSet.new(
+          configured_relays() ++ configured_profile_discovery_relays() ++ search_relays()
+        ),
+      user_relays: Config.get([__MODULE__, :allow_user_relays], false) == true
+    }
+  end
+
+  def allowed_relay?(relay_url, policy) do
     relay_url = Protocol.normalize_relay_url(relay_url)
 
     is_binary(relay_url) and not compatibility_relay?(relay_url) and
-      (relay_url == relay_url() or relay_url in configured_relays() or
-         relay_url in configured_profile_discovery_relays() or
-         relay_url in search_relays() or
-         Config.get([__MODULE__, :allow_user_relays], false) == true)
+      (relay_url == policy.local or MapSet.member?(policy.allowed, relay_url) or
+         policy.user_relays)
   end
 
   def resolve(identifier, requested_kind \\ :any)

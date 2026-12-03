@@ -30,7 +30,16 @@ defmodule Pleroma.ScheduledActivityTest do
       jobs =
         Repo.all(from(j in Oban.Job, where: j.queue == "scheduled_activities", select: j.args))
 
-      assert jobs == [%{"activity_id" => sa1.id}, %{"activity_id" => sa2.id}]
+      assert jobs == [
+               %{
+                 "activity_id" => sa1.id,
+                 "scheduled_at" => NaiveDateTime.to_iso8601(sa1.scheduled_at)
+               },
+               %{
+                 "activity_id" => sa2.id,
+                 "scheduled_at" => NaiveDateTime.to_iso8601(sa2.scheduled_at)
+               }
+             ]
     end
 
     test "scheduled activities without jobs when ScheduledActivity disabled" do

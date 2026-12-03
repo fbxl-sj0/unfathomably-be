@@ -19,7 +19,7 @@
 
 defmodule Pleroma.Web.ActivityPub.CastlingDiscovery do
   alias Pleroma.Config
-  alias Pleroma.HTTP
+  alias Pleroma.HTTP.RemoteDocument, as: HTTP
   alias Pleroma.Web.ActivityPub.ChessObjectDiscovery
 
   @cachex Config.get([:cachex, :provider], Cachex)
@@ -40,7 +40,8 @@ defmodule Pleroma.Web.ActivityPub.CastlingDiscovery do
     limit = limit |> max(1) |> min(30)
 
     external_results =
-      Config.get([:native_discovery, :castling_indexes], [])
+      [:native_discovery, :castling_indexes]
+      |> Config.get([])
       |> Enum.map(&normalize_index/1)
       |> Enum.reject(&is_nil/1)
       |> Enum.uniq()
@@ -62,14 +63,18 @@ defmodule Pleroma.Web.ActivityPub.CastlingDiscovery do
         result
 
       cached ->
-        case :global.trans(
-               {@cache_lock, cache_key},
-               fn -> refresh_index(cache_key, index, query, limit, cached) end,
-               [node()]
-             ) do
-          {:aborted, _reason} -> cached_or_unavailable(cached, index)
-          result -> result
-        end
+        locked_refresh_index(cache_key, index, query, limit, cached)
+    end
+  end
+
+  defp locked_refresh_index(cache_key, index, query, limit, cached) do
+    case :global.trans(
+           {@cache_lock, cache_key},
+           fn -> refresh_index(cache_key, index, query, limit, cached) end,
+           [node()]
+         ) do
+      {:aborted, _reason} -> cached_or_unavailable(cached, index)
+      result -> result
     end
   end
 
@@ -139,7 +144,7 @@ defmodule Pleroma.Web.ActivityPub.CastlingDiscovery do
 
   defp cache_result(cache_key, result) do
     value = %{fetched_at: System.system_time(:millisecond), result: result}
-    _ = @cachex.put(@cache, cache_key, value, ttl: @cache_retention_ttl)
+    _ = @cachex.put(@cache, cache_key, value, expire: @cache_retention_ttl)
   end
 
   defp prefer_cached({:stale, _result} = cached, _previous), do: cached
@@ -204,7 +209,8 @@ defmodule Pleroma.Web.ActivityPub.CastlingDiscovery do
          actor_host when is_binary(actor_host) <- URI.parse(actor_url).host do
       host = URI.parse(index).host
       handle = "@#{username}@#{actor_host}"
-      digest = :crypto.hash(:sha256, actor_url) |> Base.encode16(case: :lower)
+      hash = :crypto.hash(:sha256, actor_url)
+      digest = Base.encode16(hash, case: :lower)
 
       %{
         id: "castling:#{host}:challenger:#{digest}",
@@ -255,7 +261,7 @@ defmodule Pleroma.Web.ActivityPub.CastlingDiscovery do
         enriched = enrich_game(game)
 
         if Map.has_key?(enriched, :fen) do
-          _ = @cachex.put(@cache, cache_key, enriched, ttl: @cache_ttl)
+          _ = @cachex.put(@cache, cache_key, enriched, expire: @cache_ttl)
         end
 
         enriched
@@ -263,34 +269,29 @@ defmodule Pleroma.Web.ActivityPub.CastlingDiscovery do
   end
 
   defp enrich_game(game) do
-    case fetch(game.url, "application/activity+json", @maximum_game_bytes) do
-      {:ok, body} ->
-        with {:ok, data} when is_map(data) <- Jason.decode(body),
-             true <- data["id"] == game.url,
-             fen when not is_nil(fen) <- valid_fen(data["fen"]) do
-          moves = if is_list(data["moves"]), do: data["moves"], else: []
-          latest_move = moves |> Enum.filter(&is_map/1) |> List.last()
-          white = player(data["whiteUsername"], data["whiteActor"], game.white)
-          black = player(data["blackUsername"], data["blackActor"], game.black)
-          active_color = active_color(fen)
+    with {:ok, body} <- fetch(game.url, "application/activity+json", @maximum_game_bytes),
+         {:ok, data} when is_map(data) <- Jason.decode(body),
+         true <- data["id"] == game.url,
+         fen when not is_nil(fen) <- valid_fen(data["fen"]) do
+      moves = if is_list(data["moves"]), do: data["moves"], else: []
+      latest_move = moves |> Enum.filter(&is_map/1) |> List.last()
+      white = player(data["whiteUsername"], data["whiteActor"], game.white)
+      black = player(data["blackUsername"], data["blackActor"], game.black)
+      active_color = active_color(fen)
 
-          game
-          |> Map.put(:fen, fen)
-          |> Map.put(:white, white)
-          |> Map.put(:black, black)
-          |> Map.put(:title, "#{player_label(white)} vs. #{player_label(black)}")
-          |> Map.put(:active_color, active_color)
-          |> Map.put(:next_player, if(active_color == "white", do: white, else: black))
-          |> Map.put(:move_count, length(moves))
-          |> put_optional(:badge, bounded_string(data["badge"], 80))
-          |> put_optional(:setup_note, setup_note(data["setupNote"]))
-          |> merge_latest_move(latest_move, game.source_url)
-        else
-          _ -> game
-        end
-
-      _ ->
-        game
+      game
+      |> Map.put(:fen, fen)
+      |> Map.put(:white, white)
+      |> Map.put(:black, black)
+      |> Map.put(:title, "#{player_label(white)} vs. #{player_label(black)}")
+      |> Map.put(:active_color, active_color)
+      |> Map.put(:next_player, if(active_color == "white", do: white, else: black))
+      |> Map.put(:move_count, length(moves))
+      |> put_optional(:badge, bounded_string(data["badge"], 80))
+      |> put_optional(:setup_note, setup_note(data["setupNote"]))
+      |> merge_latest_move(latest_move, game.source_url)
+    else
+      _ -> game
     end
   end
 
@@ -489,7 +490,11 @@ defmodule Pleroma.Web.ActivityPub.CastlingDiscovery do
   end
 
   defp fetch(url, accept, maximum_bytes) do
-    case HTTP.get(url, [{"accept", accept}], pool: :federation, recv_timeout: 5_000) do
+    case HTTP.get(url, [{"accept", accept}],
+           pool: :federation,
+           recv_timeout: 5_000,
+           adapter: [max_body: maximum_bytes]
+         ) do
       {:ok, %Tesla.Env{status: status, body: body}}
       when status >= 200 and status < 300 and is_binary(body) and
              byte_size(body) <= maximum_bytes ->

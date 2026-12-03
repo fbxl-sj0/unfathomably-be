@@ -89,7 +89,7 @@ cleanup_mobilizon_smoke() {
         cleanup "$status"
     fi
 
-    docker rm -f "$MOBILIZON_FE_CONTAINER" "$MOBILIZON_SMTP_CONTAINER" "$MOBILIZON_DB_CONTAINER" >/dev/null 2>&1 || true
+    docker rm -f -v "$MOBILIZON_FE_CONTAINER" "$MOBILIZON_SMTP_CONTAINER" "$MOBILIZON_DB_CONTAINER" >/dev/null 2>&1 || true
     cleanup "$status"
 }
 
@@ -354,7 +354,7 @@ write_be_secret
 write_proxy_configs
 
 log "Creating Docker network"
-docker rm -f \
+docker rm -f -v \
     "$GTS_PROXY_CONTAINER" \
     "$GTS_CONTAINER" \
     "$MOBILIZON_SMTP_CONTAINER" \
@@ -574,7 +574,7 @@ native_workflow_wait_frontend "$MOBILIZON_FE_CONTAINER"
 log "Testing visible Unfathomably event authoring and local deletion"
 MOBILIZON_ORIGIN_STOCK_STATE=not_tested
 MOBILIZON_ORIGIN_LIFECYCLE=not_tested
-BE_AUTHORED_EVENT_TITLE="Unfathomably browser event $(basename "$WORK_DIR")"
+BE_AUTHORED_EVENT_TITLE="Unfathomably Mobilizon browser event $(date -u +%Y%m%dT%H%M%SZ)-$$"
 MOBILIZON_BROWSER_CREATE="$(native_workflow_run_browser \
     "$NETWORK" \
     "http://$MOBILIZON_FE_CONTAINER:8080" \

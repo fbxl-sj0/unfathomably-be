@@ -1,0 +1,34 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    {
+      "sm": "https://smithereen.software/ns#"
+    }
+  ],
+  "id": "https://smithereen-ref.test/photos/1",
+  "type": "Photo",
+  "attributedTo": "https://smithereen-ref.test/users/1",
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "summary": "A stock Smithereen album photo",
+  "target": {
+    "id": "https://smithereen-ref.test/albums/1",
+    "type": "PhotoAlbum",
+    "name": "Federation smoke album",
+    "totalItems": 1,
+    "displayOrder": 1
+  },
+  "displayOrder": 1,
+  "image": [
+    {
+      "type": "Image",
+      "mediaType": "image/png",
+      "url": "https://smithereen-ref.test/media/photo.png",
+      "width": 32,
+      "height": 32
+    }
+  ],
+  "likes": "https://smithereen-ref.test/photos/1/likes",
+  "replies": "https://smithereen-ref.test/photos/1/replies"
+}

@@ -29,6 +29,7 @@ defmodule Pleroma.Workers.ReachabilityWorker do
 
   @nodeinfo_headers [{"accept", "application/json"}]
   @webfinger_headers [{"accept", "application/jrd+json,application/json"}]
+  @max_nodeinfo_probe_bytes 1_048_576
 
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"domain" => domain}}) when is_binary(domain) do
@@ -37,11 +38,22 @@ defmodule Pleroma.Workers.ReachabilityWorker do
         :discard
 
       domain ->
+        # Network I/O must stay outside the health transaction. Its result
+        # is usable only while the original SQL observation remains current.
+        observation = Pleroma.Instances.Instance.health_observation(domain)
+        opts = [source: "reachability", health_observation: observation]
+
         if reachable?(domain) do
-          Instances.record_success(domain, source: "reachability")
+          case Instances.record_success(domain, opts) do
+            {:error, :stale_probe} -> {:cancel, :stale_probe}
+            result -> result
+          end
         else
-          Instances.record_failure(domain, :probe_failed, source: "reachability")
-          {:error, :unreachable}
+          case Instances.record_failure(domain, :probe_failed, opts) do
+            {:error, :stale_probe} -> {:cancel, :stale_probe}
+            {:ok, _instance} -> {:error, :unreachable}
+            result -> result
+          end
         end
     end
   end
@@ -87,7 +99,10 @@ defmodule Pleroma.Workers.ReachabilityWorker do
   defp nodeinfo_probe(domain) do
     url = "https://#{domain}/.well-known/nodeinfo"
 
-    case HTTP.get(url, @nodeinfo_headers, receive_timeout: :timer.seconds(5)) do
+    case HTTP.get(url, @nodeinfo_headers,
+           receive_timeout: :timer.seconds(5),
+           adapter: [max_body: @max_nodeinfo_probe_bytes]
+         ) do
       {:ok, %{status: status, body: body}} when status in 200..299 ->
         with {:ok, %{} = data} <- decode_json_body(body),
              true <- nodeinfo_document?(data) do
@@ -97,6 +112,9 @@ defmodule Pleroma.Workers.ReachabilityWorker do
         end
 
       {:ok, _response} ->
+        :webfinger
+
+      {:error, :body_too_large} ->
         :webfinger
 
       {:error, _reason} ->

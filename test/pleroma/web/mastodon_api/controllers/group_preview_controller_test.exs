@@ -1,3 +1,9 @@
+# Unfathomably BE
+# File: group_preview_controller_test.exs
+# Purpose: Qualify current API authority and workflow contracts.
+# Responsibilities: Private fixtures and explicit security regressions.
+# Does not bypass privacy checks or operate on production test data.
+
 # Pleroma: A lightweight social networking server
 # Copyright (C) 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -535,7 +541,7 @@ defmodule Pleroma.Web.MastodonAPI.GroupPreviewControllerTest do
                |> json_response(404)
     end
 
-    test "marks the host unreachable when the remote group returns invalid ActivityPub JSON", %{
+    test "does not mark an entire reachable host down for invalid group ActivityPub JSON", %{
       conn: conn
     } do
       group_url = "https://parked.example/video-channels/dead"
@@ -562,7 +568,7 @@ defmodule Pleroma.Web.MastodonAPI.GroupPreviewControllerTest do
                |> get("/api/v1/groups/#{group.id}/preview")
                |> json_response(502)
 
-      refute Instances.reachable?("parked.example")
+      assert Instances.reachable?("parked.example")
     end
   end
 
@@ -644,3 +650,5 @@ defmodule Pleroma.Web.MastodonAPI.GroupPreviewControllerTest do
     end
   end
 end
+
+# End of group_preview_controller_test.exs

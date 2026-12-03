@@ -59,8 +59,8 @@ defmodule Pleroma.Web.ActivityPub.NativeCommunityCatalog do
       ELSE NULL
       END AS actor
     FROM objects
-    WHERE unfathomably_native_discoverable(data)
-      AND unfathomably_native_family(data) = requested.family
+    WHERE unfathomably_native_discoverable_v2(data)
+      AND unfathomably_native_family_v2(data) = requested.family
     ORDER BY id DESC
     LIMIT $1
   ) AS recent

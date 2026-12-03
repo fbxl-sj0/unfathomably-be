@@ -62,7 +62,7 @@ defmodule Pleroma.Web.Metadata.Utils do
     # html content comes from DB already encoded, decode first and scrub after
     |> HtmlEntities.decode()
     |> String.replace(~r/<br\s?\/?>/, " ")
-    |> HTML.strip_tags()
+    |> HTML.strip_non_content()
   end
 
   def scrub_html(content), do: content

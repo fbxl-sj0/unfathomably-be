@@ -68,6 +68,57 @@ defmodule Pleroma.Gun.ConnectionPoolTest do
 
   setup :gun_mock
 
+  test "an abandoned opening request does not register an unused connection" do
+    parent = self()
+    client = spawn(fn -> Process.sleep(:infinity) end)
+    client_ref = Process.monitor(client)
+    socket = spawn(fn -> Process.sleep(:infinity) end)
+
+    on_exit(fn ->
+      Process.exit(client, :kill)
+      Process.exit(socket, :kill)
+    end)
+
+    key = "abandoned-opening-request"
+
+    expect(Pleroma.GunMock, :open, fn _host, _port, _opts ->
+      {:ok, socket}
+    end)
+
+    expect(Pleroma.GunMock, :await_up, fn ^socket, _timeout ->
+      send(parent, {:opening_connection, self()})
+
+      receive do
+        :finish_opening -> {:ok, :http}
+      after
+        1_000 -> flunk("test did not release Gun startup")
+      end
+    end)
+
+    expect(Pleroma.GunMock, :close, fn ^socket ->
+      send(parent, :abandoned_connection_closed)
+      :ok
+    end)
+
+    {:ok, worker} =
+      Pleroma.Gun.ConnectionPool.Worker.start_link([
+        key,
+        URI.parse("http://abandoned.example"),
+        [],
+        client
+      ])
+
+    ref = Process.monitor(worker)
+    assert_receive {:opening_connection, ^worker}, 1_000
+    Process.exit(client, :shutdown)
+    assert_receive {:DOWN, ^client_ref, :process, ^client, :shutdown}, 1_000
+    send(worker, :finish_opening)
+    assert_receive :abandoned_connection_closed, 1_000
+    assert_receive {:DOWN, ^ref, :process, ^worker, :normal}, 1_000
+    assert Registry.lookup(ConnectionPool, key) == []
+    verify!()
+  end
+
   test "release_conn/1 tolerates a worker that exits normally before replying" do
     conn_pid = spawn(fn -> Process.sleep(:infinity) end)
     on_exit(fn -> if Process.alive?(conn_pid), do: Process.exit(conn_pid, :kill) end)

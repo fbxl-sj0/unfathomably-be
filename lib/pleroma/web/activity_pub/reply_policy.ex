@@ -18,6 +18,7 @@ defmodule Pleroma.Web.ActivityPub.ReplyPolicy do
   alias Pleroma.GroupMembership
   alias Pleroma.Object
   alias Pleroma.User
+  alias Pleroma.Web.ActivityPub.VideoCommentPolicy
 
   # Remote backfills routinely contain more than 64 cached ancestors. Keep a
   # finite traversal budget without treating those ordinary discussions as
@@ -72,7 +73,7 @@ defmodule Pleroma.Web.ActivityPub.ReplyPolicy do
           is_binary(object_id) and MapSet.member?(visited, object_id) ->
             {:error, :cycle}
 
-          data["commentsEnabled"] == false ->
+          data["commentsEnabled"] == false or VideoCommentPolicy.comments_enabled(data) == false ->
             {:ok, object}
 
           true ->

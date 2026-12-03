@@ -1,9 +1,17 @@
 #!/bin/sh
+#
+# Project: Unfathomably BE
+# File: tools/check-changelog
+# Purpose: Require a changelog fragment in merge requests.
+# Responsibilities: Fetch the target branch and find added changelog.d entries.
+# This file does not generate release notes or edit changelog content.
 
 echo "looking for change log"
 
 git remote add upstream https://git.pleroma.social/pleroma/pleroma.git
-git fetch upstream ${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}:refs/remotes/upstream/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME
+# Only the target tip tree is needed to list added fragment paths.
+git fetch --depth=1 --no-tags --filter=blob:none upstream \
+    "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}:refs/remotes/upstream/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"
 
 git diff --raw --no-renames upstream/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME HEAD -- changelog.d | \
     grep ' A\t' | grep '\.\(skip\|add\|remove\|fix\|security\|change\)$'
@@ -16,3 +24,5 @@ else
     echo "changelog entry not found"
     exit 1
 fi
+
+# end of tools/check-changelog

@@ -1,10 +1,12 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: pleroma_search_operation.ex. Describe location search inputs and failure responses. Does not perform geocoding or choose a provider.
 
 defmodule Pleroma.Web.ApiSpec.PleromaSearchOperation do
   alias OpenApiSpex.Operation
   alias OpenApiSpex.Schema
+  alias Pleroma.Web.ApiSpec.Schemas.ApiError
   alias Pleroma.Web.ApiSpec.Schemas.LocationResult
 
   def open_api_operation(action) do
@@ -40,7 +42,9 @@ defmodule Pleroma.Web.ApiSpec.PleromaSearchOperation do
         )
       ],
       responses: %{
-        200 => Operation.response("Results", "application/json", location_results())
+        200 => Operation.response("Results", "application/json", location_results()),
+        400 => Operation.response("Invalid query", "application/json", ApiError),
+        503 => Operation.response("Location provider unavailable", "application/json", ApiError)
       }
     }
   end
@@ -54,3 +58,5 @@ defmodule Pleroma.Web.ApiSpec.PleromaSearchOperation do
     }
   end
 end
+
+# end of pleroma_search_operation.ex

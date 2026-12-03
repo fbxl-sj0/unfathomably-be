@@ -354,6 +354,7 @@ defmodule Pleroma.Workers.NostrProfileBackfillWorker do
       |> Enum.reduce([], fn event, rejected ->
         case project_stored_metadata_event(event) do
           :ok -> rejected
+          :ignore -> rejected
           {:error, reason} -> [{reason, stored_projection_context(event)} | rejected]
         end
       end)
@@ -383,6 +384,13 @@ defmodule Pleroma.Workers.NostrProfileBackfillWorker do
 
     :ok
   end
+
+  defp project_stored_metadata_event(%Event{
+         kind: 0,
+         data: %{"content" => content}
+       })
+       when is_binary(content) and byte_size(content) == 0,
+       do: :ignore
 
   defp project_stored_metadata_event(%Event{
          id: event_id,

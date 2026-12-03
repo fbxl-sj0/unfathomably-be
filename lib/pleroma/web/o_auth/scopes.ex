@@ -7,6 +7,7 @@ defmodule Pleroma.Web.OAuth.Scopes do
   Functions for dealing with scopes.
   """
 
+  alias Pleroma.User
   alias Pleroma.Web.Plugs.OAuthScopesPlug
 
   @doc """
@@ -73,4 +74,21 @@ defmodule Pleroma.Web.OAuth.Scopes do
     |> OAuthScopesPlug.filter_descendants(["admin"])
     |> Enum.any?()
   end
+
+  @doc "Validates administrative OAuth scopes against the current account role."
+  @spec validate_user_scopes(User.t() | nil, list()) ::
+          {:ok, list()} | {:error, :unsupported_scopes}
+  def validate_user_scopes(user, scopes) when is_list(scopes) do
+    if contains_admin_scopes?(scopes) and not active_staff?(user) do
+      {:error, :unsupported_scopes}
+    else
+      {:ok, scopes}
+    end
+  end
+
+  def validate_user_scopes(_user, _scopes), do: {:error, :unsupported_scopes}
+
+  defp active_staff?(%User{is_admin: true, is_active: true}), do: true
+  defp active_staff?(%User{is_moderator: true, is_active: true}), do: true
+  defp active_staff?(_user), do: false
 end

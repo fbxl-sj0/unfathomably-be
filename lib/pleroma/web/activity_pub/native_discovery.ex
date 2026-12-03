@@ -12,24 +12,27 @@
 #   - verify PeerTube results against each index's accepted server links
 #   - present accepted PeerTube communities without querying those peers
 #   - bound remote requests, response sizes, result counts, and text fields
+#   - honour provider rate limits across endpoints and subsequent searches
 #   - normalize provider data into a stable frontend-facing envelope
 #
 # This file intentionally does not follow actors, import remote objects, or
 # contact every server in a provider's federation graph.
 
 defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
-  alias Pleroma.Activity
   alias Pleroma.Config
-  alias Pleroma.HTTP
-  alias Pleroma.Repo
+  alias Pleroma.HTTP.RemoteDocument, as: HTTP
+  alias Pleroma.NeoDBMetadataText
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.AggregateFeedMembership
+  alias Pleroma.Web.ActivityPub.AudioSources
   alias Pleroma.Web.ActivityPub.CastlingDiscovery
   alias Pleroma.Web.ActivityPub.CoordinationDiscovery
   alias Pleroma.Web.ActivityPub.ForgeDiscovery
   alias Pleroma.Web.ActivityPub.ManyfoldDiscovery
+  alias Pleroma.Web.ActivityPub.NativeStatusReferences
   alias Pleroma.Web.ActivityPub.PhotoDiscovery
   alias Pleroma.Web.ActivityPub.PublishingDiscovery
+  alias Pleroma.Web.MediaProxy
 
   @graph_ttl_ms :timer.minutes(10)
   @directory_ttl_ms :timer.minutes(5)
@@ -37,14 +40,46 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
   @provider_search_timeout 5_000
   @max_provider_concurrency 8
   @max_body_bytes 4_000_000
+  # Actor references share the discovery URL budget, not the text-query budget.
+  @max_participant_reference_bytes 2_048
   @max_graph_pages 5
   @max_limit 24
   @max_offset 10_000
   @local_group_scan_limit 200
   @max_query_length 200
-  @neodb_page_size 16
+  # NeoDB's catalog search accepts page numbers, not a caller page_size.
+  # Its catalog query parser returns twenty results per provider page.
+  @neodb_page_size 20
   @peer_page_size 100
   @gancio_search_scan_limit 100
+  @supported_native_families [
+    "all",
+    "audio",
+    "bookmarks",
+    "catalog",
+    "event",
+    "game",
+    "development",
+    "livestream",
+    "longform",
+    "coordination",
+    "market",
+    "model",
+    "photo",
+    "publishing",
+    "route",
+    "video"
+  ]
+  @family_aliases %{
+    "books" => "catalog",
+    "culture" => "catalog",
+    "events" => "event",
+    "games" => "game",
+    "marketplace" => "market",
+    "models" => "model",
+    "photos" => "photo",
+    "routes" => "route"
+  }
 
   @mobilizon_query """
   query SearchEvents($term: String, $beginsOn: DateTime, $page: Int, $limit: Int) {
@@ -84,210 +119,11 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
           communities: [map()]
         }
 
-  @local_status_candidate_keys [
-    :activitypub_url,
-    :canonical_url,
-    :object_url,
-    :ap_id,
-    :status_url,
-    :activity_url,
-    :url,
-    :source_url,
-    :id
-  ]
-
-  # Specialized discovery providers sometimes put the ActivityPub object
-  # inside a bounded context field instead of repeating its URL at the item
-  # root. Keep this list explicit so actor, provider, and arbitrary metadata
-  # maps cannot accidentally become local-status candidates.
-  @local_status_nested_keys [
-    :book,
-    :edition,
-    :work,
-    :object,
-    :resource,
-    :audio,
-    :video,
-    :track,
-    :event,
-    :project,
-    :issue,
-    :repository,
-    :model,
-    :route
-  ]
-
   @doc "Attach visible current and exact-revision status IDs to locally stored discovery items."
-  @spec attach_local_status_ids(result(), Pleroma.User.t() | nil) :: result()
-  def attach_local_status_ids(result, reading_user \\ nil)
+  @spec attach_local_status_ids(result(), User.t() | nil) :: result()
+  def attach_local_status_ids(result, reading_user \\ nil),
+    do: NativeStatusReferences.attach(result, reading_user)
 
-  def attach_local_status_ids(%{items: items} = result, reading_user) when is_list(items) do
-    object_ids =
-      items
-      |> Enum.flat_map(&local_status_candidates/1)
-      |> Enum.uniq()
-
-    activity_ids =
-      items
-      |> Enum.map(&discovery_value(&1, :id))
-      |> Enum.filter(&local_activity_id?/1)
-      |> Enum.uniq()
-
-    if object_ids == [] and activity_ids == [] do
-      result
-    else
-      object_status_records =
-        object_ids
-        |> Activity.create_by_object_ap_id_with_object()
-        |> Repo.all()
-        |> Enum.filter(&Pleroma.Web.ActivityPub.Visibility.visible_for_user?(&1, reading_user))
-        |> Enum.sort_by(&local_status_sort_key/1, :asc)
-        |> Enum.reduce(%{}, fn activity, status_records ->
-          case create_object_id(activity) do
-            object_id when is_binary(object_id) ->
-              Map.put_new(status_records, object_id, local_status_record(activity, object_id))
-
-            _ ->
-              status_records
-          end
-        end)
-
-      activity_status_records =
-        activity_ids
-        |> Activity.all_by_ids_with_object()
-        |> Enum.filter(&Pleroma.Web.ActivityPub.Visibility.visible_for_user?(&1, reading_user))
-        |> Enum.reduce(%{}, fn
-          %Activity{id: id, data: %{"type" => "Create"}} = activity, status_records ->
-            id = to_string(id)
-            Map.put(status_records, id, local_status_record(activity, create_object_id(activity)))
-
-          _activity, status_records ->
-            status_records
-        end)
-
-      items =
-        Enum.map(items, fn item ->
-          revision_record = Map.get(activity_status_records, discovery_value(item, :id))
-
-          candidate_record =
-            item
-            |> local_status_candidates()
-            |> Enum.find_value(&Map.get(object_status_records, &1))
-
-          current_record =
-            candidate_record ||
-              (revision_record &&
-                 Map.get(object_status_records, revision_record.canonical_object_url))
-
-          put_local_status_reference(item, current_record, revision_record)
-        end)
-
-      %{result | items: items}
-    end
-  end
-
-  def attach_local_status_ids(%{"items" => items} = result, reading_user) when is_list(items) do
-    %{items: items} = attach_local_status_ids(%{items: items}, reading_user)
-    Map.put(result, "items", items)
-  end
-
-  def attach_local_status_ids(result, _reading_user), do: result
-
-  defp local_status_candidates(item) when is_map(item) do
-    direct_candidates = local_status_candidate_values(item)
-
-    nested_candidates =
-      @local_status_nested_keys
-      |> Enum.flat_map(fn key ->
-        item
-        |> discovery_value(key)
-        |> local_status_nested_values()
-        |> Enum.flat_map(&local_status_candidate_values/1)
-      end)
-
-    (direct_candidates ++ nested_candidates)
-    |> Enum.filter(&local_object_id?/1)
-    |> Enum.uniq()
-  end
-
-  defp local_status_candidates(_item), do: []
-
-  defp local_status_candidate_values(value) when is_map(value) do
-    Enum.map(@local_status_candidate_keys, &discovery_value(value, &1))
-  end
-
-  defp local_status_candidate_values(_value), do: []
-
-  defp local_status_nested_values(%{} = value), do: [value]
-
-  defp local_status_nested_values(values) when is_list(values) do
-    Enum.filter(values, &is_map/1) |> Enum.take(8)
-  end
-
-  defp local_status_nested_values(_value), do: []
-
-  defp local_object_id?(value) when is_binary(value) and byte_size(value) <= 2048 do
-    case URI.parse(value) do
-      %URI{scheme: scheme, host: host}
-      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
-        true
-
-      _ ->
-        false
-    end
-  end
-
-  defp local_object_id?(_value), do: false
-
-  defp local_activity_id?(value) when is_binary(value) and byte_size(value) <= 128 do
-    value != "" and Regex.match?(~r/\A[A-Za-z0-9]+\z/, value)
-  end
-
-  defp local_activity_id?(_value), do: false
-
-  defp create_object_id(%Activity{data: %{"object" => object_id}}) when is_binary(object_id),
-    do: object_id
-
-  defp create_object_id(%Activity{data: %{"object" => %{"id" => object_id}}})
-       when is_binary(object_id),
-       do: object_id
-
-  defp create_object_id(_activity), do: nil
-
-  defp local_status_record(%Activity{} = activity, object_id) do
-    %{
-      canonical_object_url: object_id,
-      revision_activity_url: discovery_value(activity.data, :id),
-      status_id: to_string(activity.id)
-    }
-  end
-
-  defp local_status_sort_key(%Activity{} = activity) do
-    object_data = if activity.object, do: activity.object.data, else: %{}
-
-    {
-      discovery_value(object_data, :updated) || discovery_value(object_data, :published) || "",
-      discovery_value(activity.data, :published) || "",
-      to_string(activity.id)
-    }
-  end
-
-  defp put_local_status_reference(item, nil, nil), do: item
-
-  defp put_local_status_reference(item, current_record, revision_record) do
-    current_record = current_record || revision_record
-    revision_record = revision_record || current_record
-
-    item
-    |> Map.put(:status_id, current_record.status_id)
-    |> Map.put(:current_status_id, current_record.status_id)
-    |> Map.put(:revision_status_id, revision_record.status_id)
-    |> maybe_put_discovery_value(:canonical_object_url, current_record.canonical_object_url)
-    |> maybe_put_discovery_value(:revision_activity_url, revision_record.revision_activity_url)
-  end
-
-  defp maybe_put_discovery_value(item, _key, nil), do: item
-  defp maybe_put_discovery_value(item, key, value), do: Map.put(item, key, value)
   @spec search(map()) :: result()
   @spec search(map(), User.t() | nil) :: result()
   def search(params, %User{} = viewing_user) when is_map(params) do
@@ -379,107 +215,134 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
     catalog_category = normalized_catalog_category(params)
     discovery_mode = normalized_discovery_mode(params)
 
-    results =
-      case family do
-        "video" when discovery_mode == "communities" ->
-          Enum.map(peertube_indexes(), fn index ->
-            fn -> discover_peertube_communities(index, limit) end
-          end)
+    context = %{
+      query: query,
+      limit: limit,
+      offset: offset,
+      catalog_category: catalog_category,
+      discovery_mode: discovery_mode
+    }
 
-        "video" ->
-          Enum.map(peertube_indexes(), fn index ->
-            fn -> search_peertube(index, query, limit, offset) end
-          end) ++
-            Enum.map(owncast_directory_indexes(), fn index ->
-              fn -> search_owncast(index, query, limit, offset) end
-            end) ++
-            [
-              fn -> Pleroma.Web.ActivityPub.VideoObjectDiscovery.search(params) end,
-              fn -> Pleroma.Web.ActivityPub.VideoPlaylistDiscovery.search(params) end
-            ]
-
-        "event" ->
-          Enum.map(mobilizon_indexes(), fn index ->
-            fn -> search_mobilizon(index, query, limit, offset) end
-          end) ++
-            Enum.map(gancio_indexes(), fn index ->
-              fn -> search_gancio(index, query, limit, offset) end
-            end) ++
-            [fn -> Pleroma.Web.ActivityPub.EventObjectDiscovery.search(params) end]
-
-        "game" ->
-          CastlingDiscovery.searches(query, limit, offset, Map.get(params, :reading_user))
-
-        "development" ->
-          ForgeDiscovery.searches(query, limit, offset) ++
-            [fn -> Pleroma.Web.ActivityPub.ForgeFedObjectDiscovery.search(params) end]
-
-        "livestream" ->
-          Enum.map(owncast_directory_indexes(), &search_owncast(&1, query, limit, offset))
-
-        "coordination" ->
-          CoordinationDiscovery.searches(query, limit, offset)
-
-        "photo" ->
-          PhotoDiscovery.searches(query, limit, offset)
-
-        family when family in ["bookmarks", "longform", "publishing"] ->
-          PublishingDiscovery.searches(family, query, limit, offset)
-
-        "audio" when query == "" ->
-          [
-            fn -> Pleroma.Web.ActivityPub.AudioObjectDiscovery.search(params) end,
-            fn -> Pleroma.Web.ActivityPub.MusicCatalogDiscovery.search(params) end
-          ]
-
-        "audio" ->
-          Enum.map(funkwhale_indexes(), &search_funkwhale(&1, query, limit, offset)) ++
-            [
-              fn -> Pleroma.Web.ActivityPub.AudioObjectDiscovery.search(params) end,
-              fn -> Pleroma.Web.ActivityPub.MusicCatalogDiscovery.search(params) end
-            ]
-
-        "catalog" ->
-          Enum.map(neodb_indexes(), &search_neodb(&1, catalog_category, query, limit, offset)) ++
-            bookwyrm_searches(catalog_category, query, limit, offset) ++
-            local_catalog_searches(catalog_category, params)
-
-        "market" ->
-          Enum.map(flohmarkt_indexes(), &search_flohmarkt(&1, query, limit, offset)) ++
-            [fn -> Pleroma.Web.ActivityPub.MarketplaceObjectDiscovery.search(params) end]
-
-        "route" ->
-          Enum.map(wanderer_indexes(), &search_wanderer(&1, limit, offset)) ++
-            [fn -> Pleroma.Web.ActivityPub.RouteObjectDiscovery.search(params) end]
-
-        "model" ->
-          ManyfoldDiscovery.searches(query, limit, offset) ++
-            [fn -> Pleroma.Web.ActivityPub.ManyfoldActorDiscovery.search(params) end]
-
-        "all" ->
-          Enum.map(peertube_indexes(), &search_peertube(&1, query, limit, offset)) ++
-            Enum.map(owncast_directory_indexes(), &search_owncast(&1, query, limit, offset)) ++
-            Enum.map(mobilizon_indexes(), &search_mobilizon(&1, query, limit, offset)) ++
-            Enum.map(gancio_indexes(), &search_gancio(&1, query, limit, offset)) ++
-            Enum.map(funkwhale_indexes(), &search_funkwhale(&1, query, limit, offset)) ++
-            Enum.map(wanderer_indexes(), &search_wanderer(&1, limit, offset)) ++
-            CoordinationDiscovery.searches(query, limit, offset) ++
-            PhotoDiscovery.searches(query, limit, offset) ++
-            PublishingDiscovery.searches("bookmarks", query, limit, offset) ++
-            PublishingDiscovery.searches("longform", query, limit, offset) ++
-            PublishingDiscovery.searches("publishing", query, limit, offset)
-
-        _ ->
-          []
-      end
+    results = provider_searches(family, context, params)
 
     merge_results(results, limit, offset, params)
   end
 
   def search(_params), do: empty_result()
 
+  defp provider_searches("video", %{discovery_mode: "communities", limit: limit}, _params) do
+    Enum.map(peertube_indexes(), fn index ->
+      fn -> discover_peertube_communities(index, limit) end
+    end)
+  end
+
+  defp provider_searches("video", %{query: query, limit: limit, offset: offset}, params) do
+    Enum.map(peertube_indexes(), fn index ->
+      fn -> search_peertube(index, query, limit, offset) end
+    end) ++
+      Enum.map(owncast_directory_indexes(), fn index ->
+        fn -> search_owncast(index, query, limit, offset) end
+      end) ++
+      [
+        fn -> Pleroma.Web.ActivityPub.VideoObjectDiscovery.search(params) end,
+        fn -> Pleroma.Web.ActivityPub.VideoPlaylistDiscovery.search(params) end
+      ]
+  end
+
+  defp provider_searches("event", %{query: query, limit: limit, offset: offset}, params) do
+    Enum.map(mobilizon_indexes(), fn index ->
+      fn -> search_mobilizon(index, query, limit, offset) end
+    end) ++
+      Enum.map(gancio_indexes(), fn index ->
+        fn -> search_gancio(index, query, limit, offset) end
+      end) ++
+      [fn -> Pleroma.Web.ActivityPub.EventObjectDiscovery.search(params) end]
+  end
+
+  defp provider_searches("game", %{query: query, limit: limit, offset: offset}, params) do
+    CastlingDiscovery.searches(query, limit, offset, Map.get(params, :reading_user))
+  end
+
+  defp provider_searches("development", %{query: query, limit: limit, offset: offset}, params) do
+    ForgeDiscovery.searches(query, limit, offset) ++
+      [fn -> Pleroma.Web.ActivityPub.ForgeFedObjectDiscovery.search(params) end]
+  end
+
+  defp provider_searches("livestream", %{query: query, limit: limit, offset: offset}, _params) do
+    Enum.map(owncast_directory_indexes(), &search_owncast(&1, query, limit, offset))
+  end
+
+  defp provider_searches("coordination", %{query: query, limit: limit, offset: offset}, _params) do
+    CoordinationDiscovery.searches(query, limit, offset)
+  end
+
+  defp provider_searches("photo", %{query: query, limit: limit, offset: offset}, _params) do
+    PhotoDiscovery.searches(query, limit, offset)
+  end
+
+  defp provider_searches(family, %{query: query, limit: limit, offset: offset}, _params)
+       when family in ["bookmarks", "longform", "publishing"] do
+    PublishingDiscovery.searches(family, query, limit, offset)
+  end
+
+  defp provider_searches("audio", %{query: ""}, params) do
+    [
+      fn -> Pleroma.Web.ActivityPub.AudioObjectDiscovery.search(params) end,
+      fn -> Pleroma.Web.ActivityPub.MusicCatalogDiscovery.search(params) end
+    ]
+  end
+
+  defp provider_searches("audio", %{query: query, limit: limit, offset: offset}, params) do
+    Enum.map(funkwhale_indexes(), &search_funkwhale(&1, query, limit, offset)) ++
+      [
+        fn -> Pleroma.Web.ActivityPub.AudioObjectDiscovery.search(params) end,
+        fn -> Pleroma.Web.ActivityPub.MusicCatalogDiscovery.search(params) end
+      ]
+  end
+
+  defp provider_searches(
+         "catalog",
+         %{query: query, limit: limit, offset: offset, catalog_category: catalog_category},
+         params
+       ) do
+    Enum.map(neodb_indexes(), &search_neodb(&1, catalog_category, query, limit, offset)) ++
+      bookwyrm_searches(catalog_category, query, limit, offset) ++
+      local_catalog_searches(catalog_category, params)
+  end
+
+  defp provider_searches("market", %{query: query, limit: limit, offset: offset}, params) do
+    Enum.map(flohmarkt_indexes(), &search_flohmarkt(&1, query, limit, offset)) ++
+      [fn -> Pleroma.Web.ActivityPub.MarketplaceObjectDiscovery.search(params) end]
+  end
+
+  defp provider_searches("route", %{limit: limit, offset: offset}, params) do
+    Enum.map(wanderer_indexes(), &search_wanderer(&1, limit, offset)) ++
+      [fn -> Pleroma.Web.ActivityPub.RouteObjectDiscovery.search(params) end]
+  end
+
+  defp provider_searches("model", %{query: query, limit: limit, offset: offset}, params) do
+    ManyfoldDiscovery.searches(query, limit, offset) ++
+      [fn -> Pleroma.Web.ActivityPub.ManyfoldActorDiscovery.search(params) end]
+  end
+
+  defp provider_searches("all", %{query: query, limit: limit, offset: offset}, _params) do
+    Enum.map(peertube_indexes(), &search_peertube(&1, query, limit, offset)) ++
+      Enum.map(owncast_directory_indexes(), &search_owncast(&1, query, limit, offset)) ++
+      Enum.map(mobilizon_indexes(), &search_mobilizon(&1, query, limit, offset)) ++
+      Enum.map(gancio_indexes(), &search_gancio(&1, query, limit, offset)) ++
+      Enum.map(funkwhale_indexes(), &search_funkwhale(&1, query, limit, offset)) ++
+      Enum.map(wanderer_indexes(), &search_wanderer(&1, limit, offset)) ++
+      CoordinationDiscovery.searches(query, limit, offset) ++
+      PhotoDiscovery.searches(query, limit, offset) ++
+      PublishingDiscovery.searches("bookmarks", query, limit, offset) ++
+      PublishingDiscovery.searches("longform", query, limit, offset) ++
+      PublishingDiscovery.searches("publishing", query, limit, offset)
+  end
+
+  defp provider_searches(_family, _context, _params), do: []
+
   defp local_group_result(params, limit, offset) do
-    query = normalized_query(params) |> String.downcase()
+    query = params |> normalized_query() |> String.downcase()
 
     matching_groups =
       @local_group_scan_limit
@@ -769,8 +632,7 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
            fetch_gancio_events(index, @gancio_search_scan_limit) do
       items =
         events
-        |> Enum.filter(&safe_gancio_event?/1)
-        |> Enum.filter(&matches_gancio_query?(&1, query))
+        |> Enum.filter(&(safe_gancio_event?(&1) && matches_gancio_query?(&1, query)))
         |> Enum.map(&normalize_gancio_event(&1, index))
         |> Enum.reject(&is_nil/1)
         |> Enum.take(limit)
@@ -846,7 +708,14 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
 
   defp search_neodb(index, category, query, limit, offset) do
     with {:ok, payload} <- fetch_neodb_catalog(index, category, query, offset) do
-      raw_items = if is_list(payload["data"]), do: payload["data"], else: []
+      raw_items =
+        if is_list(payload["data"]) do
+          payload["data"]
+          |> Enum.drop(rem(offset, @neodb_page_size))
+          |> Enum.take(limit)
+        else
+          []
+        end
 
       items =
         raw_items
@@ -1022,8 +891,7 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
       matching_streams =
         playlist
         |> parse_owncast_playlist()
-        |> Enum.filter(&safe_owncast_stream?/1)
-        |> Enum.filter(&matches_owncast_query?(&1, query))
+        |> Enum.filter(&(safe_owncast_stream?(&1) && matches_owncast_query?(&1, query)))
         |> Enum.map(&normalize_owncast_stream(&1, index))
         |> Enum.reject(&is_nil/1)
 
@@ -1056,9 +924,11 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
   end
 
   defp do_fetch_gancio_events(index, limit) do
+    # The event list reads max. A server using a home collection reads limit.
     params = %{
       "start" => DateTime.utc_now() |> DateTime.to_unix(),
       "max" => limit,
+      "limit" => limit,
       "show_recurrent" => false
     }
 
@@ -1143,15 +1013,17 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
         {:ok, response}
 
       _ ->
-        case :global.trans(
-               {cache_key, self()},
-               fn -> refresh_provider_response(cache_key, now, fetch) end
-             ) do
-          {:aborted, _reason} -> {:error, :provider_unavailable}
-          result -> result
-        end
+        completed_cache_transaction(
+          :global.trans(
+            {cache_key, self()},
+            fn -> refresh_provider_response(cache_key, now, fetch) end
+          )
+        )
     end
   end
+
+  defp completed_cache_transaction({:aborted, _reason}), do: {:error, :provider_unavailable}
+  defp completed_cache_transaction(result), do: result
 
   defp refresh_provider_response(cache_key, now, fetch) do
     case :persistent_term.get(cache_key, nil) do
@@ -1229,8 +1101,6 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
     String.contains?(String.downcase(haystack), String.downcase(query))
   end
 
-  defp matches_owncast_query?(_stream, _query), do: false
-
   defp normalize_owncast_stream(stream, _directory) when is_map(stream) do
     stream_url = stream["stream_url"]
     name = text(stream["name"], 300)
@@ -1289,7 +1159,7 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
   defp owncast_thumbnail_url(value) do
     case safe_url(value) do
       nil -> nil
-      url -> Pleroma.Web.MediaProxy.browser_url(url)
+      url -> MediaProxy.browser_url(url)
     end
   end
 
@@ -1367,12 +1237,14 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
   end
 
   defp wanderer_indexes do
-    Config.get([:native_discovery, :wanderer_indexes], [])
+    [:native_discovery, :wanderer_indexes]
+    |> Config.get([])
     |> configured_indexes()
   end
 
   defp owncast_directory_indexes do
-    Config.get([:native_discovery, :owncast_directory_indexes], [])
+    [:native_discovery, :owncast_directory_indexes]
+    |> Config.get([])
     |> configured_directory_indexes()
   end
 
@@ -1412,13 +1284,12 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
         {:ok, graph}
 
       _ ->
-        case :global.trans(
-               {cache_key, self()},
-               fn -> refresh_peertube_hosts(cache_key, index) end
-             ) do
-          {:aborted, _reason} -> {:error, :provider_unavailable}
-          result -> result
-        end
+        completed_cache_transaction(
+          :global.trans(
+            {cache_key, self()},
+            fn -> refresh_peertube_hosts(cache_key, index) end
+          )
+        )
     end
   end
 
@@ -1684,7 +1555,7 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
     url = text(video["url"], 2_000)
     title = text(video["name"], 300)
 
-    if uuid && url && title && host do
+    if Enum.all?([uuid, url, title, host], & &1) do
       %{
         id: "peertube:" <> uuid,
         family: "video",
@@ -1695,11 +1566,11 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
         thumbnail_url:
           index
           |> absolute_provider_url(video["thumbnailPath"])
-          |> Pleroma.Web.MediaProxy.browser_url(),
+          |> MediaProxy.browser_url(),
         preview_url:
           index
           |> absolute_provider_url(video["previewPath"])
-          |> Pleroma.Web.MediaProxy.browser_url(),
+          |> MediaProxy.browser_url(),
         embed_url: absolute_provider_url(index, video["embedPath"]),
         published_at: text(video["publishedAt"], 80),
         duration: non_negative_integer(video["duration"]),
@@ -1752,7 +1623,7 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
           event
           |> Map.get("picture", %{})
           |> nested_url()
-          |> Pleroma.Web.MediaProxy.browser_url(),
+          |> MediaProxy.browser_url(),
         begins_at: text(event["beginsOn"], 80),
         ends_at: text(event["endsOn"], 80),
         source_host: source_host,
@@ -1811,6 +1682,8 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
     slug = text(event["slug"], 300)
     title = text(event["title"], 300)
     start_at = unix_to_iso8601(event["start_datetime"])
+    end_at = unix_to_iso8601(event["end_datetime"])
+    status = Pleroma.EventStatus.from_object(event)
     place = if is_map(event["place"]), do: event["place"], else: %{}
     host = URI.parse(index).host
 
@@ -1825,9 +1698,11 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
         image_url:
           index
           |> gancio_image_url(event["media"])
-          |> Pleroma.Web.MediaProxy.browser_url(),
+          |> MediaProxy.browser_url(),
         begins_at: start_at,
-        ends_at: unix_to_iso8601(event["end_datetime"]),
+        ends_at: end_at,
+        status: status,
+        lifecycle: Pleroma.EventStatus.lifecycle(status, start_at, end_at),
         source_host: host,
         online: gancio_online?(event["online_locations"]),
         timezone: nil,
@@ -1904,7 +1779,12 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
     artist = if is_map(track["artist"]), do: track["artist"], else: %{}
     album = if is_map(track["album"]), do: track["album"], else: %{}
     actor = if is_map(track["attributed_to"]), do: track["attributed_to"], else: %{}
-    upload = funkwhale_playable_upload(track["uploads"])
+    upload = funkwhale_playable_upload(track["uploads"], index)
+
+    media_sources =
+      track |> AudioSources.from_funkwhale_track(index) |> AudioSources.for_browser()
+
+    primary_source = List.first(media_sources) || %{}
 
     if (is_integer(identifier) and title) && host do
       %{
@@ -1918,12 +1798,10 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
           funkwhale_upload_activitypub_url(index, upload) || safe_url(track["fid"]),
         actor_url: safe_url(actor["fid"]),
         track_url: safe_url(track["fid"]),
-        media_url: funkwhale_upload_media_url(index, upload),
-        media_type: funkwhale_upload_media_type(upload),
-        image_url:
-          (track["cover"] || album["cover"])
-          |> funkwhale_cover_url()
-          |> Pleroma.Web.MediaProxy.browser_url(),
+        media_url: primary_source["url"],
+        media_type: primary_source["media_type"],
+        media_sources: media_sources,
+        image_url: funkwhale_track_cover_url(track, album),
         published_at: text(track["creation_date"], 80),
         duration: non_negative_integer(first_upload_value(track["uploads"], "duration")),
         artist: text(artist["name"], 200),
@@ -1943,20 +1821,19 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
 
   defp normalize_funkwhale_track(_track, _index), do: nil
 
-  defp funkwhale_playable_upload(uploads) when is_list(uploads) do
-    Enum.find(uploads, fn
-      %{"listen_url" => listen_url, "mimetype" => media_type, "uuid" => uuid}
-      when is_binary(listen_url) and is_binary(media_type) and is_binary(uuid) ->
-        String.starts_with?(listen_url, "/") and
-          String.starts_with?(String.downcase(media_type), "audio/") and
-          match?({:ok, _uuid}, Ecto.UUID.cast(uuid))
-
-      _upload ->
-        false
-    end)
+  defp funkwhale_track_cover_url(track, album) do
+    (track["cover"] || album["cover"])
+    |> funkwhale_cover_url()
+    |> MediaProxy.browser_url()
   end
 
-  defp funkwhale_playable_upload(_uploads), do: nil
+  defp funkwhale_playable_upload(uploads, index) when is_list(uploads) do
+    uploads
+    |> Enum.take(32)
+    |> Enum.find(&AudioSources.funkwhale_upload_source(index, &1))
+  end
+
+  defp funkwhale_playable_upload(_uploads, _index), do: nil
 
   defp funkwhale_upload_activitypub_url(index, %{"uuid" => uuid}) do
     absolute_provider_url(index, "/federation/music/uploads/" <> uuid)
@@ -1964,25 +1841,19 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
 
   defp funkwhale_upload_activitypub_url(_index, _upload), do: nil
 
-  defp funkwhale_upload_media_url(index, %{"listen_url" => listen_url}) do
-    absolute_provider_url(index, listen_url)
-  end
-
-  defp funkwhale_upload_media_url(_index, _upload), do: nil
-
-  defp funkwhale_upload_media_type(%{"mimetype" => media_type}), do: text(media_type, 100)
-  defp funkwhale_upload_media_type(_upload), do: nil
-
   defp safe_neodb_item?(item, category) when is_map(item) do
-    is_binary(item["uuid"]) and is_binary(item["display_title"] || item["title"]) and
-      item["category"] == category and is_binary(item["url"])
+    is_binary(item["uuid"]) and item["category"] == category and is_binary(item["url"]) and
+      is_binary(NeoDBMetadataText.first(item, ["display_title", "title", "localized_title"]))
   end
 
   defp safe_neodb_item?(_item, _category), do: false
 
   defp normalize_neodb_item(item, index, category) when is_map(item) do
     identifier = text(item["uuid"], 100)
-    title = text(item["display_title"] || item["title"], 300)
+
+    title =
+      item |> NeoDBMetadataText.first(["display_title", "title", "localized_title"]) |> text(300)
+
     url = absolute_provider_url(index, item["url"])
 
     if identifier && title && url do
@@ -1992,9 +1863,15 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
         kind: text(item["type"], 100),
         category: category,
         title: title,
-        summary: item["brief"] || item["description"] |> plain_text() |> text(1_000),
+        # Old catalogue imports may carry Markdown maps or encoded text.
+        # Decode only at this boundary, before selecting a draft candidate.
+        summary:
+          item
+          |> NeoDBMetadataText.first(["brief", "description", "localized_description"])
+          |> plain_text()
+          |> text(1_000),
         url: url,
-        image_url: item["cover_image_url"] |> safe_url() |> Pleroma.Web.MediaProxy.browser_url(),
+        image_url: item["cover_image_url"] |> safe_url() |> MediaProxy.browser_url(),
         rating: optional_non_negative_number(item["rating"]),
         rating_count: non_negative_integer(item["rating_count"]),
         tags: gancio_tags(item["tags"]),
@@ -2026,7 +1903,7 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
     author_names =
       item
       |> Floki.find("a.author")
-      |> Enum.map(&(Floki.text(&1) |> text(200)))
+      |> Enum.map(&(&1 |> Floki.text() |> text(200)))
       |> Enum.reject(&is_nil/1)
       |> Enum.uniq()
       |> Enum.take(4)
@@ -2045,7 +1922,7 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
         image_url:
           index
           |> bookwyrm_cover_url(item)
-          |> Pleroma.Web.MediaProxy.browser_url(),
+          |> MediaProxy.browser_url(),
         rating: nil,
         rating_count: 0,
         tags: [],
@@ -2098,7 +1975,7 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
 
     all_items =
       results
-      |> Enum.flat_map(&(discovery_value(&1, :items) |> List.wrap()))
+      |> Enum.flat_map(&(&1 |> discovery_value(:items) |> List.wrap()))
       |> Enum.uniq_by(&(discovery_value(&1, :id) || :erlang.phash2(&1)))
       |> sort_discovery_items()
       |> prefer_discovery_language(params)
@@ -2140,7 +2017,7 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
         |> Enum.reject(&is_nil/1),
       communities:
         results
-        |> Enum.flat_map(&(discovery_value(&1, :communities) |> List.wrap()))
+        |> Enum.flat_map(&(&1 |> discovery_value(:communities) |> List.wrap()))
         |> Enum.uniq_by(&(discovery_value(&1, :id) || :erlang.phash2(&1)))
     }
   end
@@ -2205,11 +2082,15 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
     end
   end
 
+  defp book_discovery_language(item) do
+    item |> discovery_value(:book) |> discovery_value(:languages) |> List.wrap() |> List.first()
+  end
+
   defp discovery_language(item) do
     value =
       discovery_value(item, :language) ||
         discovery_value(item, :resource_language) ||
-        discovery_value(item, :book) |> discovery_value(:languages) |> List.wrap() |> List.first()
+        book_discovery_language(item)
 
     case value do
       language when is_binary(language) and byte_size(language) <= 32 ->
@@ -2243,20 +2124,61 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
     channel = discovery_value(item, :channel)
 
     direct =
-      discovery_value(item, :actor_url) ||
-        discovery_value(item, :author_url) ||
-        discovery_value(item, :attributed_to) ||
-        discovery_value(account, :id) ||
-        discovery_value(account, :url) ||
-        discovery_value(channel, :id) ||
-        discovery_value(channel, :url)
+      Enum.find_value(
+        [
+          discovery_value(item, :actor_url),
+          discovery_value(item, :author_url),
+          discovery_value(item, :attributed_to),
+          discovery_value(account, :url),
+          discovery_value(channel, :url)
+        ],
+        &participant_reference/1
+      )
+
+    if direct do
+      {:participant, direct}
+    else
+      host = discovery_source_host(item)
+
+      # Provider-local row IDs are not global actor identities. Keep account
+      # and channel namespaces separate and retain their source scope.
+      identity =
+        Enum.find_value([{:account, account}, {:channel, channel}], fn {kind, record} ->
+          participant_local_key(kind, record, host)
+        end)
+
+      identity || if(host, do: {:host, host})
+    end
+  end
+
+  defp participant_local_key(kind, record, host) do
+    id = discovery_value(record, :id)
+    id = if is_integer(id), do: Integer.to_string(id), else: participant_reference(id)
 
     cond do
-      is_binary(direct) and direct != "" -> {:participant, direct}
-      host = discovery_source_host(item) -> {:host, host}
+      is_nil(id) -> nil
+      Regex.match?(~r/^[a-z][a-z0-9+.-]*:/i, id) -> {:participant, id}
+      host -> {:participant, {kind, host, id}}
       true -> nil
     end
   end
+
+  defp participant_reference(value)
+       when is_binary(value) and byte_size(value) <= @max_participant_reference_bytes do
+    if String.valid?(value) do
+      case String.trim(value) do
+        "" -> nil
+        reference -> reference
+      end
+    end
+  end
+
+  defp participant_reference(value) when is_map(value) do
+    reference = discovery_value(value, :id) || discovery_value(value, :url)
+    if is_binary(reference), do: participant_reference(reference)
+  end
+
+  defp participant_reference(_value), do: nil
 
   defp discovery_source_host(item) do
     case discovery_value(item, :source_host) || discovery_value(item, :host) do
@@ -2294,7 +2216,8 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
   end
 
   defp peertube_indexes do
-    Config.get([:native_discovery, :peertube_indexes], [])
+    [:native_discovery, :peertube_indexes]
+    |> Config.get([])
     |> List.wrap()
     |> Enum.filter(&is_binary/1)
     |> Enum.map(&String.trim/1)
@@ -2304,32 +2227,38 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
   end
 
   defp mobilizon_indexes do
-    Config.get([:native_discovery, :mobilizon_indexes], [])
+    [:native_discovery, :mobilizon_indexes]
+    |> Config.get([])
     |> configured_indexes()
   end
 
   defp gancio_indexes do
-    Config.get([:native_discovery, :gancio_indexes], [])
+    [:native_discovery, :gancio_indexes]
+    |> Config.get([])
     |> configured_indexes()
   end
 
   defp funkwhale_indexes do
-    Config.get([:native_discovery, :funkwhale_indexes], [])
+    [:native_discovery, :funkwhale_indexes]
+    |> Config.get([])
     |> configured_indexes()
   end
 
   defp neodb_indexes do
-    Config.get([:native_discovery, :neodb_indexes], [])
+    [:native_discovery, :neodb_indexes]
+    |> Config.get([])
     |> configured_indexes()
   end
 
   defp bookwyrm_indexes do
-    Config.get([:native_discovery, :bookwyrm_indexes], [])
+    [:native_discovery, :bookwyrm_indexes]
+    |> Config.get([])
     |> configured_indexes()
   end
 
   defp flohmarkt_indexes do
-    Config.get([:native_discovery, :flohmarkt_indexes], [])
+    [:native_discovery, :flohmarkt_indexes]
+    |> Config.get([])
     |> configured_indexes()
   end
 
@@ -2398,72 +2327,29 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
     index |> URI.parse() |> URI.merge(path <> "?" <> query) |> to_string()
   end
 
-  defp get_json(url) do
-    headers = [{"accept", "application/json"}]
-
-    case HTTP.get(url, headers, pool: :default, recv_timeout: @http_timeout) do
-      {:ok, %{status: 200, body: body}}
-      when is_binary(body) and byte_size(body) <= @max_body_bytes ->
-        Jason.decode(body)
-
-      _ ->
-        {:error, :provider_unavailable}
-    end
-  rescue
-    _ -> {:error, :provider_unavailable}
-  catch
-    _, _ -> {:error, :provider_unavailable}
+  # Provider payloads remain platform-specific. Transport bounds and peer
+  # refusals are shared with ordinary ActivityPub document resolution.
+  defp provider_options do
+    [
+      pool: :default,
+      public_only: true,
+      recv_timeout: @http_timeout,
+      adapter: [max_body: @max_body_bytes]
+    ]
   end
 
-  defp get_html(url) do
-    headers = [{"accept", "text/html,application/xhtml+xml"}]
-
-    with {:ok, %{status: 200, body: body}}
-         when is_binary(body) and byte_size(body) <= @max_body_bytes <-
-           HTTP.get(url, headers, pool: :default, recv_timeout: @http_timeout) do
-      Floki.parse_document(body)
-    else
-      _ -> {:error, :provider_unavailable}
-    end
-  rescue
-    _ -> {:error, :provider_unavailable}
-  catch
-    _, _ -> {:error, :provider_unavailable}
-  end
+  defp get_json(url), do: HTTP.get_json(url, provider_options())
+  defp get_html(url), do: HTTP.get_html(url, provider_options())
 
   defp get_text(url) do
-    headers = [{"accept", "application/x-mpegurl,application/vnd.apple.mpegurl,text/plain"}]
-
-    case HTTP.get(url, headers, pool: :default, recv_timeout: @http_timeout) do
-      {:ok, %{status: 200, body: body}}
-      when is_binary(body) and byte_size(body) <= @max_body_bytes ->
-        {:ok, body}
-
-      _ ->
-        {:error, :provider_unavailable}
-    end
-  rescue
-    _ -> {:error, :provider_unavailable}
-  catch
-    _, _ -> {:error, :provider_unavailable}
+    HTTP.get_text(
+      url,
+      "application/x-mpegurl,application/vnd.apple.mpegurl,text/plain",
+      provider_options()
+    )
   end
 
-  defp post_json(url, body) do
-    headers = [{"accept", "application/json"}, {"content-type", "application/json"}]
-
-    case HTTP.post(url, body, headers, pool: :default, recv_timeout: @http_timeout) do
-      {:ok, %{status: 200, body: response_body}}
-      when is_binary(response_body) and byte_size(response_body) <= @max_body_bytes ->
-        Jason.decode(response_body)
-
-      _ ->
-        {:error, :provider_unavailable}
-    end
-  rescue
-    _ -> {:error, :provider_unavailable}
-  catch
-    _, _ -> {:error, :provider_unavailable}
-  end
+  defp post_json(url, body), do: HTTP.post_json(url, body, provider_options())
 
   defp absolute_provider_url(_index, nil), do: nil
 
@@ -2478,59 +2364,10 @@ defmodule Pleroma.Web.ActivityPub.NativeDiscovery do
 
   defp normalized_family(params) do
     case params["family"] do
-      family
-      when family in [
-             "all",
-             "audio",
-             "bookmarks",
-             "catalog",
-             "event",
-             "game",
-             "development",
-             "livestream",
-             "longform",
-             "coordination",
-             "market",
-             "model",
-             "photo",
-             "publishing",
-             "route",
-             "video"
-           ] ->
-        family
-
-      "books" ->
-        "catalog"
-
-      "culture" ->
-        "catalog"
-
-      "events" ->
-        "event"
-
-      "games" ->
-        "game"
-
-      "marketplace" ->
-        "market"
-
-      "models" ->
-        "model"
-
-      "photos" ->
-        "photo"
-
-      "routes" ->
-        "route"
-
-      nil ->
-        "all"
-
-      "" ->
-        "all"
-
-      _ ->
-        "unknown"
+      family when family in @supported_native_families -> family
+      nil -> "all"
+      "" -> "all"
+      family -> Map.get(@family_aliases, family, "unknown")
     end
   end
 

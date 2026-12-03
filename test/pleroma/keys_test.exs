@@ -21,4 +21,9 @@ defmodule Pleroma.KeysTest do
     assert elem(private, 0) == :RSAPrivateKey
     assert elem(public, 0) == :RSAPublicKey
   end
+
+  test "rejects missing and malformed private keys without raising" do
+    assert {:error, :invalid_pem} = Keys.keys_from_pem(nil)
+    assert {:error, _reason} = Keys.keys_from_pem("not a PEM key")
+  end
 end

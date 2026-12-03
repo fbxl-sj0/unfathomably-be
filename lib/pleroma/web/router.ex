@@ -1,3 +1,8 @@
+# Unfathomably web API
+# File: router.ex
+# Route HTTP requests through the existing authentication and capability boundaries.
+# Does not persist user data or execute maintenance jobs.
+
 # Pleroma: A lightweight social networking server
 # Copyright Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -224,6 +229,12 @@ defmodule Pleroma.Web.Router do
     plug(Pleroma.Web.Plugs.EnsureHostMatchesPlug)
   end
 
+  scope "/", Pleroma.Web do
+    get("/healthz", HealthController, :liveness)
+    get("/readyz", HealthController, :readiness)
+    post("/internal/ha-alert", InfrastructureAlertController, :create)
+  end
+
   pipeline :static_fe do
     plug(Pleroma.Web.Plugs.StaticFEPlug)
   end
@@ -253,6 +264,10 @@ defmodule Pleroma.Web.Router do
   # AdminAPI: only admins can perform these actions
   scope "/api/v1/pleroma/admin", Pleroma.Web.AdminAPI do
     pipe_through([:admin_api, :require_admin])
+
+    get("/book_library/quality", BookLibraryQualityController, :index)
+    get("/book_library/entries/:id", BookLibraryQualityController, :show)
+    patch("/book_library/entries/:id", BookLibraryQualityController, :correct)
 
     get("/users/:nickname/permission_group", AdminAPIController, :right_get)
     get("/users/:nickname/permission_group/:permission_group", AdminAPIController, :right_get)
@@ -315,6 +330,8 @@ defmodule Pleroma.Web.Router do
 
     get("/need_reboot", AdminAPIController, :need_reboot)
     get("/restart", AdminAPIController, :restart)
+    post("/captcha_test/challenge", CaptchaTestController, :challenge)
+    post("/captcha_test/verify", CaptchaTestController, :verify)
 
     get("/oauth_app", OAuthAppController, :index)
     post("/oauth_app", OAuthAppController, :create)
@@ -343,6 +360,7 @@ defmodule Pleroma.Web.Router do
     delete("/rules/:id", RuleController, :delete)
 
     get("/federation/health", FederationHealthController, :show)
+    post("/federation/health/reset", FederationHealthController, :reset)
     get("/federation/curated_groups", FederatedTargetCurationController, :index)
     post("/federation/curated_groups", FederatedTargetCurationController, :create)
     patch("/federation/curated_groups/:id", FederatedTargetCurationController, :update)
@@ -612,6 +630,7 @@ defmodule Pleroma.Web.Router do
 
     get("/accounts/mfa", TwoFactorAuthenticationController, :settings)
     get("/accounts/mfa/backup_codes", TwoFactorAuthenticationController, :backup_codes)
+    post("/accounts/mfa/backup_codes", TwoFactorAuthenticationController, :backup_codes)
     get("/accounts/mfa/setup/:method", TwoFactorAuthenticationController, :setup)
     post("/accounts/mfa/confirm/:method", TwoFactorAuthenticationController, :confirm)
     delete("/accounts/mfa/:method", TwoFactorAuthenticationController, :disable)
@@ -927,6 +946,7 @@ defmodule Pleroma.Web.Router do
     get("/groups/search", FederatedGroupController, :search)
     get("/discovery/targets", FederatedTargetController, :search)
     get("/discovery/native", NativeDiscoveryController, :index)
+    get("/discovery/books/catalogue", BookCatalogueController, :index)
     get("/discovery/native-objects/catalog", NativeObjectController, :catalog)
     get("/discovery/native-objects/connectors", NativeObjectController, :connectors)
     get("/discovery/native-objects/model-preview", NativeObjectController, :model_preview)
@@ -1121,7 +1141,7 @@ defmodule Pleroma.Web.Router do
     get("/custom_emojis", CustomEmojiController, :index)
 
     get("/trends", MastodonAPIController, :empty_array)
-    get("/trends/statuses", MastodonAPIController, :empty_array)
+    get("/trends/statuses", TrendingStatusesController, :index)
 
     get("/timelines/public", TimelineController, :public)
     get("/timelines/bubble", TimelineController, :bubble)
@@ -1230,7 +1250,12 @@ defmodule Pleroma.Web.Router do
   scope "/", Pleroma.Web do
     # Note: html format is supported only if static FE is enabled
     # Note: http signature is only considered for json requests (no auth for non-json requests)
-    pipe_through([:accepts_html_xml_json, :http_signature, :static_fe])
+    pipe_through([
+      :accepts_html_xml_json,
+      :http_signature,
+      :static_fe,
+      :activitypub_group_actor_compat
+    ])
 
     # Note: returns user _profile_ for json requests, redirects to user _feed_ for non-json ones
     get("/users/:nickname", Feed.UserController, :feed_redirect, as: :user_feed)
@@ -1261,13 +1286,24 @@ defmodule Pleroma.Web.Router do
   pipeline :ap_service_actor do
     plug(:accepts, ["activity+json", "json"])
     plug(Pleroma.Web.Plugs.ActivityPubMetricsPlug)
+    plug(Pleroma.Web.Plugs.ActivityPubResponseCachePlug)
   end
 
   # Server to Server (S2S) AP interactions
+  scope "/federation", Pleroma.Web.ActivityPub do
+    pipe_through(:ap_service_actor)
+    get("/block-sync", BlockSynchronizationController, :show)
+  end
+
   pipeline :activitypub do
     plug(Pleroma.Web.Plugs.NoIndexPlug)
     plug(:ap_service_actor)
     plug(:http_signature)
+    plug(Pleroma.Web.Plugs.ActivityPub.DiscourseGroupActorCompat)
+  end
+
+  pipeline :activitypub_group_actor_compat do
+    plug(Pleroma.Web.Plugs.ActivityPub.DiscourseGroupActorCompat)
   end
 
   pipeline :inbox_guard do
@@ -1281,6 +1317,7 @@ defmodule Pleroma.Web.Router do
     plug(:fetch_session)
     plug(:authenticate)
     plug(:after_auth)
+    plug(Pleroma.Web.Plugs.ActivityPubClientScopesPlug)
   end
 
   scope "/", Pleroma.Web.ActivityPub do
@@ -1361,6 +1398,7 @@ defmodule Pleroma.Web.Router do
 
     get("/host-meta", WebFinger.WebFingerController, :host_meta)
     get("/webfinger", WebFinger.WebFingerController, :webfinger)
+    get("/atproto-did", ATProtoWellKnownController, :show)
     get("/nostr.json", Nostr.NIP05Controller, :show)
     get("/nodeinfo", Nodeinfo.NodeinfoController, :schemas)
   end
@@ -1481,3 +1519,5 @@ defmodule Pleroma.Web.Router do
     |> Enum.uniq()
   end
 end
+
+# end of router.ex

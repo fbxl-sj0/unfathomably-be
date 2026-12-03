@@ -15,9 +15,11 @@ defmodule Pleroma.Workers.StealEmojiWorker do
 
   alias Pleroma.Config
   alias Pleroma.Emoji
+  alias Pleroma.Emoji.AtomicInstall
 
   @maximum_shortcode_bytes 100
   @maximum_extension_bytes 8
+  @default_size_limit 50_000
 
   def enqueue(shortcode, url, source_host) do
     %{"shortcode" => shortcode, "url" => url, "source_host" => source_host}
@@ -35,6 +37,7 @@ defmodule Pleroma.Workers.StealEmojiWorker do
       }) do
     with true <- eligible_source_host?(source_host),
          true <- eligible_shortcode?(shortcode),
+         true <- is_binary(url) and url != "" and String.valid?(url),
          %URI{scheme: scheme, host: host, userinfo: userinfo} <- URI.parse(url),
          true <- scheme in ["http", "https"],
          true <- is_binary(host) and host != "",
@@ -105,9 +108,15 @@ defmodule Pleroma.Workers.StealEmojiWorker do
   end
 
   defp download_and_install(shortcode, original_url, emoji_dir_path) do
-    case Pleroma.HTTP.get(Pleroma.Web.MediaProxy.url(original_url)) do
+    size_limit = size_limit()
+
+    # Gun stops an oversized response while reading it. Keep the install-time
+    # check as well for adapters that do not enforce max_body themselves.
+    case Pleroma.HTTP.get(Pleroma.Web.MediaProxy.url(original_url), [],
+           adapter: [max_body: size_limit]
+         ) do
       {:ok, %{status: status, body: body}} when status in 200..299 and is_binary(body) ->
-        install_body(shortcode, original_url, body, emoji_dir_path)
+        install_body(shortcode, original_url, body, emoji_dir_path, size_limit)
 
       {:ok, %{status: status}} when status in [408, 425, 429] or status in 500..599 ->
         {:error, {:http_status, status}}
@@ -117,6 +126,10 @@ defmodule Pleroma.Workers.StealEmojiWorker do
           "Remote emoji #{Pleroma.Helpers.UriHelper.log_safe_url(original_url)} returned terminal HTTP #{status}"
         )
 
+        :discard
+
+      {:error, :body_too_large} ->
+        Logger.debug("Remote emoji :#{shortcode}: exceeds the #{size_limit} B limit")
         :discard
 
       {:error, reason} ->
@@ -135,29 +148,44 @@ defmodule Pleroma.Workers.StealEmojiWorker do
     end
   end
 
-  defp install_body(shortcode, original_url, body, emoji_dir_path) do
-    size_limit = Config.get([:mrf_steal_emoji, :size_limit], 50_000)
+  defp install_body(shortcode, original_url, body, emoji_dir_path, size_limit) do
+    cond do
+      body == "" ->
+        Logger.debug("Remote emoji :#{shortcode}: returned an empty image")
+        :discard
 
-    if byte_size(body) <= size_limit do
-      file_path = Path.join(emoji_dir_path, shortcode <> safe_extension(original_url))
-      temporary_path = file_path <> ".tmp-#{System.unique_integer([:positive])}"
+      byte_size(body) > size_limit ->
+        Logger.debug(
+          "Remote emoji :#{shortcode}: is #{byte_size(body)} B, over the #{size_limit} B limit"
+        )
 
-      result =
-        with :ok <- File.write(temporary_path, body, [:binary]),
-             :ok <- File.rename(temporary_path, file_path) do
+        :discard
+
+      installed?(emoji_dir_path, shortcode) ->
+        # The download may outlive another install, including a different file
+        # extension. Keep that winner rather than creating a second shortcode.
+        Emoji.reload()
+        :ok
+
+      true ->
+        file_path = Path.join(emoji_dir_path, shortcode <> safe_extension(original_url))
+
+        with {:ok, outcome} <- AtomicInstall.write_new(body, file_path) do
           Emoji.reload()
-          Logger.info("Stole new emoji: :#{shortcode}:")
+
+          if outcome == :created do
+            Logger.info("Stole new emoji: :#{shortcode}:")
+          end
+
           :ok
         end
+    end
+  end
 
-      _ = File.rm(temporary_path)
-      result
-    else
-      Logger.debug(
-        "Remote emoji :#{shortcode}: is #{byte_size(body)} B, over the #{size_limit} B limit"
-      )
-
-      :discard
+  defp size_limit do
+    case Config.get([:mrf_steal_emoji, :size_limit], @default_size_limit) do
+      limit when is_integer(limit) and limit >= 0 -> limit
+      _invalid -> @default_size_limit
     end
   end
 

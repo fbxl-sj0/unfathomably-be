@@ -8,8 +8,8 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.PollOption do
 
   Some ActivityPub producers HTML-escape poll labels even though `name` is a
   plain-text property. Decoding harmless entities in both validators keeps a
-  remote vote comparable with the option it selects. Tag-bearing values are
-  rejected before storage rather than interpreted or silently stripped.
+  remote vote comparable with the option it selects. Markup-looking characters
+  remain ordinary text and must never be interpreted as HTML here.
   """
 
   def normalize_name(name) when is_binary(name), do: HtmlEntities.decode(name)
@@ -21,18 +21,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.PollOption do
     end)
   end
 
-  defp plain_text_name?(name) when is_binary(name) do
-    decoded = HtmlEntities.decode(name)
-
-    # The general HTML scrubber also normalizes some valid Unicode text. Poll
-    # labels are plain strings, so parse them and reject actual markup rather
-    # than comparing them with a transformed copy.
-    case Floki.parse_fragment(decoded) do
-      {:ok, nodes} -> Enum.all?(nodes, &is_binary/1)
-      {:error, _reason} -> false
-    end
-  end
-
+  defp plain_text_name?(name) when is_binary(name), do: String.valid?(name)
   defp plain_text_name?(_name), do: false
 end
 

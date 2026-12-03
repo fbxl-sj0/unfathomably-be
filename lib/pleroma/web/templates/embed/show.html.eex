@@ -1,3 +1,10 @@
+<!--
+  Project: Unfathomably ActivityPub embeds
+  File: show.html.eex
+  Purpose: Render a shareable status preview inside an iframe.
+  Responsibilities: Show status content and load the external frame sizer.
+  Does not contain: Inline script execution or parent-page layout logic.
+-->
 <div>
   <div class="p-author h-card">
     <a class="u-url" rel="author noopener" href="<%= @author.ap_id %>">
@@ -24,7 +31,7 @@
       <div class="attachment">
       <%= if sensitive?(@activity) do %>
         <details class="nsfw">
-          <summary onClick="updateHeight()"><%= Gettext.gettext("sensitive media") %></summary>
+          <summary><%= Gettext.gettext("sensitive media") %></summary>
           <div class="nsfw-content">
             <%= render("_attachment.html", %{name: name, url: url["href"],
                                              mediaType: fetch_media_type(url)}) %>
@@ -49,28 +56,5 @@
   </p>
 </div>
 
-<script>
-function updateHeight() {
-  window.requestAnimationFrame(function(){
-    var height = document.getElementsByTagName('html')[0].scrollHeight;
-
-    window.parent.postMessage({
-      type: 'setHeightPleromaEmbed',
-      id: window.parentId,
-      height: height,
-    }, '*');
-  })
-}
-
-window.addEventListener('message', function(e){
-  var data = e.data || {};
-
-  if (!window.parent || data.type !== 'setHeightPleromaEmbed') {
-    return;
-  }
-
-  window.parentId = data.id
-
-  updateHeight()
-});
-</script>
+<script defer src="<%= Pleroma.Web.Endpoint.static_path("/embed-content.js") %>"></script>
+<!-- end of show.html.eex -->

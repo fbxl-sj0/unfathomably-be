@@ -466,7 +466,7 @@ write_proxy_configs
 write_smoke_png
 
 log "Creating Docker network"
-docker rm -f \
+docker rm -f -v \
     "$GTS_PROXY_CONTAINER" \
     "$GTS_CONTAINER" \
     "$BE_PROXY_CONTAINER" \

@@ -2,13 +2,25 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: auth_helper.ex
+# Purpose: manage request authentication assignments and persisted account checks.
+# Responsibilities: OAuth scope/session helpers and current account lookup.
+# This file does not verify passwords or authorize individual API operations.
+
 defmodule Pleroma.Helpers.AuthHelper do
+  alias Pleroma.Repo
+  alias Pleroma.User
   alias Pleroma.Web.Plugs.OAuthScopesPlug
   alias Plug.Conn
 
   import Plug.Conn
 
   @oauth_token_session_key :oauth_token
+
+  @doc "Loads the current account without treating a cached snapshot as authority."
+  @spec current_user(term()) :: User.t() | nil
+  def current_user(%User{id: id}) when is_binary(id) and id != "", do: Repo.get(User, id)
+  def current_user(_user), do: nil
 
   @doc """
   Skips OAuth permissions (scopes) checks, assigns nil `:token`.
@@ -44,3 +56,5 @@ defmodule Pleroma.Helpers.AuthHelper do
     delete_session(conn, @oauth_token_session_key)
   end
 end
+
+# end of auth_helper.ex

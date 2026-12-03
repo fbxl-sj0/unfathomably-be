@@ -9,6 +9,10 @@ defmodule Pleroma.Web.Endpoint do
 
   alias Pleroma.Config
 
+  # Streaming clients send small JSON control frames; bound each inbound frame
+  # before the handler decodes it to limit per-connection allocation.
+  @max_streaming_frame_size 1024 * 1024
+
   plug(Pleroma.Web.Plugs.RejectMalformedPathPlug)
   plug(Pleroma.Web.NostrRelayPlug)
 
@@ -17,6 +21,7 @@ defmodule Pleroma.Web.Endpoint do
     websocket: [
       path: "/",
       compress: false,
+      max_frame_size: @max_streaming_frame_size,
       connect_info: [:sec_websocket_headers],
       error_handler: {Pleroma.Web.MastodonAPI.WebsocketHandler, :handle_error, []},
       fullsweep_after: 20
@@ -45,7 +50,22 @@ defmodule Pleroma.Web.Endpoint do
     do: {PromEx.Plug, path: "/api/metrics", prom_ex_module: Pleroma.PromEx}
   )
 
-  plug(Plug.Telemetry, event_prefix: [:phoenix, :endpoint])
+  # HA probes run several times a second. Keep failed probes visible without
+  # burying federation diagnostics behind successful health checks.
+  def request_log_level(%Plug.Conn{path_info: [path], status: status})
+      when path in ["healthz", "readyz"] and (is_nil(status) or status == 200),
+      do: false
+
+  def request_log_level(%Plug.Conn{path_info: [path]})
+      when path in ["healthz", "readyz"],
+      do: :warning
+
+  def request_log_level(_conn), do: :info
+
+  plug(Plug.Telemetry,
+    event_prefix: [:phoenix, :endpoint],
+    log: {__MODULE__, :request_log_level, []}
+  )
 
   plug(Pleroma.Web.Plugs.LoggerMetadataPath)
 

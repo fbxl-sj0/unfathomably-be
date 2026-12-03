@@ -71,6 +71,38 @@ defmodule Pleroma.Nostr.SemanticsTest do
             ]} = Media.outbound("A post with media", object)
   end
 
+  test "emits NIP-92 profile image metadata only for published image URLs" do
+    picture = %{
+      "type" => "Image",
+      "mediaType" => "image/png",
+      "name" => "Profile photo",
+      "url" => [
+        %{"href" => "https://media.example/avatar.png", "width" => 400, "height" => 400}
+      ]
+    }
+
+    stale_banner = %{
+      "type" => "Image",
+      "mediaType" => "image/jpeg",
+      "name" => "Old banner",
+      "url" => [%{"href" => "https://media.example/old-banner.jpg"}]
+    }
+
+    assert [
+             [
+               "imeta",
+               "url https://media.example/avatar.png",
+               "m image/png",
+               "dim 400x400",
+               "alt Profile photo"
+             ]
+           ] =
+             Media.profile_image_tags(
+               [picture, stale_banner],
+               ["https://media.example/avatar.png", "https://media.example/banner.jpg"]
+             )
+  end
+
   test "does not duplicate a media URL already present in content" do
     object = %{
       "attachment" => [

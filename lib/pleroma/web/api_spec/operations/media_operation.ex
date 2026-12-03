@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: media_operation.ex
+# Purpose: Describe media upload, retrieval and update request contracts.
+# Responsibilities: Declare parameters, OAuth consent and response schemas.
+# This file does not authorize object ownership or store uploaded files.
 
 defmodule Pleroma.Web.ApiSpec.MediaOperation do
   alias OpenApiSpex.Operation
@@ -68,6 +72,7 @@ defmodule Pleroma.Web.ApiSpec.MediaOperation do
         200 => Operation.response("Media", "application/json", Attachment),
         400 => Operation.response("Media", "application/json", ApiError),
         401 => Operation.response("Media", "application/json", ApiError),
+        403 => Operation.response("Media", "application/json", ApiError),
         422 => Operation.response("Media", "application/json", ApiError)
       }
     }
@@ -133,3 +138,5 @@ defmodule Pleroma.Web.ApiSpec.MediaOperation do
     Operation.parameter(:id, :path, :string, "The ID of the Attachment entity")
   end
 end
+
+# end of media_operation.ex

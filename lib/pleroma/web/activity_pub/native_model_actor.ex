@@ -24,6 +24,7 @@ defmodule Pleroma.Web.ActivityPub.NativeModelActor do
   alias Pleroma.Activity
   alias Pleroma.FollowingRelationship
   alias Pleroma.Object
+  alias Pleroma.Repo
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.ActorExtensions
   alias Pleroma.Web.ActivityPub.Builder
@@ -39,17 +40,66 @@ defmodule Pleroma.Web.ActivityPub.NativeModelActor do
   @doc "Provisions a native model actor when the authenticated Worlds template is models."
   @spec maybe_provision(User.t(), map(), Activity.t()) :: {:ok, Activity.t()} | {:error, term()}
   def maybe_provision(%User{} = owner, params, %Activity{} = activity) when is_map(params) do
-    if template(params) == "models" do
-      case provision(owner, activity) do
-        {:ok, activity} -> {:ok, activity}
-        {:error, reason} -> rollback_failed_publication(owner, activity, reason)
-      end
-    else
-      {:ok, activity}
+    cond do
+      template(params) != "models" ->
+        {:ok, activity}
+
+      not local_creation_owner?(owner, activity) ->
+        {:error, :invalid_native_creation_owner}
+
+      true ->
+        # Compatibility callers may already have committed their status. Keep
+        # compensation for that legacy entry point, but never leave an actor
+        # behind when its own preparation fails.
+        case Repo.transaction(fn ->
+               case provision(owner, activity) do
+                 {:ok, prepared} -> prepared
+                 {:error, reason} -> Repo.rollback(reason)
+               end
+             end) do
+          {:ok, prepared} -> {:ok, prepared}
+          {:error, reason} -> rollback_failed_publication(owner, activity, reason)
+        end
     end
   end
 
   def maybe_provision(_owner, _params, %Activity{} = activity), do: {:ok, activity}
+
+  @doc """
+  Prepares a native model companion before timeline effects and delivery.
+
+  The owner is private server metadata, not an object property accepted from
+  the wire. An incoming model without that marker remains a remote object.
+  Actor/link writes and their existing cache callbacks share the owning
+  publication transaction; failure rolls back instead of publishing Delete.
+  """
+  @spec prepare_for_creation(Activity.t(), Object.t(), keyword()) ::
+          {:ok, Object.t(), keyword()} | {:error, term()}
+  def prepare_for_creation(%Activity{} = activity, %Object{} = object, meta) do
+    cond do
+      not model_object?(object) or not Keyword.has_key?(meta, :native_creation_owner) ->
+        {:ok, object, meta}
+
+      meta[:local] != true or
+          not local_creation_owner?(meta[:native_creation_owner], activity) ->
+        {:error, :invalid_native_creation_owner}
+
+      true ->
+        case provision(meta[:native_creation_owner], %{activity | object: object}) do
+          {:ok, %{object: linked_object}} ->
+            {:ok, linked_object, Keyword.put(meta, :object_data, linked_object.data)}
+
+          {:error, reason} ->
+            {:error, reason}
+        end
+    end
+  end
+
+  defp local_creation_owner?(%User{local: true, is_active: true} = owner, activity) do
+    activity.local == true and activity.data["actor"] == owner.ap_id
+  end
+
+  defp local_creation_owner?(_owner, _activity), do: false
 
   @doc "Returns the stable local model actor linked from an authored model object."
   @spec actor_for_object(Object.t()) :: User.t() | nil
@@ -72,18 +122,11 @@ defmodule Pleroma.Web.ActivityPub.NativeModelActor do
   defp provision(owner, activity) do
     with %Object{} = object <- Object.normalize(activity, fetch: false),
          true <- model_object?(object),
-         {:ok, actor} <- upsert_actor(owner, object) do
-      case link_object(object, actor) do
-        {:ok, linked_object} ->
-          # The controller renders the Activity returned here. Keep its
-          # preloaded object in step with the database/cache update so the
-          # first response exposes the followable model actor immediately.
-          {:ok, %{activity | object: linked_object}}
-
-        {:error, reason} ->
-          delete_actor(actor)
-          {:error, reason}
-      end
+         {:ok, actor} <- upsert_actor(owner, object),
+         {:ok, linked_object} <- link_object(object, actor) do
+      # The first response, stream and publisher must all see the same link.
+      # The caller owns rollback, including any newly created service actor.
+      {:ok, %{activity | object: linked_object}}
     else
       nil -> {:error, "The published model object could not be loaded"}
       false -> {:error, "The published object is not a 3D model"}
@@ -133,20 +176,43 @@ defmodule Pleroma.Web.ActivityPub.NativeModelActor do
     |> Object.update_and_set_cache()
   end
 
+  @doc """
+  Publishes the actor Delete for a local Group before its local account data is purged.
+
+  The public entry point is intentionally restricted to local Group actors. Callers
+  must perform their own authorization before invoking it.
+  """
+  def delete_local_group_actor(%User{local: true, actor_type: "Group"} = actor) do
+    delete_actor(actor)
+  end
+
+  def delete_local_group_actor(_actor), do: {:error, :not_a_local_group}
+
   defp delete_actor(actor) do
     followers = User.get_followers(actor)
-    remove_followers(actor, followers)
 
-    with {:ok, delete_data, _meta} <- Builder.delete(actor, actor.ap_id),
-         {:ok, _delete, _meta} <-
-           delete_data
-           |> address_delete_to_followers(followers)
-           |> Pipeline.common_pipeline(local: true) do
-      :ok
-    else
-      error ->
-        Logger.warning("Could not publish local 3D model actor Delete: #{inspect(error)}")
+    result =
+      Pleroma.Repo.transaction(fn ->
+        remove_followers(actor, followers)
+
+        with {:ok, delete_data, _meta} <- Builder.delete(actor, actor.ap_id),
+             {:ok, _delete, _meta} <-
+               delete_data
+               |> address_delete_to_followers(followers)
+               |> Pipeline.common_pipeline(local: true) do
+          :ok
+        else
+          error -> Pleroma.Repo.rollback(error)
+        end
+      end)
+
+    case result do
+      {:ok, :ok} ->
         :ok
+
+      {:error, error} ->
+        Logger.warning("Could not publish local native model actor Delete: #{inspect(error)}")
+        {:error, error}
     end
   end
 

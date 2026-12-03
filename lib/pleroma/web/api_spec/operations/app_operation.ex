@@ -2,11 +2,19 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: app_operation.ex
+# Purpose: Describe the Mastodon-compatible OAuth application API.
+# Responsibilities: Publish registration input bounds and response contracts.
+# Does not create credentials, validate callback authorities, or authenticate users.
+
 defmodule Pleroma.Web.ApiSpec.AppOperation do
   alias OpenApiSpex.Operation
   alias OpenApiSpex.Schema
   alias Pleroma.Web.ApiSpec.Helpers
   alias Pleroma.Web.ApiSpec.Schemas.App
+
+  # Match the registered varchar columns; model validation also checks joined arrays.
+  @text_column_limit 255
 
   @spec open_api_operation(atom) :: Operation.t()
   def open_api_operation(action) do
@@ -24,6 +32,16 @@ defmodule Pleroma.Web.ApiSpec.AppOperation do
       requestBody: Helpers.request_body("Parameters", create_request(), required: true),
       responses: %{
         200 => Operation.response("App", "application/json", App),
+        400 =>
+          Operation.response(
+            "Bad Request",
+            "application/json",
+            %Schema{
+              type: :object,
+              description: "A parameter fails the declared request schema.",
+              properties: %{error: %Schema{type: :string}}
+            }
+          ),
         422 =>
           Operation.response(
             "Unprocessable Entity",
@@ -95,14 +113,21 @@ defmodule Pleroma.Web.ApiSpec.AppOperation do
       description: "POST body for creating an app",
       type: :object,
       properties: %{
-        client_name: %Schema{type: :string, description: "A name for your application."},
+        client_name: %Schema{
+          type: :string,
+          maxLength: @text_column_limit,
+          description: "A name for your application."
+        },
         redirect_uris: %Schema{
           oneOf: [
-            %Schema{type: :string},
-            %Schema{type: :array, items: %Schema{type: :string}}
+            %Schema{type: :string, maxLength: @text_column_limit},
+            %Schema{
+              type: :array,
+              items: %Schema{type: :string, maxLength: @text_column_limit}
+            }
           ],
           description:
-            "Where the user should be redirected after authorization. To display the authorization code to the user instead of redirecting to a web page, use `urn:ietf:wg:oauth:2.0:oob` in this parameter."
+            "Registered callbacks must fit within 255 characters when joined with newlines. Where the user should be redirected after authorization. To display the authorization code to the user instead of redirecting to a web page, use `urn:ietf:wg:oauth:2.0:oob` in this parameter."
         },
         scopes: %Schema{
           type: :string,
@@ -112,6 +137,7 @@ defmodule Pleroma.Web.ApiSpec.AppOperation do
         website: %Schema{
           type: :string,
           nullable: true,
+          maxLength: @text_column_limit,
           description: "A URL to the homepage of your app"
         }
       },
@@ -124,3 +150,5 @@ defmodule Pleroma.Web.ApiSpec.AppOperation do
     }
   end
 end
+
+# end of app_operation.ex

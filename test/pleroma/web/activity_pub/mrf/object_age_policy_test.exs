@@ -2,6 +2,12 @@
 # Copyright Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably ActivityPub message rewrite
+# File: object_age_policy_test.exs
+# Purpose: Check rejection and audience handling for old Create activities.
+# Responsibilities: Cover configured age actions and public and private audiences.
+# Does not verify live delivery.
+
 defmodule Pleroma.Web.ActivityPub.MRF.ObjectAgePolicyTest do
   use Pleroma.DataCase
   require Pleroma.Constants
@@ -71,7 +77,7 @@ defmodule Pleroma.Web.ActivityPub.MRF.ObjectAgePolicyTest do
   end
 
   describe "with delist action" do
-    test "works with objects with empty to or cc fields" do
+    test "keeps activities with no outer audience unchanged" do
       clear_config([:mrf_object_age, :actions], [:delist])
 
       data =
@@ -81,9 +87,25 @@ defmodule Pleroma.Web.ActivityPub.MRF.ObjectAgePolicyTest do
 
       {:ok, _u} = User.get_or_fetch_by_ap_id(data["actor"])
 
-      {:ok, data} = ObjectAgePolicy.filter(data)
+      assert {:ok, ^data} = ObjectAgePolicy.filter(data)
+    end
 
-      assert Visibility.get_visibility(%{data: data}) == "unlisted"
+    test "keeps direct and followers-only posts private" do
+      clear_config([:mrf_object_age, :actions], [:delist])
+      data = get_old_message()
+      {:ok, user} = User.get_or_fetch_by_ap_id(data["actor"])
+      recipient = "https://example.net/users/recipient"
+
+      for audience <- [[recipient], [user.follower_address, recipient]] do
+        activity =
+          data
+          |> Map.put("to", audience)
+          |> Map.put("cc", [])
+          |> put_in(["object", "to"], audience)
+          |> put_in(["object", "cc"], [])
+
+        assert {:ok, ^activity} = ObjectAgePolicy.filter(activity)
+      end
     end
 
     test "normalizes malformed to or cc fields" do
@@ -167,3 +189,5 @@ defmodule Pleroma.Web.ActivityPub.MRF.ObjectAgePolicyTest do
     end
   end
 end
+
+# end of object_age_policy_test.exs

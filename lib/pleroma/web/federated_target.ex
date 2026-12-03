@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright Ã‚Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: federated_target.ex
+# Purpose: Resolve, classify and materialize native group and source targets.
+# Responsibilities: Actor-backed target APIs and bounded feed item ingestion.
+# Does not own media downloading, playback UI or transport signature validation.
 
 defmodule Pleroma.Web.FederatedTarget do
   @moduledoc """
@@ -18,7 +22,10 @@ defmodule Pleroma.Web.FederatedTarget do
 
   require Pleroma.Constants
 
+  alias Ecto.Changeset
+
   alias Pleroma.Activity
+  alias Pleroma.Constants
   alias Pleroma.FederatedTargetCuration
   alias Pleroma.FollowingRelationship
   alias Pleroma.GroupMembership
@@ -26,6 +33,7 @@ defmodule Pleroma.Web.FederatedTarget do
   alias Pleroma.Instances
   alias Pleroma.Instances.Instance
   alias Pleroma.Notification
+  alias Pleroma.Object
   alias Pleroma.Object.Fetcher
   alias Pleroma.Repo
   alias Pleroma.User
@@ -34,6 +42,8 @@ defmodule Pleroma.Web.FederatedTarget do
   alias Pleroma.Web.ActivityPub.Transmogrifier
   alias Pleroma.Web.ActivityPub.Visibility
   alias Pleroma.Web.Federation.Platform
+  alias Pleroma.Web.Federation.RssMedia
+  alias Pleroma.Web.LocalOrigin
   alias Pleroma.Web.MastodonAPI.StatusView
 
   @cachex Pleroma.Config.get([:cachex, :provider], Cachex)
@@ -139,6 +149,7 @@ defmodule Pleroma.Web.FederatedTarget do
   @rss_feed_redirect_limit 3
   @rss_feed_redirect_statuses [301, 302, 303, 307, 308]
   @rss_feed_gone_statuses [410, 451]
+  @rss_source_item_refresh_fields ~w(attachment content duration image name published source type url)
   @remote_group_preview_cache :remote_group_preview_cache
   @source_items_cache_ttl :timer.minutes(5)
 
@@ -199,6 +210,14 @@ defmodule Pleroma.Web.FederatedTarget do
   end
 
   def list_groups(user, params), do: list_targets(:group, user, params)
+
+  def list_sources(%User{} = user, params) do
+    case {search_param(params), source_profile_param(params)} do
+      {"", "rss_feed"} -> followed_rss_targets(user, params)
+      _ -> list_targets(:source, user, params)
+    end
+  end
+
   def list_sources(user, params), do: list_targets(:source, user, params)
 
   @doc "Return AP IDs for reachable groups followed by the given user."
@@ -222,6 +241,18 @@ defmodule Pleroma.Web.FederatedTarget do
   end
 
   def followed_source_ap_ids(_user), do: []
+
+  @doc "Return AP IDs for reachable RSS sources followed by the given user."
+  def followed_rss_source_ap_ids(%User{} = user) do
+    user
+    |> FollowingRelationship.following_query()
+    |> filter_followed_kind(:source)
+    |> filter_followed_rss()
+    |> select([_r, source], source.ap_id)
+    |> Repo.all()
+  end
+
+  def followed_rss_source_ap_ids(_user), do: []
 
   @doc "Return reachable RSS sources followed by at least one local user."
   def followed_rss_sources(limit \\ 200) do
@@ -307,7 +338,7 @@ defmodule Pleroma.Web.FederatedTarget do
     reachability_datetime_threshold = Instances.reachability_datetime_threshold()
     limit = min(limit, @public_group_catalog_window_limit)
 
-    known_groups =
+    known_groups_query =
       from(u in User,
         where: u.local == false,
         where: u.actor_type == @group_actor_type,
@@ -329,7 +360,8 @@ defmodule Pleroma.Web.FederatedTarget do
         order_by: [desc: u.updated_at],
         limit: ^limit
       )
-      |> Repo.all()
+
+    known_groups = Repo.all(known_groups_query)
 
     [FederatedTargetCuration.active_targets(), known_groups]
     |> List.flatten()
@@ -437,13 +469,15 @@ defmodule Pleroma.Web.FederatedTarget do
       if family == "groups" do
         []
       else
-        browse_native_sources(family)
+        family
+        |> browse_native_sources()
         |> Enum.map(&{:source, &1})
       end
 
     group_users =
       if is_nil(family) or family == "groups" do
-        public_native_groups(@public_group_catalog_window_limit)
+        @public_group_catalog_window_limit
+        |> public_native_groups()
         |> preload_instance_metadata()
         |> Enum.map(&{:group, &1})
       else
@@ -664,19 +698,33 @@ defmodule Pleroma.Web.FederatedTarget do
 
   def resolve_group(identifier) do
     case Pleroma.Nostr.resolve(identifier, :group) do
-      {:ok, %User{} = group} ->
-        {:ok, group}
+      {:ok, %User{} = group} -> {:ok, group}
+      _ -> resolve_activitypub_group(identifier)
+    end
+  end
 
-      _ ->
-        with {:ok, identifier} <- normalize_identifier(identifier),
-             false <- unsafe_remote_identifier?(identifier) do
-          case resolve_kind(identifier, :group) do
-            {:ok, %User{} = group} -> {:ok, group}
-            _ -> resolve_group_actor(identifier)
-          end
-        else
-          _ -> {:error, :not_found}
-        end
+  defp resolve_activitypub_group(identifier) do
+    with {:ok, identifier} <- normalize_identifier(identifier) do
+      case User.get_cached_by_ap_id(identifier) do
+        %User{actor_type: "Group"} = group ->
+          {:ok, group}
+
+        _ ->
+          resolve_uncached_activitypub_group(identifier)
+      end
+    else
+      _ -> {:error, :not_found}
+    end
+  end
+
+  defp resolve_uncached_activitypub_group(identifier) do
+    with false <- unsafe_remote_identifier?(identifier) do
+      case resolve_kind(identifier, :group) do
+        {:ok, %User{} = group} -> {:ok, group}
+        _ -> resolve_group_actor(identifier)
+      end
+    else
+      _ -> {:error, :not_found}
     end
   end
 
@@ -684,23 +732,25 @@ defmodule Pleroma.Web.FederatedTarget do
     with {:ok, identifier} <- normalize_identifier(identifier),
          false <- unsafe_remote_identifier?(identifier) do
       case resolve_existing_source(identifier) do
-        {:ok, %User{} = source} ->
-          {:ok, source}
-
-        _ ->
-          case resolve_collection_source(identifier) do
-            {:ok, %User{} = source} ->
-              {:ok, source}
-
-            _ ->
-              case resolve_actor_source(identifier) do
-                {:ok, %User{} = source} -> {:ok, source}
-                _ -> resolve_source_webfinger_or_rss(identifier)
-              end
-          end
+        {:ok, %User{} = source} -> {:ok, source}
+        _ -> resolve_uncached_source(identifier)
       end
     else
       _ -> {:error, :not_found}
+    end
+  end
+
+  defp resolve_uncached_source(identifier) do
+    case resolve_collection_source(identifier) do
+      {:ok, %User{} = source} -> {:ok, source}
+      _ -> resolve_actor_or_feed_source(identifier)
+    end
+  end
+
+  defp resolve_actor_or_feed_source(identifier) do
+    case resolve_actor_source(identifier) do
+      {:ok, %User{} = source} -> {:ok, source}
+      _ -> resolve_source_webfinger_or_rss(identifier)
     end
   end
 
@@ -717,46 +767,51 @@ defmodule Pleroma.Web.FederatedTarget do
 
   def resolve_target(identifier) when is_binary(identifier) do
     case Pleroma.Nostr.resolve(identifier, :any) do
-      {:ok, %User{} = user} ->
-        {:ok, user}
-
-      _ ->
-        case Pleroma.ATProto.resolve(identifier) do
-          {:ok, %User{} = user} ->
-            {:ok, user}
-
-          _ ->
-            case Pleroma.Diaspora.resolve(identifier) do
-              {:ok, %User{} = user} ->
-                {:ok, user}
-
-              _ ->
-                with {:ok, identifier} <- normalize_identifier(identifier) do
-                  cond do
-                    url?(identifier) and safe_fetch_url?(identifier) ->
-                      User.get_or_fetch_by_ap_id(identifier)
-
-                    url?(identifier) ->
-                      {:error, :not_found}
-
-                    safe_webfinger_identifier?(identifier) ->
-                      resolve_by_nickname(identifier)
-
-                    String.contains?(identifier, "@") ->
-                      {:error, :not_found}
-
-                    true ->
-                      resolve_by_id_or_nickname(identifier)
-                  end
-                else
-                  _ -> {:error, :not_found}
-                end
-            end
-        end
+      {:ok, %User{} = user} -> {:ok, user}
+      _ -> resolve_atproto_target(identifier)
     end
   end
 
   def resolve_target(_), do: {:error, :not_found}
+
+  # Preserve lazy protocol precedence: a successful identity must not trigger
+  # lookups on the other transports or fall through to ActivityPub resolution.
+  defp resolve_atproto_target(identifier) do
+    case Pleroma.ATProto.resolve(identifier) do
+      {:ok, %User{} = user} -> {:ok, user}
+      _ -> resolve_diaspora_target(identifier)
+    end
+  end
+
+  defp resolve_diaspora_target(identifier) do
+    case Pleroma.Diaspora.resolve(identifier) do
+      {:ok, %User{} = user} -> {:ok, user}
+      _ -> resolve_activitypub_target(identifier)
+    end
+  end
+
+  defp resolve_activitypub_target(identifier) do
+    with {:ok, identifier} <- normalize_identifier(identifier) do
+      resolve_normalized_target(identifier)
+    else
+      _ -> {:error, :not_found}
+    end
+  end
+
+  defp resolve_normalized_target(identifier) do
+    cond do
+      url?(identifier) -> resolve_target_url(identifier)
+      safe_webfinger_identifier?(identifier) -> resolve_by_nickname(identifier)
+      String.contains?(identifier, "@") -> {:error, :not_found}
+      true -> resolve_by_id_or_nickname(identifier)
+    end
+  end
+
+  defp resolve_target_url(identifier) do
+    if safe_fetch_url?(identifier) or test_private_federation_peer_url?(identifier),
+      do: User.get_or_fetch_by_ap_id(identifier),
+      else: {:error, :not_found}
+  end
 
   defp resolve_existing_source(identifier) do
     case resolve_kind(identifier, :source) do
@@ -768,17 +823,18 @@ defmodule Pleroma.Web.FederatedTarget do
   defp maybe_refresh_existing_rss_source(identifier, %User{} = source) do
     if url?(identifier) and rss_feed_url?(identifier) and rss_source?(source) do
       case resolve_rss_source(identifier) do
-        {:ok, %User{} = refreshed_source} ->
-          {:ok, refreshed_source}
-
-        _ ->
-          case Repo.get(User, source.id) do
-            %User{is_active: true, invisible: false} = source -> {:ok, source}
-            _ -> {:error, :not_found}
-          end
+        {:ok, %User{} = refreshed_source} -> {:ok, refreshed_source}
+        _ -> existing_active_rss_source(source)
       end
     else
       {:ok, source}
+    end
+  end
+
+  defp existing_active_rss_source(source) do
+    case Repo.get(User, source.id) do
+      %User{is_active: true, invisible: false} = source -> {:ok, source}
+      _ -> {:error, :not_found}
     end
   end
 
@@ -794,8 +850,7 @@ defmodule Pleroma.Web.FederatedTarget do
       String.contains?(path, ["/c/", "/communities/", "/m/"]) ->
         "threadiverse_forum"
 
-      String.contains?(path, "/video-channels/") or nodeinfo_platform == "peertube" or
-          (is_nil(nodeinfo_platform) and String.contains?(host, "peertube")) ->
+      peertube_channel_profile?(nodeinfo_platform, path, host) ->
         "collection_channel"
 
       String.contains?(path, "/category/") ->
@@ -816,52 +871,70 @@ defmodule Pleroma.Web.FederatedTarget do
   end
 
   def source_profile(%User{} = user) do
-    host = String.downcase(host(user) || "")
-    path = String.downcase(path(user) || "")
-    nodeinfo_platform = instance_platform_name(user)
+    {host, path, platform} = source_profile_context(user)
 
     cond do
       rss_source?(user) ->
         "rss_feed"
 
-      nodeinfo_platform == "postmarks" ->
+      platform == "postmarks" ->
         "native_publisher"
 
-      nodeinfo_platform in ["wordpress", "writefreely", "xwiki"] or
-        String.contains?(path, "wp-json") or String.contains?(path, "/api/collections/") or
-        String.contains?(path, "/xwiki/activitypub/") or
-          (is_nil(nodeinfo_platform) and
-             (String.contains?(host, "wordpress") or String.contains?(host, "writefreely"))) ->
+      blog_publisher_profile?(platform, path, host) ->
         "blog_publisher"
 
-      nodeinfo_platform in ["peertube", "owncast", "castopod"] or
-        String.contains?(path, "/video-channels/") or
-        String.contains?(path, "/federation/user/") or
-          (is_nil(nodeinfo_platform) and
-             (String.contains?(host, "peertube") or String.contains?(host, "castopod"))) ->
+      collection_channel_profile?(platform, path, host) ->
         "collection_channel"
 
-      nodeinfo_platform in ["funkwhale", "bookwyrm"] or
-        String.contains?(path, ["/federation/music/libraries/", "/music/libraries/"]) or
-          (is_nil(nodeinfo_platform) and
-             (String.contains?(host, "funkwhale") or String.contains?(host, "bookwyrm"))) ->
+      library_profile?(platform, path, host) ->
         "library"
 
-      nodeinfo_platform == "pixelfed" or
-          (is_nil(nodeinfo_platform) and String.contains?(host, "pixelfed")) ->
+      platform == "pixelfed" or inferred_platform_host?(platform, host, ["pixelfed"]) ->
         "photo_stream"
 
-      nodeinfo_platform in @native_source_platforms ->
-        "native_publisher"
-
-      nodeinfo_platform in @feed_microblog_platforms ->
-        "microblog_feed"
-
-      user.actor_type in ["Application", "Service"] ->
-        "application_source"
-
       true ->
-        "activitypub_profile"
+        remaining_source_profile(user, platform)
+    end
+  end
+
+  defp source_profile_context(user) do
+    host = String.downcase(host(user) || "")
+    path = String.downcase(path(user) || "")
+    {host, path, instance_platform_name(user)}
+  end
+
+  defp peertube_channel_profile?(platform, path, host) do
+    String.contains?(path, "/video-channels/") or platform == "peertube" or
+      inferred_platform_host?(platform, host, ["peertube"])
+  end
+
+  defp blog_publisher_profile?(platform, path, host) do
+    platform in ["wordpress", "writefreely", "xwiki"] or
+      String.contains?(path, ["wp-json", "/api/collections/", "/xwiki/activitypub/"]) or
+      inferred_platform_host?(platform, host, ["wordpress", "writefreely"])
+  end
+
+  defp collection_channel_profile?(platform, path, host) do
+    platform in ["peertube", "owncast", "castopod"] or
+      String.contains?(path, ["/video-channels/", "/federation/user/"]) or
+      inferred_platform_host?(platform, host, ["peertube", "castopod"])
+  end
+
+  defp library_profile?(platform, path, host) do
+    platform in ["funkwhale", "bookwyrm"] or
+      String.contains?(path, ["/federation/music/libraries/", "/music/libraries/"]) or
+      inferred_platform_host?(platform, host, ["funkwhale", "bookwyrm"])
+  end
+
+  defp inferred_platform_host?(platform, host, fragments),
+    do: is_nil(platform) and String.contains?(host, fragments)
+
+  defp remaining_source_profile(user, platform) do
+    cond do
+      platform in @native_source_platforms -> "native_publisher"
+      platform in @feed_microblog_platforms -> "microblog_feed"
+      user.actor_type in ["Application", "Service"] -> "application_source"
+      true -> "activitypub_profile"
     end
   end
 
@@ -1072,219 +1145,134 @@ defmodule Pleroma.Web.FederatedTarget do
 
   defp metadata_field(_, _), do: nil
 
+  # These are ordered compatibility hints, not capability or authorization
+  # evidence. Preserve the previous precedence while making each rule explicit.
+  @platform_name_hint_rules [
+    {"funkwhale", [{:contains, :host, ["funkwhale"]}, {:contains, :path, ["/music/libraries/"]}]},
+    {"castopod", [{:contains, :host, ["castopod"]}]},
+    {"wordpress_event_bridge",
+     [{:contains, :host, ["event-bridge"]}, {:contains, :path, ["event-bridge"]}]},
+    {"wordpress",
+     [{:contains, :host, ["wordpress"]}, {:contains, :paths, ["wp-json/activitypub"]}]},
+    {"writefreely",
+     [{:contains, :host, ["writefreely"]}, {:contains, :paths, ["/api/collections/"]}]},
+    {"xwiki", [{:contains, :paths, ["/xwiki/activitypub/"]}]},
+    {"postmarks", [{:contains, :host, ["postmarks"]}]},
+    {"gotosocial", [{:contains, :host, ["gotosocial"]}, {:prefix, :host, ["gts."]}]},
+    {"iceshrimp",
+     [{:contains, :host, ["iceshrimp"]}, {:member, :host, @iceshrimp_instance_hosts}]},
+    {"pixelfed", [{:contains, :host, ["pixelfed"]}]},
+    {"mitra", [{:contains, :host, ["mitra"]}]},
+    {"owncast", [{:contains, :path, ["/federation/user/"]}]},
+    {"misskey", [{:contains, :host, ["misskey", "calckey"]}]},
+    {"sharkey", [{:contains, :host, ["sharkey"]}]},
+    {"bookwyrm", [{:contains, :host, ["bookwyrm"]}]},
+    {"wafrn", [{:contains, :host, ["wafrn"]}]},
+    {"snac", [{:contains, :host, ["snac"]}, {:contains, :path, ["/snac/"]}]},
+    {"mastodon", [{:contains, :host, ["mastodon"]}]},
+    {"pleroma", [{:contains, :host, ["pleroma", "akkoma"]}]},
+    {"lotide", [{:contains, :host, ["lotide", "narwhal.city"]}]},
+    {"piefed", [{:contains, :host, ["piefed"]}]},
+    {"lemmy", [{:contains, :host, ["lemmy"]}, {:contains, :path, ["/c/", "/communities/"]}]},
+    {"mbin", [{:contains, :host, ["mbin"]}, {:contains, :path, ["/m/"]}]},
+    {"mobilizon", [{:contains, :host, ["mobilizon"]}]},
+    {"nodebb", [{:contains, :host, ["nodebb"]}]},
+    {"discourse",
+     [
+       {:contains, :host, ["discourse"]},
+       {:contains, :path, ["/category/"]},
+       {:both, {:contains, :path, ["/ap/actor/"]}, {:contains, :uri_path, ["/c/"]}}
+     ]},
+    {"friendica", [{:contains, :host, ["friendica", "friendi.ca"]}]},
+    {"hubzilla", [{:contains, :host, ["hubzilla"]}]},
+    {"bonfire", [{:contains, :host, ["bonfire"]}]},
+    {"fedigroups", [{:contains, :host, ["fedigroups"]}]},
+    {"fedibird_group", [{:contains, :host, ["fedibird"]}]},
+    {"guppe", [{:suffix, :host, ["gup.pe"]}, {:contains, :host, ["guppe"]}]},
+    {"buzzrelay", [{:contains, :host, ["buzzrelay"]}]},
+    {"flipboard", [{:contains, :host, ["flipboard"]}]},
+    {"elgg", [{:contains, :host, ["elgg"]}]},
+    {"smithereen", [{:contains, :host, ["smithereen"]}]},
+    {"streams_forte", [{:contains, :host, ["streams"]}]},
+    {"gancio", [{:contains, :host, ["gancio"]}, {:contains, :path, ["/federation/u/"]}]},
+    {"peertube", [{:contains, :host, ["peertube"]}, {:contains, :path, ["/video-channels/"]}]}
+  ]
+  @platform_profile_hints %{
+    "library" => "funkwhale",
+    "blog_publisher" => "wordpress",
+    "collection_channel" => "peertube",
+    "threadiverse_forum" => "lemmy"
+  }
+
+  defp platform_name_hint(_user, "rss_feed"), do: "rss"
+
   defp platform_name_hint(%User{} = user, profile) do
-    host = String.downcase(host(user) || "")
-    path = String.downcase(path(user) || "")
+    actor_path = String.downcase(path(user) || "")
     uri_path = String.downcase(path(user.uri) || "")
     inbox_path = String.downcase(path(user.inbox) || "")
     shared_inbox_path = String.downcase(path(user.shared_inbox) || "")
-    paths = Enum.join([path, uri_path, inbox_path, shared_inbox_path], " ")
 
-    cond do
-      profile == "rss_feed" ->
-        "rss"
+    context = %{
+      host: String.downcase(host(user) || ""),
+      path: actor_path,
+      uri_path: uri_path,
+      paths: Enum.join([actor_path, uri_path, inbox_path, shared_inbox_path], " ")
+    }
 
-      String.contains?(host, "funkwhale") or String.contains?(path, "/music/libraries/") ->
-        "funkwhale"
-
-      String.contains?(host, "castopod") ->
-        "castopod"
-
-      String.contains?(host, "event-bridge") or String.contains?(path, "event-bridge") ->
-        "wordpress_event_bridge"
-
-      String.contains?(host, "wordpress") or String.contains?(paths, "wp-json/activitypub") ->
-        "wordpress"
-
-      String.contains?(host, "writefreely") or String.contains?(paths, "/api/collections/") ->
-        "writefreely"
-
-      String.contains?(paths, "/xwiki/activitypub/") ->
-        "xwiki"
-
-      String.contains?(host, "postmarks") ->
-        "postmarks"
-
-      String.contains?(host, "gotosocial") or String.starts_with?(host, "gts.") ->
-        "gotosocial"
-
-      String.contains?(host, "iceshrimp") or host in @iceshrimp_instance_hosts ->
-        "iceshrimp"
-
-      String.contains?(host, "pixelfed") ->
-        "pixelfed"
-
-      String.contains?(host, "mitra") ->
-        "mitra"
-
-      String.contains?(path, "/federation/user/") ->
-        "owncast"
-
-      String.contains?(host, ["misskey", "calckey"]) ->
-        "misskey"
-
-      String.contains?(host, "sharkey") ->
-        "sharkey"
-
-      String.contains?(host, "bookwyrm") ->
-        "bookwyrm"
-
-      String.contains?(host, "wafrn") ->
-        "wafrn"
-
-      String.contains?(host, "snac") or String.contains?(path, "/snac/") ->
-        "snac"
-
-      String.contains?(host, "mastodon") ->
-        "mastodon"
-
-      String.contains?(host, ["pleroma", "akkoma"]) ->
-        "pleroma"
-
-      String.contains?(host, ["lotide", "narwhal.city"]) ->
-        "lotide"
-
-      String.contains?(host, "piefed") ->
-        "piefed"
-
-      String.contains?(host, "lemmy") or String.contains?(path, ["/c/", "/communities/"]) ->
-        "lemmy"
-
-      String.contains?(host, "mbin") or String.contains?(path, "/m/") ->
-        "mbin"
-
-      String.contains?(host, "mobilizon") ->
-        "mobilizon"
-
-      String.contains?(host, "nodebb") ->
-        "nodebb"
-
-      String.contains?(host, "discourse") or String.contains?(path, "/category/") or
-          (String.contains?(path, "/ap/actor/") and String.contains?(uri_path, "/c/")) ->
-        "discourse"
-
-      String.contains?(host, ["friendica", "friendi.ca"]) ->
-        "friendica"
-
-      String.contains?(host, "hubzilla") ->
-        "hubzilla"
-
-      String.contains?(host, "bonfire") ->
-        "bonfire"
-
-      String.contains?(host, "fedigroups") ->
-        "fedigroups"
-
-      String.contains?(host, "fedibird") ->
-        "fedibird_group"
-
-      String.ends_with?(host, "gup.pe") or String.contains?(host, "guppe") ->
-        "guppe"
-
-      String.contains?(host, "buzzrelay") ->
-        "buzzrelay"
-
-      String.contains?(host, "flipboard") ->
-        "flipboard"
-
-      String.contains?(host, "elgg") ->
-        "elgg"
-
-      String.contains?(host, "smithereen") ->
-        "smithereen"
-
-      String.contains?(host, "streams") ->
-        "streams_forte"
-
-      String.contains?(host, "gancio") or String.contains?(path, "/federation/u/") ->
-        "gancio"
-
-      String.contains?(host, "peertube") or String.contains?(path, "/video-channels/") ->
-        "peertube"
-
-      profile == "library" ->
-        "funkwhale"
-
-      profile == "blog_publisher" ->
-        "wordpress"
-
-      profile == "collection_channel" ->
-        "peertube"
-
-      profile == "threadiverse_forum" ->
-        "lemmy"
-
-      true ->
-        nil
-    end
+    Enum.find_value(@platform_name_hint_rules, fn {platform, rules} ->
+      if Enum.any?(rules, &platform_hint_matches?(&1, context)), do: platform
+    end) || Map.get(@platform_profile_hints, profile)
   end
+
+  defp platform_hint_matches?({:contains, key, fragments}, context),
+    do: String.contains?(Map.fetch!(context, key), fragments)
+
+  defp platform_hint_matches?({:prefix, key, fragments}, context),
+    do: String.starts_with?(Map.fetch!(context, key), fragments)
+
+  defp platform_hint_matches?({:suffix, key, fragments}, context),
+    do: String.ends_with?(Map.fetch!(context, key), fragments)
+
+  defp platform_hint_matches?({:member, key, values}, context),
+    do: Map.fetch!(context, key) in values
+
+  defp platform_hint_matches?({:both, left, right}, context),
+    do: platform_hint_matches?(left, context) and platform_hint_matches?(right, context)
+
+  @native_platform_source_kinds %{
+    "forgefed" => "development_source",
+    "vervis" => "development_source",
+    "castling" => "game_source",
+    "gancio" => "event_source",
+    "mobilizon" => "event_source",
+    "activitypods" => "coordination_source",
+    "mutual_aid" => "coordination_source",
+    "manyfold" => "model_source",
+    "neodb" => "catalog_source",
+    "wanderer" => "route_source",
+    "bonfire_valueflows" => "valueflows_source",
+    "zenpub" => "publication_source"
+  }
 
   defp source_kind_for_platform(%User{} = user, %{platform: platform}) do
-    case source_profile(user) do
-      _ when platform == "owncast" ->
-        "live_stream"
-
-      "rss_feed" ->
-        "rss_feed"
-
-      "photo_stream" ->
-        "photo_feed"
-
-      "microblog_feed" ->
-        "microblog_feed"
-
-      "library" when platform == "funkwhale" ->
-        "funkwhale_library"
-
-      "library" when platform == "bookwyrm" ->
-        "bookwyrm_reader"
-
-      "library" ->
-        "collection"
-
-      "collection_channel" ->
-        "ordered_collection"
-
-      "blog_publisher" ->
-        "actor_feed"
-
-      "native_publisher" when platform in ["forgefed", "vervis"] ->
-        "development_source"
-
-      "native_publisher" when platform == "castling" ->
-        "game_source"
-
-      "native_publisher" when platform in ["gancio", "mobilizon"] ->
-        "event_source"
-
-      "native_publisher" when platform in ["activitypods", "mutual_aid"] ->
-        "coordination_source"
-
-      "native_publisher" when platform == "manyfold" ->
-        "model_source"
-
-      "native_publisher" when platform == "neodb" ->
-        "catalog_source"
-
-      "native_publisher" when platform == "wanderer" ->
-        "route_source"
-
-      "native_publisher" when platform == "bonfire_valueflows" ->
-        "valueflows_source"
-
-      "native_publisher" when platform == "zenpub" ->
-        "publication_source"
-
-      "native_publisher" ->
-        "native_source"
-
-      "application_source" ->
-        "service"
-
-      _ ->
-        "actor_feed"
-    end
+    user |> source_profile() |> source_kind_for_profile(platform)
   end
+
+  defp source_kind_for_profile(_profile, "owncast"), do: "live_stream"
+  defp source_kind_for_profile("rss_feed", _platform), do: "rss_feed"
+  defp source_kind_for_profile("photo_stream", _platform), do: "photo_feed"
+  defp source_kind_for_profile("microblog_feed", _platform), do: "microblog_feed"
+  defp source_kind_for_profile("library", "funkwhale"), do: "funkwhale_library"
+  defp source_kind_for_profile("library", "bookwyrm"), do: "bookwyrm_reader"
+  defp source_kind_for_profile("library", _platform), do: "collection"
+  defp source_kind_for_profile("collection_channel", _platform), do: "ordered_collection"
+  defp source_kind_for_profile("blog_publisher", _platform), do: "actor_feed"
+
+  defp source_kind_for_profile("native_publisher", platform),
+    do: Map.get(@native_platform_source_kinds, platform, "native_source")
+
+  defp source_kind_for_profile("application_source", _platform), do: "service"
+  defp source_kind_for_profile(_profile, _platform), do: "actor_feed"
 
   defp source_kind_label_for_kind("funkwhale_library"), do: "Library"
   defp source_kind_label_for_kind("bookwyrm_reader"), do: "Reading source"
@@ -1506,10 +1494,24 @@ defmodule Pleroma.Web.FederatedTarget do
     user
     |> FollowingRelationship.following_query()
     |> filter_followed_kind(kind)
-    |> order_by([r, _u], desc: r.updated_at)
+    # Offset pages need a total order when relationship updates share a clock
+    # tick. The relationship ID breaks ties without changing recency ranking.
+    |> order_by([r, _u], desc: r.updated_at, desc: r.id)
     |> select([_r, u], u)
     |> offset(^offset)
     |> limit(^limit)
+    |> Repo.all()
+  end
+
+  defp followed_rss_targets(user, params) do
+    user
+    |> FollowingRelationship.following_query()
+    |> filter_followed_kind(:source)
+    |> filter_followed_rss()
+    |> order_by([relationship, _source], desc: relationship.updated_at, desc: relationship.id)
+    |> select([_relationship, source], source)
+    |> offset(^offset_param(params))
+    |> limit(^limit_param(params))
     |> Repo.all()
   end
 
@@ -1539,7 +1541,7 @@ defmodule Pleroma.Web.FederatedTarget do
       group.local == true and group.actor_type == @group_actor_type and group.is_active == true and
         group.invisible == false
     )
-    |> order_by([membership, _group], desc: membership.updated_at)
+    |> order_by([membership, _group], desc: membership.updated_at, desc: membership.id)
     |> select([_membership, group], group)
     |> limit(^limit)
     |> Repo.all()
@@ -1548,8 +1550,8 @@ defmodule Pleroma.Web.FederatedTarget do
   defp filter_followed_kind(query, :group) do
     reachability_datetime_threshold = Instances.reachability_datetime_threshold()
 
-    where(
-      query,
+    query
+    |> where(
       [_r, u],
       (u.actor_type == @group_actor_type or
          (u.actor_type in ^@group_service_actor_types and
@@ -1563,8 +1565,8 @@ defmodule Pleroma.Web.FederatedTarget do
     reachability_datetime_threshold = Instances.reachability_datetime_threshold()
     rss_nickname = @rss_source_nickname_prefix <> "%"
 
-    where(
-      query,
+    query
+    |> where(
       [_r, u],
       u.local == false and
         u.is_active == true and u.invisible == false and fragment("? ~ ?", u.ap_id, "^https?://")
@@ -1601,6 +1603,22 @@ defmodule Pleroma.Web.FederatedTarget do
         )
     )
     |> filter_reachable_followed_actor(reachability_datetime_threshold)
+  end
+
+  defp filter_followed_rss(query) do
+    rss_nickname = @rss_source_nickname_prefix <> "%"
+
+    where(
+      query,
+      [_relationship, source],
+      source.actor_type == "Service" and
+        (ilike(source.nickname, ^rss_nickname) or
+           fragment(
+             "lower(coalesce(?, '')) ~ ?",
+             source.ap_id,
+             "(/(rss|atom|feeds?)([-_.0-9/]|$)|\\.(xml|rss|atom)(\\?|#|$))"
+           ))
+    )
   end
 
   defp filter_reachable_followed_actor(query, reachability_datetime_threshold) do
@@ -1644,7 +1662,8 @@ defmodule Pleroma.Web.FederatedTarget do
         if tsquery == "" do
           []
         else
-          kind_query(kind)
+          kind
+          |> kind_query()
           |> where(
             [u],
             fragment(
@@ -1699,8 +1718,7 @@ defmodule Pleroma.Web.FederatedTarget do
     |> String.replace(~r/[!-\/|@|[-`|{-~|:-?]+/, " ")
     |> String.trim()
     |> String.split()
-    |> Enum.map(&(&1 <> ":*"))
-    |> Enum.join(" & ")
+    |> Enum.map_join(" & ", &(&1 <> ":*"))
   end
 
   @interaction_evidence_cap 25
@@ -1777,17 +1795,18 @@ defmodule Pleroma.Web.FederatedTarget do
         limit: ^@notification_evidence_window
       )
 
-    from(notification in subquery(recent_notifications),
-      join: activity in Activity,
-      on: notification.activity_id == activity.id,
-      join: user in User,
-      on: notification.user_id == user.id,
-      where: activity.actor in ^ap_ids and user.local == true,
-      group_by: activity.actor,
-      select: {activity.actor, count(notification.id)}
-    )
-    |> Repo.all()
-    |> Map.new()
+    query =
+      from(notification in subquery(recent_notifications),
+        join: activity in Activity,
+        on: notification.activity_id == activity.id,
+        join: user in User,
+        on: notification.user_id == user.id,
+        where: activity.actor in ^ap_ids and user.local == true,
+        group_by: activity.actor,
+        select: {activity.actor, count(notification.id)}
+      )
+
+    query |> Repo.all() |> Map.new()
   end
 
   defp local_direct_activity_scores(ap_ids) do
@@ -1964,8 +1983,7 @@ defmodule Pleroma.Web.FederatedTarget do
 
   defp fetchable_identifier?(identifier) do
     with {:ok, identifier} <- normalize_identifier(identifier) do
-      (url?(identifier) and safe_fetch_url?(identifier)) or
-        safe_webfinger_identifier?(identifier)
+      (url?(identifier) and safe_fetch_url?(identifier)) or safe_webfinger_identifier?(identifier)
     else
       _ -> false
     end
@@ -1997,15 +2015,64 @@ defmodule Pleroma.Web.FederatedTarget do
 
   defp normalize_identifier(_), do: {:error, :not_found}
 
-  defp unsafe_remote_identifier?(identifier),
-    do: url?(identifier) and not safe_fetch_url?(identifier)
+  defp unsafe_remote_identifier?(identifier) do
+    url?(identifier) and
+      not (safe_fetch_url?(identifier) or test_private_federation_peer_url?(identifier))
+  end
+
+  # Isolated federation tests use private Docker bridge DNS. This opt-in is
+  # compiled only into dev and test builds and is limited to named peers and
+  # ports; production builds retain the public-host-only fetch boundary.
+  if Mix.env() in [:dev, :test] do
+    defp test_private_federation_peer_url?(identifier) do
+      uri = URI.parse(identifier)
+
+      allowed_hosts =
+        System.get_env("UNFATHOMABLY_TEST_PRIVATE_FEDERATION_PEERS", "")
+        |> String.split(",", trim: true)
+        |> Enum.map(&String.trim/1)
+
+      allowed_peer_endpoints = %{
+        "smoke-a" => [{"http", 4000}],
+        "smoke-b" => [{"http", 4000}],
+        "pleroma-ref" => [{"http", 4000}],
+        "mbin-smoke.test" => [{"https", nil}, {"https", 443}],
+        "hubzilla-ref.test" => [{"http", nil}, {"http", 80}],
+        "friendica-ref.test" => [{"http", nil}, {"http", 80}]
+      }
+
+      explicit_origin? =
+        test_private_federation_origin?(uri)
+
+      # Keep the original named fixture endpoints for older harnesses; new
+      # peers use exact origins shared with the HTTP transport policy.
+      explicit_origin? or
+        with %URI{scheme: scheme, host: host, port: port, userinfo: nil} <- uri,
+             true <- host in allowed_hosts,
+             true <- {scheme, port} in Map.get(allowed_peer_endpoints, host, []) do
+          true
+        else
+          _ -> false
+        end
+    end
+
+    defp test_private_federation_origin?(uri) do
+      allowed_origins =
+        System.get_env("UNFATHOMABLY_TEST_PRIVATE_FEDERATION_PEER_ORIGINS", "")
+        |> String.split(",", trim: true)
+
+      Pleroma.HTTP.PublicPoolPolicy.test_origin?(uri, Atom.to_string(Mix.env()), allowed_origins)
+    end
+  else
+    defp test_private_federation_peer_url?(_identifier), do: false
+  end
 
   defp safe_fetch_url?(identifier) do
-    with false <- Pleroma.Web.LocalOrigin.local_url?(identifier),
+    with false <- LocalOrigin.local_url?(identifier),
          %URI{scheme: scheme, host: host, path: path, userinfo: nil} when is_binary(host) <-
            URI.parse(identifier),
          true <- scheme in ["http", "https"],
-         true <- Pleroma.Web.LocalOrigin.public_remote_host?(host),
+         true <- LocalOrigin.public_remote_host?(host),
          false <- String.contains?(path || "", ["..", "<", ">", "\\"]) do
       true
     else
@@ -2017,8 +2084,8 @@ defmodule Pleroma.Web.FederatedTarget do
     with true <- String.contains?(identifier, "@"),
          false <- String.contains?(identifier, ["/", "\\", "<", ">", " "]),
          {:ok, _local, host, _account} <- webfinger_identifier_parts(identifier),
-         false <- Pleroma.Web.LocalOrigin.local_webfinger_host?(host),
-         true <- Pleroma.Web.LocalOrigin.public_remote_host?(host) do
+         false <- LocalOrigin.local_webfinger_host?(host),
+         true <- LocalOrigin.public_remote_host?(host) do
       true
     else
       _ -> false
@@ -2093,7 +2160,8 @@ defmodule Pleroma.Web.FederatedTarget do
          {:ok, %{"links" => links}} <-
            fetch_webfinger_json(
              "https://#{host}/.well-known/webfinger?resource=" <>
-               URI.encode_www_form("acct:" <> account)
+               URI.encode_www_form("acct:" <> account),
+             account
            ),
          self when is_binary(self) <- webfinger_self_link(links) do
       resolve_group_actor_url(self)
@@ -2114,7 +2182,8 @@ defmodule Pleroma.Web.FederatedTarget do
          {:ok, %{"links" => links}} <-
            fetch_webfinger_json(
              "https://#{host}/.well-known/webfinger?resource=" <>
-               URI.encode_www_form("acct:" <> account)
+               URI.encode_www_form("acct:" <> account),
+             account
            ),
          self when is_binary(self) <- webfinger_self_link(links) do
       resolve_actor_source(self)
@@ -2134,7 +2203,7 @@ defmodule Pleroma.Web.FederatedTarget do
 
     case String.split(identifier, "@", parts: 2) do
       [local, host] when local != "" and host != "" ->
-        if String.contains?(host, "@") do
+        if String.contains?(host, ["@", "/", "\\", "?", "#"]) do
           {:error, :not_found}
         else
           {:ok, local, host, local <> "@" <> host}
@@ -2147,16 +2216,40 @@ defmodule Pleroma.Web.FederatedTarget do
 
   defp webfinger_identifier_parts(_), do: {:error, :not_found}
 
-  defp fetch_webfinger_json(url) do
+  defp fetch_webfinger_json(url, account \\ nil) do
     headers = [{"accept", "application/jrd+json, application/json"}]
 
-    with {:ok, %{status: status, body: body}} when status in 200..299 <- HTTP.get(url, headers),
-         {:ok, %{} = data} <- decode_source_items_body(body) do
-      {:ok, data}
-    else
-      _ -> {:error, :not_found}
+    case HTTP.get(url, headers, pool: :federation, public_only: true) do
+      {:ok, %{status: status, body: body}} when status in 200..299 ->
+        case decode_source_items_body(body) do
+          {:ok, %{} = data} -> {:ok, data}
+          _ -> xrd_webfinger_fallback(body, account)
+        end
+
+      _ ->
+        {:error, :not_found}
     end
   end
+
+  # Keep the lenient JSON path for existing sources without a Content-Type.
+  # XML answers use the regular WebFinger resolver's bounded fetch and parser.
+  defp xrd_webfinger_fallback(body, account) when is_binary(body) and is_binary(account) do
+    prefix = binary_part(body, 0, min(byte_size(body), 256))
+
+    if :binary.match(prefix, "<XRD") != :nomatch do
+      case Pleroma.Web.WebFinger.finger(account) do
+        {:ok, %{"ap_id" => ap_id}} when is_binary(ap_id) ->
+          {:ok, %{"links" => [%{"rel" => "self", "href" => ap_id}]}}
+
+        _ ->
+          {:error, :not_found}
+      end
+    else
+      {:error, :not_found}
+    end
+  end
+
+  defp xrd_webfinger_fallback(_, _), do: {:error, :not_found}
 
   defp webfinger_self_link(links) when is_list(links) do
     Enum.find_value(links, fn
@@ -2245,28 +2338,46 @@ defmodule Pleroma.Web.FederatedTarget do
   end
 
   defp fetch_public_json(url) do
-    headers = [
-      {"accept", Pleroma.Constants.activity_json_accept_header()}
-    ]
+    headers = [{"accept", Constants.activity_json_accept_header()}]
+    options = public_json_fetch_options(url)
 
     with {:ok, %{status: status, body: body} = response} when status in 200..299 <-
-           HTTP.get(url, headers) do
-      final_url = response_final_url(response, url)
-
-      case decode_source_items_body(body) do
-        {:ok, %{} = data} ->
-          if public_json_identifier_matches?(data, url, final_url) do
-            {:ok, data}
-          else
-            fetch_public_alternate_json(url, final_url, body)
-          end
-
-        _ ->
-          fetch_public_alternate_json(url, final_url, body)
-      end
+           HTTP.get(url, headers, options) do
+      public_json_body(body, url, response_final_url(response, url))
     else
       _ -> {:error, :not_found}
     end
+  end
+
+  if Mix.env() in [:dev, :test] do
+    defp public_json_fetch_options(url) do
+      cond do
+        test_private_federation_origin?(URI.parse(url)) ->
+          # Let the transport re-check exact origin eligibility on redirects.
+          [pool: :federation]
+
+        test_private_federation_peer_url?(url) ->
+          [pool: :default, public_only: false]
+
+        true ->
+          [pool: :federation]
+      end
+    end
+  else
+    defp public_json_fetch_options(_url), do: [pool: :federation]
+  end
+
+  defp public_json_body(body, url, final_url) do
+    case decode_source_items_body(body) do
+      {:ok, %{} = data} -> matched_public_json_or_alternate(data, body, url, final_url)
+      _ -> fetch_public_alternate_json(url, final_url, body)
+    end
+  end
+
+  defp matched_public_json_or_alternate(data, body, url, final_url) do
+    if public_json_identifier_matches?(data, url, final_url),
+      do: {:ok, data},
+      else: fetch_public_alternate_json(url, final_url, body)
   end
 
   defp fetch_public_alternate_json(request_url, final_url, body)
@@ -2435,6 +2546,7 @@ defmodule Pleroma.Web.FederatedTarget do
          name: feed[:title] || host,
          bio: feed[:description] || "",
          raw_bio: feed[:description] || "",
+         avatar: rss_source_avatar(feed),
          actor_type: "Service",
          follower_address: url <> "#followers",
          following_address: url <> "#following",
@@ -2444,6 +2556,40 @@ defmodule Pleroma.Web.FederatedTarget do
       _ -> {:error, :not_found}
     end
   end
+
+  defp rss_source_avatar(%{image: image}) when is_binary(image) do
+    %{"type" => "Image", "url" => [%{"href" => image}]}
+  end
+
+  defp rss_source_avatar(_), do: %{}
+
+  defp maybe_refresh_rss_source_metadata(%User{} = source, feed) do
+    with {:ok, attrs} <- rss_source_attrs(source.ap_id, feed) do
+      metadata =
+        attrs
+        |> Map.take([:name, :bio, :raw_bio, :avatar])
+        |> preserve_rss_source_avatar(source)
+
+      changeset = User.remote_user_changeset(source, metadata)
+
+      if changeset.changes == %{} do
+        :ok
+      else
+        User.update_and_set_cache(changeset)
+      end
+    end
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  defp preserve_rss_source_avatar(%{avatar: avatar} = metadata, %User{avatar: current_avatar})
+       when avatar == %{} and is_map(current_avatar) and map_size(current_avatar) > 0 do
+    Map.delete(metadata, :avatar)
+  end
+
+  defp preserve_rss_source_avatar(metadata, _source), do: metadata
 
   defp upsert_collection_source(%{ap_id: ap_id} = attrs) do
     case User.get_cached_by_ap_id(ap_id) do
@@ -2464,7 +2610,7 @@ defmodule Pleroma.Web.FederatedTarget do
       {:ok, %User{} = source} ->
         User.set_cache(source)
 
-      {:error, %Ecto.Changeset{} = changeset} = error ->
+      {:error, %Changeset{} = changeset} = error ->
         if user_unique_identity_error?(changeset) do
           update_existing_collection_source(ap_id, attrs)
         else
@@ -2631,6 +2777,13 @@ defmodule Pleroma.Web.FederatedTarget do
     |> parse_limit()
   end
 
+  defp source_profile_param(params) do
+    case param(params, :source_profile) do
+      "rss_feed" -> "rss_feed"
+      _ -> nil
+    end
+  end
+
   defp offset_param(params) do
     params
     |> param(:offset)
@@ -2692,6 +2845,10 @@ defmodule Pleroma.Web.FederatedTarget do
 
   @doc "Create a local ActivityPub Group actor for Threadiverse-compatible follows."
   def create_local_group(%User{} = owner, params) do
+    Pleroma.LocalGroupCreation.create(owner, fn -> build_local_group(params) end)
+  end
+
+  defp build_local_group(params) do
     display_name = local_group_text_param(params, "display_name") || "New group"
     note = local_group_text_param(params, "note") || ""
     base_nickname = local_group_base_nickname(params, display_name)
@@ -2728,13 +2885,7 @@ defmodule Pleroma.Web.FederatedTarget do
         uri: ap_id
       }
 
-      with {:ok, %User{} = group} <- insert_local_group(group) do
-        User.set_cache(group)
-        GroupMembership.ensure_owner(group, owner)
-        User.follow(owner, group, :follow_accept)
-        Pleroma.Nostr.Community.publish_metadata(group)
-        {:ok, group}
-      end
+      insert_local_group(group)
     end
   end
 
@@ -2743,7 +2894,7 @@ defmodule Pleroma.Web.FederatedTarget do
       {:ok, %User{} = group} ->
         {:ok, group}
 
-      {:error, %Ecto.Changeset{} = changeset} = error ->
+      {:error, %Changeset{} = changeset} = error ->
         if user_unique_identity_error?(changeset), do: {:error, :already_exists}, else: error
     end
   rescue
@@ -2758,15 +2909,65 @@ defmodule Pleroma.Web.FederatedTarget do
   @doc "Update a local ActivityPub Group actor after checking group moderation rights."
   def update_local_group(%User{} = group, %User{} = actor, params) do
     with :ok <- GroupMembership.require_manager(actor, group),
-         {:ok, group} <- update_group_profile(group, params) do
+         {:ok, group} <- update_local_group_profile_and_vote_settings(group, params) do
       Pleroma.Nostr.Community.publish_metadata(group)
+      Pleroma.Workers.ProfileUpdateWorker.enqueue(group.id)
       {:ok, group}
+    end
+  end
+
+  defp update_local_group_profile_and_vote_settings(group, params) do
+    case vote_settings_from_params(params) do
+      :not_requested ->
+        update_group_profile(group, params)
+
+      {:ok, settings} ->
+        profile_params = Map.drop(params, ["id", :id, "vote_settings", :vote_settings])
+
+        Pleroma.Repo.transaction(fn ->
+          with {:ok, updated_group} <- update_group_profile_if_present(group, profile_params),
+               {:ok, _settings} <- Pleroma.GroupVoteSettings.update(updated_group, settings) do
+            updated_group
+          else
+            {:error, reason} -> Pleroma.Repo.rollback(reason)
+          end
+        end)
+        |> case do
+          {:ok, updated_group} -> {:ok, updated_group}
+          {:error, reason} -> {:error, reason}
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp update_group_profile_if_present(group, params) when map_size(params) == 0,
+    do: {:ok, group}
+
+  defp update_group_profile_if_present(group, params), do: update_group_profile(group, params)
+
+  defp vote_settings_from_params(params) do
+    case Map.fetch(params, "vote_settings") do
+      {:ok, settings} when is_map(settings) ->
+        {:ok, settings}
+
+      {:ok, _settings} ->
+        {:error, :invalid_vote_settings}
+
+      :error ->
+        case Map.fetch(params, :vote_settings) do
+          {:ok, settings} when is_map(settings) -> {:ok, settings}
+          {:ok, _settings} -> {:error, :invalid_vote_settings}
+          :error -> :not_requested
+        end
     end
   end
 
   @doc "Delete a local ActivityPub Group actor after checking ownership rights."
   def delete_local_group(%User{} = group, %User{} = actor) do
-    with :ok <- GroupMembership.require_owner(actor, group) do
+    with :ok <- GroupMembership.require_owner(actor, group),
+         :ok <- Pleroma.Web.ActivityPub.NativeModelActor.delete_local_group_actor(group) do
       Pleroma.Nostr.Community.publish_delete(group, actor)
       User.delete(group)
     end
@@ -2800,7 +3001,7 @@ defmodule Pleroma.Web.FederatedTarget do
       |> maybe_put(:is_locked, local_group_locked_param(params, group.is_locked))
 
     group
-    |> Ecto.Changeset.change(changes)
+    |> Changeset.change(changes)
     |> Repo.update()
     |> case do
       {:ok, group} ->
@@ -2952,7 +3153,7 @@ defmodule Pleroma.Web.FederatedTarget do
     end
   end
 
-  defp user_unique_identity_error?(%Ecto.Changeset{} = changeset) do
+  defp user_unique_identity_error?(%Changeset{} = changeset) do
     Enum.any?(changeset.errors, fn
       {:ap_id, {_message, opts}} ->
         Keyword.get(opts, :constraint_name) == "users_ap_id_index" or
@@ -3019,15 +3220,32 @@ defmodule Pleroma.Web.FederatedTarget do
 
     cached_source_items_result(source, limit, reading_user, fn ->
       if rss_source?(source) do
-        rss_source_items_result(source, source_context, limit, reading_user)
+        cached_rss_source_items_result(source, source_context, limit, reading_user)
       else
         activitypub_source_items_result(source, source_context, limit, reading_user)
       end
     end)
   end
 
+  @doc "Fetch and materialize the current items for a followed RSS source."
+  def ingest_rss_source_items(%User{} = source, limit \\ 20) do
+    if rss_source?(source) do
+      rss_source_items_result(
+        source,
+        source_context(source),
+        parse_source_item_limit(limit),
+        nil
+      )
+    else
+      {:error, :not_rss_source}
+    end
+  end
+
   defp cached_source_items_result(%User{} = source, limit, reading_user, fun) do
-    cache_key = {:source_items, source.id, limit, reading_user_cache_id(reading_user)}
+    cache_revision = source.last_refreshed_at || source.updated_at
+
+    cache_key =
+      {:source_items, source.id, cache_revision, limit, reading_user_cache_id(reading_user)}
 
     case @cachex.get(@remote_group_preview_cache, cache_key) do
       {:ok, %{items: items} = envelope} when is_list(items) ->
@@ -3046,7 +3264,7 @@ defmodule Pleroma.Web.FederatedTarget do
 
   defp cache_source_items_result(cache_key, {:ok, %{items: items} = envelope} = result)
        when is_list(items) and items != [] do
-    @cachex.put(@remote_group_preview_cache, cache_key, envelope, ttl: @source_items_cache_ttl)
+    @cachex.put(@remote_group_preview_cache, cache_key, envelope, expire: @source_items_cache_ttl)
     result
   end
 
@@ -3096,6 +3314,8 @@ defmodule Pleroma.Web.FederatedTarget do
 
   defp rss_source_items_result(%User{} = source, source_context, limit, reading_user) do
     with {:ok, feed} <- fetch_rss_feed(source.ap_id || source.uri) do
+      maybe_refresh_rss_source_metadata(source, feed)
+
       items =
         feed.items
         |> Enum.take(preview_candidate_limit(limit))
@@ -3119,6 +3339,23 @@ defmodule Pleroma.Web.FederatedTarget do
            total_items: length(feed.items)
          }}
       end
+    end
+  end
+
+  # Feed previews are GET requests from the client.  Importing from that path
+  # made merely expanding a feed card create public activities, so RSS previews
+  # deliberately use the locally materialized entries from the paced worker.
+  defp cached_rss_source_items_result(%User{} = source, source_context, limit, reading_user) do
+    case cached_source_status_fallback_items(
+           source,
+           source_context,
+           limit,
+           reading_user,
+           :unknown,
+           min(limit * 2, 16)
+         ) do
+      {:ok, _envelope} = result -> result
+      _ -> {:ok, %{items: [], next: nil, total_items: 0}}
     end
   end
 
@@ -3162,29 +3399,40 @@ defmodule Pleroma.Web.FederatedTarget do
   defp source_items_collection(%User{} = source) do
     case source_items_fetch_json(source.ap_id || source.uri) do
       {:ok, %{} = actor_or_collection} ->
-        case first_source_item_page(actor_or_collection) do
-          {:ok, _page} ->
-            {:ok, actor_or_collection}
-
-          {:error, _reason} ->
-            case source_outbox_collection(actor_or_collection) do
-              {:ok, _collection} = result -> result
-              _ -> source_stored_or_inferred_outbox_collection(source)
-            end
-        end
+        source_collection_from_actor(source, actor_or_collection)
 
       {:error, :invalid_body} = error ->
-        if source_profile(source) == "activitypub_profile" do
-          case source_stored_or_inferred_outbox_collection(source) do
-            {:ok, _collection} = result -> result
-            _ -> error
-          end
-        else
-          error
-        end
+        invalid_source_collection(source, error)
 
       _ ->
         source_stored_or_inferred_outbox_collection(source)
+    end
+  end
+
+  defp source_collection_from_actor(source, actor) do
+    case first_source_item_page(actor) do
+      {:ok, _page} -> {:ok, actor}
+      {:error, _reason} -> source_actor_outbox_collection(source, actor)
+    end
+  end
+
+  defp source_actor_outbox_collection(source, actor) do
+    case source_outbox_collection(actor) do
+      {:ok, _collection} = result -> result
+      _ -> source_stored_or_inferred_outbox_collection(source)
+    end
+  end
+
+  defp invalid_source_collection(source, error) do
+    if source_profile(source) == "activitypub_profile",
+      do: inferred_collection_or_error(source, error),
+      else: error
+  end
+
+  defp inferred_collection_or_error(source, error) do
+    case source_stored_or_inferred_outbox_collection(source) do
+      {:ok, _collection} = result -> result
+      _ -> error
     end
   end
 
@@ -3222,8 +3470,10 @@ defmodule Pleroma.Web.FederatedTarget do
   end
 
   defp mark_source_items_fetch_invalid(url) do
-    Instances.set_consistently_unreachable(url)
-    Instances.record_failure(url, :invalid_body, source: "source_items")
+    # A malformed collection is a problem with this resource, not evidence that
+    # every actor and inbox on the same host is down. Receiving its body proves
+    # the host is reachable even though this preview cannot be used.
+    Instances.record_success(url, source: "source_items")
     :ok
   rescue
     _ -> :ok
@@ -3249,7 +3499,7 @@ defmodule Pleroma.Web.FederatedTarget do
 
   defp source_items_unsigned_fetch(url) do
     headers = [
-      {"accept", Pleroma.Constants.activity_json_accept_header()}
+      {"accept", Constants.activity_json_accept_header()}
     ]
 
     case HTTP.get(url, headers) do
@@ -3297,40 +3547,67 @@ defmodule Pleroma.Web.FederatedTarget do
        "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.1"}
     ]
 
-    case rss_http_get(url, headers) do
-      {:ok, %{status: status, body: body} = response} when status in 200..299 ->
-        with {:ok, feed} <- parse_rss_feed(body),
-             true <- rss_feed_valid?(feed) do
-          canonical_url = rss_response_url(response, url)
-          feed = Map.put(feed, :canonical_url, canonical_url)
-          mark_source_items_fetch_reachable(canonical_url)
-          maybe_mark_rss_feed_redirect(original_url, canonical_url, feed)
-          {:ok, feed}
-        else
-          _ -> {:error, :invalid_body}
-        end
+    rss_feed_response(rss_http_get(url, headers), url, original_url, redirects_left)
+  rescue
+    _ -> rss_feed_fetch_error(original_url, :fetch_failed)
+  catch
+    _, _ -> rss_feed_fetch_error(original_url, :fetch_failed)
+  end
+
+  defp rss_feed_response(response, url, original_url, redirects_left) do
+    case response do
+      {:ok, %{status: status} = response} when status in 200..299 ->
+        parsed_rss_feed(response, url, original_url)
 
       {:ok, %{status: status, headers: response_headers}}
       when status in @rss_feed_redirect_statuses and redirects_left > 0 ->
-        with location when is_binary(location) <- header_value(response_headers, "location"),
-             redirected_url when is_binary(redirected_url) <- rss_redirect_url(url, location),
-             true <- safe_fetch_url?(redirected_url) do
-          fetch_rss_feed(redirected_url, original_url, redirects_left - 1)
-        else
-          _ -> {:error, :invalid_body}
-        end
+        redirected_rss_feed(url, original_url, response_headers, redirects_left)
+
+      {:ok, %{status: status}} when status in @rss_feed_redirect_statuses ->
+        rss_feed_fetch_error(original_url, :too_many_redirects)
 
       {:ok, %{status: status}} when status in @rss_feed_gone_statuses ->
         mark_rss_feed_gone(original_url)
         {:error, :gone}
 
+      {:ok, %{status: status}} ->
+        rss_feed_fetch_error(original_url, {:http_status, status})
+
+      {:error, reason} ->
+        rss_feed_fetch_error(original_url, reason)
+
       _ ->
-        {:error, :invalid_body}
+        rss_feed_fetch_error(original_url, :fetch_failed)
     end
-  rescue
-    _ -> {:error, :invalid_body}
-  catch
-    _, _ -> {:error, :invalid_body}
+  end
+
+  defp parsed_rss_feed(%{body: body} = response, url, original_url) do
+    with {:ok, feed} <- parse_rss_feed(body), true <- rss_feed_valid?(feed) do
+      canonical_url = rss_response_url(response, url)
+      feed = Map.put(feed, :canonical_url, canonical_url)
+      mark_source_items_fetch_reachable(canonical_url)
+      maybe_mark_rss_feed_redirect(original_url, canonical_url, feed)
+      {:ok, feed}
+    else
+      _ -> rss_feed_fetch_error(original_url, :invalid_body)
+    end
+  end
+
+  defp redirected_rss_feed(url, original_url, headers, redirects_left) do
+    with location when is_binary(location) <- header_value(headers, "location"),
+         redirected_url when is_binary(redirected_url) <- rss_redirect_url(url, location),
+         true <- safe_fetch_url?(redirected_url) do
+      fetch_rss_feed(redirected_url, original_url, redirects_left - 1)
+    else
+      _ -> rss_feed_fetch_error(original_url, :invalid_redirect)
+    end
+  end
+
+  defp rss_feed_fetch_error(_url, reason) do
+    # A broken RSS document says nothing about ActivityPub inboxes on its host.
+    # The ingest worker logs this feed-specific error; do not change host-wide
+    # delivery reachability or backoff here.
+    {:error, reason}
   end
 
   defp rss_http_get(url, headers) do
@@ -3416,7 +3693,7 @@ defmodule Pleroma.Web.FederatedTarget do
     |> Repo.all()
     |> Enum.each(fn source ->
       source
-      |> Ecto.Changeset.change(%{
+      |> Changeset.change(%{
         is_active: false,
         invisible: true,
         is_discoverable: false,
@@ -3433,10 +3710,13 @@ defmodule Pleroma.Web.FederatedTarget do
     doc = SweetXml.parse(body, dtd: :none, quiet: true)
     rss_items = SweetXml.xpath(doc, ~x"//channel/item"l)
     atom_items = SweetXml.xpath(doc, ~x"//*[local-name()='entry']"l)
+    home_url = rss_feed_home_url(doc)
 
     feed = %{
       title: rss_feed_title(doc),
       description: rss_feed_description(doc),
+      home_url: home_url,
+      image: rss_feed_image(doc, home_url),
       items: rss_feed_items(rss_items, atom_items)
     }
 
@@ -3466,6 +3746,24 @@ defmodule Pleroma.Web.FederatedTarget do
       rss_xml_text(doc, ~x"//*[local-name()='feed']/*[local-name()='subtitle']/text()"s)
   end
 
+  defp rss_feed_home_url(doc) do
+    rss_xml_text(doc, ~x"//channel/link/text()"s) ||
+      rss_xml_text(
+        doc,
+        ~x"//*[local-name()='feed']/*[local-name()='link'][@rel='alternate'][1]/@href"s
+      ) ||
+      rss_xml_text(doc, ~x"//*[local-name()='feed']/*[local-name()='link'][1]/@href"s)
+  end
+
+  defp rss_feed_image(doc, home_url) do
+    [
+      rss_xml_text(doc, ~x"//channel/image/url/text()"s),
+      rss_xml_text(doc, ~x"//*[local-name()='feed']/*[local-name()='logo']/text()"s),
+      rss_xml_text(doc, ~x"//*[local-name()='feed']/*[local-name()='icon']/text()"s)
+    ]
+    |> Enum.find_value(&rss_media_url(&1, home_url))
+  end
+
   defp rss_feed_items(rss_items, _atom_items) when is_list(rss_items) and rss_items != [] do
     rss_items
     |> Enum.map(&rss_item/1)
@@ -3486,9 +3784,13 @@ defmodule Pleroma.Web.FederatedTarget do
     guid = rss_xml_text(item, ~x"./guid/text()"s)
     summary = rss_xml_text(item, ~x"./description/text()"s)
     published = rss_datetime(rss_xml_text(item, ~x"./pubDate/text()"s))
-    image = rss_enclosure_image(item)
 
-    rss_item_map(%{
+    image =
+      rss_enclosure_image(item, link) ||
+        rss_media_image(item, link) ||
+        rss_html_image(summary, link)
+
+    %{
       "id" => guid || link,
       "type" => "Article",
       "name" => title,
@@ -3496,23 +3798,31 @@ defmodule Pleroma.Web.FederatedTarget do
       "url" => link,
       "published" => published,
       "image" => image
-    })
+    }
+    |> RssMedia.enrich(
+      rss_audio_enclosure(item, link),
+      rss_xml_text(item, ~x"./*[local-name()='duration']/text()"s)
+    )
+    |> rss_item_map()
   end
 
   defp atom_item(item) do
     title = rss_xml_text(item, ~x"./*[local-name()='title']/text()"s)
     link = atom_item_link(item)
-    image = atom_media_image(item)
 
     summary =
       rss_xml_text(item, ~x"./*[local-name()='summary']/text()"s) ||
         rss_xml_text(item, ~x"./*[local-name()='content']/text()"s)
 
+    image =
+      rss_media_image(item, link) ||
+        rss_html_image(summary, link)
+
     published =
       rss_xml_text(item, ~x"./*[local-name()='published']/text()"s) ||
         rss_xml_text(item, ~x"./*[local-name()='updated']/text()"s)
 
-    rss_item_map(%{
+    %{
       "id" => rss_xml_text(item, ~x"./*[local-name()='id']/text()"s) || link,
       "type" => if(is_binary(image), do: "Image", else: "Article"),
       "name" => title,
@@ -3520,67 +3830,151 @@ defmodule Pleroma.Web.FederatedTarget do
       "url" => link,
       "published" => rss_datetime(published),
       "image" => image
-    })
+    }
+    |> RssMedia.enrich(
+      atom_audio_enclosure(item, link),
+      rss_xml_text(item, ~x"./*[local-name()='duration']/text()"s)
+    )
+    |> rss_item_map()
   end
 
   defp rss_item_map(item) do
-    if Enum.any?(["id", "name", "summary", "url"], &present_binary?(item[&1])) do
+    if Enum.any?(["id", "name", "summary", "url"], &present_binary?(item[&1])) and
+         not rss_item_in_future?(item) do
       item
       |> Enum.reject(fn {_key, value} -> is_nil(value) or value == "" end)
       |> Map.new()
     end
   end
 
+  # Feeds sometimes publish scheduled entries early. Ignore them until their
+  # claimed publication time so polling does not put them into timelines now.
+  defp rss_item_in_future?(%{"published" => published}) when is_binary(published) do
+    case DateTime.from_iso8601(published) do
+      {:ok, date, _offset} -> DateTime.compare(date, DateTime.utc_now()) == :gt
+      _ -> false
+    end
+  end
+
+  defp rss_item_in_future?(_), do: false
+
   defp atom_item_link(item) do
     rss_xml_text(item, ~x"./*[local-name()='link'][@rel='alternate']/@href"s) ||
       rss_xml_text(item, ~x"./*[local-name()='link'][1]/@href"s)
   end
 
-  defp atom_media_image(item) do
-    item
-    |> SweetXml.xpath(~x"./*[local-name()='content'][@url]"l)
-    |> Enum.find_value(fn media ->
-      url = rss_xml_text(media, ~x"./@url"s)
-      media_type = rss_xml_text(media, ~x"./@type"s)
+  defp rss_media_image(item, base_url) do
+    content = SweetXml.xpath(item, ~x"./*[local-name()='content'][@url]"l)
+    thumbnails = SweetXml.xpath(item, ~x"./*[local-name()='thumbnail'][@url]"l)
 
-      cond do
-        !is_binary(url) ->
-          nil
-
-        is_binary(media_type) and String.starts_with?(media_type, "image/") ->
-          url
-
-        is_nil(media_type) and String.match?(url, ~r/\.(avif|gif|jpe?g|png|webp)(\?|$)/i) ->
-          url
-
-        true ->
-          nil
-      end
-    end)
+    Enum.find_value(content, &rss_media_node_image(&1, base_url, false)) ||
+      Enum.find_value(thumbnails, &rss_media_node_image(&1, base_url, true))
   rescue
     _ -> nil
   catch
     _, _ -> nil
   end
 
-  defp rss_enclosure_image(item) do
+  defp rss_media_node_image(media, base_url, image_element?) do
+    url = rss_xml_text(media, ~x"./@url"s)
+    media_type = rss_xml_text(media, ~x"./@type"s)
+    medium = rss_xml_text(media, ~x"./@medium"s)
+
+    if image_element? or
+         (is_binary(medium) and String.downcase(medium) == "image") or
+         rss_image_media_type?(media_type, url) do
+      rss_media_url(url, base_url)
+    end
+  end
+
+  defp rss_enclosure_image(item, base_url) do
     url = rss_xml_text(item, ~x"./enclosure/@url"s)
     media_type = rss_xml_text(item, ~x"./enclosure/@type"s)
 
-    cond do
-      !is_binary(url) ->
-        nil
-
-      is_binary(media_type) and String.starts_with?(media_type, "image/") ->
-        url
-
-      is_nil(media_type) and String.match?(url, ~r/\.(avif|gif|jpe?g|png|webp)(\?|$)/i) ->
-        url
-
-      true ->
-        nil
+    if rss_image_media_type?(media_type, url) do
+      rss_media_url(url, base_url)
     end
   end
+
+  defp rss_audio_enclosure(item, base_url) do
+    item
+    |> SweetXml.xpath(~x"./enclosure"l)
+    |> Enum.find_value(&rss_audio_node(&1, base_url, ~x"./@url"s))
+  end
+
+  defp atom_audio_enclosure(item, base_url) do
+    item
+    |> SweetXml.xpath(~x"./*[local-name()='link'][@rel='enclosure']"l)
+    |> Enum.find_value(&rss_audio_node(&1, base_url, ~x"./@href"s))
+  end
+
+  defp rss_audio_node(node, base_url, url_xpath) do
+    %{
+      "url" => rss_media_url(rss_xml_text(node, url_xpath), base_url),
+      "mediaType" => rss_xml_text(node, ~x"./@type"s)
+    }
+    |> RssMedia.enclosure()
+  end
+
+  defp rss_html_image(value, base_url) when is_binary(value) do
+    with {:ok, document} <- Floki.parse_fragment(value) do
+      document
+      |> Floki.find("img[src]")
+      |> Floki.attribute("src")
+      |> Enum.find_value(&rss_media_url(&1, base_url))
+    end
+  rescue
+    _ -> nil
+  catch
+    _, _ -> nil
+  end
+
+  defp rss_html_image(_, _), do: nil
+
+  defp rss_image_media_type?(media_type, _url)
+       when is_binary(media_type) and media_type != "" do
+    String.starts_with?(String.downcase(media_type), "image/")
+  end
+
+  defp rss_image_media_type?(_, url) when is_binary(url) do
+    String.match?(url, ~r/\.(avif|gif|jpe?g|jxl|png|webp)(\?|#|$)/i)
+  end
+
+  defp rss_image_media_type?(_, _), do: false
+
+  # Feed media is stored as an untrusted remote URL. Actual server-side media
+  # fetches still pass through the normal private-address and redirect checks.
+  # Avoid resolving every image during each poll, but reject malformed,
+  # credential-bearing, and excessively long URLs before materialization.
+  defp rss_media_url(url, base_url) when is_binary(url) do
+    candidate = if url?(url), do: url, else: rss_relative_media_url(base_url, url)
+
+    case parse_uri(candidate) do
+      %URI{scheme: scheme, host: host, userinfo: nil}
+      when scheme in ["http", "https"] and is_binary(host) and byte_size(candidate) <= 2_048 ->
+        candidate
+
+      _ ->
+        nil
+    end
+  rescue
+    _ -> nil
+  catch
+    _, _ -> nil
+  end
+
+  defp rss_media_url(_, _), do: nil
+
+  defp rss_relative_media_url(base_url, url)
+       when is_binary(base_url) and is_binary(url) do
+    base_url
+    |> URI.merge(url)
+    |> URI.to_string()
+  rescue
+    _ -> nil
+  end
+
+  defp rss_relative_media_url(_, _), do: nil
 
   defp rss_xml_text(node, xpath) do
     node
@@ -3767,7 +4161,7 @@ defmodule Pleroma.Web.FederatedTarget do
 
   defp maybe_cache_group_member_count(%User{} = group, count) when is_integer(count) do
     group
-    |> Ecto.Changeset.change(%{follower_count: count})
+    |> Changeset.change(%{follower_count: count})
     |> Repo.update()
     |> case do
       {:ok, group} -> User.set_cache(group)
@@ -3779,7 +4173,7 @@ defmodule Pleroma.Web.FederatedTarget do
 
   defp maybe_cache_group_moderator_count(%User{} = group, count) when is_integer(count) do
     group
-    |> Ecto.Changeset.change(%{moderator_count: count})
+    |> Changeset.change(%{moderator_count: count})
     |> Repo.update()
     |> case do
       {:ok, group} -> User.set_cache(group)
@@ -3789,25 +4183,24 @@ defmodule Pleroma.Web.FederatedTarget do
 
   defp group_items_collection(%User{} = group, params) do
     case group_platform_items_collection(group, params) do
-      {:ok, %{} = collection} ->
-        {:ok, collection}
+      {:ok, %{} = collection} -> {:ok, collection}
+      _ -> stored_or_remote_group_collection(group)
+    end
+  end
 
-      _ ->
-        case stored_group_outbox_collection(group) do
-          {:ok, %{} = collection} ->
-            {:ok, collection}
+  defp stored_or_remote_group_collection(group) do
+    case stored_group_outbox_collection(group) do
+      {:ok, %{} = collection} -> {:ok, collection}
+      {:error, _} -> remote_group_items_collection(group)
+    end
+  end
 
-          {:error, _} ->
-            with {:ok, %{} = actor} <- source_items_fetch_json(group.ap_id || group.uri) do
-              case first_source_item_page(actor) do
-                {:ok, _page} ->
-                  {:ok, actor}
-
-                {:error, _reason} ->
-                  group_outbox_collection(actor)
-              end
-            end
-        end
+  defp remote_group_items_collection(group) do
+    with {:ok, %{} = actor} <- source_items_fetch_json(group.ap_id || group.uri) do
+      case first_source_item_page(actor) do
+        {:ok, _page} -> {:ok, actor}
+        {:error, _reason} -> group_outbox_collection(actor)
+      end
     end
   end
 
@@ -4474,39 +4867,49 @@ defmodule Pleroma.Web.FederatedTarget do
 
   defp source_preview_fallback_items(
          %User{} = source,
-         source_context,
+         context,
          reason,
          total_items,
          limit,
          reading_user
        ) do
-    case owncast_stream_fallback_items(source, source_context, total_items) do
+    case owncast_stream_fallback_items(source, context, total_items) do
       {:ok, envelope} ->
         {:ok, envelope}
 
       _ ->
-        case pixelfed_atom_fallback_items(
-               source,
-               source_context,
-               limit,
-               reading_user,
-               total_items
-             ) do
-          {:ok, envelope} ->
-            {:ok, envelope}
+        pixelfed_or_cached_source_fallback(
+          source,
+          context,
+          reason,
+          total_items,
+          limit,
+          reading_user
+        )
+    end
+  end
 
-          _ ->
-            case cached_source_status_fallback_items(
-                   source,
-                   source_context,
-                   limit,
-                   reading_user,
-                   total_items
-                 ) do
-              {:ok, envelope} -> {:ok, envelope}
-              _ -> source_actor_fallback_items(source, source_context, reason, total_items)
-            end
-        end
+  defp pixelfed_or_cached_source_fallback(
+         source,
+         context,
+         reason,
+         total_items,
+         limit,
+         reading_user
+       ) do
+    case pixelfed_atom_fallback_items(source, context, limit, reading_user, total_items) do
+      {:ok, envelope} ->
+        {:ok, envelope}
+
+      _ ->
+        cached_or_actor_source_fallback(source, context, reason, total_items, limit, reading_user)
+    end
+  end
+
+  defp cached_or_actor_source_fallback(source, context, reason, total_items, limit, reading_user) do
+    case cached_source_status_fallback_items(source, context, limit, reading_user, total_items) do
+      {:ok, envelope} -> {:ok, envelope}
+      _ -> source_actor_fallback_items(source, context, reason, total_items)
     end
   end
 
@@ -4533,15 +4936,27 @@ defmodule Pleroma.Web.FederatedTarget do
   defp owncast_stream_fallback_items(_, _, _), do: {:error, :not_owncast}
 
   defp cached_source_status_fallback_items(
+         source,
+         source_context,
+         limit,
+         reading_user,
+         total_items,
+         candidate_limit \\ nil
+       )
+
+  defp cached_source_status_fallback_items(
          %User{} = source,
          source_context,
          limit,
          reading_user,
-         total_items
+         total_items,
+         candidate_limit
        ) do
+    candidate_limit = candidate_limit || preview_candidate_limit(limit)
+
     items =
       source
-      |> cached_source_status_query(preview_candidate_limit(limit))
+      |> cached_source_status_query(candidate_limit)
       |> Repo.all()
       |> Enum.map(&cached_source_status_item(&1, source_context, reading_user))
       |> Enum.reject(&is_nil/1)
@@ -4555,7 +4970,7 @@ defmodule Pleroma.Web.FederatedTarget do
        %{
          items: items,
          next: nil,
-         total_items: total_items || length(items)
+         total_items: if(total_items == :unknown, do: nil, else: total_items || length(items))
        }}
     end
   rescue
@@ -4795,7 +5210,7 @@ defmodule Pleroma.Web.FederatedTarget do
       %{
         "id" => actor_id <> "#owncast-stream-status",
         "type" => "StreamStatus",
-        "to" => Pleroma.Constants.as_public(),
+        "to" => Constants.as_public(),
         "name" => title,
         "content" => content,
         "url" => owncast_stream_urls(source),
@@ -5051,7 +5466,7 @@ defmodule Pleroma.Web.FederatedTarget do
       |> Enum.reject(&is_nil/1)
 
     cond do
-      Pleroma.Constants.as_public() in addresses ->
+      Constants.as_public() in addresses ->
         true
 
       addresses != [] ->
@@ -5082,7 +5497,7 @@ defmodule Pleroma.Web.FederatedTarget do
   defp source_item_address_ids(_value), do: []
 
   defp normalize_source_item_public_address(value) when value in ["Public", "as:Public"],
-    do: Pleroma.Constants.as_public()
+    do: Constants.as_public()
 
   defp normalize_source_item_public_address(value), do: value
 
@@ -5237,7 +5652,7 @@ defmodule Pleroma.Web.FederatedTarget do
       "actor" => actor,
       "object" => object,
       "published" => published,
-      "to" => source_item_recipients(object["to"], [Pleroma.Constants.as_public()]),
+      "to" => source_item_recipients(object["to"], [Constants.as_public()]),
       "cc" => source_item_recipients(object["cc"], [])
     }
   end
@@ -5299,8 +5714,67 @@ defmodule Pleroma.Web.FederatedTarget do
   defp effective_uri_port(_), do: nil
 
   defp rss_source_item_activity(%User{} = source, item, id) do
-    Activity.get_create_by_object_ap_id_with_object(id) ||
-      maybe_create_rss_source_item_activity(source, item, id)
+    case Activity.get_create_by_object_ap_id_with_object(id) do
+      %Activity{} = activity -> refresh_rss_source_item_activity(activity, source, item, id)
+      _ -> maybe_create_rss_source_item_activity(source, item, id)
+    end
+  end
+
+  # Feed publishers often add artwork or correct summaries after the first
+  # poll. Refresh the existing object instead of creating another activity so
+  # the correction does not produce a second timeline entry or notification.
+  defp refresh_rss_source_item_activity(
+         %Activity{object: %Object{data: %{} = current_data} = object} = activity,
+         %User{} = source,
+         item,
+         id
+       ) do
+    desired_data =
+      source
+      |> rss_source_item_object(item, id)
+      |> preserve_rss_source_item_published(item, current_data)
+
+    refreshed_data =
+      Enum.reduce(@rss_source_item_refresh_fields, current_data, fn field, data ->
+        case Map.fetch(desired_data, field) do
+          {:ok, value} -> Map.put(data, field, value)
+          :error -> Map.delete(data, field)
+        end
+      end)
+
+    if refreshed_data == current_data do
+      activity
+    else
+      case object
+           |> Object.change(%{data: refreshed_data})
+           |> Object.update_and_set_cache() do
+        {:ok, updated_object} ->
+          # Status HTML is cached by the Create activity id, while metadata
+          # helpers can cache by object id. RSS corrections must invalidate
+          # both or timelines continue serving the pre-refresh article body.
+          _ = Pleroma.Activity.HTML.invalidate_cache_for(object.id)
+          _ = Pleroma.Activity.HTML.invalidate_cache_for(activity.id)
+
+          %{activity | object: updated_object}
+
+        _ ->
+          activity
+      end
+    end
+  rescue
+    _ -> activity
+  catch
+    _, _ -> activity
+  end
+
+  defp refresh_rss_source_item_activity(activity, _source, _item, _id), do: activity
+
+  defp preserve_rss_source_item_published(desired_data, item, current_data) do
+    if present_binary?(item["published"]) or not present_binary?(current_data["published"]) do
+      desired_data
+    else
+      Map.put(desired_data, "published", current_data["published"])
+    end
   end
 
   defp maybe_create_rss_source_item_activity(%User{} = source, item, id) do
@@ -5313,30 +5787,10 @@ defmodule Pleroma.Web.FederatedTarget do
   end
 
   defp rss_source_item_create(%User{} = source, item, id) do
-    url = source_item_best_url(item) || id
     published = rss_source_item_published(item)
-    context = id <> "#context"
-    to = [Pleroma.Constants.as_public()]
+    to = [Constants.as_public()]
     cc = [source.follower_address || source.ap_id]
-
-    object =
-      %{
-        "id" => id,
-        "type" => "Article",
-        "actor" => source.ap_id,
-        "attributedTo" => source.ap_id,
-        "context" => context,
-        "name" => source_item_title(item, source_item_summary(item), url),
-        "content" => rss_source_item_content(item, url),
-        "url" => url,
-        "published" => published,
-        "to" => to,
-        "cc" => cc
-      }
-      |> maybe_put("image", source_item_image_url(item["image"]))
-      |> maybe_put("source", rss_source_item_source(item))
-      |> Enum.reject(fn {_key, value} -> is_nil(value) or value == "" end)
-      |> Map.new()
+    object = rss_source_item_object(source, item, id)
 
     %{
       "id" => id <> "/activity",
@@ -5351,17 +5805,137 @@ defmodule Pleroma.Web.FederatedTarget do
     |> Map.new()
   end
 
+  defp rss_source_item_object(%User{} = source, item, id) do
+    url = source_item_best_url(item) || id
+    published = rss_source_item_published(item)
+    image = source_item_image_url(item["image"])
+
+    %{
+      "id" => id,
+      "type" => if(item["type"] == "Audio", do: "Audio", else: "Article"),
+      "actor" => source.ap_id,
+      "attributedTo" => source.ap_id,
+      "context" => id <> "#context",
+      "name" => source_item_title(item, source_item_summary(item), url),
+      "content" => rss_source_item_content(item, url),
+      "url" => url,
+      "published" => published,
+      "to" => [Constants.as_public()],
+      "cc" => [source.follower_address || source.ap_id]
+    }
+    |> maybe_put("image", image)
+    |> maybe_put("duration", item["duration"])
+    |> maybe_put("attachment", rss_source_item_attachment(image, item))
+    |> maybe_put("source", rss_source_item_source(item))
+    |> Enum.reject(fn {_key, value} -> is_nil(value) or value == "" end)
+    |> Map.new()
+  end
+
+  defp rss_source_item_attachment(image, %{"attachment" => [%{"type" => "Audio"} = media]} = item) do
+    # Artwork remains available alongside audio. Reuse the ordinary image path
+    # without the enclosure key so this clause does not recurse into itself.
+    [media | List.wrap(rss_source_item_attachment(image, Map.delete(item, "attachment")))]
+  end
+
+  defp rss_source_item_attachment(image, item) when is_binary(image) do
+    attachment =
+      %{
+        "type" => "Image",
+        "url" => image,
+        "name" => item["name"]
+      }
+      |> maybe_put("mediaType", rss_source_item_media_type(image))
+      |> Enum.reject(fn {_key, value} -> is_nil(value) or value == "" end)
+      |> Map.new()
+
+    [attachment]
+  end
+
+  defp rss_source_item_attachment(_, _), do: nil
+
+  defp rss_source_item_media_type(url) when is_binary(url) do
+    path = URI.parse(url).path || ""
+
+    cond do
+      String.ends_with?(String.downcase(path), ".avif") -> "image/avif"
+      String.ends_with?(String.downcase(path), ".gif") -> "image/gif"
+      String.ends_with?(String.downcase(path), [".jpg", ".jpeg"]) -> "image/jpeg"
+      String.ends_with?(String.downcase(path), ".jxl") -> "image/jxl"
+      String.ends_with?(String.downcase(path), ".png") -> "image/png"
+      String.ends_with?(String.downcase(path), ".webp") -> "image/webp"
+      true -> nil
+    end
+  rescue
+    _ -> nil
+  end
+
   defp rss_source_item_content(item, url) do
-    content =
-      item["summary"] ||
-        item["content"] ||
-        item["name"] ||
-        url ||
-        "RSS feed item"
+    content = rss_source_item_excerpt(item) || item["name"] || url || "RSS feed item"
 
     content
-    |> Pleroma.HTML.filter_tags()
+    |> Phoenix.HTML.html_escape()
+    |> Phoenix.HTML.safe_to_string()
+    |> then(&"<p>#{&1}</p>")
     |> maybe_append_rss_source_item_link(url)
+  end
+
+  # RSS publishers routinely place an entire article in description/content.
+  # Keeping that unbounded HTML made one imported item consume a complete
+  # timeline viewport and duplicated the same large body in the object's
+  # editable source. Preserve a useful excerpt here and leave the canonical
+  # article URL as the path to the full publication.
+  defp rss_source_item_excerpt(%{} = item) do
+    content = item["summary"] || item["content"]
+
+    with content when is_binary(content) <- content,
+         content <- remove_repeated_rss_item_title(content, item["name"]),
+         excerpt when is_binary(excerpt) <- source_item_strip_html(content) do
+      html_unescape(excerpt)
+    else
+      _ -> nil
+    end
+  end
+
+  defp rss_source_item_excerpt(_), do: nil
+
+  # Article/Page rendering already presents the object's name as a linked
+  # heading. Some RSS publishers repeat that same title as the first HTML node
+  # in description/content, which otherwise produces two adjacent headings.
+  # Only remove a complete leading node with equivalent text; a paragraph that
+  # merely starts with the title may contain real prose and must be preserved.
+  defp remove_repeated_rss_item_title(content, title)
+       when is_binary(content) and is_binary(title) do
+    with {:ok, nodes} <- Floki.parse_fragment(content),
+         [_ | _] = nodes <- Enum.drop_while(nodes, &rss_leading_whitespace?/1),
+         [first | rest] <- nodes,
+         true <- rss_title_text(first) == rss_title_text(title) do
+      Floki.raw_html(rest)
+    else
+      _ -> content
+    end
+  rescue
+    _ -> content
+  catch
+    _, _ -> content
+  end
+
+  defp remove_repeated_rss_item_title(content, _title), do: content
+
+  defp rss_leading_whitespace?(value) when is_binary(value), do: String.trim(value) == ""
+  defp rss_leading_whitespace?(_), do: false
+
+  defp rss_title_text(value) when is_binary(value) do
+    value
+    |> html_unescape()
+    |> String.replace(~r/\s+/u, " ")
+    |> String.trim()
+    |> String.downcase()
+  end
+
+  defp rss_title_text(node) do
+    node
+    |> Floki.text(sep: " ")
+    |> rss_title_text()
   end
 
   defp maybe_append_rss_source_item_link(content, url)
@@ -5380,11 +5954,12 @@ defmodule Pleroma.Web.FederatedTarget do
 
   defp maybe_append_rss_source_item_link(content, _url), do: content
 
-  defp rss_source_item_source(%{"summary" => summary}) when is_binary(summary) do
-    %{"content" => summary, "mediaType" => "text/html"}
+  defp rss_source_item_source(item) do
+    case rss_source_item_excerpt(item) do
+      excerpt when is_binary(excerpt) -> %{"content" => excerpt, "mediaType" => "text/plain"}
+      _ -> nil
+    end
   end
-
-  defp rss_source_item_source(_), do: nil
 
   defp rss_source_item_published(%{"published" => published}) when is_binary(published),
     do: published
@@ -5547,7 +6122,54 @@ defmodule Pleroma.Web.FederatedTarget do
   defp source_item_any_url(%{"href" => href}) when is_binary(href), do: href
   defp source_item_any_url(_), do: nil
 
-  defp source_item_media(%{"url" => urls}) when is_list(urls) do
+  defp source_item_media(%{} = item) do
+    media = source_item_top_level_media(item)
+
+    if is_binary(media.href) do
+      media
+    else
+      # Audio/Video objects commonly put their downloadable documents in
+      # attachment rather than url. Keep the existing top-level selection
+      # first, then project attachment metadata without fetching the media.
+      item
+      |> Map.get("attachment")
+      |> List.wrap()
+      |> Enum.find_value(media, &source_item_attachment_media/1)
+    end
+  end
+
+  defp source_item_attachment_media(%{} = attachment) do
+    attachment
+    |> Map.get("url")
+    |> List.wrap()
+    |> Enum.find_value(fn value ->
+      url =
+        case value do
+          href when is_binary(href) -> %{"href" => href}
+          %{} = url -> url
+          _ -> %{}
+        end
+        |> Map.put_new("mediaType", source_item_url_media_type(attachment))
+        |> Map.put_new("bitrate", attachment["bitrate"])
+        |> Map.put_new("size", attachment["size"])
+
+      media = source_item_top_level_media(%{"url" => url})
+
+      with href when is_binary(href) <- media.href,
+           true <- String.valid?(href) and byte_size(href) <= 2_048,
+           false <- Regex.match?(~r/[\x00-\x20\x7f]/, href),
+           {:ok, %URI{scheme: scheme, host: host, userinfo: nil}} <- URI.new(href),
+           true <- scheme in ["http", "https"] and is_binary(host) and host != "" do
+        media
+      else
+        _ -> nil
+      end
+    end)
+  end
+
+  defp source_item_attachment_media(_), do: nil
+
+  defp source_item_top_level_media(%{"url" => urls}) when is_list(urls) do
     urls
     |> Enum.find_value(%{href: nil, media_type: nil, bitrate: nil, size: nil}, fn
       %{"href" => href} = url when is_binary(href) ->
@@ -5567,7 +6189,7 @@ defmodule Pleroma.Web.FederatedTarget do
     end)
   end
 
-  defp source_item_media(%{"url" => %{"href" => href} = url}) when is_binary(href) do
+  defp source_item_top_level_media(%{"url" => %{"href" => href} = url}) when is_binary(href) do
     media_type = source_item_url_media_type(url)
 
     if source_item_media_type?(media_type) do
@@ -5582,7 +6204,7 @@ defmodule Pleroma.Web.FederatedTarget do
     end
   end
 
-  defp source_item_media(_), do: %{href: nil, media_type: nil, bitrate: nil, size: nil}
+  defp source_item_top_level_media(_), do: %{href: nil, media_type: nil, bitrate: nil, size: nil}
 
   defp source_item_url_media_type(%{"mediaType" => media_type}) when is_binary(media_type),
     do: media_type
@@ -5845,3 +6467,5 @@ defmodule Pleroma.Web.FederatedTarget do
 
   defp normalized_integer(_), do: nil
 end
+
+# end of federated_target.ex

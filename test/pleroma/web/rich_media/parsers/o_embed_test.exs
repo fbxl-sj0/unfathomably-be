@@ -75,6 +75,22 @@ defmodule Pleroma.Web.RichMedia.Parsers.OEmbedTest do
     refute Map.has_key?(normalized, "width")
     refute Map.has_key?(normalized, "height")
   end
+
+  test "removes NUL from oEmbed text before it reaches card storage" do
+    assert {:ok, normalized} =
+             OEmbed.normalize_data(%{
+               "type" => "rich",
+               "title" => "A" <> <<0>> <> " title",
+               "html" => "<iframe src=\"https://example.com/" <> <<0>> <> "embed\"></iframe>",
+               "author_name" => "A" <> <<0>> <> "uthor",
+               "thumbnail_url" => "https://example.com/i" <> <<0>> <> ".jpg"
+             })
+
+    assert normalized["title"] == "A title"
+    assert normalized["html"] == "<iframe src=\"https://example.com/embed\"></iframe>"
+    assert normalized["author_name"] == "Author"
+    assert normalized["thumbnail_url"] == "https://example.com/i.jpg"
+  end
 end
 
 # end of o_embed_test.exs

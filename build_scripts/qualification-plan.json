@@ -1,0 +1,511 @@
+{
+  "schema": 1,
+  "roots": {
+    "be": "..",
+    "fe": "../../unfathomably-fe"
+  },
+  "releaseJobs": [
+    "receipt-tests",
+    "private-phase-tests",
+    "private-dependency-tests",
+    "be-unit",
+    "be-ha",
+    "be-strict",
+    "fe-strict",
+    "matrix",
+    "browser-anonymous",
+    "browser-authenticated"
+  ],
+  "jobs": [
+    {
+      "id": "receipt-tests",
+      "kind": "test",
+      "root": "be",
+      "profiles": [
+        "infrastructure",
+        "release"
+      ],
+      "needs": [],
+      "inputs": [
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-runner.cjs"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-runner.test.cjs"
+        },
+        {
+          "root": "fe",
+          "path": "scripts/qualification-runner.cjs"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-contract.cjs"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-contract.test.cjs"
+        },
+        {
+          "root": "fe",
+          "path": "scripts/qualification-contract.cjs"
+        },
+        {
+          "root": "fe",
+          "path": "scripts/qualification-inventory.json"
+        }
+      ],
+      "command": [
+        "@node",
+        "--test",
+        "--test-reporter=tap",
+        "--test-concurrency=1",
+        "build_scripts/qualification-runner.test.cjs",
+        "build_scripts/qualification-contract.test.cjs"
+      ],
+      "reports": [],
+      "checks": [
+        {
+          "type": "tap",
+          "minTests": 60,
+          "inventory": {
+            "root": "be",
+            "path": "build_scripts/qualification-inventory.json",
+            "suite": "receipt-tests"
+          }
+        }
+      ],
+      "env": {},
+      "envKeys": [
+        "PATH"
+      ],
+      "timeoutMs": 120000
+    },
+    {
+      "id": "private-phase-tests",
+      "kind": "test",
+      "root": "be",
+      "profiles": [
+        "infrastructure",
+        "release"
+      ],
+      "needs": [],
+      "inputs": [
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-private.sh"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-private-phases.cjs"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-private-phases.test.cjs"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-dependency-witness.sh"
+        }
+      ],
+      "command": [
+        "@node",
+        "--test",
+        "--test-reporter=tap",
+        "--test-concurrency=1",
+        "build_scripts/qualification-private-phases.test.cjs"
+      ],
+      "reports": [],
+      "checks": [
+        {
+          "type": "tap",
+          "minTests": 20,
+          "inventory": {
+            "root": "be",
+            "path": "build_scripts/qualification-private-phases-inventory.json",
+            "suite": "private-phase-tests"
+          }
+        }
+      ],
+      "env": {},
+      "envKeys": [],
+      "timeoutMs": 15000
+    },
+    {
+      "id": "private-dependency-tests",
+      "kind": "external",
+      "root": "be",
+      "profiles": [
+        "release"
+      ],
+      "needs": [
+        "receipt-tests",
+        "private-phase-tests"
+      ],
+      "inputs": [
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-dependency-witness.sh"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-private.sh"
+        },
+        {
+          "root": "be",
+          "path": "test/pleroma/qualification_dependency_witness_test.exs"
+        },
+        {
+          "root": "be",
+          "path": "mix.exs"
+        },
+        {
+          "root": "be",
+          "path": "mix.lock"
+        },
+        {
+          "root": "be",
+          "path": "config"
+        },
+        {
+          "root": "be",
+          "path": "vendor"
+        }
+      ],
+      "command": null,
+      "reports": [
+        "dependency-cases.json"
+      ],
+      "checks": [
+        {
+          "type": "cases",
+          "artifact": "dependency-cases.json",
+          "minTests": 39,
+          "inventory": {
+            "root": "be",
+            "path": "build_scripts/qualification-dependency-witness-inventory.json",
+            "suite": "private-dependency-witness"
+          }
+        }
+      ],
+      "env": {
+        "UNFATHOMABLY_QUALIFICATION_FORCE_DEPS": "1"
+      },
+      "envKeys": [],
+      "timeoutMs": 950000,
+      "reason": "Configure the isolated launcher for all 39 source-owned dependency witness controls; release must force full dependency checks."
+    },
+    {
+      "id": "be-unit",
+      "kind": "external",
+      "root": "be",
+      "profiles": [
+        "release"
+      ],
+      "needs": [
+        "receipt-tests",
+        "private-phase-tests",
+        "private-dependency-tests"
+      ],
+      "inputs": [
+        {
+          "root": "be",
+          "path": "lib"
+        },
+        {
+          "root": "be",
+          "path": "test"
+        },
+        {
+          "root": "be",
+          "path": "config"
+        },
+        {
+          "root": "be",
+          "path": "mix.exs"
+        },
+        {
+          "root": "be",
+          "path": "mix.lock"
+        },
+        {
+          "root": "be",
+          "path": "vendor"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-private.sh"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-dependency-witness.sh"
+        }
+      ],
+      "command": null,
+      "reports": [],
+      "checks": [],
+      "env": {
+        "UNFATHOMABLY_QUALIFICATION_FORCE_DEPS": "1"
+      },
+      "envKeys": [],
+      "timeoutMs": 7200000,
+      "reason": "Configure the marked private ExUnit launcher with an exact test inventory."
+    },
+    {
+      "id": "be-ha",
+      "kind": "external",
+      "root": "be",
+      "profiles": [
+        "release"
+      ],
+      "needs": [
+        "receipt-tests",
+        "private-phase-tests",
+        "private-dependency-tests"
+      ],
+      "inputs": [
+        {
+          "root": "be",
+          "path": "lib"
+        },
+        {
+          "root": "be",
+          "path": "test"
+        },
+        {
+          "root": "be",
+          "path": "config"
+        },
+        {
+          "root": "be",
+          "path": "mix.exs"
+        },
+        {
+          "root": "be",
+          "path": "mix.lock"
+        },
+        {
+          "root": "be",
+          "path": "vendor"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-private.sh"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-dependency-witness.sh"
+        }
+      ],
+      "command": null,
+      "reports": [],
+      "checks": [],
+      "env": {
+        "UNFATHOMABLY_QUALIFICATION_FORCE_DEPS": "1"
+      },
+      "envKeys": [],
+      "timeoutMs": 7200000,
+      "reason": "Run actual HA requirements on the isolated peer fixture; generic fixture tests alone are not application HA proof."
+    },
+    {
+      "id": "be-strict",
+      "kind": "external",
+      "root": "be",
+      "profiles": [
+        "release"
+      ],
+      "needs": [
+        "receipt-tests",
+        "private-phase-tests",
+        "private-dependency-tests"
+      ],
+      "inputs": [
+        {
+          "root": "be",
+          "path": "lib"
+        },
+        {
+          "root": "be",
+          "path": "test"
+        },
+        {
+          "root": "be",
+          "path": "config"
+        },
+        {
+          "root": "be",
+          "path": "mix.exs"
+        },
+        {
+          "root": "be",
+          "path": "mix.lock"
+        },
+        {
+          "root": "be",
+          "path": "vendor"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-private.sh"
+        },
+        {
+          "root": "be",
+          "path": "build_scripts/qualification-dependency-witness.sh"
+        }
+      ],
+      "command": null,
+      "reports": [],
+      "checks": [],
+      "env": {
+        "UNFATHOMABLY_QUALIFICATION_FORCE_DEPS": "1"
+      },
+      "envKeys": [],
+      "timeoutMs": 7200000,
+      "reason": "Configure strict compile, format, Credo, dependency and security gates."
+    },
+    {
+      "id": "fe-strict",
+      "kind": "external",
+      "root": "fe",
+      "profiles": [
+        "release"
+      ],
+      "needs": [],
+      "inputs": [
+        {
+          "root": "fe",
+          "path": "src"
+        },
+        {
+          "root": "fe",
+          "path": "scripts"
+        },
+        {
+          "root": "fe",
+          "path": "package.json"
+        },
+        {
+          "root": "fe",
+          "path": "yarn.lock"
+        }
+      ],
+      "command": null,
+      "reports": [],
+      "checks": [],
+      "env": {},
+      "envKeys": [],
+      "timeoutMs": 7200000,
+      "reason": "Configure lint, types, tests, build and dependency security gates on the selected FE runtime."
+    },
+    {
+      "id": "matrix",
+      "kind": "external",
+      "root": "be",
+      "profiles": [
+        "release"
+      ],
+      "needs": [
+        "be-unit",
+        "be-ha"
+      ],
+      "inputs": [
+        {
+          "root": "be",
+          "path": "build_scripts"
+        },
+        {
+          "root": "be",
+          "path": "lib"
+        },
+        {
+          "root": "be",
+          "path": "test"
+        },
+        {
+          "root": "be",
+          "path": "mix.lock"
+        }
+      ],
+      "command": null,
+      "reports": [],
+      "checks": [],
+      "env": {},
+      "envKeys": [],
+      "timeoutMs": 7200000,
+      "reason": "Configure the current stock-peer matrix on a verified qualification host; never the retired .99 host."
+    },
+    {
+      "id": "browser-anonymous",
+      "kind": "external",
+      "root": "fe",
+      "profiles": [
+        "release"
+      ],
+      "needs": [
+        "fe-strict"
+      ],
+      "inputs": [
+        {
+          "root": "fe",
+          "path": "src"
+        },
+        {
+          "root": "fe",
+          "path": "scripts"
+        },
+        {
+          "root": "fe",
+          "path": "package.json"
+        },
+        {
+          "root": "fe",
+          "path": "yarn.lock"
+        }
+      ],
+      "command": null,
+      "reports": [],
+      "checks": [],
+      "env": {},
+      "envKeys": [],
+      "timeoutMs": 7200000,
+      "reason": "Require every anonymous route for 600000ms and matching backend-log evidence."
+    },
+    {
+      "id": "browser-authenticated",
+      "kind": "external",
+      "root": "fe",
+      "profiles": [
+        "release"
+      ],
+      "needs": [
+        "fe-strict"
+      ],
+      "inputs": [
+        {
+          "root": "fe",
+          "path": "src"
+        },
+        {
+          "root": "fe",
+          "path": "scripts"
+        },
+        {
+          "root": "fe",
+          "path": "package.json"
+        },
+        {
+          "root": "fe",
+          "path": "yarn.lock"
+        }
+      ],
+      "command": null,
+      "reports": [],
+      "checks": [],
+      "env": {},
+      "envKeys": [],
+      "timeoutMs": 7200000,
+      "reason": "Require every authenticated route for 600000ms and matching backend-log evidence, without production writes."
+    }
+  ]
+}

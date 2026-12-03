@@ -29,6 +29,33 @@ defmodule Pleroma.Web.ActivityPub.MRF.KeywordPolicyTest do
                KeywordPolicy.filter(message)
     end
 
+    test "rejects keywords hidden by percent-encoded URL characters" do
+      clear_config([:mrf_keyword, :reject], ["sensitive.example", "blocked"])
+
+      message = %{
+        "type" => "Create",
+        "object" => %{
+          "content" =>
+            "<a href=\"https://%73ensitive.example/%62locked%FF\">ordinary link text</a>"
+        }
+      }
+
+      assert {:reject, "[KeywordPolicy] Matches with rejected keyword"} =
+               KeywordPolicy.filter(message)
+    end
+
+    test "matches Unicode display domains from punycode links" do
+      clear_config([:mrf_keyword, :reject], ["例え.jp"])
+
+      message = %{
+        "type" => "Create",
+        "object" => %{"content" => "<a href=\"https://xn--r8jz45g.jp/\">example</a>"}
+      }
+
+      assert {:reject, "[KeywordPolicy] Matches with rejected keyword"} =
+               KeywordPolicy.filter(message)
+    end
+
     test "rejects if string matches in summary" do
       clear_config([:mrf_keyword, :reject], ["pun"])
 
@@ -157,6 +184,20 @@ defmodule Pleroma.Web.ActivityPub.MRF.KeywordPolicyTest do
           "content" => "just a daily reminder that compLAINer is a good pun",
           "summary" => ""
         }
+      }
+
+      {:ok, result} = KeywordPolicy.filter(message)
+      assert ["https://www.w3.org/ns/activitystreams#Public"] == result["cc"]
+      refute ["https://www.w3.org/ns/activitystreams#Public"] == result["to"]
+    end
+
+    test "delists when a keyword is percent-encoded in a link" do
+      clear_config([:mrf_keyword, :federated_timeline_removal], ["sensitive.example"])
+
+      message = %{
+        "to" => ["https://www.w3.org/ns/activitystreams#Public"],
+        "type" => "Create",
+        "object" => %{"content" => "<a href=\"https://%73ensitive.example/\">link</a>"}
       }
 
       {:ok, result} = KeywordPolicy.filter(message)

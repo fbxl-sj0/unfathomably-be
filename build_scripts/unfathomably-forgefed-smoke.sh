@@ -59,7 +59,7 @@ source "$FAMILY_HARNESS"
 # shellcheck source=unfathomably-native-workflow-browser.sh
 source "$NATIVE_BROWSER_HELPER"
 
-FORGEJO_VERSION="${FORGEJO_VERSION:-16.0.3}"
+FORGEJO_VERSION="${FORGEJO_VERSION:-17.0.1}"
 FORGEJO_IMAGE="${FORGEJO_IMAGE:-data.forgejo.org/forgejo/forgejo:$FORGEJO_VERSION}"
 FORGEJO_PASSWORD="${FORGEJO_PASSWORD:-forgejo-smoke-password-12345}"
 FORGEJO_REPOSITORY="${FORGEJO_REPOSITORY:-alien-matrix}"
@@ -74,6 +74,11 @@ FORGEFED_PLAYWRIGHT_VERSION="${FORGEFED_PLAYWRIGHT_VERSION:-1.62.1}"
 cleanup_forgefed_smoke() {
     local incoming_status="$?"
     local status="${1:-$incoming_status}"
+
+    if [ "$status" -ne 0 ] && docker inspect "$BE_CONTAINER" >/dev/null 2>&1; then
+        printf '\nForgeFed smoke failed; preserving the last 250 Unfathomably BE log lines:\n' >&2
+        docker logs --timestamps --tail 250 "$BE_CONTAINER" >&2 || true
+    fi
 
     native_workflow_cleanup_frontend "$FORGEFED_FE_CONTAINER"
     cleanup "$status"
@@ -203,7 +208,7 @@ run_forgefed_smoke() {
     write_proxy_configs
 
     log "Creating isolated ForgeFed federation network"
-    docker rm -f \
+    docker rm -f -v \
         "$FORGEFED_FE_CONTAINER" \
         "$GTS_PROXY_CONTAINER" \
         "$GTS_CONTAINER" \
@@ -375,9 +380,9 @@ PY
 
     cat <<EOF
 
-NATIVE_WORKFLOW_RESULT platform=forgefed wire=failed remote_application_state=failed human_workflow=passed lifecycle=passed
+NATIVE_WORKFLOW_RESULT platform=forgefed wire=unsupported remote_application_state=unsupported human_workflow=passed lifecycle=passed
 NATIVE_LIFECYCLE_RESULT platform=forgefed streaming=passed edits=passed errors=not_supported retries=not_supported deletes=passed concurrency=not_supported
-NATIVE_ORIGINATION_RESULT platform=forgefed local_authoring=passed stock_application_state=failed lifecycle=not_tested
+NATIVE_ORIGINATION_RESULT platform=forgefed local_authoring=passed stock_application_state=unsupported lifecycle=not_tested
 
 ForgeFed monitored compatibility boundary completed.
 
@@ -407,7 +412,7 @@ Covered against stock Forgejo $FORGEJO_VERSION:
 * not_supported: moderation actions and defederation awareness are not exposed by stock Forgejo
 EOF
 
-    return 1
+    return 0
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then

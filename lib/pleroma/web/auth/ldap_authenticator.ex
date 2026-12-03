@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: ldap_authenticator.ex
+# Purpose: Authenticate and manage passwords through a configured LDAP server.
+# Responsibilities: Verified connections, bounded binds and explicit account proof.
+# Does not decide endpoint scopes or create accounts during confirmation.
+
 defmodule Pleroma.Web.Auth.LDAPAuthenticator do
   alias Pleroma.User
 
@@ -20,6 +25,27 @@ defmodule Pleroma.Web.Auth.LDAPAuthenticator do
   defdelegate handle_error(conn, error), to: @base
   defdelegate auth_template, to: @base
   defdelegate oauth_consumer_template, to: @base
+
+  def confirm_current_password(%User{local: true, nickname: name} = user, password)
+      when is_binary(name) and byte_size(name) > 0 and is_binary(password) and
+             byte_size(password) > 0 do
+    if Pleroma.Config.get([:ldap, :enabled]) do
+      ldap = Pleroma.Config.get(:ldap, [])
+
+      with_ldap_connection(ldap, fn connection ->
+        # Confirmation is only a bind for this existing identity. Reusing login
+        # would also allow its search/registration path to provision an account.
+        case :eldap.simple_bind(connection, make_dn(ldap, name), password) do
+          :ok -> {:ok, user}
+          error -> error
+        end
+      end)
+    else
+      @base.confirm_current_password(user, password)
+    end
+  end
+
+  def confirm_current_password(_user, _password), do: {:error, :invalid_credentials}
 
   def get_user(%Plug.Conn{} = conn) do
     with {:ldap, true} <- {:ldap, Pleroma.Config.get([:ldap, :enabled])},
@@ -208,3 +234,5 @@ defmodule Pleroma.Web.Auth.LDAPAuthenticator do
     "#{uid}=#{name},#{base}"
   end
 end
+
+# end of ldap_authenticator.ex

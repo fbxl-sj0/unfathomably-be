@@ -11,6 +11,7 @@ defmodule Pleroma.SignatureTest do
   import Mock
 
   alias Pleroma.Keys
+  alias Pleroma.NativeSignatureFixture, as: SignatureFixture
   alias Pleroma.Signature
   alias Pleroma.StubbedHTTPSignaturesMock, as: HTTPSignaturesMock
   alias Pleroma.User
@@ -28,17 +29,18 @@ defmodule Pleroma.SignatureTest do
 
   @public_key "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw0P/Tq4gb4G/QVuMGbJo\nC/AfMNcv+m7NfrlOwkVzcU47jgESuYI4UtJayissCdBycHUnfVUd9qol+eznSODz\nCJhfJloqEIC+aSnuEPGA0POtWad6DU0E6/Ho5zQn5WAWUwbRQqowbrsm/GHo2+3v\neR5jGenwA6sYhINg/c3QQbksyV0uJ20Umyx88w8+TJuv53twOfmyDWuYNoQ3y5cc\nHKOZcLHxYOhvwg3PFaGfFHMFiNmF40dTXt9K96r7sbzc44iLD+VphbMPJEjkMuf8\nPGEFOBzy8pm3wJZw2v32RNW2VESwMYyqDzwHXGSq1a73cS7hEnc79gXlELsK04L9\nQQIDAQAB\n-----END PUBLIC KEY-----\n"
 
-  @rsa_public_key {
-    :RSAPublicKey,
-    24_650_000_183_914_698_290_885_268_529_673_621_967_457_234_469_123_179_408_466_269_598_577_505_928_170_923_974_132_111_403_341_217_239_999_189_084_572_368_839_502_170_501_850_920_051_662_384_964_248_315_257_926_552_945_648_828_895_432_624_227_029_881_278_113_244_073_644_360_744_504_606_177_648_469_825_063_267_913_017_309_199_785_535_546_734_904_379_798_564_556_494_962_268_682_532_371_146_333_972_821_570_577_277_375_020_977_087_539_994_500_097_107_935_618_711_808_260_846_821_077_839_605_098_669_707_417_692_791_905_543_116_911_754_774_323_678_879_466_618_738_207_538_013_885_607_095_203_516_030_057_611_111_308_904_599_045_146_148_350_745_339_208_006_497_478_057_622_336_882_506_112_530_056_970_653_403_292_123_624_453_213_574_011_183_684_739_084_105_206_483_178_943_532_208_537_215_396_831_110_268_758_639_826_369_857,
-    # credo:disable-for-previous-line Credo.Check.Readability.MaxLineLength
-    65_537
-  }
-
   defp make_fake_signature(key_id), do: "keyId=\"#{key_id}\""
 
   defp make_fake_conn(key_id),
     do: %Plug.Conn{req_headers: %{"signature" => make_fake_signature(key_id <> "#main-key")}}
+
+  # The actor-key lookup receives the request-target headers added by the
+  # verification entry point before it asks the signature library to verify.
+  defp legacy_key_request(fixture) do
+    fixture
+    |> SignatureFixture.legacy_request(fixture.rsa)
+    |> Plug.Conn.put_req_header("(request-target)", "get /signature-policy")
+  end
 
   defp public_key_pem_from_private_key_pem(private_key_pem) do
     {:ok, _private_key, public_key} = Keys.keys_from_pem(private_key_pem)
@@ -61,6 +63,24 @@ defmodule Pleroma.SignatureTest do
   defp encode_base58btc_integer(integer, encoded) do
     character = binary_part(@base58btc_alphabet, rem(integer, 58), 1)
     encode_base58btc_integer(div(integer, 58), character <> encoded)
+  end
+
+  describe "key ID actor mapping" do
+    test "maps a GoToSocial path-based main key to its actor" do
+      assert Signature.key_id_to_actor_id("https://gts.example/users/alice/main-key") ==
+               {:ok, "https://gts.example/users/alice"}
+    end
+
+    test "rejects malformed and credential-bearing key IDs before actor discovery" do
+      assert Signature.key_id_to_actor_id(nil) == {:error, :invalid_key_id}
+      assert Signature.key_id_to_actor_id("not a URL") == {:error, :invalid_key_id}
+
+      assert Signature.key_id_to_actor_id("https://alice:secret@remote.example/main-key") ==
+               {:error, :invalid_key_id}
+
+      assert Signature.key_id_to_actor_id("acct:alice@remote.example/path") ==
+               {:error, :invalid_key_id}
+    end
   end
 
   describe "Ed25519 actor keys" do
@@ -116,12 +136,87 @@ defmodule Pleroma.SignatureTest do
   end
 
   describe "fetch_public_key/1" do
-    test "it returns key" do
-      expected_result = {:ok, @rsa_public_key}
+    test "it returns the key that verifies the request" do
+      fixture = SignatureFixture.start()
+      user = insert(:user, public_key: fixture.rsa.pem)
+      conn = legacy_key_request(%{fixture | key_id: user.ap_id <> "#main-key"})
 
-      user = insert(:user, public_key: @public_key)
+      assert Signature.fetch_public_key(conn) == {:ok, fixture.rsa.public}
+    end
 
-      assert Signature.fetch_public_key(make_fake_conn(user.ap_id)) == expected_result
+    test "accepts only an explicit HTTP default-port alias for a declared actor key" do
+      fixture = SignatureFixture.start()
+      actor_id = "http://#{fixture.host}/users/alice"
+      explicit_default_port_actor_id = "http://#{fixture.host}:80/users/alice"
+
+      fixture = %{
+        fixture
+        | actor_id: actor_id,
+          key_id: explicit_default_port_actor_id <> "#main-key"
+      }
+
+      method = %{
+        "id" => actor_id <> "#main-key",
+        "owner" => actor_id,
+        "publicKeyPem" => fixture.rsa.pem
+      }
+
+      user =
+        insert(:user,
+          local: false,
+          keys: nil,
+          ap_id: actor_id,
+          nickname: "alice@#{fixture.host}",
+          public_key: fixture.rsa.pem,
+          actor_extensions: %{"publicKey" => method}
+        )
+
+      with_mock(User, get_or_fetch_by_ap_id: fn _actor_id -> {:ok, user} end) do
+        assert Signature.fetch_public_key(legacy_key_request(fixture)) ==
+                 {:ok, fixture.rsa.public}
+
+        non_default_port_fixture = %{
+          fixture
+          | key_id: "http://#{fixture.host}:8080/users/alice#main-key"
+        }
+
+        assert Signature.fetch_public_key(
+                 SignatureFixture.legacy_request(non_default_port_fixture, fixture.rsa)
+               ) == {:error, :error}
+      end
+    end
+
+    test "tries an exact explicit-port key ID before its canonical actor alias" do
+      fixture = SignatureFixture.start()
+      actor_id = "http://#{fixture.host}/users/alice"
+      explicit_default_port_actor_id = "http://#{fixture.host}:80/users/alice"
+
+      fixture = %{
+        fixture
+        | actor_id: actor_id,
+          key_id: explicit_default_port_actor_id <> "#main-key"
+      }
+
+      method = %{
+        "id" => explicit_default_port_actor_id <> "#main-key",
+        "owner" => actor_id,
+        "publicKeyPem" => fixture.rsa.pem
+      }
+
+      user =
+        insert(:user,
+          local: false,
+          keys: nil,
+          ap_id: actor_id,
+          nickname: "alice@#{fixture.host}",
+          public_key: fixture.rsa.pem,
+          actor_extensions: %{"publicKey" => method}
+        )
+
+      with_mock(User, get_or_fetch_by_ap_id: fn _actor_id -> {:ok, user} end) do
+        assert Signature.fetch_public_key(legacy_key_request(fixture)) ==
+                 {:ok, fixture.rsa.public}
+      end
     end
 
     test "it returns error when not found user" do
@@ -201,6 +296,17 @@ defmodule Pleroma.SignatureTest do
                 "publicKeyPem" => Keys.ed25519_public_key_to_pem(public_key)
               })
           }
+
+        %{method: :get, url: ^actor_id} ->
+          Agent.update(request_counter, &(&1 + 1))
+
+          %Tesla.Env{
+            method: :get,
+            status: 200,
+            url: actor_id,
+            headers: [{"content-type", "application/activity+json"}],
+            body: Jason.encode!(%{"id" => actor_id, "publicKey" => key_id})
+          }
       end)
 
       Mox.expect(HTTPSignaturesMock, :validate_conn, fn _conn ->
@@ -210,7 +316,148 @@ defmodule Pleroma.SignatureTest do
       assert Signature.get_actor_id(conn) == {:ok, actor_id}
       assert Signature.fetch_public_key(conn) == {:ok, {:ed25519, public_key}}
       assert Signature.validate_signature(conn)
-      assert Agent.get(request_counter, & &1) == 1
+      assert Agent.get(request_counter, & &1) == 2
+    end
+
+    test "rejects a separate key document not listed by the claimed actor" do
+      {public_key, _private_key} = :crypto.generate_key(:eddsa, :ed25519)
+      actor_id = "https://forged-keys.example/users/victim"
+      key_id = "https://forged-keys.example/akey1"
+
+      conn = %Plug.Conn{
+        req_headers: [
+          {"activitypub-actor", actor_id},
+          {"signature",
+           ~s(keyId="#{key_id}",headers="host activitypub-actor",signature="invalid")}
+        ]
+      }
+
+      mock(fn
+        %{method: :get, url: ^key_id} ->
+          %Tesla.Env{
+            status: 200,
+            url: key_id,
+            headers: [{"content-type", "application/ld+json"}],
+            body:
+              Jason.encode!(%{
+                "id" => key_id,
+                "isShared" => true,
+                "owner" => "https://forged-keys.example",
+                "publicKeyPem" => Keys.ed25519_public_key_to_pem(public_key)
+              })
+          }
+
+        %{method: :get, url: ^actor_id} ->
+          %Tesla.Env{
+            status: 200,
+            url: actor_id,
+            headers: [{"content-type", "application/activity+json"}],
+            body: Jason.encode!(%{"id" => actor_id, "publicKey" => actor_id <> "#main-key"})
+          }
+      end)
+
+      with_mock(User,
+        get_or_fetch_by_ap_id: fn ^actor_id -> {:error, :not_found} end
+      ) do
+        assert Signature.fetch_public_key(conn) == {:error, :error}
+      end
+    end
+
+    test "rejects an actor document served at a different actor ID" do
+      {public_key, _private_key} = :crypto.generate_key(:eddsa, :ed25519)
+      actor_id = "https://forged-actor.example/users/victim"
+      key_id = "https://forged-actor.example/akey1"
+
+      conn = %Plug.Conn{
+        req_headers: [
+          {"activitypub-actor", actor_id},
+          {"signature",
+           ~s(keyId="#{key_id}",headers="host activitypub-actor",signature="invalid")}
+        ]
+      }
+
+      mock(fn
+        %{method: :get, url: ^key_id} ->
+          %Tesla.Env{
+            status: 200,
+            url: key_id,
+            headers: [{"content-type", "application/ld+json"}],
+            body:
+              Jason.encode!(%{
+                "id" => key_id,
+                "isShared" => true,
+                "owner" => "https://forged-actor.example",
+                "publicKeyPem" => Keys.ed25519_public_key_to_pem(public_key)
+              })
+          }
+
+        %{method: :get, url: ^actor_id} ->
+          %Tesla.Env{
+            status: 200,
+            url: actor_id,
+            headers: [{"content-type", "application/activity+json"}],
+            body:
+              Jason.encode!(%{
+                "id" => "https://forged-actor.example/users/other",
+                "publicKey" => key_id
+              })
+          }
+      end)
+
+      with_mock(User,
+        get_or_fetch_by_ap_id: fn ^actor_id -> {:error, :not_found} end
+      ) do
+        assert Signature.fetch_public_key(conn) == {:error, :error}
+      end
+    end
+
+    test "rejects a fetched actor row whose ID differs from the requested actor" do
+      actor_id = "https://forged-actor.example/users/victim"
+
+      foreign_user = %Pleroma.User{
+        ap_id: "https://forged-actor.example/users/other",
+        public_key: @public_key
+      }
+
+      with_mock(User,
+        get_or_fetch_by_ap_id: fn ^actor_id -> {:ok, foreign_user} end
+      ) do
+        assert Signature.fetch_public_key(make_fake_conn(actor_id)) == {:error, :error}
+      end
+    end
+
+    test "does not fetch a private redirect from a shared key document" do
+      actor_id = "https://redirect-keys.example/decks/issues"
+      key_id = "https://redirect-keys.example/akey1"
+
+      conn = %Plug.Conn{
+        req_headers: [
+          {"activitypub-actor", actor_id},
+          {"signature",
+           ~s(keyId="#{key_id}",headers="host activitypub-actor",signature="invalid")}
+        ]
+      }
+
+      mock(fn
+        %{url: ^key_id} ->
+          %Tesla.Env{
+            status: 302,
+            headers: [{"location", "http://127.0.0.1/private-key"}],
+            body: ""
+          }
+
+        %{url: "http://127.0.0.1/private-key"} ->
+          send(self(), :private_key_requested)
+          %Tesla.Env{status: 200, body: "{}"}
+      end)
+
+      with_mock(User,
+        get_or_fetch_by_ap_id: fn ^actor_id -> {:error, :not_found} end
+      ) do
+        assert Signature.fetch_public_key(conn) == {:error, :error}
+      end
+
+      refute_received :private_key_requested
     end
 
     test "does not map an unsigned or cross-origin actor header to a separate key" do
@@ -237,10 +484,50 @@ defmodule Pleroma.SignatureTest do
   end
 
   describe "refetch_public_key/1" do
-    test "it returns key" do
-      ap_id = "https://mastodon.social/users/lambadalambda"
+    test "it returns a refreshed key that verifies the request" do
+      fixture = SignatureFixture.start()
+      actor_id = fixture.actor_id
 
-      assert Signature.refetch_public_key(make_fake_conn(ap_id)) == {:ok, @rsa_public_key}
+      actor =
+        insert(:user,
+          ap_id: actor_id,
+          local: false,
+          public_key: fixture.rsa.pem,
+          last_refreshed_at: ~N[2000-01-01 00:00:00]
+        )
+
+      wire_request = SignatureFixture.legacy_request(fixture, fixture.rsa)
+      assert Plug.Conn.get_req_header(wire_request, "(request-target)") == []
+
+      with_mock ActivityPub, [:passthrough],
+        make_user_from_ap_id: fn ^actor_id -> {:ok, actor} end do
+        assert Signature.refetch_public_key(wire_request) ==
+                 {:ok, fixture.rsa.public}
+
+        assert_called(ActivityPub.make_user_from_ap_id(actor_id))
+      end
+    end
+
+    test "refreshes a key for a legacy signature covering the query string" do
+      fixture = SignatureFixture.start()
+      path = "/signature-policy"
+      query = "page=2"
+      request = Plug.Test.conn("GET", path <> "?" <> query)
+      headers = %{"host" => request.host, "date" => Signature.signed_date()}
+      signed_headers = Map.put(headers, "(request-target)", "get " <> path <> "?" <> query)
+      signed = HTTPSignatures.sign(fixture.rsa.private, fixture.key_id, signed_headers)
+      request = %{request | req_headers: Map.to_list(Map.put(headers, "signature", signed))}
+
+      insert(:user,
+        ap_id: fixture.actor_id,
+        local: false,
+        public_key: fixture.rsa.pem,
+        last_refreshed_at: NaiveDateTime.utc_now()
+      )
+
+      assert {:ok, key} = Signature.refetch_public_key(request)
+      assert key == fixture.rsa.public
+      assert {:error, :error} = Signature.refetch_public_key(%{request | query_string: "page=3"})
     end
 
     test "it returns error when not found user" do
@@ -250,12 +537,13 @@ defmodule Pleroma.SignatureTest do
     end
 
     test "reuses a recently refreshed actor key without another remote fetch" do
-      actor_id = "https://remote.example/users/recent-key"
+      fixture = SignatureFixture.start()
+      actor_id = fixture.actor_id
 
       insert(:user,
         ap_id: actor_id,
         local: false,
-        public_key: @public_key,
+        public_key: fixture.rsa.pem,
         last_refreshed_at: NaiveDateTime.utc_now()
       )
 
@@ -264,7 +552,9 @@ defmodule Pleroma.SignatureTest do
           flunk("a fresh actor key must not trigger a remote actor fetch")
         end
       ) do
-        assert Signature.refetch_public_key(make_fake_conn(actor_id)) == {:ok, @rsa_public_key}
+        assert Signature.refetch_public_key(legacy_key_request(fixture)) ==
+                 {:ok, fixture.rsa.public}
+
         assert_not_called(ActivityPub.make_user_from_ap_id(actor_id))
       end
     end
@@ -294,7 +584,7 @@ defmodule Pleroma.SignatureTest do
       assert Signature.sign(
                user,
                %{host: "test.test", "content-length": 100}
-             ) == {:error, []}
+             ) == {:error, :invalid_signing_key}
     end
   end
 
@@ -369,6 +659,61 @@ defmodule Pleroma.SignatureTest do
       assert Signature.validate_signature(conn)
     end
 
+    test "validates a legacy signature with a non-first current actor key" do
+      {wrong_public_key, _wrong_private_key} = :crypto.generate_key(:eddsa, :ed25519)
+      {valid_public_key, valid_private_key} = :crypto.generate_key(:eddsa, :ed25519)
+
+      public_keys =
+        [wrong_public_key, valid_public_key]
+        |> Enum.map_join("\n", &Keys.ed25519_public_key_to_pem/1)
+
+      user =
+        insert(:user,
+          local: false,
+          public_key: public_keys,
+          last_refreshed_at: NaiveDateTime.utc_now()
+        )
+
+      date = Signature.signed_date()
+      signed_headers = ["(request-target)", "date", "host"]
+
+      signing_string =
+        HTTPSignatures.build_signing_string(
+          %{
+            "(request-target)" => "get /inbox",
+            "date" => date,
+            "host" => "example.com"
+          },
+          signed_headers
+        )
+
+      encoded_signature =
+        :crypto.sign(:eddsa, :none, signing_string, [valid_private_key, :ed25519])
+        |> Base.encode64()
+
+      signature =
+        ~s(keyId="#{user.ap_id}#ed25519-key",algorithm="hs2019",) <>
+          ~s(headers="#{Enum.join(signed_headers, " ")}",signature="#{encoded_signature}")
+
+      conn = %Plug.Conn{
+        method: "GET",
+        request_path: "/inbox",
+        query_string: "",
+        req_headers: [
+          {"host", "example.com"},
+          {"date", date},
+          {"signature", signature}
+        ]
+      }
+
+      assert [{:ed25519, ^wrong_public_key}, {:ed25519, ^valid_public_key}] =
+               User.public_keys(user)
+
+      Mox.expect(HTTPSignaturesMock, :validate_conn, fn _conn -> false end)
+
+      assert Signature.validate_signature(conn)
+    end
+
     test "rejects duplicate legacy Signature parameters before validation" do
       conn = %Plug.Conn{
         method: "POST",
@@ -403,6 +748,34 @@ defmodule Pleroma.SignatureTest do
       end)
 
       assert Signature.validate_signature(conn) == false
+    end
+
+    test "rejects unbound legacy signatures before selecting an actor key" do
+      user = insert(:user)
+      date = Signature.signed_date()
+
+      Mox.stub(HTTPSignaturesMock, :validate_conn, fn _conn ->
+        send(self(), :key_verifier_called)
+        false
+      end)
+
+      for headers <- ["date host", "(request-target) date"] do
+        conn = %Plug.Conn{
+          method: "GET",
+          request_path: "/inbox",
+          query_string: "",
+          req_headers: [
+            {"host", "example.com"},
+            {"date", date},
+            {"signature",
+             "keyId=\"#{user.ap_id}#main-key\",headers=\"#{headers}\",signature=\"invalid\""}
+          ]
+        }
+
+        assert {:error, :invalid_signature} = Signature.validate_signature_result(conn)
+      end
+
+      refute_received :key_verifier_called
     end
 
     test "rejects legacy signatures without a signed time" do
@@ -519,4 +892,63 @@ defmodule Pleroma.SignatureTest do
                "Fri, 23 Aug 2019 08:11:24 GMT"
     end
   end
+
+  describe "future_valid_signature_delay/1" do
+    test "defers a verified legacy signature until its signed date enters the normal window" do
+      conn = future_signed_conn(10)
+
+      Mox.expect(HTTPSignaturesMock, :validate_conn, fn _conn -> false end)
+
+      refute Signature.validate_signature(conn)
+      assert {:ok, seconds} = Signature.future_valid_signature_delay(conn)
+      assert seconds in 295..305
+    end
+
+    test "does not defer a signature whose signed host was changed" do
+      conn = future_signed_conn(10)
+      headers = List.keyreplace(conn.req_headers, "host", 0, {"host", "other.example"})
+      conn = %{conn | req_headers: headers}
+
+      Mox.expect(HTTPSignaturesMock, :validate_conn, fn _conn -> false end)
+
+      assert :error = Signature.future_valid_signature_delay(conn)
+    end
+
+    test "does not defer a signature more than twenty minutes in the future" do
+      assert :error = 21 |> future_signed_conn() |> Signature.future_valid_signature_delay()
+    end
+  end
+
+  defp future_signed_conn(minutes_ahead) do
+    user = insert(:user, public_key: public_key_pem_from_private_key_pem(@private_key))
+
+    date =
+      NaiveDateTime.utc_now()
+      |> NaiveDateTime.add(minutes_ahead * 60, :second)
+      |> Signature.signed_date()
+
+    digest = "SHA-256=example"
+
+    signature =
+      Signature.sign(%User{ap_id: user.ap_id, keys: @private_key}, %{
+        "(request-target)" => "post /inbox",
+        "date" => date,
+        "digest" => digest,
+        "host" => "example.com"
+      })
+
+    %Plug.Conn{
+      method: "POST",
+      request_path: "/inbox",
+      query_string: "",
+      req_headers: [
+        {"host", "example.com"},
+        {"date", date},
+        {"digest", digest},
+        {"signature", signature}
+      ]
+    }
+  end
 end
+
+# end of signature_test.exs

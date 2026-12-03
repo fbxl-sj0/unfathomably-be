@@ -97,6 +97,47 @@ defmodule Pleroma.Web.ActivityPub.CoordinationResponseTest do
     end
   end
 
+  test "infers the organizer's role from a single published Bonfire Intent" do
+    organizer = "https://bonfire.example/pub/person/organizer"
+
+    for {role, purpose} <- [{"provider", "offer"}, {"receiver", "request"}] do
+      data =
+        %{
+          "type" => "ValueFlows:Proposal",
+          "attributedTo" => organizer,
+          "publishes" => [
+            %{
+              "type" => "ValueFlows:ProposedIntent",
+              "reciprocal" => false,
+              "publishes" => %{
+                "id" => "https://bonfire.example/pub/objects/intent",
+                "type" => "ValueFlows:Intent",
+                role => %{"id" => organizer, "type" => "Person"}
+              }
+            }
+          ]
+        }
+
+      assert {:ok, %{purpose: ^purpose}} = CoordinationResponse.terms(data)
+
+      assert %{fields: %{purpose: ^purpose, response_supported: true}} =
+               Pleroma.Web.ActivityPub.CustomObject.presentation(
+                 Map.put(data, "id", "https://bonfire.example/pub/objects/proposal")
+               )
+    end
+  end
+
+  test "leaves direction unspecified when the only Intent names another provider" do
+    data =
+      proposal(%{"provider" => "https://elsewhere.example/users/provider"})
+      |> Map.put("actor", "https://example.test/users/organizer")
+
+    assert {:ok, %{purpose: nil}} = CoordinationResponse.terms(data)
+
+    assert {:ok, %{purpose: "request"}} =
+             CoordinationResponse.terms(Map.put(data, "purpose", "request"))
+  end
+
   test "current ValueFlows IRIs retain unit identity" do
     uri = "https://w3id.org/valueflows/ont/vf#"
 

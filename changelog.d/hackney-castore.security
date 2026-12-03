@@ -1,0 +1,1 @@
+Filter the affected emSign cross-certificate by its DER SHA-256 fingerprint and reject partial-chain trust for outbound TLS.

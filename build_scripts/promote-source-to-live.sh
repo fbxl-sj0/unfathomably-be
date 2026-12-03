@@ -16,6 +16,7 @@
 #   * copy source files with rsync
 #   * preserve config/prod.secret.exs and other local secret files
 #   * preserve live instance data and local uploads
+#   * leave deployed frontend packs and local recovery files untouched
 #   * optionally run dependency, compile, migration, and restart steps
 #
 # This file intentionally does NOT contain:
@@ -45,8 +46,8 @@ Options:
   -h, --help            Show this help.
 
 The script excludes server-local state and secrets by default. In particular,
-config/prod.secret.exs, config/*.secret.exs, instance/, uploads/, deps/, and
-_build/ are never removed or replaced by source promotion.
+config/*.secret.exs*, instance/, uploads/, deps/, _build/, deployed frontend
+packs, and local recovery files are never removed or replaced by source promotion.
 EOF
 }
 
@@ -153,28 +154,35 @@ mkdir -p "$BACKUP_DIR"
 tar -C "$TARGET" \
     --exclude='./.git' \
     --exclude='./_build' \
+    --exclude='./.codex-backups' \
     --exclude='./backups' \
     --exclude='./deploy-backups' \
     --exclude='./deps' \
     --exclude='./instance' \
+    --exclude='./priv/static/packs' \
+    --exclude='./priv/static/instance' \
     --exclude='./uploads' \
     -czf "$BACKUP_PATH" .
 
-rsync -a --delete \
+rsync -a --delete --chown="$SERVICE_USER:$SERVICE_USER" \
     --filter='protect /uploads/***' \
     --exclude='/.git/' \
+    --exclude='/.codex-backups/' \
     --exclude='/_build/' \
     --exclude='/deps/' \
     --exclude='/instance/' \
+    --exclude='/priv/static/packs/' \
+    --exclude='/priv/static/instance/' \
+    --exclude='/priv/static/sw.js*' \
+    --exclude='/priv/static/report.html' \
     --exclude='/uploads/' \
     --exclude='/.elixir_ls/' \
     --exclude='/erl_crash.dump' \
     --exclude='/soapbox.zip' \
-    --exclude='/config/*.secret.exs' \
-    --exclude='/config/prod.secret.exs' \
+    --exclude='/config/*.secret.exs*' \
+    --exclude='/test/fixtures/config/*.secret.exs*' \
+    --exclude='/vendor/gun/_build/' \
     "$SOURCE/" "$TARGET/"
-
-chown -R "$SERVICE_USER:$SERVICE_USER" "$TARGET"
 
 if [ ! -f "$TARGET/config/prod.secret.exs" ]; then
     echo "Refusing to continue: config/prod.secret.exs disappeared during promotion." >&2

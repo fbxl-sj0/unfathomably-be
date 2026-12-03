@@ -2,6 +2,12 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably media proxy
+# File: reverse_proxy/client/tesla.ex
+# Purpose: Adapt Tesla streaming responses to the reverse proxy client contract.
+# Responsibilities: Read chunks and cancel or release their Gun stream lease.
+# Does not decide which URLs may be fetched or format downstream responses.
+
 defmodule Pleroma.ReverseProxy.Client.Tesla do
   @behaviour Pleroma.ReverseProxy.Client
 
@@ -53,10 +59,8 @@ defmodule Pleroma.ReverseProxy.Client.Tesla do
   @impl true
   @spec stream_body(map()) ::
           {:ok, binary(), map()} | {:error, atom() | String.t()} | :done | no_return()
-  def stream_body(%{pid: pid, stream: stream, fin: true}) do
-    ConnectionPool.release_stream(pid, stream)
-    :done
-  end
+  # The reverse proxy owns lease release and closes once after every outcome.
+  def stream_body(%{fin: true}), do: :done
 
   def stream_body(client) do
     case read_chunk!(client) do
@@ -96,3 +100,5 @@ defmodule Pleroma.ReverseProxy.Client.Tesla do
     adapter
   end
 end
+
+# end of reverse_proxy/client/tesla.ex

@@ -21,6 +21,7 @@ defmodule Pleroma.Web.ActivityPub.PublishingDiscovery do
 
   require Logger
 
+  alias Pleroma.EctoType.ActivityPub.ObjectValidators.ObjectID
   alias Pleroma.Object
   alias Pleroma.Repo
   alias Pleroma.Web.ActivityPub.Visibility
@@ -32,6 +33,7 @@ defmodule Pleroma.Web.ActivityPub.PublishingDiscovery do
   @maximum_scan 800
   @minimum_scan 80
   @query_timeout 15_000
+  @maximum_label_length 160
 
   @spec searches(String.t(), String.t(), integer(), integer()) :: [map()]
   def searches(family, query, limit, offset) when family in @families do
@@ -97,7 +99,7 @@ defmodule Pleroma.Web.ActivityPub.PublishingDiscovery do
   defp publishing_query(family, search, scan_limit) do
     query =
       from(object in Object,
-        where: fragment("unfathomably_native_discoverable(?) = true", object.data),
+        where: fragment("unfathomably_native_discoverable_v2(?) = true", object.data),
         # Uploaded media are stored as standalone ActivityPub Document objects
         # with an actor, name, media type, and URL. They have no Create activity
         # or audience and are not publications. Preserve explicit native
@@ -124,7 +126,7 @@ defmodule Pleroma.Web.ActivityPub.PublishingDiscovery do
 
     query =
       from(object in query,
-        where: fragment("unfathomably_native_family(?) = ?", object.data, ^family)
+        where: fragment("unfathomably_native_family_v2(?) = ?", object.data, ^family)
       )
 
     if search == "" do
@@ -153,9 +155,12 @@ defmodule Pleroma.Web.ActivityPub.PublishingDiscovery do
     with activitypub_url when is_binary(activitypub_url) <- https_url(data["id"]),
          source_host when is_binary(source_host) <- URI.parse(activitypub_url).host do
       content = first_text(data["content"])
-      content_link = first_content_link(content)
       sensitive = data["sensitive"] == true
-      title = object_title(data, family, content, content_link, source_host)
+      # A discovery teaser is visible before the reader opens the warning.
+      # Never derive its title or a bookmark destination from a sensitive body.
+      preview_content = if sensitive, do: first_text(data["summary"]), else: content
+      content_link = if sensitive, do: nil, else: first_content_link(content)
+      title = object_title(data, family, preview_content, content_link, source_host)
       summary = object_summary(data, content, title, sensitive)
       target_url = bookmark_target(data, family, content_link)
       source_url = object_source_url(data, family, activitypub_url)
@@ -191,9 +196,10 @@ defmodule Pleroma.Web.ActivityPub.PublishingDiscovery do
           human_text(data["language"]) ||
             human_text(extension_field(data, "language")),
         licence:
-          human_text(data["license"]) ||
-            human_text(data["licence"]) ||
-            human_text(extension_field(data, "license")),
+          license_value(data["license"]) ||
+            license_value(data["licence"]) ||
+            license_value(data["http://purl.org/dc/terms/license"]) ||
+            license_value(extension_field(data, "license")),
         tags: hashtag_names(data["tag"]),
         attachment: attachment,
         sensitive: sensitive,
@@ -209,16 +215,16 @@ defmodule Pleroma.Web.ActivityPub.PublishingDiscovery do
   defp normalize_object(_object, _family), do: nil
 
   defp object_title(data, "bookmarks", content, content_link, source_host) do
-    first_text(data["name"]) ||
-      Map.get(content_link || %{}, :text) ||
-      bounded_text(plain_text(content), 160) ||
+    label_text(data["name"]) ||
+      label_text(Map.get(content_link || %{}, :text)) ||
+      label_text(content) ||
       "Bookmark from #{source_host}"
   end
 
   defp object_title(data, _family, content, _content_link, source_host) do
-    first_text(data["name"]) ||
-      first_text(data["subject"]) ||
-      bounded_text(plain_text(content), 160) ||
+    label_text(data["name"]) ||
+      label_text(data["subject"]) ||
+      label_text(content) ||
       "Publication from #{source_host}"
   end
 
@@ -266,7 +272,8 @@ defmodule Pleroma.Web.ActivityPub.PublishingDiscovery do
          node when not is_nil(node) <- document |> Floki.find("a") |> List.first(),
          url when is_binary(url) <- node |> Floki.attribute("href") |> List.first(),
          url when is_binary(url) <- https_url(url) do
-      %{url: url, text: node |> Floki.text(sep: " ") |> bounded_text(200)}
+      text = [node] |> Floki.filter_out("script, style, template") |> Floki.text(sep: " ")
+      %{url: url, text: bounded_text(text, @maximum_label_length)}
     else
       _ -> nil
     end
@@ -341,6 +348,7 @@ defmodule Pleroma.Web.ActivityPub.PublishingDiscovery do
   defp human_text(value) do
     value
     |> first_text()
+    |> plain_text()
     |> case do
       "http://" <> _ -> nil
       "https://" <> _ -> nil
@@ -348,15 +356,41 @@ defmodule Pleroma.Web.ActivityPub.PublishingDiscovery do
     end
   end
 
+  # A licence URI identifies terms; it is not an author name or a fetch target.
+  # Keep the identifier without dereferencing it or treating it as permission.
+  defp license_value(%{"@id" => id}), do: license_value(id)
+  defp license_value(values) when is_list(values), do: Enum.find_value(values, &license_value/1)
+
+  defp license_value(value) do
+    value = first_text(value)
+
+    case ObjectID.cast(value) do
+      {:ok, uri} -> uri
+      _ -> human_text(value)
+    end
+  end
+
+  defp label_text(value) do
+    value |> first_text() |> plain_text() |> bounded_text(@maximum_label_length)
+  end
+
   defp plain_text(nil), do: nil
 
   defp plain_text(value) when is_binary(value) do
     case Floki.parse_fragment(value) do
-      {:ok, document} -> document |> Floki.text(sep: " ") |> bounded_text(2_000)
-      _ -> bounded_text(value, 2_000)
+      {:ok, document} ->
+        document
+        |> Floki.filter_out("script, style, template")
+        |> Floki.text(sep: " ")
+        |> String.replace(~r/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/u, "")
+        |> String.replace(~r/\s+/u, " ")
+        |> bounded_text(2_000)
+
+      _ ->
+        nil
     end
   rescue
-    _ -> bounded_text(value, 2_000)
+    _ -> nil
   end
 
   defp first_text(value) when is_binary(value), do: bounded_text(value, 2_000)
@@ -410,12 +444,14 @@ defmodule Pleroma.Web.ActivityPub.PublishingDiscovery do
   defp bounded_integer(_value, _minimum, _maximum, default), do: default
 
   defp bounded_text(value, maximum) when is_binary(value) do
-    value
-    |> String.trim()
-    |> String.slice(0, maximum)
-    |> case do
-      "" -> nil
-      text -> text
+    if String.valid?(value) do
+      value
+      |> String.trim()
+      |> String.slice(0, maximum)
+      |> case do
+        "" -> nil
+        text -> text
+      end
     end
   end
 

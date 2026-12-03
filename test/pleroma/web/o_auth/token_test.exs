@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: token_test.exs
+# Purpose: Exercise token exchange, revocation and bounded credential retention.
+# Responsibilities: Use registered callbacks while testing credential lifetimes.
+# This file intentionally does NOT contact real OAuth clients.
+
 defmodule Pleroma.Web.OAuth.TokenTest do
   use Pleroma.DataCase, async: true
   alias Pleroma.Repo
@@ -17,7 +22,7 @@ defmodule Pleroma.Web.OAuth.TokenTest do
         App.register_changeset(%App{}, %{
           client_name: "client",
           scopes: ["read", "write"],
-          redirect_uris: "url"
+          redirect_uris: "https://client.example/callback"
         })
       )
 
@@ -44,7 +49,7 @@ defmodule Pleroma.Web.OAuth.TokenTest do
         App.register_changeset(%App{}, %{
           client_name: "client1",
           scopes: ["scope"],
-          redirect_uris: "url"
+          redirect_uris: "https://client.example/callback"
         })
       )
 
@@ -53,7 +58,7 @@ defmodule Pleroma.Web.OAuth.TokenTest do
         App.register_changeset(%App{}, %{
           client_name: "client2",
           scopes: ["scope"],
-          redirect_uris: "url"
+          redirect_uris: "https://client.example/callback"
         })
       )
 
@@ -70,8 +75,27 @@ defmodule Pleroma.Web.OAuth.TokenTest do
     assert tokens == 2
   end
 
+  test "deactivating a user revokes their OAuth credentials" do
+    app = insert(:oauth_app, scopes: ["read", "write"])
+    user = insert(:user)
+    other_user = insert(:user)
+
+    {:ok, authorization} = Authorization.create_authorization(app, user)
+    {:ok, token} = Token.create(app, user)
+    {:ok, other_token} = Token.create(app, other_user)
+
+    assert {:ok, _} = Pleroma.User.set_activation(user, false)
+    assert Repo.get(Token, token.id) == nil
+    assert Repo.get(Authorization, authorization.id) == nil
+    assert Repo.get(Token, other_token.id)
+    assert {:error, :not_found} = Token.get_by_token(token.token)
+
+    assert {:ok, _} = Pleroma.User.set_activation(user, true)
+    assert Repo.get(Token, token.id) == nil
+  end
+
   test "prunes only the oldest active tokens above the per-user limit" do
-    app = insert(:oauth_app)
+    app = insert(:oauth_app, scopes: ["read", "write"])
     user = insert(:user)
     other_user = insert(:user)
 
@@ -92,3 +116,5 @@ defmodule Pleroma.Web.OAuth.TokenTest do
     assert Enum.map(Token.get_user_tokens(other_user), & &1.id) == [other_token.id]
   end
 end
+
+# end of token_test.exs

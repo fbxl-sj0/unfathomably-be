@@ -83,7 +83,7 @@ defmodule Pleroma.Web.ActivityPub.SideEffects.HardeningTest do
         }
       }
 
-      assert {:ok, ^activity, %{}} = SideEffects.handle(activity, %{})
+      assert {:ok, ^activity, []} = SideEffects.handle(activity, [])
     end
 
     test "Join with a missing target does not raise" do

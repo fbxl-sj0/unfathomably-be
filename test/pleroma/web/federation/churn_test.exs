@@ -56,6 +56,11 @@ defmodule Pleroma.Web.Federation.ChurnTest do
     assert :noop = Churn.mark_deactivated_actor(%Object{})
   end
 
+  test "classifies an oversized remote response as terminal" do
+    assert Churn.terminal_transport_error?(:body_too_large)
+    assert Churn.terminal_transport_error?({:error, :body_too_large})
+  end
+
   test "classifies PeerTube telemetry signature mismatches as expected churn" do
     context = %{type: "View"}
 

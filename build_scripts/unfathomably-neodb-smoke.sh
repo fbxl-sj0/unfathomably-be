@@ -32,6 +32,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FAMILY_HARNESS="$SCRIPT_DIR/unfathomably-gotosocial-smoke.sh"
 NATIVE_BROWSER_HELPER="$SCRIPT_DIR/unfathomably-native-workflow-browser.sh"
 
+# A cold matrix checkout may compile the full BE before its health endpoint responds.
+BE_STARTUP_TIMEOUT_SECONDS="${NEODB_BE_STARTUP_TIMEOUT_SECONDS:-${BE_STARTUP_TIMEOUT_SECONDS:-900}}"
+export BE_STARTUP_TIMEOUT_SECONDS
+
 if [ ! -f "$FAMILY_HARNESS" ] || [ ! -f "$NATIVE_BROWSER_HELPER" ]; then
     printf 'Required account-federation harness or native browser helper is missing\n' >&2
     exit 1
@@ -143,7 +147,7 @@ cleanup_neodb_smoke() {
         cleanup "$status"
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$NEODB_FE_CONTAINER" \
         "$TAKAHE_STATOR_CONTAINER" \
         "$TAKAHE_WEB_CONTAINER" \
@@ -154,6 +158,7 @@ cleanup_neodb_smoke() {
         "$TAKAHE_DB_CONTAINER" \
         "$NEODB_DB_CONTAINER" >/dev/null 2>&1 || true
     docker volume rm "$NEODB_TYPESENSE_VOLUME" >/dev/null 2>&1 || true
+    docker network rm "$NETWORK" >/dev/null 2>&1 || true
     cleanup "$status"
 }
 
@@ -426,7 +431,8 @@ poll_relationship_not_following() {
     local message="$4"
 
     poll_json_assert \
-        "http_form GET '$base/api/v1/accounts/relationships?id[]=$account_id' '$token' 200" \
+        "$base/api/v1/accounts/relationships?id[]=$account_id" \
+        "$token" \
         'len(data) >= 1 and data[0].get("following") is not True and data[0].get("requested") is not True' \
         "$message" >/dev/null
 }
@@ -538,9 +544,29 @@ const main = async () => {
   const serverErrors = [];
   const expectedHttpErrors = [];
   const webSockets = [];
-  page.on('console', message => {
-    if (message.type() === 'error') browserErrors.push(message.text());
-  });
+  const expectedConflictConsoleMessage = 'Failed to load resource: the server responded with a status of 409 (Conflict)';
+  let expectedConflictConsoleErrors = 0;
+  const recordConsoleError = message => {
+    if (message.type() !== 'error') return;
+
+    let isExpectedConflict = false;
+    if (expectedConflictConsoleErrors > 0 && message.text() === expectedConflictConsoleMessage) {
+      try {
+        const sourceUrl = new URL(message.location().url);
+        isExpectedConflict = sourceUrl.origin === stateUrl.origin && sourceUrl.pathname === stateUrl.pathname;
+      } catch (_error) {
+        // Unrecognized console locations remain fatal browser errors.
+      }
+    }
+
+    if (isExpectedConflict) {
+      expectedConflictConsoleErrors -= 1;
+      return;
+    }
+
+    browserErrors.push(message.text());
+  };
+  page.on('console', recordConsoleError);
   page.on('pageerror', error => browserErrors.push(String(error)));
   page.on('response', response => {
     if (response.status() === 409 && new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state') {
@@ -557,7 +583,7 @@ const main = async () => {
     const statusesBefore = await accountStatuses();
     await page.goto(`${site}/worlds/culture?view=search`, { waitUntil: 'domcontentloaded', timeout: 60000 });
     await page.getByText('More ways to find things', { exact: true }).click();
-    const reviewLink = page.getByRole('link', { name: 'Review or track' }).last();
+    const reviewLink = page.getByRole('link', { name: 'Write review' }).last();
     await audit.requireVisibleControl('Review or track catalog item', reviewLink);
     const reviewHref = await reviewLink.getAttribute('href');
     if (!reviewHref) throw new Error('Received NeoDB activity did not expose the review workflow');
@@ -604,9 +630,7 @@ const main = async () => {
     await audit.directPass('rate-and-track-without-posting');
 
     const concurrentPage = await context.newPage();
-    concurrentPage.on('console', message => {
-      if (message.type() === 'error') browserErrors.push(message.text());
-    });
+    concurrentPage.on('console', recordConsoleError);
     concurrentPage.on('pageerror', error => browserErrors.push(String(error)));
     concurrentPage.on('response', response => {
       if (response.status() === 409 && new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state') {
@@ -622,6 +646,8 @@ const main = async () => {
     await concurrentPage.getByText('Selected catalog item', { exact: true }).waitFor({ timeout: 30000 });
     const concurrentStateControl = concurrentPage.getByTestId('world-object-state-control');
 
+    expectedConflictConsoleErrors = 1;
+    audit.allowConsoleErrorOnce(expectedConflictConsoleMessage);
     await catalogStateControl.getByRole('button', { name: 'Complete', exact: true }).click();
     await concurrentStateControl.getByRole('button', { name: 'Complete', exact: true }).click();
     await catalogStateControl.getByLabel('State').selectOption('progress');
@@ -789,7 +815,7 @@ run_neodb_smoke() {
     write_proxy_configs
 
     log "Creating isolated NeoDB federation network"
-    docker rm -f \
+    docker rm -f -v \
         "$NEODB_FE_CONTAINER" \
         "$GTS_PROXY_CONTAINER" \
         "$GTS_CONTAINER" \
@@ -1023,7 +1049,8 @@ run_neodb_smoke() {
     mark_status_id="$updated_mark_status_id"
     mark_uri="$updated_mark_uri"
     poll_json_assert \
-        "http_form GET '$BE_BASE/api/v1/statuses/$review_status_id' '$ALICE_TOKEN' 200" \
+        "$BE_BASE/api/v1/statuses/$review_status_id" \
+        "$ALICE_TOKEN" \
         "'Updated native NeoDB review body' in (data.get('content') or '')" \
         "Unfathomably did not apply the native NeoDB Review Update" >/dev/null
 
@@ -1146,13 +1173,15 @@ run_neodb_smoke() {
     json_assert "$neodb_block" 'data.get("blocking") is True' \
         "NeoDB did not create its local block"
     poll_json_assert \
-        "http_form GET '$BE_BASE/api/v1/accounts/relationships?id[]=$neodb_account_id' '$ALICE_TOKEN' 200" \
+        "$BE_BASE/api/v1/accounts/relationships?id[]=$neodb_account_id" \
+        "$ALICE_TOKEN" \
         'len(data) >= 1 and data[0].get("blocked_by") is True' \
         "Unfathomably did not apply the NeoDB Block" >/dev/null
     http_form POST "$GTS_BASE/api/v1/accounts/$be_account_id/unblock" \
         "$NEODB_TOKEN" 200 >/dev/null
     poll_json_assert \
-        "http_form GET '$BE_BASE/api/v1/accounts/relationships?id[]=$neodb_account_id' '$ALICE_TOKEN' 200" \
+        "$BE_BASE/api/v1/accounts/relationships?id[]=$neodb_account_id" \
+        "$ALICE_TOKEN" \
         'len(data) >= 1 and data[0].get("blocked_by") is not True' \
         "Unfathomably did not apply the NeoDB Undo Block" >/dev/null
 

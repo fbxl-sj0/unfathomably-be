@@ -58,6 +58,13 @@ fi
 ELIXIR_IMAGE="elixir:$ELIXIR_VERSION-otp-$OTP_MAJOR"
 IMAGE="${CUSTOM_IMAGE:-unfathomably-elixir-smoke:otp$OTP_MAJOR}"
 RUNTIME_LABEL="$ELIXIR_TOOL_VERSION+$OTP_TOOL_VERSION"
+DOCKERFILE_SHA256="$(sha256sum "$SCRIPT_DIR/Dockerfile.smoke" | awk '{ print $1 }')"
+
+smoke_image_has_media_tools() {
+    docker run --rm --entrypoint sh "$IMAGE" -c \
+        'command -v exiftool >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1' \
+        >/dev/null 2>&1
+}
 
 if ! command -v docker >/dev/null 2>&1; then
     printf 'Required command not found: docker\n' >&2
@@ -66,6 +73,12 @@ fi
 
 if docker image inspect "$IMAGE" >/dev/null 2>&1; then
     if [ -n "$CUSTOM_IMAGE" ]; then
+        if ! smoke_image_has_media_tools; then
+            printf 'Operator-provided federation smoke image %s must provide exiftool and ffprobe\n' \
+                "$IMAGE" >&2
+            exit 1
+        fi
+
         printf 'Reusing operator-provided federation smoke image: %s\n' "$IMAGE"
         exit 0
     fi
@@ -75,14 +88,22 @@ if docker image inspect "$IMAGE" >/dev/null 2>&1; then
             --format '{{ index .Config.Labels "org.unfathomably.smoke.runtime" }}' \
             "$IMAGE" 2>/dev/null || true
     )"
+    EXISTING_DOCKERFILE_SHA256="$(
+        docker image inspect \
+            --format '{{ index .Config.Labels "org.unfathomably.smoke.dockerfile-sha256" }}' \
+            "$IMAGE" 2>/dev/null || true
+    )"
 
-    if [ "$EXISTING_RUNTIME" = "$RUNTIME_LABEL" ]; then
+    if [ "$EXISTING_RUNTIME" = "$RUNTIME_LABEL" ] && \
+       [ "$EXISTING_DOCKERFILE_SHA256" = "$DOCKERFILE_SHA256" ] && \
+       smoke_image_has_media_tools; then
         printf 'Reusing federation smoke image: %s (%s)\n' "$IMAGE" "$RUNTIME_LABEL"
         exit 0
     fi
 
-    printf 'Rebuilding stale federation smoke image: %s (%s -> %s)\n' \
-        "$IMAGE" "${EXISTING_RUNTIME:-unlabelled}" "$RUNTIME_LABEL"
+    printf 'Rebuilding stale or incomplete federation smoke image: %s (%s -> %s)\n' \
+        "$IMAGE" "${EXISTING_RUNTIME:-unlabelled}/${EXISTING_DOCKERFILE_SHA256:-no-dockerfile-hash}" \
+        "$RUNTIME_LABEL/$DOCKERFILE_SHA256"
 fi
 
 printf 'Building federation smoke image: %s from %s\n' "$IMAGE" "$ELIXIR_IMAGE"
@@ -90,8 +111,14 @@ docker build \
     --pull \
     --build-arg "ELIXIR_IMAGE=$ELIXIR_IMAGE" \
     --label "org.unfathomably.smoke.runtime=$RUNTIME_LABEL" \
+    --label "org.unfathomably.smoke.dockerfile-sha256=$DOCKERFILE_SHA256" \
     --tag "$IMAGE" \
     --file "$SCRIPT_DIR/Dockerfile.smoke" \
     "$SCRIPT_DIR"
+
+if ! smoke_image_has_media_tools; then
+    printf 'Built federation smoke image %s is missing exiftool or ffprobe\n' "$IMAGE" >&2
+    exit 1
+fi
 
 # end of unfathomably-smoke-image.sh

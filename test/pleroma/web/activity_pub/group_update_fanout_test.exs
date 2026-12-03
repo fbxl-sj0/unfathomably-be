@@ -226,6 +226,90 @@ defmodule Pleroma.Web.ActivityPub.GroupUpdateFanoutTest do
     assert person_follower.ap_id in payload["cc"]
     assert Enum.any?(jobs, fn job -> job.args["op"] == "publish" end)
   end
+
+  test "directly delivers discussion Updates without exposing group followers" do
+    author = insert(:user)
+
+    group =
+      insert(:user,
+        actor_type: "Group",
+        nickname: "discussion",
+        follower_address: "https://localhost/users/discussion/followers"
+      )
+
+    shared_inbox = "https://forum.example/inbox"
+
+    follower_one =
+      insert(:user,
+        local: false,
+        actor_type: "Person",
+        nickname: "reader-one@forum.example",
+        ap_id: "https://forum.example/users/reader-one",
+        inbox: "https://forum.example/users/reader-one/inbox",
+        shared_inbox: shared_inbox
+      )
+
+    follower_two =
+      insert(:user,
+        local: false,
+        actor_type: "Person",
+        nickname: "reader-two@forum.example",
+        ap_id: "https://forum.example/users/reader-two",
+        inbox: "https://forum.example/users/reader-two/inbox",
+        shared_inbox: shared_inbox
+      )
+
+    assert {:ok, _, _} = User.follow(follower_one, group, :follow_accept)
+    assert {:ok, _, _} = User.follow(follower_two, group, :follow_accept)
+
+    post_id = Utils.generate_object_id()
+
+    assert {:ok, activity} =
+             ActivityPub.insert(
+               %{
+                 "id" => Utils.generate_activity_id(),
+                 "type" => "Update",
+                 "actor" => author.ap_id,
+                 "object" => %{
+                   "id" => post_id,
+                   "type" => "Note",
+                   "actor" => author.ap_id,
+                   "attributedTo" => group.ap_id,
+                   "content" => "Revised discussion post"
+                 },
+                 "to" => [group.ap_id],
+                 "cc" => [Pleroma.Constants.as_public()]
+               },
+               true
+             )
+
+    assert :ok = GroupUpdateFanout.fan_out(group, activity)
+
+    jobs = all_enqueued(worker: PublisherWorker)
+
+    assert [direct_job] =
+             Enum.filter(jobs, fn job ->
+               job.args["op"] == "publish_one" and
+                 job.args["params"]["inbox"] == shared_inbox
+             end)
+
+    assert direct_job.args["params"]["actor_id"] == author.id
+
+    payload = direct_job.args["params"]["json"]
+
+    assert payload["type"] == "Update"
+    assert payload["object"]["type"] == "Note"
+    assert Pleroma.Constants.as_public() in payload["cc"]
+
+    for follower <- [follower_one, follower_two] do
+      refute follower.ap_id in List.wrap(payload["to"])
+      refute follower.ap_id in List.wrap(payload["cc"])
+      refute follower.ap_id in List.wrap(payload["bcc"])
+    end
+
+    refute Map.has_key?(payload, "bcc")
+    assert Enum.any?(jobs, fn job -> job.args["op"] == "publish" end)
+  end
 end
 
 # end of web/activity_pub/group_update_fanout_test.exs

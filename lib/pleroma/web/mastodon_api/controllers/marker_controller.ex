@@ -1,3 +1,9 @@
+# Project: Unfathomably marker API
+# File: marker_controller.ex
+# Purpose: Read and atomically save authenticated timeline positions.
+# Responsibilities: OAuth-scoped requests and ordinary validation responses.
+# This file does not acknowledge notifications outside the marker transaction.
+#
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -28,18 +34,18 @@ defmodule Pleroma.Web.MastodonAPI.MarkerController do
 
   # POST /api/v1/markers
   def upsert(%{assigns: %{user: user}, body_params: params} = conn, _) do
-    params = Map.new(params, fn {key, value} -> {to_string(key), value} end)
-
-    with {:ok, _} <- mark_notifications_read(user, params),
-         {:ok, result} <- Pleroma.Marker.upsert(user, params),
+    with {:ok, result} <-
+           Pleroma.Marker.upsert(user, params, mark_notifications_read: true),
          markers <- Map.values(result) do
       render(conn, "markers.json", %{markers: markers})
+    else
+      {:error, _operation, %Ecto.Changeset{} = changeset, _changes} ->
+        {:error, changeset}
+
+      error ->
+        error
     end
   end
-
-  defp mark_notifications_read(user, %{"notifications" => %{last_read_id: last_read_id}}) do
-    Pleroma.Notification.set_read_up_to(user, last_read_id)
-  end
-
-  defp mark_notifications_read(_, _), do: {:ok, :noop}
 end
+
+# end of marker_controller.ex

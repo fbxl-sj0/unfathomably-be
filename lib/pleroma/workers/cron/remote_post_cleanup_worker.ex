@@ -1,3 +1,7 @@
+# Unfathomably BE - remote_post_cleanup_worker.ex
+# Prunes expired remote cache records while preserving local interactions.
+# Owns bounded cleanup progress, not federation admission or user-owned media removal.
+
 # Pleroma: A lightweight social networking server
 # Copyright (C) 2017-2026 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -29,6 +33,9 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
   alias Pleroma.Repo
   alias Pleroma.User
   alias Pleroma.Workers.Cron.DatabaseCleanupLock
+  alias Pleroma.Workers.Cron.RemoteActorRetention
+  alias Pleroma.Workers.Cron.RetainedObjectMarker
+  alias Pleroma.Workers.Cron.WorkflowRetention
 
   require Logger
   require Pleroma.Constants
@@ -60,35 +67,27 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
   @seconds_per_day 86_400
   @orphan_activity_state_name "remote_orphan_activities"
   @orphan_activity_lock_name "unfathomably_remote_orphan_activities"
-  @prunable_object_types ~w(Note Article Page Question Event Audio Video)
+  @remote_post_candidate_state_name "remote_post_candidates"
+  @prunable_object_types ~w(Note Article Page Question Event Audio Video Photo)
 
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"orphan_activity_continuation" => true}}) do
-    if enabled?() and orphan_activity_cleanup_enabled?() do
-      cond do
-        group_discussion_cleanup_active?() ->
-          Logger.debug("Remote activity cleanup is yielding to group discussion cleanup")
-          maybe_schedule_orphan_activity_continuation(true, 60)
-          {:ok, 0}
+    cond do
+      not enabled?() or not orphan_activity_cleanup_enabled?() ->
+        {:ok, 0}
 
-        retention_vacuum_active?() ->
-          Logger.debug("Remote activity cleanup is yielding to PostgreSQL vacuum")
-          maybe_schedule_orphan_activity_continuation(true, 60)
-          {:ok, 0}
+      group_discussion_cleanup_active?() ->
+        Logger.debug("Remote activity cleanup is yielding to group discussion cleanup")
+        maybe_schedule_orphan_activity_continuation(true, 60)
+        {:ok, 0}
 
-        true ->
-          case DatabaseCleanupLock.run(&run_orphan_activity_cleanup/0) do
-            {:acquired, result} ->
-              result
+      retention_vacuum_active?() ->
+        Logger.debug("Remote activity cleanup is yielding to PostgreSQL vacuum")
+        maybe_schedule_orphan_activity_continuation(true, 60)
+        {:ok, 0}
 
-            :busy ->
-              Logger.debug("Remote activity cleanup is yielding to database cleanup")
-              maybe_schedule_orphan_activity_continuation(true, 60)
-              {:ok, 0}
-          end
-      end
-    else
-      {:ok, 0}
+      true ->
+        run_orphan_cleanup_with_lock()
     end
   end
 
@@ -111,71 +110,75 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
         {:ok, 0}
 
       true ->
-        case DatabaseCleanupLock.run(fn -> {:ok, prune_candidates()} end) do
-          {:acquired, result} ->
-            result
-
-          :busy ->
-            Logger.debug("Remote cache cleanup is yielding to database cleanup")
-            maybe_schedule_remote_cache_continuation(true, 60)
-            {:ok, 0}
-        end
+        run_remote_cache_with_lock()
     end
   end
 
   def perform(%Oban.Job{}) do
-    if enabled?() do
-      cond do
-        group_discussion_cleanup_active?() ->
-          Logger.debug("Remote cleanup is yielding to group discussion cleanup")
+    cond do
+      not enabled?() ->
+        {:ok, 0}
 
-          if orphan_activity_cleanup_enabled?() do
-            maybe_schedule_orphan_activity_continuation(true, 60)
-          end
+      group_discussion_cleanup_active?() ->
+        yield_scheduled_cleanup("Remote cleanup is yielding to group discussion cleanup")
 
-          {:ok, 0}
+      retention_vacuum_active?() ->
+        yield_scheduled_cleanup("Remote cache cleanup is yielding to PostgreSQL vacuum")
 
-        retention_vacuum_active?() ->
-          Logger.debug("Remote cache cleanup is yielding to PostgreSQL vacuum")
-
-          if orphan_activity_cleanup_enabled?() do
-            maybe_schedule_orphan_activity_continuation(true, 60)
-          end
-
-          {:ok, 0}
-
-        true ->
-          case DatabaseCleanupLock.run(fn ->
-                 if orphan_activity_cleanup_enabled?() do
-                   run_orphan_activity_cleanup()
-                 end
-
-                 pruned_object_count =
-                   if orphan_activity_sweep_active?() do
-                     0
-                   else
-                     prune_candidates()
-                   end
-
-                 {:ok, pruned_object_count}
-               end) do
-            {:acquired, result} ->
-              result
-
-            :busy ->
-              Logger.debug("Remote cleanup is yielding to database cleanup")
-
-              if orphan_activity_cleanup_enabled?() do
-                maybe_schedule_orphan_activity_continuation(true, 60)
-              end
-
-              maybe_schedule_remote_cache_continuation(true, 60)
-              {:ok, 0}
-          end
-      end
-    else
-      {:ok, 0}
+      true ->
+        run_scheduled_cleanup_with_lock()
     end
+  end
+
+  defp run_orphan_cleanup_with_lock do
+    case DatabaseCleanupLock.run(&run_orphan_activity_cleanup/0) do
+      {:acquired, result} ->
+        result
+
+      :busy ->
+        Logger.debug("Remote activity cleanup is yielding to database cleanup")
+        maybe_schedule_orphan_activity_continuation(true, 60)
+        {:ok, 0}
+    end
+  end
+
+  defp run_remote_cache_with_lock do
+    case DatabaseCleanupLock.run(fn -> {:ok, prune_candidates()} end) do
+      {:acquired, result} ->
+        result
+
+      :busy ->
+        Logger.debug("Remote cache cleanup is yielding to database cleanup")
+        maybe_schedule_remote_cache_continuation(true, 60)
+        {:ok, 0}
+    end
+  end
+
+  defp run_scheduled_cleanup_with_lock do
+    case DatabaseCleanupLock.run(&run_scheduled_cleanup/0) do
+      {:acquired, result} ->
+        result
+
+      :busy ->
+        result = yield_scheduled_cleanup("Remote cleanup is yielding to database cleanup")
+        maybe_schedule_remote_cache_continuation(true, 60)
+        result
+    end
+  end
+
+  defp run_scheduled_cleanup do
+    if orphan_activity_cleanup_enabled?(), do: run_orphan_activity_cleanup()
+    count = if orphan_activity_sweep_active?(), do: 0, else: prune_candidates()
+    {:ok, count}
+  end
+
+  defp yield_scheduled_cleanup(message) do
+    Logger.debug(message)
+
+    if orphan_activity_cleanup_enabled?(),
+      do: maybe_schedule_orphan_activity_continuation(true, 60)
+
+    {:ok, 0}
   end
 
   @impl Oban.Worker
@@ -222,53 +225,55 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
   end
 
   defp prune_candidates do
-    cutoff = cutoff()
-    batch_size = batch_size()
-    keep_threads? = keep_threads_with_local_activity?()
-    keep_direct? = keep_direct_or_mentioned?()
-
-    count =
-      case candidate_objects(cutoff, batch_size, keep_threads?, keep_direct?) do
-        {:ok, object_ids, scanned_count} ->
-          count =
-            object_ids
-            |> objects_by_ids()
-            |> Enum.reduce(0, &safely_prune_object/2)
-
-          if count > 0 do
-            prune_unused_hashtags()
-          end
-
-          Logger.info(
-            "Remote post cleanup pruned #{count} objects after scanning #{scanned_count} old remote candidates"
-          )
-
-          count
-
-        {:error, reason} ->
-          Logger.warning("Remote post cleanup skipped after query failure: #{inspect(reason)}")
-          0
-      end
+    {count, continue_candidate_scan?} =
+      prune_candidate_batch(
+        cutoff(),
+        batch_size(),
+        keep_threads_with_local_activity?(),
+        keep_direct_or_mentioned?()
+      )
 
     tombstone_count = prune_stale_remote_tombstones()
 
-    if tombstone_count > 0 do
-      Logger.info("Remote post cleanup pruned #{tombstone_count} old remote Tombstones")
-    end
+    if tombstone_count > 0,
+      do: Logger.info("Remote post cleanup pruned #{tombstone_count} old remote Tombstones")
 
     stale_actor_count = prune_stale_remote_actors()
 
-    if stale_actor_count > 0 do
-      Logger.info("Remote post cleanup hid #{stale_actor_count} stale remote actors")
-    end
+    if stale_actor_count > 0,
+      do: Logger.info("Remote post cleanup hid #{stale_actor_count} stale remote actors")
 
     maybe_schedule_remote_cache_continuation(
-      count >= batch_size or
-        tombstone_count >= tombstone_batch_size() or
+      continue_candidate_scan? or tombstone_count >= tombstone_batch_size() or
         stale_actor_count >= remote_actor_batch_size()
     )
 
     count
+  end
+
+  defp prune_candidate_batch(cutoff, batch_size, keep_threads?, keep_direct?) do
+    case candidate_objects(cutoff, batch_size, keep_threads?, keep_direct?) do
+      {:ok, object_ids, scanned_count, cursor, continue?} ->
+        count = object_ids |> objects_by_ids() |> Enum.reduce(0, &safely_prune_object/2)
+        if count > 0, do: prune_unused_hashtags()
+
+        Logger.info(
+          "Remote post cleanup pruned #{count} objects after scanning #{scanned_count} old remote candidates"
+        )
+
+        case save_remote_post_candidate_cursor(cursor) do
+          :ok ->
+            {count, continue?}
+
+          {:error, reason} ->
+            Logger.warning("Remote post cleanup could not save its cursor: #{inspect(reason)}")
+            {count, true}
+        end
+
+      {:error, reason} ->
+        Logger.warning("Remote post cleanup skipped after query failure: #{inspect(reason)}")
+        {0, true}
+    end
   end
 
   defp safely_prune_object(object, count) do
@@ -290,6 +295,15 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
   end
 
   defp prune_object(%Object{} = object, count) do
+    if WorkflowRetention.object_referenced?(object, timeout: query_timeout_ms()) do
+      RetainedObjectMarker.touch([object.id])
+      count
+    else
+      do_prune_object(object, count)
+    end
+  end
+
+  defp do_prune_object(%Object{} = object, count) do
     object_ap_id = object.data["id"]
 
     case Object.prune(object) do
@@ -338,13 +352,13 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
       ORDER BY orphan_activity.id
       LIMIT $2
     )
-    DELETE FROM activities AS orphan_activity
-    USING candidates
-    WHERE orphan_activity.id = candidates.id
+    SELECT id::text FROM candidates
     """
 
     case safe_repo_query(sql, [object_ap_id, orphan_activity_batch_size()]) do
-      {:ok, %{num_rows: count}} when count > 0 ->
+      {:ok, %{rows: rows}} when rows != [] ->
+        count = delete_orphan_activity_ids(Enum.map(rows, &List.first/1))
+
         Logger.debug(
           "Remote post cleanup removed #{count} remote activities for pruned object #{inspect(object_ap_id)}"
         )
@@ -419,6 +433,7 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
 
     case transaction_result do
       {:ok, result} -> result
+      {:error, :orphan_activity_rows_busy} -> {:locked}
       {:error, reason} -> {:error, reason}
     end
   rescue
@@ -579,44 +594,95 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
 
   defp take_orphan_activity_batch(candidates, batch_size) do
     candidates
-    |> Enum.reduce_while({[], [], 0}, fn [id, _activity_ap_id, _object_ap_id, prunable] =
-                                           candidate,
-                                         {processed, orphan_ids, orphan_count} ->
-      processed = [candidate | processed]
-
-      if prunable do
-        orphan_ids = [id | orphan_ids]
-        orphan_count = orphan_count + 1
-
-        if orphan_count >= batch_size do
-          {:halt, {processed, orphan_ids, orphan_count}}
-        else
-          {:cont, {processed, orphan_ids, orphan_count}}
-        end
-      else
-        {:cont, {processed, orphan_ids, orphan_count}}
-      end
-    end)
+    |> Enum.reduce_while({[], [], 0}, &take_orphan_candidate(&1, &2, batch_size))
     |> then(fn {processed, orphan_ids, _count} ->
       {Enum.reverse(processed), Enum.reverse(orphan_ids)}
     end)
   end
 
+  defp take_orphan_candidate(
+         [id, _activity_ap_id, _object_ap_id, prunable] = candidate,
+         {processed, orphan_ids, orphan_count},
+         batch_size
+       ) do
+    processed = [candidate | processed]
+
+    {orphan_ids, orphan_count} =
+      if prunable, do: {[id | orphan_ids], orphan_count + 1}, else: {orphan_ids, orphan_count}
+
+    result = {processed, orphan_ids, orphan_count}
+    if prunable and orphan_count >= batch_size, do: {:halt, result}, else: {:cont, result}
+  end
+
   defp delete_orphan_activity_ids([]), do: 0
 
   defp delete_orphan_activity_ids(orphan_ids) do
+    # Candidate selection can predate a schedule or library insertion. Retain
+    # their envelopes even when an older janitor has already lost the object.
+    orphan_ids =
+      WorkflowRetention.unreferenced_activity_ids(orphan_ids, timeout: query_timeout_ms())
+
+    # The visibility trigger decrements one counter per Create actor host.
+    # Claim the activity rows first and then those counters, in stable order.
+    # Both sets use SKIP LOCKED, so a busy writer defers the complete page
+    # without moving its cursor or waiting long enough to cancel the statement.
     sql = """
-    DELETE FROM activities AS orphan_activity
-    WHERE orphan_activity.id IN (
-      SELECT orphan_id::uuid
-      FROM unnest($1::text[]) AS orphan_id
+    WITH eligible AS MATERIALIZED (
+      SELECT orphan_activity.id
+      FROM activities AS orphan_activity
+      WHERE orphan_activity.id IN (
+        SELECT orphan_id::uuid
+        FROM unnest($1::text[]) AS orphan_id
+      )
+        AND orphan_activity.local = false
+        AND jsonb_typeof(orphan_activity.data->'object') = 'string'
+        AND #{orphan_activity_prunable_sql()}
+    ),
+    claimed_activities AS MATERIALIZED (
+      SELECT orphan_activity.id,
+        CASE WHEN orphan_activity.data->>'type' = 'Create'
+          THEN split_part(orphan_activity.actor, '/', 3)
+        END AS counter_instance
+      FROM activities AS orphan_activity
+      JOIN eligible USING (id)
+      WHERE orphan_activity.local = false
+        AND jsonb_typeof(orphan_activity.data->'object') = 'string'
+        AND #{orphan_activity_prunable_sql()}
+      ORDER BY orphan_activity.id
+      FOR UPDATE OF orphan_activity SKIP LOCKED
+    ),
+    existing_counters AS MATERIALIZED (
+      SELECT counters.instance
+      FROM counter_cache AS counters
+      WHERE counters.instance IN (SELECT counter_instance FROM claimed_activities)
+    ),
+    claimed_counters AS MATERIALIZED (
+      SELECT counters.instance
+      FROM counter_cache AS counters
+      JOIN existing_counters USING (instance)
+      ORDER BY counters.instance
+      FOR NO KEY UPDATE OF counters SKIP LOCKED
+    ),
+    admission AS MATERIALIZED (
+      SELECT
+        (SELECT count(*) FROM eligible) = (SELECT count(*) FROM claimed_activities)
+        AND
+        (SELECT count(*) FROM existing_counters) = (SELECT count(*) FROM claimed_counters)
+        AS ready
+    ),
+    removed AS (
+      DELETE FROM activities AS orphan_activity
+      USING claimed_activities, admission
+      WHERE orphan_activity.id = claimed_activities.id AND admission.ready
+      RETURNING orphan_activity.id
     )
-      AND orphan_activity.local = false
-      AND jsonb_typeof(orphan_activity.data->'object') = 'string'
-      AND #{orphan_activity_prunable_sql()}
+    SELECT ready, (SELECT count(*) FROM removed) FROM admission
     """
 
-    Repo.query!(sql, [orphan_ids]).num_rows
+    case Repo.query!(sql, [orphan_ids]).rows do
+      [[true, deleted_count]] -> deleted_count
+      [[false, 0]] -> Repo.rollback(:orphan_activity_rows_busy)
+    end
   end
 
   defp finish_orphan_activity_cycle(_full_sweep, cycle_deleted) when cycle_deleted > 0 do
@@ -795,49 +861,116 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
       LIMIT $3
       """
 
-      case safe_repo_query(sql, [
-             tombstone_cleanup_cutoff(),
-             Pleroma.Web.Endpoint.host(),
-             tombstone_batch_size()
-           ]) do
-        {:ok, %{rows: rows}} ->
-          rows
-          |> Enum.map(fn [id] -> id end)
-          |> objects_by_ids()
-          |> Enum.reduce(0, &safely_prune_object/2)
-
-        {:error, reason} ->
-          Logger.warning(
-            "Remote Tombstone cleanup skipped after query failure: #{inspect(reason)}"
-          )
-
-          0
-      end
+      prune_tombstone_candidates(sql)
     else
       0
     end
   end
 
+  defp prune_tombstone_candidates(sql) do
+    case safe_repo_query(sql, [
+           tombstone_cleanup_cutoff(),
+           Pleroma.Web.Endpoint.host(),
+           tombstone_batch_size()
+         ]) do
+      {:ok, %{rows: rows}} ->
+        rows
+        |> Enum.map(fn [id] -> id end)
+        |> objects_by_ids()
+        |> Enum.reduce(0, &safely_prune_object/2)
+
+      {:error, reason} ->
+        Logger.warning("Remote Tombstone cleanup skipped after query failure: #{inspect(reason)}")
+        0
+    end
+  end
+
   defp candidate_objects(cutoff, batch_size, keep_threads?, keep_direct?) do
-    collect_candidate_objects(
-      cutoff,
-      batch_size,
-      keep_threads?,
-      keep_direct?,
-      nil,
-      [],
-      0,
-      max_scan_pages()
-    )
+    with {:ok, cursor} <- load_remote_post_candidate_cursor(cutoff) do
+      collect_candidate_objects(
+        cutoff,
+        batch_size,
+        keep_threads?,
+        keep_direct?,
+        cursor,
+        [],
+        0,
+        max_scan_pages()
+      )
+    end
   end
 
-  defp collect_candidate_objects(_, _, _, _, _, objects, scanned_count, 0) do
-    {:ok, Enum.reverse(objects), scanned_count}
+  defp load_remote_post_candidate_cursor(cutoff) do
+    case Repo.query("SELECT cursor FROM janitor_states WHERE name = $1", [
+           @remote_post_candidate_state_name
+         ]) do
+      {:ok, %{rows: [[nil]]}} ->
+        {:ok, nil}
+
+      {:ok, %{rows: []}} ->
+        {:ok, nil}
+
+      {:ok, %{rows: [[encoded_cursor]]}} ->
+        decode_remote_post_candidate_cursor(encoded_cursor, cutoff)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
   end
 
-  defp collect_candidate_objects(_, batch_size, _, _, _, objects, scanned_count, _)
+  defp decode_remote_post_candidate_cursor(encoded_cursor, cutoff) do
+    result =
+      with {:ok, [id, timestamp]} when is_binary(id) and is_binary(timestamp) <-
+             Jason.decode(encoded_cursor),
+           {:ok, id} <- Ecto.Type.cast(Object.__schema__(:type, :id), id),
+           {:ok, updated_at} <- NaiveDateTime.from_iso8601(timestamp),
+           :lt <- NaiveDateTime.compare(updated_at, cutoff) do
+        {:ok, {id, updated_at}}
+      else
+        _ -> :invalid
+      end
+
+    if result == :invalid do
+      Logger.warning("Remote post cleanup is resetting an invalid candidate cursor")
+      {:ok, nil}
+    else
+      result
+    end
+  end
+
+  defp save_remote_post_candidate_cursor(cursor) do
+    encoded_cursor =
+      case cursor do
+        nil -> nil
+        {id, updated_at} -> Jason.encode!([id, NaiveDateTime.to_iso8601(updated_at)])
+      end
+
+    case Repo.query(
+           """
+           INSERT INTO janitor_states (name, cursor, full_sweep, inserted_at, updated_at)
+           VALUES ($1, $2, false, NOW(), NOW())
+           ON CONFLICT (name) DO UPDATE
+           SET cursor = EXCLUDED.cursor,
+               completed_at = CASE
+                 WHEN EXCLUDED.cursor IS NULL THEN NOW()
+                 ELSE janitor_states.completed_at
+               END,
+               updated_at = NOW()
+           """,
+           [@remote_post_candidate_state_name, encoded_cursor]
+         ) do
+      {:ok, _result} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp collect_candidate_objects(_, _, _, _, cursor, objects, scanned_count, 0) do
+    {:ok, Enum.reverse(objects), scanned_count, cursor, true}
+  end
+
+  defp collect_candidate_objects(_, batch_size, _, _, cursor, objects, scanned_count, _)
        when length(objects) >= batch_size do
-    {:ok, Enum.reverse(objects), scanned_count}
+    {:ok, Enum.reverse(objects), scanned_count, cursor, true}
   end
 
   defp collect_candidate_objects(
@@ -852,15 +985,14 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
        ) do
     case candidate_object_rows(cutoff, after_cursor) do
       {:ok, []} ->
-        {:ok, Enum.reverse(objects), scanned_count}
+        {:ok, Enum.reverse(objects), scanned_count, nil, false}
 
       {:ok, object_rows} ->
-        object_ids = Enum.map(object_rows, &elem(&1, 0))
         remaining_count = batch_size - length(objects)
 
         page_result =
           candidate_page_object_ids(
-            object_ids,
+            object_rows,
             cutoff,
             remaining_count,
             keep_threads?,
@@ -868,17 +1000,17 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
           )
 
         case page_result do
-          {:ok, page_object_ids} ->
-            mark_retained_candidates(object_ids, page_object_ids)
+          {:ok, page_object_ids, scanned_rows} ->
+            mark_retained_candidates(Enum.map(scanned_rows, &elem(&1, 0)), page_object_ids)
 
             collect_candidate_objects(
               cutoff,
               batch_size,
               keep_threads?,
               keep_direct?,
-              List.last(object_rows),
+              List.last(scanned_rows),
               Enum.reverse(page_object_ids) ++ objects,
-              scanned_count + length(object_ids),
+              scanned_count + length(scanned_rows),
               pages_left - 1
             )
 
@@ -895,35 +1027,56 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
   # retained by any local interaction. Run bounded slices of a candidate page
   # so a cold scan cannot hold one database connection for the full timeout.
   defp candidate_page_object_ids(
-         object_ids,
+         object_rows,
          cutoff,
          remaining_count,
          keep_threads?,
          keep_direct?
        ) do
-    object_ids
+    object_rows
     |> Enum.chunk_every(candidate_query_chunk_size())
-    |> Enum.reduce_while({:ok, []}, fn object_id_chunk, {:ok, selected_ids} ->
-      remaining_count = remaining_count - length(selected_ids)
+    |> Enum.reduce_while({:ok, [], []}, fn row_chunk, {:ok, selected_ids, scanned_rows} ->
+      chunk_ids = Enum.map(row_chunk, &elem(&1, 0))
 
-      if remaining_count <= 0 do
-        {:halt, {:ok, selected_ids}}
-      else
-        result =
-          candidate_chunk_object_ids(
-            object_id_chunk,
-            cutoff,
-            remaining_count,
-            keep_threads?,
-            keep_direct?
+      case candidate_chunk_object_ids(
+             chunk_ids,
+             cutoff,
+             length(chunk_ids),
+             keep_threads?,
+             keep_direct?
+           ) do
+        {:ok, prunable_ids} ->
+          prunable_set = MapSet.new(prunable_ids)
+          ordered_ids = Enum.filter(chunk_ids, &MapSet.member?(prunable_set, &1))
+          remaining = remaining_count - length(selected_ids)
+          chosen_ids = Enum.take(ordered_ids, remaining)
+
+          processed_rows = processed_candidate_rows(row_chunk, ordered_ids, chosen_ids, remaining)
+
+          result = {:ok, selected_ids ++ chosen_ids, scanned_rows ++ processed_rows}
+
+          candidate_scan_step(
+            result,
+            length(selected_ids) + length(chosen_ids) >= remaining_count
           )
 
-        case result do
-          {:ok, chunk_ids} -> {:cont, {:ok, selected_ids ++ chunk_ids}}
-          {:error, reason} -> {:halt, {:error, reason}}
-        end
+        {:error, reason} ->
+          {:halt, {:error, reason}}
       end
     end)
+  end
+
+  defp candidate_scan_step(result, true), do: {:halt, result}
+  defp candidate_scan_step(result, false), do: {:cont, result}
+
+  defp processed_candidate_rows(row_chunk, ordered_ids, chosen_ids, remaining) do
+    if length(ordered_ids) > remaining do
+      last_chosen_id = List.last(chosen_ids)
+      {prefix, _rest} = Enum.split_while(row_chunk, fn {id, _} -> id != last_chosen_id end)
+      prefix ++ [Enum.at(row_chunk, length(prefix))]
+    else
+      row_chunk
+    end
   end
 
   defp candidate_chunk_object_ids(
@@ -1031,6 +1184,7 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
     |> where(^not_authored_by_local_user?())
     |> where(^no_local_user_activity?(keep_threads?))
     |> where(^no_local_bookmark?(keep_threads?))
+    |> WorkflowRetention.protect_objects(timeout: query_timeout_ms())
     |> maybe_keep_direct_or_mentioned(keep_direct?)
     |> distinct([object, _activity], object.id)
     |> order_by([object, _activity], asc: object.id)
@@ -1047,17 +1201,7 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
   end
 
   defp mark_retained_candidates(scanned_ids, prunable_ids) do
-    retained_ids = scanned_ids -- prunable_ids
-
-    if retained_ids != [] do
-      # Old protected rows can otherwise pin every future cleanup run to the
-      # same small ID range. Touching only the retained rows lets the janitor
-      # continue walking the remote cache while still revisiting retained rows
-      # after the configured age window.
-      Object
-      |> where([object], object.id in ^retained_ids)
-      |> Repo.update_all(set: [updated_at: NaiveDateTime.utc_now()])
-    end
+    RetainedObjectMarker.touch(scanned_ids -- prunable_ids)
   end
 
   defp maybe_keep_direct_or_mentioned(query, true) do
@@ -1295,11 +1439,13 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
 
   defp prune_stale_remote_actors do
     if remote_actor_cleanup_enabled?() do
-      remote_actor_cleanup_cutoff()
+      cutoff = remote_actor_cleanup_cutoff()
+
+      cutoff
       |> stale_remote_actor_ids()
       |> case do
         {:ok, user_ids} ->
-          hide_stale_remote_actors(user_ids)
+          hide_stale_remote_actors(user_ids, cutoff)
 
         {:error, reason} ->
           Logger.warning("Remote actor cleanup skipped after query failure: #{inspect(reason)}")
@@ -1310,11 +1456,12 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
     end
   end
 
-  defp stale_remote_actor_ids(cutoff) do
+  defp stale_remote_actor_ids(cutoff, ap_id \\ nil) do
     sql = """
     SELECT remote_user.id
     FROM users AS remote_user
     WHERE remote_user.local = false
+      AND ($4::text IS NULL OR remote_user.ap_id = $4)
       AND remote_user.is_active = true
       AND COALESCE(remote_user.invisible, false) = false
       AND remote_user.updated_at < $1
@@ -1325,6 +1472,29 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
       AND (
         remote_user.last_status_at IS NULL
         OR remote_user.last_status_at < $1
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM activities AS retained_activity
+        WHERE retained_activity.actor = remote_user.ap_id
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM objects AS retained_object
+        WHERE (retained_object.data->>'type') IS DISTINCT FROM 'Tombstone'
+          AND (
+            ('[]'::jsonb
+              || COALESCE(retained_object.data->'actor', '[]'::jsonb)
+              || COALESCE(retained_object.data->'attributedTo', '[]'::jsonb)
+              || COALESCE(retained_object.data->'owner', '[]'::jsonb)
+              || COALESCE(retained_object.data->'audience', '[]'::jsonb))
+              @> jsonb_build_array(remote_user.ap_id)
+            OR
+            ('[]'::jsonb
+              || COALESCE(retained_object.data->'actor', '[]'::jsonb)
+              || COALESCE(retained_object.data->'attributedTo', '[]'::jsonb)
+              || COALESCE(retained_object.data->'owner', '[]'::jsonb)
+              || COALESCE(retained_object.data->'audience', '[]'::jsonb))
+              @> jsonb_build_array(jsonb_build_object('id', remote_user.ap_id))
+          )
       )
       AND NOT EXISTS (
         SELECT 1
@@ -1369,6 +1539,16 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
         WHERE bookmark_user.local = true
           AND bookmarked_activity.actor = remote_user.ap_id
       )
+      AND (
+        COALESCE(remote_user.actor_type, '') NOT IN ('Group', 'Service', 'Application')
+        OR NOT EXISTS (
+          SELECT 1
+          FROM activities AS group_post
+          WHERE group_post.local = false
+            AND group_post.recipients @> ARRAY[remote_user.ap_id]
+            AND group_post.data->>'type' = 'Create'
+        )
+      )
     ORDER BY remote_user.updated_at ASC
     LIMIT $3
     """
@@ -1376,7 +1556,8 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
     case safe_repo_query(sql, [
            cutoff,
            FollowingRelationship.accept_state_code(),
-           remote_actor_batch_size()
+           remote_actor_batch_size(),
+           ap_id
          ]) do
       {:ok, %{rows: rows}} ->
         {:ok, Enum.map(rows, fn [id] -> id end)}
@@ -1386,14 +1567,14 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
     end
   end
 
-  defp hide_stale_remote_actors([]), do: 0
+  defp hide_stale_remote_actors([], _cutoff), do: 0
 
-  defp hide_stale_remote_actors(user_ids) do
+  defp hide_stale_remote_actors(user_ids, cutoff) do
     User
     |> where([user], user.id in ^user_ids)
     |> Repo.all(timeout: query_timeout_ms())
     |> Enum.reduce(0, fn user, count ->
-      case hide_stale_remote_actor(user) do
+      case hide_stale_remote_actor(user, cutoff) do
         {:ok, _user} -> count + 1
         _ -> count
       end
@@ -1411,18 +1592,41 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
       0
   end
 
-  defp hide_stale_remote_actor(%User{} = user) do
-    user
-    |> Ecto.Changeset.change(%{
-      invisible: true,
-      is_discoverable: false,
-      avatar: %{},
-      banner: %{},
-      tags: [],
-      emoji: %{}
-    })
-    |> User.update_and_set_cache()
+  defp hide_stale_remote_actor(%User{id: id}, cutoff) do
+    # Selection is not authorization to strip a later-refreshed profile. Reload
+    # under its row lock and reuse the complete candidate policy, including
+    # follows, local identity, freshness and retained references. This excludes
+    # concurrent profile updates; JSON-only resource writers are still covered
+    # by a late reference check, not a universal writer-serialization claim.
+    case Repo.transaction(fn ->
+           user = User |> where([user], user.id == ^id) |> lock("FOR UPDATE") |> Repo.one()
+           hide_locked_remote_actor(user, cutoff)
+         end) do
+      {:ok, result} -> result
+      {:error, reason} -> {:error, reason}
+    end
   end
+
+  defp hide_locked_remote_actor(%User{} = user, cutoff) do
+    with false <- RemoteActorRetention.referenced?(user),
+         {:ok, [_id]} <- stale_remote_actor_ids(cutoff, user.ap_id) do
+      user
+      |> Ecto.Changeset.change(%{
+        invisible: true,
+        is_discoverable: false,
+        avatar: %{},
+        banner: %{},
+        tags: [],
+        emoji: %{}
+      })
+      |> User.update_and_set_cache()
+    else
+      {:error, reason} -> {:error, reason}
+      _protected -> {:protected, user}
+    end
+  end
+
+  defp hide_locked_remote_actor(_user, _cutoff), do: {:protected, nil}
 
   defp safe_repo_all(query) do
     {:ok, Repo.all(query, timeout: query_timeout_ms())}
@@ -1478,69 +1682,74 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
   end
 
   defp max_age_days do
-    config_integer(:max_age_days, @default_max_age_days)
+    :max_age_days
+    |> config_integer(@default_max_age_days)
     |> max(1)
   end
 
   defp batch_size do
-    config_integer(:batch_size, @default_batch_size)
+    :batch_size
+    |> config_integer(@default_batch_size)
     |> max(1)
     |> min(@max_batch_size)
   end
 
   defp candidate_scan_limit do
-    config_integer(:candidate_scan_limit, @default_candidate_scan_limit)
+    :candidate_scan_limit
+    |> config_integer(@default_candidate_scan_limit)
     |> max(batch_size())
     |> min(@max_candidate_scan_limit)
   end
 
   defp candidate_query_chunk_size do
-    config_integer(:candidate_query_chunk_size, @default_candidate_query_chunk_size)
+    :candidate_query_chunk_size
+    |> config_integer(@default_candidate_query_chunk_size)
     |> max(1)
     |> min(@max_candidate_query_chunk_size)
     |> min(candidate_scan_limit())
   end
 
   defp max_scan_pages do
-    config_integer(:max_scan_pages, @default_max_scan_pages)
+    :max_scan_pages
+    |> config_integer(@default_max_scan_pages)
     |> max(1)
   end
 
   defp query_timeout_ms do
-    config_integer(:query_timeout_ms, @default_query_timeout_ms)
+    :query_timeout_ms
+    |> config_integer(@default_query_timeout_ms)
     |> max(1_000)
   end
 
   defp orphan_activity_batch_size do
-    config_integer(:orphan_activity_batch_size, @default_orphan_activity_batch_size)
+    :orphan_activity_batch_size
+    |> config_integer(@default_orphan_activity_batch_size)
     |> max(1)
     |> min(@max_orphan_activity_batch_size)
   end
 
   defp orphan_activity_scan_limit do
-    config_integer(:orphan_activity_scan_limit, @default_orphan_activity_scan_limit)
+    :orphan_activity_scan_limit
+    |> config_integer(@default_orphan_activity_scan_limit)
     |> max(orphan_activity_batch_size())
     |> min(@max_orphan_activity_scan_limit)
   end
 
   defp orphan_activity_full_sweep_days do
-    config_integer(:orphan_activity_full_sweep_days, @default_orphan_activity_full_sweep_days)
+    :orphan_activity_full_sweep_days
+    |> config_integer(@default_orphan_activity_full_sweep_days)
     |> max(1)
   end
 
   defp configured_orphan_activity_continuation_delay_seconds do
-    config_integer(
-      :orphan_activity_continuation_delay_seconds,
-      @default_orphan_activity_continuation_delay_seconds
-    )
+    :orphan_activity_continuation_delay_seconds
+    |> config_integer(@default_orphan_activity_continuation_delay_seconds)
     |> max(1)
   end
 
   defp remote_cache_continuation_delay_seconds do
-    config_integer(
-      :remote_cache_continuation_delay_seconds,
-      @default_remote_cache_continuation_delay_seconds
-    )
+    :remote_cache_continuation_delay_seconds
+    |> config_integer(@default_remote_cache_continuation_delay_seconds)
     |> max(5)
     |> min(3_600)
   end
@@ -1551,12 +1760,14 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
   end
 
   defp tombstone_max_age_days do
-    config_integer(:tombstone_max_age_days, @default_tombstone_max_age_days)
+    :tombstone_max_age_days
+    |> config_integer(@default_tombstone_max_age_days)
     |> max(max_age_days())
   end
 
   defp tombstone_batch_size do
-    config_integer(:tombstone_batch_size, @default_tombstone_batch_size)
+    :tombstone_batch_size
+    |> config_integer(@default_tombstone_batch_size)
     |> max(1)
     |> min(@max_tombstone_batch_size)
   end
@@ -1567,12 +1778,14 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
   end
 
   defp remote_actor_max_age_days do
-    config_integer(:remote_actor_max_age_days, @default_remote_actor_max_age_days)
+    :remote_actor_max_age_days
+    |> config_integer(@default_remote_actor_max_age_days)
     |> max(1)
   end
 
   defp remote_actor_batch_size do
-    config_integer(:remote_actor_batch_size, @default_remote_actor_batch_size)
+    :remote_actor_batch_size
+    |> config_integer(@default_remote_actor_batch_size)
     |> max(1)
   end
 
@@ -1599,3 +1812,5 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorker do
     end
   end
 end
+
+# end of remote_post_cleanup_worker.ex

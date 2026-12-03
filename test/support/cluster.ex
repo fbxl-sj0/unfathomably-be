@@ -2,6 +2,12 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably federated test infrastructure
+# File: cluster.ex
+# Purpose: Own legacy federation peers and prepare only guarded private databases.
+# Responsibilities: Serial startup, explicit peer cleanup and bounded RPC calls.
+# Does not drop databases, hide warnings or manage production cluster nodes.
+
 defmodule Pleroma.Cluster do
   @moduledoc """
   Facilities for managing a cluster of slave VM's for federated testing.
@@ -90,19 +96,84 @@ defmodule Pleroma.Cluster do
 
   See `Pleroma.Cluster` module documentation for details.
   """
-  def spawn_cluster(node_configs) do
-    # Turn node into a distributed node with the given long name
-    :net_kernel.start([:"primary@127.0.0.1"])
+  def spawn_cluster(node_configs) when is_map(node_configs) and map_size(node_configs) in 1..16 do
+    Pleroma.QualificationSafety.assert_private!()
+    Application.put_env(:kernel, :inet_dist_use_interface, {127, 0, 0, 1})
 
-    # Allow spawned nodes to fetch all code from this node
-    {:ok, _} = :erl_boot_server.start([])
-    allow_boot("127.0.0.1")
+    unless Node.alive?() do
+      {:ok, _} = :net_kernel.start([:"primary@127.0.0.1", :longnames])
+    end
 
-    silence_logger_warnings(fn ->
-      node_configs
-      |> Enum.map(&Task.async(fn -> start_slave(&1) end))
-      |> Enum.map(&Task.await(&1, 90_000))
-    end)
+    registry = peer_registry()
+    original = Agent.get(registry, &Map.keys/1)
+
+    try do
+      # Database creation/migration must complete before a later peer starts.
+      node_configs |> Enum.sort() |> Enum.map(&start_slave/1)
+    catch
+      kind, reason ->
+        current = Agent.get(registry, &Map.keys/1)
+        stop_cluster(current -- original)
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
+  end
+
+  @doc "Stops owned test peers; accepts the spawn_cluster/1 result or node names."
+  def stop_cluster(nodes) do
+    case Process.whereis(__MODULE__.Peers) do
+      nil ->
+        :ok
+
+      registry ->
+        Enum.each(nodes, fn entry ->
+          node =
+            case entry do
+              {:ok, value} -> value
+              value -> value
+            end
+
+          controller = Agent.get_and_update(registry, fn peers -> Map.pop(peers, node) end)
+
+          if is_pid(controller) and Process.alive?(controller) do
+            monitor = Process.monitor(controller)
+            :ok = :peer.stop(controller)
+
+            receive do
+              {:DOWN, ^monitor, :process, ^controller, _} -> :ok
+            after
+              5_000 -> raise "legacy federation peer did not stop"
+            end
+          end
+        end)
+    end
+
+    :ok
+  end
+
+  def stop_all do
+    case Process.whereis(__MODULE__.Peers) do
+      nil ->
+        :ok
+
+      registry ->
+        stop_cluster(Agent.get(registry, &Map.keys/1))
+        Agent.stop(registry)
+    end
+  end
+
+  # This registry owns bounded test peer handles, not application cluster state.
+  # It is unlinked because ExUnit runs on_exit callbacks in another process.
+  defp peer_registry do
+    case Process.whereis(__MODULE__.Peers) do
+      nil ->
+        case Agent.start(fn -> %{} end, name: __MODULE__.Peers) do
+          {:ok, registry} -> registry
+          {:error, {:already_started, registry}} -> registry
+        end
+
+      registry ->
+        registry
+    end
   end
 
   @doc """
@@ -128,60 +199,72 @@ defmodule Pleroma.Cluster do
   defp start_slave({node_host, override_configs}) do
     log(node_host, "booting federated VM")
 
-    {:ok, _peer, node} =
-      :peer.start(%{host: ~c"127.0.0.1", name: node_name(node_host), args: vm_args()})
+    {:ok, controller, node} =
+      :peer.start(%{
+        host: ~c"127.0.0.1",
+        name: node_name(node_host),
+        longnames: true,
+        connection: :standard_io,
+        wait_boot: 30_000,
+        shutdown: :halt,
+        env: [{~c"ERL_FLAGS", ~c""}, {~c"ERL_AFLAGS", ~c""}, {~c"ELIXIR_ERL_OPTIONS", ~c""}],
+        args: [
+          ~c"+S",
+          ~c"1:1",
+          ~c"+SDcpu",
+          ~c"1",
+          ~c"+SDio",
+          ~c"1",
+          ~c"-setcookie",
+          Atom.to_charlist(:erlang.get_cookie()),
+          ~c"-kernel",
+          ~c"inet_dist_use_interface",
+          ~c"{127,0,0,1}"
+        ]
+      })
 
-    add_code_paths(node)
+    Agent.update(peer_registry(), &Map.put(&1, node, controller))
+    :ok = :peer.call(controller, :code, :add_paths, [:code.get_path()], 30_000)
+    {:ok, _} = :peer.call(controller, Application, :ensure_all_started, [:elixir], 30_000)
+    true = :peer.call(controller, :net_kernel, :connect_node, [Node.self()], 30_000)
     load_apps_and_transfer_configuration(node, override_configs)
     ensure_apps_started(node)
     {:ok, node}
   end
 
-  def rpc(node, module, function, args) do
-    :rpc.block_call(node, module, function, args)
-  end
-
-  defp vm_args do
-    ~c"-loader inet -hosts 127.0.0.1 -setcookie #{:erlang.get_cookie()}"
-  end
-
-  defp allow_boot(host) do
-    {:ok, ipv4} = :inet.parse_ipv4_address(~c"#{host}")
-    :ok = :erl_boot_server.add_slave(ipv4)
-  end
-
-  defp add_code_paths(node) do
-    rpc(node, :code, :add_paths, [:code.get_path()])
-  end
+  def rpc(node, module, function, args), do: :rpc.call(node, module, function, args, 30_000)
 
   defp load_apps_and_transfer_configuration(node, override_configs) do
     Enum.each(Application.loaded_applications(), fn {app_name, _, _} ->
-      app_name
-      |> Application.get_all_env()
-      |> Enum.each(fn {key, primary_config} ->
-        rpc(node, Application, :put_env, [app_name, key, primary_config, [persistent: true]])
+      Enum.each(Application.get_all_env(app_name), fn {key, value} ->
+        :ok = rpc(node, Application, :put_env, [app_name, key, value, [persistent: true]])
       end)
     end)
 
-    Enum.each(override_configs, fn {app_name, key, val} ->
-      rpc(node, Application, :put_env, [app_name, key, val, [persistent: true]])
+    Enum.each(override_configs, fn {app_name, key, value} ->
+      :ok = rpc(node, Application, :put_env, [app_name, key, value, [persistent: true]])
     end)
+
+    repo = rpc(node, Application, :fetch_env!, [:pleroma, Pleroma.Repo])
+    # Separate private federation databases do not need a parent Sandbox owner.
+    repo = repo |> Keyword.put(:pool, DBConnection.ConnectionPool) |> Keyword.put(:pool_size, 2)
+    :ok = rpc(node, Application, :put_env, [:pleroma, Pleroma.Repo, repo])
+    :ok = rpc(node, Application, :put_env, [:pleroma, :cachex, [provider: Pleroma.CachexProxy]])
   end
 
-  defp log(node, msg), do: IO.puts("[#{node}] #{msg}")
+  defp log(node, message), do: IO.puts("[#{node}] #{message}")
 
   defp ensure_apps_started(node) do
     loaded_names = Enum.map(Application.loaded_applications(), fn {name, _, _} -> name end)
     app_names = @extra_apps ++ (loaded_names -- @extra_apps)
-
-    rpc(node, Application, :ensure_all_started, [:mix])
-    rpc(node, Mix, :env, [Mix.env()])
-    rpc(node, __MODULE__, :prepare_database, [])
-
-    log(node, "starting application")
+    {:ok, _} = rpc(node, Application, :ensure_all_started, [:mix])
+    :test = rpc(node, Mix, :env, [:test])
+    {:ok, _} = rpc(node, Application, :ensure_all_started, [:ecto_sql])
+    {:ok, _} = rpc(node, Application, :ensure_all_started, [:postgrex])
+    :ok = rpc(node, __MODULE__, :prepare_database, [])
 
     Enum.reduce(app_names, MapSet.new(), fn app, loaded ->
-      if Enum.member?(loaded, app) do
+      if MapSet.member?(loaded, app) do
         loaded
       else
         {:ok, started} = rpc(node, Application, :ensure_all_started, [app])
@@ -192,34 +275,28 @@ defmodule Pleroma.Cluster do
 
   @doc false
   def prepare_database do
-    log(node(), "preparing database")
-    repo_config = Application.get_env(:pleroma, Pleroma.Repo)
-    repo_config[:adapter].storage_down(repo_config)
-    repo_config[:adapter].storage_up(repo_config)
+    repo_config = Application.fetch_env!(:pleroma, Pleroma.Repo)
+    Pleroma.QualificationSafety.assert_private!(repo_config, allow_federated: true)
+    adapter = Keyword.get(repo_config, :adapter, Ecto.Adapters.Postgres)
+
+    case adapter.storage_up(repo_config) do
+      :ok -> :ok
+      {:error, :already_up} -> :ok
+      other -> raise "private federation database preparation failed: #{inspect(other)}"
+    end
 
     {:ok, _, _} =
       Ecto.Migrator.with_repo(Pleroma.Repo, fn repo ->
         Ecto.Migrator.run(repo, :up, log: false, all: true)
       end)
 
-    Ecto.Adapters.SQL.Sandbox.mode(Pleroma.Repo, :manual)
     {:ok, _} = Application.ensure_all_started(:ex_machina)
-  end
-
-  defp silence_logger_warnings(func) do
-    prev_level = Logger.level()
-    Logger.configure(level: :error)
-    res = func.()
-    Logger.configure(level: prev_level)
-
-    res
+    :ok
   end
 
   defp node_name(node_host) do
-    node_host
-    |> to_string()
-    |> String.split("@")
-    |> Enum.at(0)
-    |> String.to_atom()
+    node_host |> to_string() |> String.split("@") |> hd() |> String.to_atom()
   end
 end
+
+# end of cluster.ex

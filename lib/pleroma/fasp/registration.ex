@@ -11,6 +11,7 @@
 #   - generate and encrypt a unique local identity for each provider
 #   - make repeated identical signed registrations idempotent
 #   - enforce explicit administrator approval before capabilities can be used
+#   - report an activation only while the provider advertises that exact version
 #
 # This file intentionally does not activate capabilities, fetch provider
 # information, send discovery data, or perform network requests.
@@ -182,12 +183,37 @@ defmodule Pleroma.FASP.Registration do
   def set_capability(%__MODULE__{}, _capability, _version, _enabled),
     do: {:error, :not_accepted}
 
-  def capability_active?(%__MODULE__{} = registration, capability, version) do
-    Enum.any?(registration.active_capabilities, fn
-      %{"id" => ^capability, "version" => ^version} -> true
-      _ -> false
-    end)
+  # An operator's activation is version-specific, and only applies while the provider still advertises it.
+  def capability_active?(%__MODULE__{} = registration, capability, version)
+      when is_binary(capability) and is_binary(version) do
+    active? =
+      case registration.active_capabilities do
+        values when is_list(values) ->
+          Enum.any?(values, fn
+            %{"id" => ^capability, "version" => ^version} -> true
+            _ -> false
+          end)
+
+        _ ->
+          false
+      end
+
+    advertised? =
+      case registration.provider_info do
+        %{"capabilities" => values} when is_list(values) ->
+          Enum.any?(values, fn
+            %{"id" => ^capability, "version" => ^version} -> true
+            _ -> false
+          end)
+
+        _ ->
+          false
+      end
+
+    active? and advertised?
   end
+
+  def capability_active?(_registration, _capability, _version), do: false
 
   def provider_fingerprint(%__MODULE__{} = registration) do
     Crypto.fingerprint(registration.provider_public_key)

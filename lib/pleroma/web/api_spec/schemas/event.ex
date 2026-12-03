@@ -1,3 +1,8 @@
+# Project: Unfathomably BE
+# File: event.ex
+# Describes the status API's event metadata, including the organizer's state.
+# Schedule calculations and ActivityPub validation belong to the domain code.
+#
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -15,6 +20,11 @@ defmodule Pleroma.Web.ApiSpec.Schemas.Event do
       name: %Schema{
         type: :string,
         description: "Name of the event"
+      },
+      lifecycle: %Schema{
+        type: :string,
+        enum: ~w[scheduled cancelled postponed rescheduled moved_online tentative],
+        description: "Explicit event status supplied by the organizer"
       },
       start_time: %Schema{
         type: :string,
@@ -110,3 +120,5 @@ defmodule Pleroma.Web.ApiSpec.Schemas.Event do
     }
   })
 end
+
+# end of event.ex

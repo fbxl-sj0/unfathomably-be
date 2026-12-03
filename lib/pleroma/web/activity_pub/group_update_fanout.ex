@@ -62,6 +62,12 @@ defmodule Pleroma.Web.ActivityPub.GroupUpdateFanout do
       %Object{data: %{"type" => "Video"}} = object ->
         deliver_native_update(group, activity, object, :all_followers)
 
+      %Object{} = object ->
+        # Group followers may have the object only because the group announced
+        # it. Deliver the author's Update directly as well; keep the follower
+        # list out of the visible ActivityStreams audience.
+        deliver_native_update(group, activity, object, :all_followers_hidden)
+
       _other_object ->
         :ok
     end
@@ -80,7 +86,7 @@ defmodule Pleroma.Web.ActivityPub.GroupUpdateFanout do
            |> Transmogrifier.prepare_outgoing() do
       group
       |> delivery_plan(activity, recipient_mode)
-      |> enqueue_deliveries(actor, activity, data)
+      |> enqueue_deliveries(actor, activity, data, recipient_mode)
     else
       nil -> {:error, :update_actor_not_found}
       %User{} -> {:error, :update_actor_not_local}
@@ -140,6 +146,9 @@ defmodule Pleroma.Web.ActivityPub.GroupUpdateFanout do
 
   defp select_direct_recipients(followers, :all_followers, _event_inboxes), do: followers
 
+  defp select_direct_recipients(followers, :all_followers_hidden, _event_inboxes),
+    do: followers
+
   defp select_direct_recipients(followers, :event_capable, event_inboxes) do
     Enum.filter(followers, &native_event_recipient?(&1, event_inboxes))
   end
@@ -177,7 +186,13 @@ defmodule Pleroma.Web.ActivityPub.GroupUpdateFanout do
     end
   end
 
-  defp enqueue_deliveries(plans, %User{} = actor, %Activity{} = activity, data) do
+  defp enqueue_deliveries(
+         plans,
+         %User{} = actor,
+         %Activity{} = activity,
+         data,
+         recipient_mode
+       ) do
     plans
     |> Map.keys()
     |> Instances.filter_reachable()
@@ -188,7 +203,7 @@ defmodule Pleroma.Web.ActivityPub.GroupUpdateFanout do
         actor_id: actor.id,
         id: activity.data["id"],
         inbox: inbox,
-        json: delivery_json(data, recipients),
+        json: delivery_json(data, recipients, recipient_mode),
         unreachable_since: unreachable_since
       }
 
@@ -200,7 +215,13 @@ defmodule Pleroma.Web.ActivityPub.GroupUpdateFanout do
     end)
   end
 
-  defp delivery_json(data, recipients) do
+  defp delivery_json(data, _recipients, :all_followers_hidden) do
+    # The inbox plan already routes this copy to the group followers. Their
+    # actor IDs must not be copied into visible `cc` or serialized `bcc`.
+    Map.delete(data, "bcc")
+  end
+
+  defp delivery_json(data, recipients, _recipient_mode) do
     recipient_ids = Enum.map(recipients, & &1.ap_id)
 
     data

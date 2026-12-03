@@ -31,6 +31,22 @@ defmodule Pleroma.User.ActorAliasTest do
     assert %{id: user_id} = ActorAlias.get_fresh_user("alice@example.com")
     assert user_id == new_user.id
   end
+
+  test "malformed verified handles cannot be normalized into another alias" do
+    user = insert(:user, local: false)
+
+    for malformed <- [
+          "ali\u0000ce@example.com",
+          "ali\nce@example.com",
+          "@@alice@example.com",
+          "acct:acct:alice@example.com",
+          "alice@example.com@another.example"
+        ] do
+      assert {:error, :invalid_actor_alias} = ActorAlias.bind_verified(user, malformed)
+    end
+
+    assert ActorAlias.get_fresh_user("alice@example.com") == nil
+  end
 end
 
 # end of actor_alias_test.exs

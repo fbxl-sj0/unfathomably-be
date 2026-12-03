@@ -2,6 +2,10 @@
 # Copyright © 2017-2021 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: read_description.ex
+# Read optional descriptions with bounded, read-only local tool access.
+# Does not modify media, weaken upload validation or grant decoder network access.
+
 defmodule Pleroma.Upload.Filter.Exiftool.ReadDescription do
   @moduledoc """
   Gets a valid description from the related EXIF tags and provides them in the response if no description is provided yet.
@@ -10,6 +14,8 @@ defmodule Pleroma.Upload.Filter.Exiftool.ReadDescription do
   """
   @behaviour Pleroma.Upload.Filter
 
+  alias Pleroma.Helpers.MediaCommand
+
   def filter(%Pleroma.Upload{description: description})
       when is_binary(description),
       do: {:ok, :noop}
@@ -17,7 +23,7 @@ defmodule Pleroma.Upload.Filter.Exiftool.ReadDescription do
   def filter(%Pleroma.Upload{tempfile: file} = upload),
     do: {:ok, :filtered, upload |> Map.put(:description, read_description_from_exif_data(file))}
 
-  def filter(_, _), do: {:ok, :noop}
+  def filter(_), do: {:ok, :noop}
 
   defp read_description_from_exif_data(file) do
     nil
@@ -35,22 +41,24 @@ defmodule Pleroma.Upload.Filter.Exiftool.ReadDescription do
   end
 
   defp read_existing_file(file, tag) do
-    try do
-      {tag_content, 0} =
-        System.cmd("exiftool", ["-q", "-q", "-b", "-s3", tag, file],
-          stderr_to_stdout: false,
-          parallelism: true
-        )
-
+    with {:ok, tag_content} <-
+           MediaCommand.run_readonly(
+             "exiftool",
+             ["-config", "", "-q", "-q", "-b", "-s3", tag, "--", Path.expand(file)],
+             read_paths: [file]
+           ),
+         true <- String.valid?(tag_content) do
       tag_content = String.trim(tag_content)
+      limit = Pleroma.Config.get([:instance, :description_limit], 5_000)
 
-      if tag_content != "" and
-           String.length(tag_content) <=
-             Pleroma.Config.get([:instance, :description_limit]),
+      if tag_content != "" and is_integer(limit) and limit >= 0 and
+           String.length(tag_content) <= limit,
          do: tag_content,
          else: nil
-    rescue
-      _ in ErlangError -> nil
+    else
+      _ -> nil
     end
   end
 end
+
+# end of read_description.ex

@@ -145,6 +145,26 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CustomObjectValidatorTest do
              ObjectValidator.validate(edition, local: false)
   end
 
+  test "accepts an actorless BookWyrm Series only from its canonical fetch" do
+    series = %{
+      "id" => "https://bookwyrm.example/series/1",
+      "type" => "Series",
+      "name" => "A federated book series"
+    }
+
+    assert {:ok, validated, _meta} =
+             ObjectValidator.validate(series,
+               local: false,
+               fetched_from: series["id"]
+             )
+
+    assert validated["type"] == "Series"
+    refute Map.has_key?(validated, "actor")
+
+    assert {:error, {:custom_object, :missing_provenance}} =
+             ObjectValidator.validate(series, local: false)
+  end
+
   test "rejects structures deeper than the configured custom-object limit" do
     nested =
       Enum.reduce(1..40, %{"value" => "bottom"}, fn index, child ->

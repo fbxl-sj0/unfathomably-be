@@ -165,6 +165,8 @@ defmodule Pleroma.Web.Federation.Platform do
     "Note" => %{platform: "activitypub-note", label: "Note", family: :microblog},
     "Page" => %{platform: "activitypub-page", label: "Page", family: :longform},
     "Patch" => %{platform: "forgefed", label: "Patch", family: :development},
+    "Photo" => %{platform: "smithereen", label: "Smithereen photo", family: :photo},
+    "PhotoAlbum" => %{platform: "smithereen", label: "Smithereen photo album", family: :photo},
     "Proposal" => %{platform: "forgefed", label: "Proposal", family: :development},
     "PodcastEpisode" => %{
       platform: "activitypub-podcast",
@@ -217,6 +219,11 @@ defmodule Pleroma.Web.Federation.Platform do
   end
 
   def classify(_), do: unknown()
+
+  @doc "Classifies an ActivityPub object from its declared type and vocabulary."
+  @spec classify_object(term()) :: classification()
+  def classify_object(%{} = input), do: object_classification(input) || unknown()
+  def classify_object(_), do: unknown()
 
   defp software_classification(input) do
     input

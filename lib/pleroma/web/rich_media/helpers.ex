@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Unfathomably rich media transport
+# File: helpers.ex
+# Fetches bounded preview pages and oEmbed documents under the public HTTP policy.
+# Parsing documents and selecting preview fields belong to the callers.
+
 defmodule Pleroma.Web.RichMedia.Helpers do
   alias Pleroma.Config
   alias Pleroma.Gun.ConnectionPool
@@ -9,27 +14,55 @@ defmodule Pleroma.Web.RichMedia.Helpers do
 
   require Logger
 
-  @type get_errors :: {:error, :body_too_large | :content_type | :head | :get}
+  @type get_errors :: {:error, :body_too_large | :content_type | :head | :get | :validate}
 
   @spec rich_media_get(String.t()) :: {:ok, String.t()} | get_errors()
-  def rich_media_get(url) do
+  def rich_media_get(url), do: fetch(url, [{"text", "html"}])
+
+  @spec oembed_get(String.t()) :: {:ok, String.t()} | get_errors()
+  def oembed_get(url) do
+    # Some providers label their JSON as HTML. Keep accepting those responses
+    # here because the oEmbed parser decodes and validates the body as JSON.
+    with :ok <- validate_url(url, Config) do
+      fetch(url, [{"application", "json"}, {"application", "json+oembed"}, {"text", "html"}])
+    end
+  end
+
+  @spec validate_url(String.t(), module()) :: :ok | {:error, :validate}
+  def validate_url(url, config) do
+    # Apply the page policy before making the request. The HTTP pool still
+    # checks destinations and redirects when it opens a connection.
+    with true <-
+           Linkify.Parser.url?(url, validate_tld: config.get([Pleroma.Formatter, :validate_tld])),
+         {:ok, %URI{scheme: "https", host: host, userinfo: nil}} when is_binary(host) <-
+           URI.new(url),
+         false <- Linkify.Parser.ip?(host),
+         false <- host in config.get([:rich_media, :ignore_hosts], []),
+         false <- List.last(String.split(host, ".")) in config.get([:rich_media, :ignore_tld], []) do
+      :ok
+    else
+      _ -> {:error, :validate}
+    end
+  end
+
+  defp fetch(url, media_types) do
     timeout = rich_media_timeout()
 
     case Pleroma.HTTP.AdapterHelper.can_stream?() do
-      true -> stream(url, timeout)
-      false -> head_first(url, timeout)
+      true -> stream(url, timeout, media_types)
+      false -> head_first(url, timeout, media_types)
     end
     |> handle_result(url)
   end
 
-  defp stream(url, timeout) do
+  defp stream(url, timeout, media_types) do
     deadline = System.monotonic_time(:millisecond) + timeout
 
     case Pleroma.HTTP.get(url, req_headers(), http_options(timeout)) do
       {:ok, %Tesla.Env{status: 200, body: stream_body, headers: headers}} ->
         result =
           try do
-            with {_, :ok} <- {:content_type, check_content_type(headers)},
+            with {_, :ok} <- {:content_type, check_content_type(headers, media_types)},
                  {_, :ok} <- {:content_length, check_content_length(headers)},
                  {:read_stream, {:ok, body}} <-
                    {:read_stream,
@@ -54,13 +87,14 @@ defmodule Pleroma.Web.RichMedia.Helpers do
     end
   end
 
-  defp head_first(url, timeout) do
+  defp head_first(url, timeout, media_types) do
     with {_, {:ok, %Tesla.Env{status: 200, headers: headers}}} <-
            {:head, Pleroma.HTTP.head(url, req_headers(), http_options(timeout))},
-         {_, :ok} <- {:content_type, check_content_type(headers)},
+         {_, :ok} <- {:content_type, check_content_type(headers, media_types)},
          {_, :ok} <- {:content_length, check_content_length(headers)},
-         {_, {:ok, %Tesla.Env{status: 200, body: body}}} <-
-           {:get, Pleroma.HTTP.get(url, req_headers(), http_options(timeout))} do
+         {_, {:ok, %Tesla.Env{status: 200, body: body, headers: response_headers}}} <-
+           {:get, Pleroma.HTTP.get(url, req_headers(), http_options(timeout))},
+         {_, :ok} <- {:content_type, check_content_type(response_headers, media_types)} do
       {:ok, body}
     end
   end
@@ -102,11 +136,11 @@ defmodule Pleroma.Web.RichMedia.Helpers do
     end
   end
 
-  defp check_content_type(headers) do
+  defp check_content_type(headers, media_types) do
     case List.keyfind(headers, "content-type", 0) do
       {_, content_type} ->
-        case Pleroma.Web.MediaType.match(content_type, [{"text", "html"}]) do
-          {"text", "html", _params} -> :ok
+        case Pleroma.Web.MediaType.match(content_type, media_types) do
+          {_type, _subtype, _params} -> :ok
           nil -> {:error, content_type}
         end
 
@@ -224,11 +258,16 @@ defmodule Pleroma.Web.RichMedia.Helpers do
   defp cleanup_stream(_stream, _result), do: :ok
 
   defp http_options(timeout) do
+    allowed_ports_middleware =
+      {Pleroma.Tesla.Middleware.AllowedPorts,
+       additional_ports: Config.get([:rich_media, :additional_allowed_ports], [])}
+
     base_options = [
       pool: :rich_media,
       public_only: true,
       max_body: max_body(),
-      recv_timeout: timeout
+      recv_timeout: timeout,
+      redirect_middleware: [Tesla.Middleware.FollowRedirects, allowed_ports_middleware]
     ]
 
     if Pleroma.HTTP.AdapterHelper.can_stream?() do
@@ -236,9 +275,11 @@ defmodule Pleroma.Web.RichMedia.Helpers do
       |> Keyword.put(:stream, true)
       |> Keyword.put(:request_timeout, timeout)
     else
-      Keyword.put(base_options, :tesla_middleware, [
-        {Tesla.Middleware.Timeout, timeout: timeout}
-      ])
+      Keyword.put(
+        base_options,
+        :tesla_middleware,
+        [{Tesla.Middleware.Timeout, timeout: timeout}]
+      )
     end
   end
 
@@ -255,3 +296,5 @@ defmodule Pleroma.Web.RichMedia.Helpers do
     end
   end
 end
+
+# end of helpers.ex

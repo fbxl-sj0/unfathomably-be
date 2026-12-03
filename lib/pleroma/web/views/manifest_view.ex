@@ -11,7 +11,7 @@ defmodule Pleroma.Web.ManifestView do
     %{
       name: Config.get([:instance, :name]),
       short_name: Config.get([:manifest, :short_name], Config.get([:instance, :name])),
-      description: Config.get([:instance, :description]),
+      description: Pleroma.Web.Metadata.Utils.scrub_html(Config.get([:instance, :description])),
       protocol_handlers: [
         %{
           protocol: "web+ap",

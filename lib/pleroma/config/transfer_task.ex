@@ -1,6 +1,11 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+#
+# File: transfer_task.ex
+# Purpose: Load persisted runtime configuration and apply necessary restarts.
+# Responsibilities: Config merging and pool-aware test connection release.
+# Does not require every test deployment to use a SQL Sandbox pool.
 
 defmodule Pleroma.Config.TransferTask do
   use Task
@@ -34,7 +39,10 @@ defmodule Pleroma.Config.TransferTask do
 
   def start_link(restart_pleroma? \\ true) do
     load_and_update_env([], restart_pleroma?)
-    if Config.get(:env) == :test, do: Ecto.Adapters.SQL.Sandbox.checkin(Repo)
+
+    if Repo.config()[:pool] == Ecto.Adapters.SQL.Sandbox,
+      do: Ecto.Adapters.SQL.Sandbox.checkin(Repo)
+
     :ignore
   end
 
@@ -108,13 +116,31 @@ defmodule Pleroma.Config.TransferTask do
 
   defp update({group, key, value, merged}) do
     try do
-      :ok = update_env(group, key, merged)
+      # Compare the effective queue configuration. Replaying an older saved
+      # list must preserve required maintenance without repeatedly restarting
+      # the application just because those defaults are absent from ConfigDB.
+      merged =
+        if group == :pleroma and key == Oban and is_list(merged),
+          do: Pleroma.Config.Oban.normalize(merged),
+          else: merged
 
-      if group != :pleroma or pleroma_need_restart?(group, key, value), do: group
+      desired = if is_nil(merged), do: :error, else: {:ok, merged}
+
+      # Replaying ConfigDB also repairs drift. Only an actual environment
+      # transition needs an application restart; a saved no-op must not restart
+      # unrelated applications merely because their settings were enumerated.
+      if Application.fetch_env(group, key) != desired do
+        :ok = update_env(group, key, merged)
+        if group != :pleroma or pleroma_need_restart?(group, key, value), do: group
+      end
     rescue
       error ->
         error_msg =
-          "updating env causes error, group: #{inspect(group)}, key: #{inspect(key)}, value: #{inspect(value)} error: #{inspect(error)}"
+          "updating env causes error, group: #{inspect(group)}, key: #{inspect(key)}, error_type: #{inspect(error.__struct__)}"
+
+        # Exception messages can repeat the complete value passed to an API.
+        # Retain the setting identity and failure class, never the payload or
+        # exception message, even for settings not labelled as secrets.
 
         Logger.warning(error_msg)
 
@@ -146,17 +172,37 @@ defmodule Pleroma.Config.TransferTask do
 
   defp restart(started_applications, app, _) do
     with {^app, _, _} <- List.keyfind(started_applications, app, 0),
-         :ok <- Application.stop(app) do
-      :ok = Application.start(app)
+         :ok <- Application.stop(app),
+         :ok <- Application.start(app) do
+      :ok
     else
       nil ->
         Logger.warning("#{app} is not started.")
 
       error ->
+        log_restart_failure(app, error)
         error
-        |> inspect()
-        |> Logger.warning()
     end
+  rescue
+    error ->
+      log_restart_failure(app, error)
+      {:error, :application_restart_failed}
+  end
+
+  defp log_restart_failure(app, error) do
+    # Application callbacks can embed their configuration in error tuples.
+    # The stable failure category is useful; arbitrary payloads are not safe.
+    type =
+      case error do
+        %{__struct__: module} when is_atom(module) -> module
+        {:error, {kind, _payload}} when is_atom(kind) -> kind
+        {:error, kind} when is_atom(kind) -> kind
+        _ -> :unexpected_result
+      end
+
+    Logger.warning(
+      "Could not restart configured application #{inspect(app)}, error_type: #{inspect(type)}"
+    )
   end
 
   defp can_be_merged?(val1, val2) when is_list(val1) and is_list(val2) do
@@ -165,3 +211,5 @@ defmodule Pleroma.Config.TransferTask do
 
   defp can_be_merged?(_val1, _val2), do: false
 end
+
+# end of transfer_task.ex

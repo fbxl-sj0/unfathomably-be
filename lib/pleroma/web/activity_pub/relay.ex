@@ -4,6 +4,7 @@
 
 defmodule Pleroma.Web.ActivityPub.Relay do
   alias Pleroma.Activity
+  alias Pleroma.Repo
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.ActivityPub
   alias Pleroma.Web.ActivityPub.Visibility
@@ -62,11 +63,27 @@ defmodule Pleroma.Web.ActivityPub.Relay do
   @spec publish(any()) :: {:ok, Activity.t()} | {:error, any()}
   def publish(%Activity{id: id, data: %{"type" => "Create"}} = activity)
       when is_binary(id) do
-    with %User{} = user <- get_actor(),
-         true <- Visibility.is_public?(activity) do
-      CommonAPI.repeat(activity.id, user)
-    else
-      error -> format_error(error)
+    # Publisher jobs may overlap around a retry boundary. Serialize relay
+    # publication by source activity so subscribers receive one Announce.
+    result =
+      Repo.transaction(fn ->
+        Repo.query!(
+          "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+          ["activitypub-relay-publish:" <> id]
+        )
+
+        with %User{} = user <- get_actor(),
+             true <- Visibility.is_public?(activity),
+             {:ok, %Activity{} = announce} <- CommonAPI.repeat(id, user) do
+          announce
+        else
+          error -> Repo.rollback(error)
+        end
+      end)
+
+    case result do
+      {:ok, %Activity{} = announce} -> {:ok, announce}
+      {:error, error} -> format_error(error)
     end
   end
 

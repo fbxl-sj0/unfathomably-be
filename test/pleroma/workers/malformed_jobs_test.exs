@@ -66,6 +66,10 @@ defmodule Pleroma.Workers.MalformedJobsTest do
   end
 
   test "search indexing jobs cancel missing source records" do
+    Mox.expect(Pleroma.UnstubbedConfigMock, :get, fn [Pleroma.Search, :module], nil ->
+      Pleroma.Search.DatabaseSearch
+    end)
+
     assert :discard =
              SearchIndexingWorker.perform(%Oban.Job{
                args: %{"op" => "add_to_index", "activity" => nil}

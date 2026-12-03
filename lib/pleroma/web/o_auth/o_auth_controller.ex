@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: o_auth_controller.ex
+# Purpose: Handle OAuth grants and provider callbacks for Unfathomably.
+# Responsibilities: Validate grants, preserve registered callbacks, and report safe failures.
+# Does not contain provider transport code or raw credential diagnostics.
+
 defmodule Pleroma.Web.OAuth.OAuthController do
   use Pleroma.Web, :controller
 
@@ -18,6 +23,7 @@ defmodule Pleroma.Web.OAuth.OAuthController do
   alias Pleroma.Web.OAuth.MFAController
   alias Pleroma.Web.OAuth.MFAView
   alias Pleroma.Web.OAuth.OAuthView
+  alias Pleroma.Web.OAuth.ProviderState
   alias Pleroma.Web.OAuth.Scopes
   alias Pleroma.Web.OAuth.Token
   alias Pleroma.Web.OAuth.Token.Strategy.RefreshToken
@@ -27,7 +33,10 @@ defmodule Pleroma.Web.OAuth.OAuthController do
 
   require Logger
 
-  if Pleroma.Config.oauth_consumer_enabled?(), do: plug(Ueberauth)
+  if Pleroma.Config.oauth_consumer_enabled?(), do: plug(Pleroma.Web.Plugs.SafeUeberauth)
+
+  plug(:prevent_token_caching when action in [:token_exchange, :token_revoke])
+  plug(:protect_authorization_page when action in [:authorize, :create_authorization])
 
   plug(:fetch_session)
   plug(:fetch_flash)
@@ -51,9 +60,19 @@ defmodule Pleroma.Web.OAuth.OAuthController do
     if Params.truthy_param?(params["force_login"]) do
       do_authorize(conn, params)
     else
-      handle_existing_authorization(conn, params)
+      # A false flag must not bypass the current-token/client check below. The
+      # browser may hold a token belonging to a different application.
+      authorize(conn, Map.delete(params, "force_login"))
     end
   end
+
+  # An existing client token is not an authorization code and cannot satisfy
+  # PKCE. Keep the consent form and its original grant parameters in this flow.
+  def authorize(
+        %Plug.Conn{assigns: %{token: %Token{}}} = conn,
+        %{"response_type" => "code"} = params
+      ),
+      do: do_authorize(conn, params)
 
   # Note: the token is set in oauth_plug, but the token and client do not always go together.
   # For example, MastodonFE's token is set if user requests with another client,
@@ -65,13 +84,60 @@ defmodule Pleroma.Web.OAuth.OAuthController do
       ) do
     with %Token{} = t <- Repo.get_by(Token, token: token.token) |> Repo.preload(:app),
          ^client_id <- t.app.client_id do
-      handle_existing_authorization(conn, params)
+      scopes = Scopes.fetch_scopes(params, t.app.scopes)
+
+      if reauthentication_required?(conn, t.app, scopes, params),
+        do: do_authorize(conn, params),
+        else: handle_existing_authorization(conn, params)
     else
       _ -> do_authorize(conn, params)
     end
   end
 
   def authorize(%Plug.Conn{} = conn, params), do: do_authorize(conn, params)
+
+  defp protect_authorization_page(conn, _options) do
+    # Consent must not become frameable when an operator disables the general
+    # frontend security policy. Multiple CSP policies are enforced together;
+    # this additional policy preserves every existing script/media restriction.
+    conn
+    |> put_resp_header("x-frame-options", "DENY")
+    |> put_resp_header("cache-control", "private, no-store")
+    |> prepend_resp_headers([{"content-security-policy", "frame-ancestors 'none'"}])
+  end
+
+  defp authorization_user(conn, nil, _app, _scopes, _params),
+    do: Authenticator.get_user(conn)
+
+  defp authorization_user(conn, %User{} = user, app, scopes, params) do
+    if Map.has_key?(params, "password") or reauthentication_required?(conn, app, scopes, params),
+      do: Authenticator.get_user(conn),
+      else: {:ok, user}
+  end
+
+  defp reauthentication_required?(conn, app, scopes, params) do
+    # Token exchange can put API credentials in a signed browser cookie. That
+    # cookie is not proof of fresh, unrestricted account authentication. Reuse
+    # only current same-client authority; delegate real login to the configured
+    # authenticator rather than hard-coding local password verification.
+    Params.truthy_param?(params["force_login"]) or
+      case conn.assigns do
+        %{user: %User{id: user_id}, token: %Token{id: token_id}} ->
+          with %Token{user_id: ^user_id} = token <- Repo.get(Token, token_id),
+               false <- Token.is_expired?(token),
+               %App{id: app_id} <- app,
+               true <- token.app_id == app_id,
+               true <- is_list(scopes) and Enum.all?(scopes, &is_binary/1),
+               {:ok, _scopes} <- Scopes.validate(scopes, token.scopes) do
+            false
+          else
+            _ -> true
+          end
+
+        _ ->
+          false
+      end
+  end
 
   defp do_authorize(%Plug.Conn{} = conn, %{"client_id" => client_id} = params)
        when is_binary(client_id) do
@@ -93,10 +159,12 @@ defmodule Pleroma.Web.OAuth.OAuthController do
         scopes
       end
 
+    user = if reauthentication_required?(conn, app, scopes, params), do: nil, else: user
+
     # Note: `params` might differ from `conn.params`; use `@params` not `@conn.params` in template
     render(conn, Authenticator.auth_template(), %{
       user: user,
-      app: app && Map.delete(app, :client_secret),
+      app: app && Map.drop(app, [:client_secret, :issued_client_secret]),
       response_type: params["response_type"],
       client_id: params["client_id"],
       available_scopes: available_scopes,
@@ -133,7 +201,10 @@ defmodule Pleroma.Web.OAuth.OAuthController do
         default_redirect_uri(app)
       end
 
-    if redirect_uri in String.split(app.redirect_uris) do
+    # The legacy token shortcut puts a bearer token directly in the URL. Keep
+    # its redirect exact even though authorization-code callbacks may vary a
+    # native app's loopback listener port.
+    if redirect_uri in String.split(app.redirect_uris) and App.safe_redirect_uri?(redirect_uri) do
       redirect_uri = redirect_uri(conn, redirect_uri)
       url_params = %{access_token: token.token}
       url_params = Maps.put_if_present(url_params, :state, params["state"])
@@ -141,6 +212,7 @@ defmodule Pleroma.Web.OAuth.OAuthController do
       redirect(conn, external: url)
     else
       redirect_uri = registered_redirect_uri(conn, app)
+      redirect_uri = if App.safe_redirect_uri?(redirect_uri), do: redirect_uri, else: "/"
 
       conn
       |> put_flash(:error, dgettext("errors", "Unlisted redirect_uri."))
@@ -155,6 +227,9 @@ defmodule Pleroma.Web.OAuth.OAuthController do
   end
 
   def create_authorization(%Plug.Conn{} = conn, %{"authorization" => _} = params, opts) do
+    # A fresh login supersedes a previous external-link challenge in this browser.
+    conn = delete_session(conn, :oauth_registration_binding)
+
     with {:ok, auth, user} <- do_create_authorization(conn, params, opts[:user]),
          {:mfa_required, _, _, false} <- {:mfa_required, user, auth, MFA.require?(user)} do
       after_create_authorization(conn, auth, params)
@@ -179,7 +254,7 @@ defmodule Pleroma.Web.OAuth.OAuthController do
     app = Repo.preload(auth, :app).app
 
     # An extra safety measure before we redirect (also done in `do_create_authorization/2`)
-    if redirect_uri in String.split(app.redirect_uris) do
+    if App.redirect_uri_allowed?(app, redirect_uri) do
       redirect_uri = redirect_uri(conn, redirect_uri)
       url_params = %{code: auth.token}
       url_params = Maps.put_if_present(url_params, :state, auth_attrs["state"])
@@ -187,6 +262,7 @@ defmodule Pleroma.Web.OAuth.OAuthController do
       redirect(conn, external: url)
     else
       redirect_uri = registered_redirect_uri(conn, app)
+      redirect_uri = if App.safe_redirect_uri?(redirect_uri), do: redirect_uri, else: "/"
 
       conn
       |> put_flash(:error, dgettext("errors", "Unlisted redirect_uri."))
@@ -215,6 +291,19 @@ defmodule Pleroma.Web.OAuth.OAuthController do
        ) do
     conn
     |> put_flash(:error, dgettext("errors", "Your login is missing a confirmed e-mail address"))
+    |> put_status(:forbidden)
+    |> authorize(params)
+  end
+
+  defp handle_create_authorization_error(
+         %Plug.Conn{} = conn,
+         {:account_status, :approval_pending},
+         %{"authorization" => _} = params
+       ) do
+    # External registration can succeed before moderation allows a grant.
+    # Keep that distinction visible rather than reporting invalid credentials.
+    conn
+    |> put_flash(:error, dgettext("errors", "Your account is awaiting approval"))
     |> put_status(:forbidden)
     |> authorize(params)
   end
@@ -266,7 +355,8 @@ defmodule Pleroma.Web.OAuth.OAuthController do
         %Plug.Conn{} = conn,
         %{"grant_type" => "refresh_token", "refresh_token" => token} = _params
       ) do
-    with {:ok, app} <- Token.Utils.fetch_app(conn),
+    with true <- Token.Utils.valid_token_value?(token),
+         {:ok, app} <- Token.Utils.fetch_app(conn),
          {:ok, %{user: user} = token} <- Token.get_by_refresh_token(app, token),
          {:ok, token} <- RefreshToken.grant(token) do
       after_token_exchange(conn, %{user: user, token: token})
@@ -277,7 +367,7 @@ defmodule Pleroma.Web.OAuth.OAuthController do
 
   def token_exchange(%Plug.Conn{} = conn, %{"grant_type" => "authorization_code"} = params) do
     with {:ok, app} <- Token.Utils.fetch_app(conn),
-         fixed_token = Token.Utils.fix_padding(params["code"]),
+         fixed_token when is_binary(fixed_token) <- Token.Utils.fix_padding(params["code"]),
          {:ok, auth} <- Authorization.get_by_token(app, fixed_token),
          %User{} = user <- User.get_cached_by_id(auth.user_id),
          {:ok, token} <- Token.exchange_token(app, auth, params) do
@@ -333,6 +423,7 @@ defmodule Pleroma.Web.OAuth.OAuthController do
     App.maybe_update_owner(token)
 
     conn
+    |> prevent_token_caching([])
     |> AuthHelper.put_session_token(token.token)
     |> json(OAuthView.render("token.json", view_params))
   end
@@ -391,7 +482,8 @@ defmodule Pleroma.Web.OAuth.OAuthController do
   end
 
   def token_revoke(%Plug.Conn{} = conn, %{"token" => token}) do
-    with {:ok, %Token{} = oauth_token} <- Token.get_by_token(token),
+    with true <- Token.Utils.valid_token_value?(token),
+         {:ok, %Token{} = oauth_token} <- Token.get_by_token(token),
          {:ok, oauth_token} <- RevokeToken.revoke(oauth_token) do
       conn =
         with session_token = AuthHelper.get_session_token(conn),
@@ -412,6 +504,14 @@ defmodule Pleroma.Web.OAuth.OAuthController do
   def token_revoke(%Plug.Conn{} = conn, params), do: bad_request(conn, params)
 
   # Response for bad request
+  defp prevent_token_caching(conn, _options) do
+    # RFC 6749 forbids reusable token responses in browser and proxy caches.
+    # Include error and revocation responses in the same policy.
+    conn
+    |> put_resp_header("cache-control", "no-store")
+    |> put_resp_header("pragma", "no-cache")
+  end
+
   defp bad_request(%Plug.Conn{} = conn, _) do
     render_error(conn, :bad_request, "Bad request")
   end
@@ -420,25 +520,25 @@ defmodule Pleroma.Web.OAuth.OAuthController do
   def prepare_request(%Plug.Conn{} = conn, %{
         "provider" => provider,
         "authorization" => auth_attrs
-      }) do
-    scope =
-      auth_attrs
-      |> Scopes.fetch_scopes([])
-      |> Scopes.to_string()
+      })
+      when is_binary(provider) do
+    with true <-
+           byte_size(provider) in 1..128 and String.valid?(provider) and
+             Regex.match?(~r/\A[a-zA-Z0-9_-]+\z/, provider),
+         {:ok, params} <- ProviderState.prepare(auth_attrs) do
+      redirect(conn, to: Routes.o_auth_path(conn, :request, provider, params))
+    else
+      _ -> bad_request(conn, %{})
+    end
+  end
 
-    state =
-      auth_attrs
-      |> Map.delete("scopes")
-      |> Map.put("scope", scope)
-      |> Jason.encode!()
+  def prepare_request(%Plug.Conn{} = conn, _params), do: bad_request(conn, %{})
 
-    params =
-      auth_attrs
-      |> Map.drop(~w(scope scopes client_id redirect_uri))
-      |> Map.put("state", state)
-
-    # Handing the request to Ueberauth
-    redirect(conn, to: Routes.o_auth_path(conn, :request, provider, params))
+  def request(%Plug.Conn{assigns: %{ueberauth_failure: _failure}} = conn, params) do
+    case ProviderState.decode(params) do
+      {:ok, safe_params} -> provider_failure(conn, safe_params, :provider_rejected)
+      _ -> provider_failure(conn, %{}, :invalid_callback_state)
+    end
   end
 
   def request(%Plug.Conn{} = conn, params) do
@@ -456,22 +556,32 @@ defmodule Pleroma.Web.OAuth.OAuthController do
     |> redirect(to: "/")
   end
 
-  def callback(%Plug.Conn{assigns: %{ueberauth_failure: failure}} = conn, params) do
-    params = callback_params(params)
-    messages = for e <- Map.get(failure, :errors, []), do: e.message
-    message = Enum.join(messages, "; ")
+  def callback(%Plug.Conn{} = conn, params) do
+    case ProviderState.callback_parameters(params, conn.assigns[:oauth_provider_context]) do
+      {:ok, safe_params} -> complete_callback(conn, safe_params)
+      _ -> provider_failure(conn, %{}, :invalid_callback_state)
+    end
+  end
+
+  defp provider_failure(conn, params, reason) do
+    # Strategy failures can carry token-endpoint bodies, URLs or credentials.
+    # Treat them as opaque: neither a browser flash nor a log is an appropriate
+    # destination for provider-supplied diagnostic text.
+    Logger.warning("OAuth provider authentication failed: #{reason}")
 
     conn
     |> put_flash(
       :error,
-      dgettext("errors", "Failed to authenticate: %{message}.", message: message)
+      dgettext("errors", "Failed to authenticate with the external provider.")
     )
     |> redirect(external: callback_redirect_uri(conn, params))
   end
 
-  def callback(%Plug.Conn{} = conn, params) do
-    params = callback_params(params)
+  defp complete_callback(%Plug.Conn{assigns: %{ueberauth_failure: _failure}} = conn, params) do
+    provider_failure(conn, params, :provider_rejected)
+  end
 
+  defp complete_callback(%Plug.Conn{} = conn, params) do
     with {:ok, registration} <- Authenticator.get_registration(conn) do
       auth_attrs = Map.take(params, ~w(client_id redirect_uri scope scopes state))
 
@@ -492,7 +602,9 @@ defmodule Pleroma.Web.OAuth.OAuthController do
       end
     else
       error ->
-        Logger.debug(inspect(["OAUTH_ERROR", error, conn.assigns]))
+        # Provider assigns and registration changesets can contain bearer
+        # credentials. Keep the failure visible without inspecting either.
+        Logger.warning("OAuth provider account setup failed: #{registration_error_kind(error)}")
 
         conn
         |> put_flash(:error, dgettext("errors", "Failed to set up user account."))
@@ -500,14 +612,13 @@ defmodule Pleroma.Web.OAuth.OAuthController do
     end
   end
 
-  defp callback_params(%{"state" => state} = params) do
-    case Jason.decode(state) do
-      {:ok, decoded_state} when is_map(decoded_state) -> Map.merge(params, decoded_state)
-      _ -> params
-    end
-  end
+  defp registration_error_kind({:error, reason})
+       when reason in [:missing_uid, :missing_credentials],
+       do: reason
 
-  defp callback_params(params), do: params
+  defp registration_error_kind({:error, %Ecto.Changeset{}}), do: :invalid_registration
+  defp registration_error_kind({:error, _reason}), do: :registration_failed
+  defp registration_error_kind(_error), do: :unexpected_result
 
   # OAuth provider state is supplied by the browser and is not trustworthy
   # until the callback ties it back to an application's registered URI list.
@@ -517,7 +628,7 @@ defmodule Pleroma.Web.OAuth.OAuthController do
        })
        when is_binary(client_id) and is_binary(requested_redirect_uri) do
     with %App{} = app <- Repo.get_by(App, client_id: client_id),
-         true <- requested_redirect_uri in String.split(app.redirect_uris) do
+         true <- App.redirect_uri_allowed?(app, requested_redirect_uri) do
       redirect_uri(conn, requested_redirect_uri)
     else
       _ -> "/"
@@ -542,11 +653,35 @@ defmodule Pleroma.Web.OAuth.OAuthController do
          %Registration{} = registration <- Repo.get(Registration, registration_id),
          {_, {:ok, auth, _user}} <-
            {:create_authorization, do_create_authorization(conn, params)},
-         %User{} = user <- Repo.preload(auth, :user).user,
-         {:ok, _updated_registration} <- Registration.bind_to_user(registration, user) do
-      conn
-      |> put_session_registration_id(nil)
-      |> after_create_authorization(auth, params)
+         %User{} = user <- Repo.preload(auth, :user).user do
+      if MFA.require?(user) do
+        # The signed browser session carries only identifiers. A second factor
+        # must authorize this exact account/grant before the identity is bound.
+        conn
+        |> put_session(:oauth_registration_binding, %{
+          "registration_id" => registration.id,
+          "user_id" => user.id,
+          "authorization_id" => auth.id
+        })
+        |> handle_create_authorization_error({:mfa_required, user, auth, true}, params)
+      else
+        case Registration.bind_if_unbound(registration, user) do
+          {:ok, _} ->
+            conn
+            |> delete_session(:oauth_registration_binding)
+            |> put_session_registration_id(nil)
+            |> after_create_authorization(auth, params)
+
+          {:error, _} ->
+            conn
+            |> put_status(:forbidden)
+            |> put_flash(
+              :error,
+              dgettext("errors", "This external identity cannot be linked to this account.")
+            )
+            |> registration_details(params)
+        end
+      end
     else
       {:create_authorization, error} ->
         {:register, handle_create_authorization_error(conn, error, params)}
@@ -591,6 +726,47 @@ defmodule Pleroma.Web.OAuth.OAuthController do
     end
   end
 
+  @doc "Checks that an MFA continuation belongs to the original browser identity-link request."
+  def validate_registration_binding(conn, user, auth) do
+    user_id = user.id
+    authorization_id = auth.id
+
+    case get_session(conn, :oauth_registration_binding) do
+      nil ->
+        :ok
+
+      %{"registration_id" => id, "user_id" => ^user_id, "authorization_id" => ^authorization_id}
+      when is_binary(id) ->
+        if get_session_registration_id(conn) == id and auth.user_id == user_id,
+          do: :ok,
+          else: {:error, :registration_mfa_mismatch}
+
+      _ ->
+        {:error, :registration_mfa_mismatch}
+    end
+  end
+
+  @doc "Completes a matching identity link only after the MFA controller verifies the challenge."
+  def complete_registration_binding(conn, user, auth) do
+    with :ok <- validate_registration_binding(conn, user, auth) do
+      case get_session(conn, :oauth_registration_binding) do
+        nil ->
+          {:ok, conn}
+
+        %{"registration_id" => id} ->
+          with %Registration{} = registration <- Repo.get(Registration, id),
+               {:ok, _} <- Registration.bind_if_unbound(registration, user) do
+            {:ok,
+             conn
+             |> delete_session(:oauth_registration_binding)
+             |> put_session_registration_id(nil)}
+          else
+            _ -> {:error, :registration_binding_failed}
+          end
+      end
+    end
+  end
+
   defp do_create_authorization(conn, auth_attrs, user \\ nil)
 
   defp do_create_authorization(
@@ -603,12 +779,14 @@ defmodule Pleroma.Web.OAuth.OAuthController do
              } = auth_attrs
          },
          user
-       ) do
-    with {_, {:ok, %User{} = user}} <-
-           {:get_user, (user && {:ok, user}) || Authenticator.get_user(conn)},
-         %App{} = app <- Repo.get_by(App, client_id: client_id),
-         true <- redirect_uri in String.split(app.redirect_uris),
+       )
+       when is_binary(client_id) and is_binary(redirect_uri) do
+    with %App{} = app <- Repo.get_by(App, client_id: client_id),
+         true <- App.redirect_uri_allowed?(app, redirect_uri),
          requested_scopes <- Scopes.fetch_scopes(auth_attrs, app.scopes),
+         true <- Enum.all?(requested_scopes, &is_binary/1),
+         {_, {:ok, %User{} = user}} <-
+           {:get_user, authorization_user(conn, user, app, requested_scopes, auth_attrs)},
          authorization_attrs <-
            Map.take(auth_attrs, ["redirect_uri", "code_challenge", "code_challenge_method"]),
          {:ok, auth} <-
@@ -617,6 +795,9 @@ defmodule Pleroma.Web.OAuth.OAuthController do
     end
   end
 
+  defp do_create_authorization(%Plug.Conn{}, _auth_attrs, _user),
+    do: {:error, :invalid_request}
+
   defp do_create_authorization(%User{} = user, %App{} = app, requested_scopes) do
     do_create_authorization(user, app, requested_scopes, %{})
   end
@@ -624,7 +805,8 @@ defmodule Pleroma.Web.OAuth.OAuthController do
   defp do_create_authorization(%User{} = user, %App{} = app, requested_scopes, attrs)
        when is_list(requested_scopes) do
     with {:account_status, :active} <- {:account_status, User.account_status(user)},
-         {:ok, scopes} <- validate_scopes(app, requested_scopes),
+         {:ok, app_scopes} <- validate_scopes(app, requested_scopes),
+         {:ok, scopes} <- Scopes.validate_user_scopes(user, app_scopes),
          {:ok, auth} <- Authorization.create_authorization(app, user, scopes, attrs) do
       {:ok, auth}
     end
@@ -678,3 +860,7 @@ defmodule Pleroma.Web.OAuth.OAuthController do
     render_error(conn, :bad_request, "Invalid credentials")
   end
 end
+
+# end of o_auth_controller.ex
+
+# end of o_auth/o_auth_controller.ex

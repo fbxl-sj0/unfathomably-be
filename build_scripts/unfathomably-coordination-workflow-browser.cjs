@@ -36,6 +36,10 @@ const platform = process.env.COORDINATION_PLATFORM || 'mutual-aid';
 const action = process.env.COORDINATION_ACTION || 'interact';
 const statusId = process.env.COORDINATION_STATUS_ID;
 const title = process.env.COORDINATION_TITLE;
+// Catalogue labels may be generated after search. A summary-only peer
+// object needs its indexed, authored text for the query.
+const searchQuery = process.env.COORDINATION_SEARCH_QUERY || title;
+const summaryOnlyRecord = Boolean(process.env.COORDINATION_SEARCH_QUERY);
 const summaryText = process.env.COORDINATION_SUMMARY_TEXT;
 const role = process.env.COORDINATION_ROLE;
 const saveLabel = process.env.COORDINATION_SAVE_LABEL;
@@ -64,6 +68,48 @@ const asJson = async (response) => {
 };
 
 const responsePath = (response) => new URL(response.url()).pathname;
+
+// Hydrated discovery items use the normal post renderer. Their catalogue
+// article is intentionally collapsed, so it is not the primary result.
+const coordinationSearchResult = (page, id, text) => page
+  .locator('#worlds-search [data-testid="status"]')
+  .filter({ has: page.locator(`[data-id=${JSON.stringify(String(id))}]`), hasText: text || undefined })
+  .first();
+
+const openCoordinationDetails = async (card, audit) => {
+  // A submitted search replaces its previous results. Do not treat a result
+  // that has not arrived yet as an article with no disclosure controls.
+  await card.waitFor({ state: 'attached', timeout: 90000 });
+  const details = card.locator('xpath=ancestor::details[1]');
+  if (await details.count() && !await details.evaluate(element => element.open)) {
+    const summary = details.locator(':scope > summary');
+    await audit.requireVisibleControl('Offer and request details', summary);
+    await summary.click();
+  }
+};
+
+const participantConfirmation = (label) => {
+  if (label === 'I can help') return 'Private help offer created.';
+  if (label === 'Request this') return 'Private request created.';
+  return 'Private response created.';
+};
+
+const requirePrivateResponse = (status) => {
+  if (!status?.id || !status.uri || status.visibility !== 'direct') {
+    throw new Error('The coordination response was not returned as a direct status');
+  }
+  return status;
+};
+
+const conversationTarget = (href, currentUrl) => {
+  if (!href) throw new Error('The private conversation link has no destination');
+  const current = new URL(currentUrl);
+  const target = new URL(href, current);
+  if (target.origin !== current.origin || target.href === current.href) {
+    throw new Error('The private conversation link did not select a new local conversation');
+  }
+  return target.href;
+};
 
 const fetchAuthoredStatusIds = async (accountId) => {
   const response = await fetch(
@@ -272,6 +318,15 @@ const main = async () => {
       });
       await page.getByText(title, { exact: true }).first().waitFor({ timeout: 60000 });
 
+      // Imported Proposals can carry a content warning. Use the same
+      // visible reveal button as a participant before testing their action.
+      const showContent = page.getByTestId('sensitive-overlay')
+        .getByRole('button', { name: 'Show Content', exact: true });
+      if (await showContent.isVisible()) {
+        await showContent.click();
+        await showContent.waitFor({ state: 'hidden' });
+      }
+
       const participantAction = page.getByRole('button', { name: commitmentLabel, exact: true });
       await audit.requireVisibleControl(commitmentLabel, participantAction);
       await audit.requireNaturalInstrument('coordination participant action', participantAction);
@@ -293,15 +348,13 @@ const main = async () => {
         throw new Error(`Sending the coordination response returned HTTP ${createResponse.status()}`);
       }
 
-      const createdStatus = await asJson(createResponse);
-      if (!createdStatus.id || !createdStatus.uri || createdStatus.visibility !== 'direct') {
-        throw new Error('The coordination response was not returned as a direct status');
-      }
+      const createdStatus = requirePrivateResponse(await asJson(createResponse));
 
-      const successText = commitmentLabel === 'I can help'
-        ? 'Offer sent privately to the organizer.'
-        : 'Request sent privately to the organizer.';
+      const successText = participantConfirmation(commitmentLabel);
       await page.getByText(successText, { exact: true }).waitFor({ timeout: 30000 });
+      const conversation = page.getByRole('link', { name: 'View conversation', exact: true });
+      await audit.requireVisibleControl('Open the private coordination conversation', conversation);
+      const target = conversationTarget(await conversation.getAttribute('href'), page.url());
       await audit.requireStreamUpdate(streamCheckpoint, 'private coordination response');
 
       const authoredStatusIdsAfterCommitment = await fetchAuthoredStatusIds(account.id);
@@ -319,6 +372,11 @@ const main = async () => {
         throw new Error('The private coordination response leaked into the public timeline');
       }
 
+      await Promise.all([
+        page.waitForURL(target, { timeout: 30000 }),
+        conversation.click(),
+      ]);
+      await page.getByText(commitmentNote, { exact: false }).first().waitFor({ timeout: 30000 });
       await audit.directPass('respond-to-coordination-item-with-natural-action');
       audit.finish(['respond-to-coordination-item-with-natural-action']);
       process.stdout.write(JSON.stringify({
@@ -516,16 +574,17 @@ const main = async () => {
     await page.goto(`${site}/worlds/coordination?view=search`, { waitUntil: 'domcontentloaded', timeout: 60000 });
     const primarySearch = page.getByLabel('Search this world');
     await audit.requireVisibleControl('Search this world', primarySearch);
-    await primarySearch.fill(title);
+    await primarySearch.fill(searchQuery);
     const primarySearchForm = primarySearch.locator('xpath=ancestor::form[1]');
     const primarySubmit = primarySearchForm.getByRole('button', { name: 'Search', exact: true });
     await audit.requireVisibleControl('Search this world', primarySubmit);
     await primarySubmit.click();
 
-    const primaryCard = page.locator('#worlds-search article').filter({ hasText: title }).first();
+    const primaryCard = coordinationSearchResult(page, statusId, summaryOnlyRecord ? undefined : title);
     await primaryCard.waitFor({ timeout: 90000 });
-    await primaryCard.getByText(title, { exact: true }).first().waitFor({ timeout: 30000 });
-    const localHandoff = primaryCard.getByRole('link', { name: 'View here', exact: true });
+    const renderedHeading = summaryOnlyRecord ? summaryText : title;
+    await primaryCard.getByText(renderedHeading, { exact: true }).first().waitFor({ timeout: 30000 });
+    const localHandoff = primaryCard.locator('[role="link"]').first();
     await audit.requireVisibleControl('Open coordination result locally', localHandoff);
     audit.pass('discover-offer-or-request');
 
@@ -535,17 +594,33 @@ const main = async () => {
     const search = page.getByLabel('Search coordination records');
     await audit.requireVisibleControl('Search offers and requests', search);
     const coordinationPanel = search.locator('xpath=ancestor::section[1]');
-    await search.fill(title);
+    await search.fill(searchQuery);
     const submit = page.getByRole('button', { name: 'Search local records' });
     await audit.requireVisibleControl('Search offers and requests', submit);
+    const localSearchResponsePromise = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return response.request().method() === 'GET'
+        && url.pathname === '/api/v1/discovery/native'
+        && url.searchParams.get('family') === 'coordination'
+        && url.searchParams.get('q') === searchQuery;
+    }, { timeout: 60000 });
     await submit.click();
+    const localSearchResponse = await localSearchResponsePromise;
+    if (!localSearchResponse.ok()) {
+      throw new Error(`Searching coordination records returned HTTP ${localSearchResponse.status()}`);
+    }
+    const localSearchFailure = await localSearchResponse.finished();
+    if (localSearchFailure) throw localSearchFailure;
 
     const card = coordinationPanel.locator('article').filter({ hasText: title }).filter({ hasText: summaryText }).first();
+    await openCoordinationDetails(card, audit);
     await card.waitFor({ timeout: 90000 });
     await card.getByText(title, { exact: true }).first().waitFor({ timeout: 30000 });
     await card.getByText(summaryText, { exact: false }).first().waitFor({ timeout: 30000 });
     await card.getByText(role, { exact: true }).first().waitFor({ timeout: 30000 });
-    const protocolJargon = card.getByText(/ValueFlows|ActivityPub URL|actor URI/i);
+    // A source hostname such as bonfire-valueflows-ref.example.com is
+    // provenance. Match protocol vocabulary as standalone display text.
+    const protocolJargon = card.getByText(/(?<![\w.-])ValueFlows(?![\w.-])|ActivityPub URL|actor URI/i);
     const jargonCount = await protocolJargon.count();
 
     for (let index = 0; index < jargonCount; index += 1) {
@@ -583,7 +658,7 @@ const main = async () => {
       discuss.click(),
     ]);
     await page.getByText('Post Details', { exact: true }).first().waitFor({ timeout: 60000 });
-    await page.getByText(title, { exact: true }).first().waitFor({ timeout: 60000 });
+    await page.getByText(renderedHeading, { exact: true }).first().waitFor({ timeout: 60000 });
     const reply = page.getByRole('button', { name: 'Reply' }).first();
     await audit.requireVisibleControl('Reply about this offer or request', reply);
     await reply.click();
@@ -647,9 +722,15 @@ const main = async () => {
   }
 };
 
-main().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
+module.exports = { participantConfirmation, requirePrivateResponse, conversationTarget };
+
+Object.assign(module.exports, { coordinationSearchResult, openCoordinationDetails });
+
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
 
 /* end of unfathomably-coordination-workflow-browser.cjs */

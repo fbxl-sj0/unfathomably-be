@@ -1,6 +1,8 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: app_view.ex. Renders OAuth app metadata and newly issued credentials.
+# OAuth app storage and authentication are owned by the OAuth modules.
 
 defmodule Pleroma.Web.MastodonAPI.AppView do
   use Pleroma.Web, :view
@@ -27,10 +29,10 @@ defmodule Pleroma.Web.MastodonAPI.AppView do
       id: app.id |> to_string,
       name: app.client_name,
       client_id: app.client_id,
-      client_secret: app.client_secret,
       redirect_uri: app.redirect_uris,
       website: app.website
     }
+    |> Pleroma.Maps.put_if_present(:client_secret, App.client_secret_for_response(app))
     |> with_vapid_key()
   end
 
@@ -48,3 +50,5 @@ defmodule Pleroma.Web.MastodonAPI.AppView do
     Pleroma.Maps.put_if_present(data, "vapid_key", vapid_key)
   end
 end
+
+# end of app_view.ex

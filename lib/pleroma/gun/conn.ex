@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: conn.ex
+# Purpose: Open verified direct and proxied outbound Gun connections.
+# Responsibilities: Destination pinning, TLS policy and tunnel negotiation.
+# This file does not own request bodies, connection pooling or redirect policy.
+
 defmodule Pleroma.Gun.Conn do
   alias Pleroma.Gun
   alias Pleroma.HTTP.PublicAddress
@@ -15,7 +20,9 @@ defmodule Pleroma.Gun.Conn do
       opts
       |> Enum.into(%{})
       |> Map.put_new(:connect_timeout, pool_opts[:connect_timeout] || 5_000)
-      |> Map.put_new(:supervise, false)
+      # Gun.close/1 terminates supervisor-owned connections. Supervision also
+      # keeps a failed DNS attempt from killing this worker before a retry.
+      |> Map.put_new(:supervise, true)
       |> maybe_add_tls_opts(uri)
 
     with {:ok, opts} <- pin_public_destination(uri, opts) do
@@ -26,32 +33,33 @@ defmodule Pleroma.Gun.Conn do
   defp maybe_add_tls_opts(opts, %URI{scheme: "http"}), do: opts
 
   defp maybe_add_tls_opts(opts, %URI{scheme: "https"} = uri) do
-    tls_opts = [
-      verify: :verify_peer,
-      cacertfile: ca_store_file_path(),
-      depth: 20,
-      reuse_sessions: false,
-      log_level: :warning,
-      customize_hostname_check: [match_fun: :public_key.pkix_verify_hostname_match_fun(:https)]
-    ]
+    configured_tls_opts = Map.get(opts, :tls_opts, [])
+
+    unless Keyword.keyword?(configured_tls_opts) do
+      raise ArgumentError, "Gun TLS options must be a keyword list"
+    end
 
     tls_opts =
-      if Keyword.keyword?(opts[:tls_opts]) do
-        opts[:tls_opts]
-        |> Keyword.merge(tls_opts)
-        |> Keyword.put(:server_name_indication, String.to_charlist(uri.host))
-      else
-        Keyword.put(tls_opts, :server_name_indication, String.to_charlist(uri.host))
-      end
+      configured_tls_opts
+      |> Pleroma.HTTP.TLS.ssl_options()
+      |> Keyword.put(:depth, 20)
+      |> Keyword.put(:reuse_sessions, false)
+      |> Keyword.put(:log_level, :warning)
+      |> Keyword.put(
+        :customize_hostname_check,
+        match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
+      )
+      |> Keyword.put(:server_name_indication, String.to_charlist(uri.host))
 
     Map.put(opts, :tls_opts, tls_opts)
   end
 
-  defp ca_store_file_path do
-    case System.get_env("SSL_CERT_FILE") do
-      path when is_binary(path) and path != "" -> path
-      _ -> CAStore.file_path()
-    end
+  # Absolute-form HTTP requests let a forward proxy resolve the hostname a
+  # second time. Tunnel protected HTTP to the validated numeric destination,
+  # as HTTPS already does, so rebinding cannot discard our address decision.
+  # The request middleware keeps the original Host inside this TCP tunnel.
+  defp do_open(%URI{scheme: "http"} = uri, %{public_only: true, proxy: {_, _}} = opts) do
+    open_proxy_tunnel(uri, opts)
   end
 
   defp do_open(%URI{scheme: "http"} = uri, %{proxy: {proxy_host, proxy_port}} = opts) do
@@ -69,27 +77,8 @@ defmodule Pleroma.Gun.Conn do
     end
   end
 
-  defp do_open(uri, %{proxy: {proxy_host, proxy_port}} = opts) do
-    connect_opts =
-      uri
-      |> destination_opts(opts)
-      |> add_http2_opts(uri.scheme, Map.get(opts, :tls_opts, []))
-      |> add_proxy_auth(opts)
-
-    with open_opts <- proxy_open_opts(opts),
-         {:ok, conn} <- Gun.open(proxy_host, proxy_port, open_opts),
-         {:ok, _proxy_protocol} <- await_up(conn, opts[:connect_timeout]) do
-      conn
-      |> Gun.connect(connect_opts)
-      |> await_proxy_connect(conn, opts[:connect_timeout])
-    else
-      error ->
-        Logger.warning(
-          "Opening proxied connection to #{compose_uri_log(uri)} failed with error #{inspect(error)}"
-        )
-
-        error
-    end
+  defp do_open(uri, %{proxy: {_, _}} = opts) do
+    open_proxy_tunnel(uri, opts)
   end
 
   defp do_open(_uri, %{proxy: {:socks4, _proxy_host, _proxy_port}}) do
@@ -133,8 +122,7 @@ defmodule Pleroma.Gun.Conn do
       |> Map.drop([:public_only, :resolved_address])
       |> Map.put(:transport, transport(uri.scheme))
 
-    with {:ok, conn} <- Gun.open(host, port, opts),
-         {:ok, protocol} <- await_up(conn, opts[:connect_timeout]) do
+    with {:ok, conn, protocol} <- open_direct(host, port, opts) do
       {:ok, conn, protocol, nil}
     else
       error ->
@@ -146,22 +134,114 @@ defmodule Pleroma.Gun.Conn do
     end
   end
 
+  defp open_direct(host, port, opts) do
+    result =
+      with {:ok, conn} <- Gun.open(host, port, opts),
+           {:ok, protocol} <- await_up(conn, opts[:connect_timeout]) do
+        {:ok, conn, protocol}
+      end
+
+    case ipv6_fallback(result, host, opts) do
+      {:ok, fallback_opts} -> open_direct(host, port, fallback_opts)
+      :error -> result
+    end
+  end
+
+  # Gun's default TCP options, copied here so a family retry preserves them.
+  @default_tcp_opts [send_timeout: 15_000, send_timeout_close: true]
+
+  defp ipv6_fallback({:error, {:down, {:shutdown, :nxdomain}}}, host, %{supervise: true} = opts)
+       when is_list(host) do
+    tcp_opts = Map.get(opts, :tcp_opts, @default_tcp_opts)
+
+    if is_list(tcp_opts) and not Enum.any?(tcp_opts, &(&1 in [:inet, :inet6])) do
+      {:ok, Map.put(opts, :tcp_opts, [:inet6 | tcp_opts])}
+    else
+      :error
+    end
+  end
+
+  defp ipv6_fallback(_result, _host, _opts), do: :error
+
+  defp open_proxy_tunnel(uri, %{proxy: {proxy_host, proxy_port}} = opts) do
+    connect_opts =
+      uri
+      |> destination_opts(opts)
+      |> Map.update!(:host, &connect_host/1)
+      |> Map.put(:transport, transport(uri.scheme))
+      |> add_http2_opts(uri.scheme, Map.get(opts, :tls_opts, []))
+      |> add_proxy_auth(opts)
+
+    # Gun's CONNECT hop uses HTTP/1.1 independently of the origin protocol.
+    # A proxy that refuses this destination must fail closed: falling back to
+    # an absolute-form hostname request would restore the rebinding window.
+    with open_opts <- opts |> proxy_open_opts() |> Map.put(:protocols, [:http]),
+         {:ok, conn} <- Gun.open(proxy_host, proxy_port, open_opts),
+         {:ok, _proxy_protocol} <- await_up(conn, opts[:connect_timeout]) do
+      conn
+      |> Gun.connect(connect_opts)
+      |> await_proxy_connect(conn, opts[:connect_timeout])
+    else
+      error ->
+        Logger.warning(
+          "Opening proxied connection to #{compose_uri_log(uri)} failed with error #{inspect(error)}"
+        )
+
+        error
+    end
+  end
+
+  # Gun serializes tuple destinations without IPv6 authority brackets. Format
+  # only the CONNECT host here; direct and SOCKS destinations must remain IP
+  # tuples so neither route starts another DNS lookup. TLS still uses the
+  # original URI hostname through the verified SNI options above.
+  defp connect_host(address) when is_tuple(address) and tuple_size(address) == 8 do
+    ~c"[" ++ :inet.ntoa(address) ++ ~c"]"
+  end
+
+  defp connect_host(host), do: host
+
   defp destination_opts(%URI{host: host, port: port}, opts) do
     host = Map.get(opts, :resolved_address, Pleroma.HTTP.AdapterHelper.parse_host(host))
-    %{host: host, port: port}
+
+    # Gun accepts protocol tuples containing per-protocol settings. Keep them
+    # intact rather than silently reverting a tunnel to its HTTP/2 defaults.
+    opts
+    |> Map.take([:protocols])
+    |> Map.merge(%{host: host, port: port})
   end
 
   defp pin_public_destination(%URI{host: host}, %{public_only: true} = opts) do
     if PublicAddress.onion_host?(host) and onion_proxy?(opts) do
       {:ok, opts}
     else
-      with {:ok, address} <- PublicAddress.resolve_public_address(host) do
+      with {:ok, address} <-
+             PublicAddress.resolve_public_address(host, destination_address_family(opts)) do
         {:ok, Map.put(opts, :resolved_address, address)}
       end
     end
   end
 
   defp pin_public_destination(_uri, opts), do: {:ok, opts}
+
+  # TCP options select the immediate socket's family. A proxy's socket family
+  # must not constrain the independently resolved destination of its tunnel.
+  defp destination_address_family(%{proxy: proxy}) when not is_nil(proxy), do: :any
+
+  defp destination_address_family(opts) do
+    families =
+      opts
+      |> Map.get(:tcp_opts, [])
+      |> List.wrap()
+      |> Enum.filter(&(&1 in [:inet, :inet6]))
+      |> Enum.uniq()
+
+    case families do
+      [] -> :any
+      [family] -> family
+      _ -> :invalid
+    end
+  end
 
   defp onion_proxy?(%{proxy: {proxy_type, proxy_host, _port}})
        when proxy_type in [:socks, :socks5] and proxy_host in [{127, 0, 0, 1}, "127.0.0.1"],
@@ -170,7 +250,10 @@ defmodule Pleroma.Gun.Conn do
   defp onion_proxy?(_opts), do: false
 
   defp add_http2_opts(opts, "https", tls_opts) do
-    Map.merge(opts, %{protocols: [:http2, :http], transport: :tls, tls_opts: tls_opts})
+    opts
+    |> Map.put_new(:protocols, [:http2, :http])
+    |> Map.put(:transport, :tls)
+    |> Map.put(:tls_opts, tls_opts)
   end
 
   defp add_http2_opts(opts, _, _), do: opts
@@ -265,3 +348,5 @@ defmodule Pleroma.Gun.Conn do
     "#{scheme}://#{host}#{path}"
   end
 end
+
+# end of conn.ex

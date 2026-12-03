@@ -1,6 +1,8 @@
 # Pleroma: A lightweight social networking server
 # Copyright Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: event_controller.ex. Authorizes event APIs and calendar downloads.
+# Does not encode calendar properties or bypass event visibility checks.
 
 defmodule Pleroma.Web.PleromaAPI.EventController do
   use Pleroma.Web, :controller
@@ -16,6 +18,7 @@ defmodule Pleroma.Web.PleromaAPI.EventController do
   alias Pleroma.Web.ActivityPub.ActivityPub
   alias Pleroma.Web.ActivityPub.Visibility
   alias Pleroma.Web.CommonAPI
+  alias Pleroma.Web.GeospatialLookup
   alias Pleroma.Web.MastodonAPI.AccountView
   alias Pleroma.Web.MastodonAPI.StatusView
   alias Pleroma.Web.PleromaAPI.EventView
@@ -93,7 +96,7 @@ defmodule Pleroma.Web.PleromaAPI.EventController do
       params
       |> Map.put(:status, Map.get(params, :status, ""))
 
-    with location <- get_location(params),
+    with {:ok, location} <- get_location(params),
          {:ok, activity} <- CommonAPI.event(user, params, location) do
       conn
       |> put_view(StatusView)
@@ -103,6 +106,9 @@ defmodule Pleroma.Web.PleromaAPI.EventController do
         as: :activity
       )
     else
+      {:error, {:location_lookup, reason}} ->
+        location_lookup_error(conn, reason)
+
       {:error, {:reject, message}} ->
         conn
         |> put_status(:unprocessable_entity)
@@ -120,10 +126,11 @@ defmodule Pleroma.Web.PleromaAPI.EventController do
     with {_, %Activity{}} = {_, activity} <- {:activity, Activity.get_by_id_with_object(id)},
          {_, true} <- {:visible, Visibility.visible_for_user?(activity, user)},
          {_, true} <- {:is_create, activity.data["type"] == "Create"},
+         {_, true} <- {:is_event, activity.object.data["type"] == "Event"},
          actor <- Activity.user_actor(activity),
          {_, true} <- {:own_status, actor.id == user.id},
          changes <- body_params |> Map.put(:generator, conn.assigns.application),
-         location <- get_location(body_params),
+         {:ok, location} <- get_location(body_params),
          {_, {:ok, _update_activity}} <-
            {:pipeline, CommonAPI.update_event(user, activity, changes, location)},
          {_, %Activity{}} = {_, activity} <- {:refetched, Activity.get_by_id_with_object(id)} do
@@ -136,19 +143,49 @@ defmodule Pleroma.Web.PleromaAPI.EventController do
         with_muted: Map.get(params, :with_muted, false)
       )
     else
-      {:own_status, _} -> {:error, :forbidden}
-      {:pipeline, _} -> {:error, :internal_server_error}
-      _ -> {:error, :not_found}
+      {:error, {:location_lookup, reason}} ->
+        location_lookup_error(conn, reason)
+
+      {:own_status, _} ->
+        {:error, :forbidden}
+
+      {:pipeline, {:error, :forbidden}} ->
+        {:error, :forbidden}
+
+      {:pipeline, {:error, :invalid_event}} ->
+        render_error(conn, :unprocessable_entity, "Invalid event changes")
+
+      {:pipeline, {:error, {:invalid_event, reason}}} when is_binary(reason) ->
+        json_response(conn, :unprocessable_entity, %{error: reason})
+
+      {:pipeline, {:error, reason}} when reason in [:object_deleted, :object_not_found] ->
+        {:error, :not_found}
+
+      {:pipeline, _} ->
+        {:error, :internal_server_error}
+
+      _ ->
+        {:error, :not_found}
     end
   end
 
-  defp get_location(%{location_id: location_id}) when is_binary(location_id) do
-    result = Geospatial.Service.service().get_by_id(location_id)
+  defp get_location(%{location_id: nil}), do: {:ok, nil}
 
-    result |> List.first()
+  defp get_location(%{location_id: location_id}) do
+    case GeospatialLookup.get_by_id(location_id) do
+      {:ok, [location | _]} -> {:ok, location}
+      {:ok, []} -> {:error, {:location_lookup, :not_found}}
+      {:error, reason} -> {:error, {:location_lookup, reason}}
+    end
   end
 
-  defp get_location(_), do: nil
+  defp get_location(_), do: {:ok, nil}
+
+  defp location_lookup_error(conn, :unavailable),
+    do: render_error(conn, :service_unavailable, "Location provider is temporarily unavailable")
+
+  defp location_lookup_error(conn, _reason),
+    do: render_error(conn, :unprocessable_entity, "The selected location could not be resolved")
 
   def participations(%{assigns: %{user: user, event_activity: activity}} = conn, _) do
     with %Object{data: %{"participations" => participations}} <-
@@ -287,10 +324,18 @@ defmodule Pleroma.Web.PleromaAPI.EventController do
   end
 
   def export_ics(%{assigns: %{event_activity: activity}} = conn, _) do
-    conn
-    |> put_view(ics: EventView)
-    |> put_resp_content_type("text/calendar")
-    |> render("show.ics", activity: activity)
+    case EventView.render("show.ics", %{activity: activity}) do
+      {:ok, calendar} ->
+        conn
+        |> put_resp_content_type("text/calendar")
+        |> send_resp(:ok, calendar)
+
+      {:error, :invalid_event} ->
+        render_error(conn, :unprocessable_entity, "Event has no valid start time")
+
+      _ ->
+        {:error, :not_found}
+    end
   end
 
   defp assign_participant(%{params: %{participant_id: id}} = conn, _) do
@@ -301,11 +346,13 @@ defmodule Pleroma.Web.PleromaAPI.EventController do
   end
 
   defp assign_event_activity(%{assigns: %{user: user}, params: %{id: event_id}} = conn, _) do
-    with %Activity{} = activity <- Activity.get_by_id(event_id),
+    with %Activity{data: %{"type" => "Create"}} = activity <-
+           Activity.get_by_id_with_object(event_id),
+         %Object{data: %{"type" => "Event"}} <- Object.normalize(activity, fetch: false),
          {:visible, true} <- {:visible, Visibility.visible_for_user?(activity, user)} do
       assign(conn, :event_activity, activity)
     else
-      nil -> Pleroma.Web.MastodonAPI.FallbackController.call(conn, {:error, :not_found}) |> halt()
+      _ -> Pleroma.Web.MastodonAPI.FallbackController.call(conn, {:error, :not_found}) |> halt()
     end
   end
 
@@ -322,3 +369,5 @@ defmodule Pleroma.Web.PleromaAPI.EventController do
     )
   end
 end
+
+# end of event_controller.ex

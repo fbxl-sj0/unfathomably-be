@@ -22,6 +22,8 @@ defmodule Pleroma.Web.ActivityPub.CoordinationResponse do
   ]
   @closed_states ~w[closed fulfilled completed complete cancelled canceled withdrawn expired rejected]
   @intent_fields ~w[id action resource resourceQuantity hasEnd skills location]
+  @request_types ~w[maid:Request https://mutual-aid.app/ns/core#Request]
+  @offer_types ~w[maid:Offer https://mutual-aid.app/ns/core#Offer]
   @amount_pattern ~r/\A\d{1,9}(?:\.\d{1,2})?\z/
 
   @spec terms(map()) :: {:ok, map()} | {:error, String.t()}
@@ -30,10 +32,43 @@ defmodule Pleroma.Web.ActivityPub.CoordinationResponse do
          {:ok, intent} <- proposal_intent(field(data, "publishes")),
          {:ok, quantity} <-
            source_quantity(field(intent, "resourceQuantity") || field(data, "resourceQuantity")) do
+      purpose = proposal_purpose(data, intent)
       intent = Map.new(@intent_fields, &{&1, field(intent, &1)})
-      {:ok, %{intent: intent, quantity: quantity}}
+      {:ok, %{intent: intent, purpose: purpose, quantity: quantity}}
     end
   end
+
+  # Bonfire serializes the organizer on the proposed Intent and does not
+  # publish a Proposal purpose. Infer direction only for a single validated
+  # term that names the organizer in exactly one role.
+  defp proposal_purpose(data, intent) do
+    purpose = field(data, "purpose")
+    types = List.wrap(data["type"])
+
+    cond do
+      purpose in ["offer", "request"] -> purpose
+      Enum.any?(types, &(&1 in @request_types)) -> "request"
+      Enum.any?(types, &(&1 in @offer_types)) -> "offer"
+      true -> participant_purpose(data, intent)
+    end
+  end
+
+  defp participant_purpose(data, intent) do
+    organizer = participant_id(data["actor"]) || participant_id(data["attributedTo"])
+    provider = field(intent, "provider")
+    receiver = field(intent, "receiver")
+
+    cond do
+      is_nil(organizer) -> nil
+      is_nil(receiver) and participant_id(provider) == organizer -> "offer"
+      is_nil(provider) and participant_id(receiver) == organizer -> "request"
+      true -> nil
+    end
+  end
+
+  defp participant_id(%{"id" => id}) when is_binary(id) and id != "", do: id
+  defp participant_id(id) when is_binary(id) and id != "", do: id
+  defp participant_id(_value), do: nil
 
   @spec quantity(map() | nil, term()) :: {:ok, map() | nil} | {:error, String.t()}
   def quantity(nil, nil), do: {:ok, nil}

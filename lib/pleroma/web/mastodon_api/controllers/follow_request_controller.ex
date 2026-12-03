@@ -2,6 +2,9 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: follow_request_controller.ex, Unfathomably pending request endpoints.
+# FollowRequestController exposes pending-request management, not removal of
+# accepted followers. CommonAPI and Pipeline own state changes and delivery.
 defmodule Pleroma.Web.MastodonAPI.FollowRequestController do
   use Pleroma.Web, :controller
 
@@ -35,14 +38,16 @@ defmodule Pleroma.Web.MastodonAPI.FollowRequestController do
 
   @doc "POST /api/v1/follow_requests/:id/authorize"
   def authorize(%{assigns: %{user: followed, follower: follower}} = conn, _params) do
-    with {:ok, follower} <- CommonAPI.accept_follow_request(follower, followed) do
+    with {:ok, follower} <-
+           CommonAPI.accept_follow_request(follower, followed, request_only: true) do
       render(conn, "relationship.json", user: followed, target: follower)
     end
   end
 
   @doc "POST /api/v1/follow_requests/:id/reject"
   def reject(%{assigns: %{user: followed, follower: follower}} = conn, _params) do
-    with {:ok, follower} <- CommonAPI.reject_follow_request(follower, followed) do
+    with {:ok, follower} <-
+           CommonAPI.reject_follow_request(follower, followed, request_only: true) do
       render(conn, "relationship.json", user: followed, target: follower)
     end
   end
@@ -60,3 +65,5 @@ defmodule Pleroma.Web.MastodonAPI.FollowRequestController do
     |> json(%{error: message})
   end
 end
+
+# End of follow_request_controller.ex.

@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: admin_secret_authentication_plug.ex
+# Purpose: authenticate explicitly configured operator-secret requests.
+# Responsibilities: verify the secret and bind its virtual administrator to this request.
+# This file does not authenticate ordinary user accounts or persist administrators.
+
 defmodule Pleroma.Web.Plugs.AdminSecretAuthenticationPlug do
   import Plug.Conn
 
@@ -49,8 +54,13 @@ defmodule Pleroma.Web.Plugs.AdminSecretAuthenticationPlug do
   end
 
   defp assign_admin_user(conn) do
+    administrator = %User{is_admin: true}
+
+    # This legacy credential intentionally has no account row. Keep its proof
+    # private and bound to the exact server-created identity, never request data.
     conn
-    |> assign(:user, %User{is_admin: true})
+    |> assign(:user, administrator)
+    |> put_private(:admin_secret_authenticated_user, administrator)
     |> AuthHelper.skip_oauth()
   end
 
@@ -58,3 +68,5 @@ defmodule Pleroma.Web.Plugs.AdminSecretAuthenticationPlug do
     RateLimiter.call(conn, name: :authentication)
   end
 end
+
+# end of admin_secret_authentication_plug.ex

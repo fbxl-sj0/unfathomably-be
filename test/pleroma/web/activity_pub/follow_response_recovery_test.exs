@@ -91,6 +91,32 @@ defmodule Pleroma.Web.ActivityPub.FollowResponseRecoveryTest do
     assert %FollowingRelationship{state: :follow_accept} =
              FollowingRelationship.get(follower, followed)
   end
+
+  test "rejects new incoming follows to a local account after it has moved" do
+    follower = insert(:user, local: false)
+    old_account = insert(:user, local: true)
+    new_account = insert(:user, local: true, also_known_as: [old_account.ap_id])
+
+    assert {:ok, %Activity{data: %{"type" => "Move"}}} =
+             ActivityPub.move(old_account, new_account)
+
+    {:ok, follow_data, _meta} = Builder.follow(follower, old_account)
+    follow_data = Map.put(follow_data, "id", follower.ap_id <> "/activities/follow-after-move")
+    {:ok, follow, _meta} = ActivityPub.persist(follow_data, local: false)
+
+    assert {:ok, %Activity{}, _meta} = SideEffects.handle(follow)
+    refute FollowingRelationship.get(follower, old_account)
+
+    rejected_count =
+      from(activity in Activity,
+        where: activity.actor == ^old_account.ap_id,
+        where: fragment("?->>'type' = ?", activity.data, "Reject"),
+        where: fragment("?->>'object' = ?", activity.data, ^follow.data["id"])
+      )
+      |> Repo.aggregate(:count)
+
+    assert rejected_count == 1
+  end
 end
 
 # end of test/pleroma/web/activity_pub/follow_response_recovery_test.exs

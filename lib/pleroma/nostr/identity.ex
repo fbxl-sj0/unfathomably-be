@@ -21,6 +21,7 @@ defmodule Pleroma.Nostr.Identity do
   alias Pleroma.Config
   alias Pleroma.Nostr
   alias Pleroma.Nostr.Entity
+  alias Pleroma.Nostr.IdentityClaims
   alias Pleroma.Nostr.Keys
   alias Pleroma.Nostr.NIP05
   alias Pleroma.Nostr.Protocol
@@ -32,8 +33,7 @@ defmodule Pleroma.Nostr.Identity do
   alias Pleroma.Workers.NostrNIP05VerificationWorker
 
   @profile_metadata_keys ~w(name display_name displayName username about picture banner nip05 website lud16 lud06 bot birthday)
-  @external_identity_providers ~w(github twitter mastodon telegram)
-  @max_external_identities 16
+  @external_identity_providers ~w(github twitter mastodon telegram bluesky discord)
   @max_profile_emojis 64
   @max_group_directory_members 500
 
@@ -119,7 +119,7 @@ defmodule Pleroma.Nostr.Identity do
 
   def mirror?(_user), do: false
 
-  def local_actor(%User{} = user) do
+  def local_actor(%User{id: id} = user) when not is_nil(id) do
     case get_by_user(user) do
       %Entity{kind: "local_actor"} = entity ->
         {:ok, entity}
@@ -134,6 +134,8 @@ defmodule Pleroma.Nostr.Identity do
         create_local_actor(user)
     end
   end
+
+  def local_actor(_user), do: {:error, :user_not_found}
 
   def local_group(%User{local: true, actor_type: "Group"} = group) do
     case get_by_user(group) do
@@ -713,9 +715,19 @@ defmodule Pleroma.Nostr.Identity do
         )
 
       Repo.transaction(fn ->
-        with {:ok, _candidate} <-
-               Repo.insert(user, on_conflict: :nothing, conflict_target: :ap_id),
+        changeset =
+          user
+          |> Ecto.Changeset.change()
+          |> Ecto.Changeset.unique_constraint(:ap_id, name: :users_ap_id_index)
+          |> Ecto.Changeset.unique_constraint(:nickname, name: :users_nickname_index)
+
+        with {:ok, %User{id: candidate_id}} <-
+               Repo.insert(changeset, on_conflict: :nothing, conflict_target: :ap_id),
              %User{} = user <- Repo.get_by(User, ap_id: ap_id),
+             # A conflicting actor URI does not establish protocol ownership.
+             # Reuse a concurrent winner only through its authoritative entity
+             # in fetch_identity_winner/1 after this transaction rolls back.
+             true <- user.id == candidate_id,
              {:ok, _entity_candidate} <-
                %Entity{}
                |> Entity.changeset(Map.put(entity_attrs, :user_id, user.id))
@@ -742,8 +754,15 @@ defmodule Pleroma.Nostr.Identity do
   end
 
   defp create_local_actor(%User{} = user) do
-    with {:ok, pubkey} <- Keys.public_key("actor:#{user.id}") do
+    # Existing identities remain readable during deactivation and can sign
+    # legitimate cleanup. Never mint a new identity from a stale active struct.
+    with %User{is_active: true} = user <- User.get_by_id(user.id),
+         {:ok, pubkey} <- Keys.public_key("actor:#{user.id}") do
       insert_local_entity(user, "local_actor", pubkey, nil)
+    else
+      nil -> {:error, :user_not_found}
+      %User{} -> {:error, :inactive_user}
+      error -> error
     end
   end
 
@@ -1122,35 +1141,7 @@ defmodule Pleroma.Nostr.Identity do
     |> Map.new()
   end
 
-  defp external_identities(event) do
-    event
-    |> Map.get("tags", [])
-    |> Enum.flat_map(fn
-      ["i", identifier, proof | _rest] when is_binary(identifier) and is_binary(proof) ->
-        case String.split(identifier, ":", parts: 2) do
-          [provider, identity] when provider in @external_identity_providers ->
-            if safe_identity_part?(identity) and safe_identity_part?(proof) do
-              [
-                %{
-                  "platform" => provider,
-                  "identity" => String.slice(identity, 0, 255),
-                  "proof" => String.slice(proof, 0, 512)
-                }
-              ]
-            else
-              []
-            end
-
-          _identity ->
-            []
-        end
-
-      _tag ->
-        []
-    end)
-    |> Enum.uniq_by(&{&1["platform"], &1["identity"]})
-    |> Enum.take(@max_external_identities)
-  end
+  defp external_identities(event), do: IdentityClaims.parse(event)
 
   defp profile_fields(metadata) do
     website_fields =
@@ -1170,9 +1161,9 @@ defmodule Pleroma.Nostr.Identity do
       |> Map.get("external_identities", [])
       |> List.wrap()
       |> Enum.flat_map(fn
-        %{"platform" => provider, "identity" => identity}
+        %{"platform" => provider, "identity" => identity} = claim
         when provider in @external_identity_providers and is_binary(identity) ->
-          [profile_text_field(String.capitalize(provider), identity)]
+          [profile_identity_field(claim)]
 
         _identity ->
           []
@@ -1208,6 +1199,23 @@ defmodule Pleroma.Nostr.Identity do
     }
   end
 
+  defp profile_identity_field(%{"platform" => provider, "identity" => identity} = claim) do
+    name = String.capitalize(provider)
+
+    case IdentityClaims.proof_url(claim) do
+      url when is_binary(url) ->
+        %{
+          "name" => name,
+          "value" =>
+            ~s(<a href="#{html_escape(url)}" rel="nofollow noopener noreferrer" target="_blank">#{html_escape(identity)}</a>),
+          "verified_at" => nil
+        }
+
+      _unlinked_claim ->
+        profile_text_field(name, identity)
+    end
+  end
+
   defp plain_text_html(value) do
     value
     |> html_escape()
@@ -1221,11 +1229,6 @@ defmodule Pleroma.Nostr.Identity do
     |> String.replace(">", "&gt;")
     |> String.replace("\"", "&quot;")
     |> String.replace("'", "&#39;")
-  end
-
-  defp safe_identity_part?(value) do
-    is_binary(value) and byte_size(value) in 1..512 and
-      not String.contains?(value, ["\0", "\r", "\n"])
   end
 
   defp valid_emoji_shortcode?(shortcode) do

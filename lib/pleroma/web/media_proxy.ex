@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: media_proxy.ex
+# Purpose: Sign original media URLs and construct local proxy discovery links.
+# Owns URL admission, signing, cosmetic filename encoding and cache helpers.
+# Does not fetch media bytes, transform images or authenticate application users.
+
 defmodule Pleroma.Web.MediaProxy do
   alias Pleroma.Config
   alias Pleroma.Helpers.UriHelper
@@ -14,35 +19,70 @@ defmodule Pleroma.Web.MediaProxy do
   @cache_table :banned_urls_cache
   @max_nested_proxy_url_bytes 4_096
   @nested_image_proxy_paths ["/api/v3/image_proxy"]
+  # Keep parsing bounded while removing proxy chains accumulated across
+  # several forum hops.
+  @max_nested_image_proxy_layers 4
 
   @cachex Pleroma.Config.get([:cachex, :provider], Cachex)
 
   def cache_table, do: @cache_table
 
   @spec in_banned_urls(String.t()) :: boolean()
-  def in_banned_urls(url), do: elem(@cachex.exists?(@cache_table, url(url)), 1)
+  def in_banned_urls(url) do
+    Enum.any?(banned_url_keys(url), &elem(@cachex.exists?(@cache_table, &1), 1))
+  end
 
   def remove_from_banned_urls(urls) when is_list(urls) do
     @cachex.execute!(@cache_table, fn cache ->
-      Enum.each(Invalidation.prepare_urls(urls), &@cachex.del(cache, &1))
+      Enum.each(banned_url_keys(urls), &@cachex.del(cache, &1))
     end)
   end
 
   def remove_from_banned_urls(url) when is_binary(url) do
-    @cachex.del(@cache_table, url(url))
+    result = @cachex.del(@cache_table, url(url))
+    Enum.each(banned_url_keys(url) -- [url(url)], &@cachex.del(@cache_table, &1))
+    result
   end
 
   def put_in_banned_urls(urls) when is_list(urls) do
     @cachex.execute!(@cache_table, fn cache ->
-      Enum.each(Invalidation.prepare_urls(urls), &@cachex.put(cache, &1, true))
+      Enum.each(banned_url_keys(urls), &@cachex.put(cache, &1, true))
     end)
   end
 
   def put_in_banned_urls(url) when is_binary(url) do
-    @cachex.put(@cache_table, url(url), true)
+    result = @cachex.put(@cache_table, url(url), true)
+    Enum.each(banned_url_keys(url) -- [url(url)], &@cachex.put(@cache_table, &1, true))
+    result
   end
 
+  # The signed origin has not changed, but older nodes used an unescaped
+  # cosmetic filename as part of their cache key. Keep both forms during a
+  # rolling upgrade, including preview keys, without decoding the origin.
+  defp banned_url_keys(urls) do
+    urls
+    |> List.wrap()
+    |> Enum.flat_map(fn origin ->
+      origin = unwrap_remote_image_proxy_url(origin)
+
+      origin
+      |> Invalidation.prepare_urls()
+      |> Enum.flat_map(fn proxy -> [proxy, legacy_filename_url(proxy, origin)] end)
+    end)
+    |> Enum.uniq()
+  end
+
+  defp legacy_filename_url(proxy, origin) when is_binary(proxy) and proxy != origin do
+    case filename(origin) do
+      nil -> proxy
+      filename -> String.replace_suffix(proxy, "/" <> encoded_filename(filename), "/" <> filename)
+    end
+  end
+
+  defp legacy_filename_url(proxy, _origin), do: proxy
+
   def url(url) when is_nil(url) or url == "", do: nil
+  def url("//" <> _ = url), do: url("https:" <> url)
   def url("/" <> _ = url), do: url
 
   def url(url) do
@@ -139,7 +179,23 @@ defmodule Pleroma.Web.MediaProxy do
     end
   end
 
-  def preview_url(url, preview_params \\ []) do
+  @doc "Checks current fetch policy before either original or cached preview access."
+  @spec verify_fetch_url(term()) :: :ok | {:error, :unsupported_remote_url | :banned_url}
+  def verify_fetch_url(url) do
+    with :ok <- verify_remote_http_url(url),
+         false <- in_banned_urls(url) do
+      :ok
+    else
+      true -> {:error, :banned_url}
+      error -> error
+    end
+  end
+
+  def preview_url(url, preview_params \\ [])
+  def preview_url("//" <> _ = url, preview_params),
+    do: preview_url("https:" <> url, preview_params)
+
+  def preview_url(url, preview_params) do
     url = unwrap_remote_image_proxy_url(url)
 
     if preview_enabled?() and url_proxiable?(url) do
@@ -149,13 +205,69 @@ defmodule Pleroma.Web.MediaProxy do
     end
   end
 
+  # Keep the number and dimensions of on-demand representations bounded.
+  # The existing signature still authenticates the source URL on older peers.
+  def preview_image_sizes do
+    case Config.get([:media_preview_proxy, :image_sizes], [480, 960, 1600]) do
+      sizes when is_list(sizes) ->
+        sizes
+        |> Enum.filter(&(is_integer(&1) and &1 in 1..1600))
+        |> Enum.uniq()
+        |> Enum.sort()
+        |> Enum.take(3)
+
+      _ ->
+        []
+    end
+  end
+
+  def image_previews(url, content_type, %{"width" => width, "height" => height})
+      when content_type in ["image/jpeg", "image/png", "image/webp"] and
+             is_integer(width) and width in 1..100_000 and is_integer(height) and
+             height in 1..100_000 do
+    url = unwrap_remote_image_proxy_url(url)
+
+    if preview_enabled?() and url_proxiable?(url) do
+      long_side = max(width, height)
+
+      for size <- preview_image_sizes(), size < long_side do
+        %{
+          size: size,
+          url: encode_preview_url(url, size: size),
+          width: max(1, round(width * size / long_side)),
+          height: max(1, round(height * size / long_side))
+        }
+      end
+    else
+      []
+    end
+  end
+
+  def image_previews(_url, _content_type, _dimensions), do: []
+
   def enabled?, do: Config.get([:media_proxy, :enabled], false)
 
   # Note: media proxy must be enabled for media preview proxy in order to load all
   #   non-local non-whitelisted URLs through it and be sure that body size constraint is preserved.
   def preview_enabled?, do: enabled?() and !!Config.get([:media_preview_proxy, :enabled])
 
-  def local?(url), do: String.starts_with?(url, Endpoint.url())
+  @spec local?(term()) :: boolean()
+  def local?(url) when is_binary(url) do
+    # An origin is its scheme, hostname and effective port, not a textual
+    # prefix. A lookalike host must not bypass proxying or browser policy.
+    with true <- String.valid?(url),
+         {:ok, %URI{scheme: scheme, host: host, userinfo: nil} = candidate} <- URI.new(url),
+         true <- scheme in ["http", "https"] and is_binary(host),
+         {:ok, %URI{host: local_host} = endpoint} <- URI.new(Endpoint.url()),
+         true <- is_binary(local_host) do
+      candidate.scheme == endpoint.scheme and candidate.port == endpoint.port and
+        String.downcase(host) == String.downcase(local_host)
+    else
+      _ -> false
+    end
+  end
+
+  def local?(_url), do: false
 
   def whitelisted?(url) do
     domain = Pleroma.Instances.host(url)
@@ -267,10 +379,21 @@ defmodule Pleroma.Web.MediaProxy do
       path,
       sig_base64,
       url_base64,
-      filename
+      encoded_filename(filename)
     ]
     |> Enum.filter(& &1)
     |> Path.join()
+  end
+
+  defp encoded_filename(nil), do: nil
+
+  defp encoded_filename(filename) do
+    # The signature owns the original remote URL, not this cosmetic path hint.
+    # Escape Unicode and delimiters while preserving existing percent triplets,
+    # including a literal percent already encoded as %25.
+    filename
+    |> URI.encode(&URI.char_unreserved?/1)
+    |> then(&Regex.replace(~r/%25([0-9a-fA-F]{2})/, &1, "%\\1"))
   end
 
   def build_url(sig_base64, url_base64, filename \\ nil) do
@@ -306,9 +429,26 @@ defmodule Pleroma.Web.MediaProxy do
   # Fetching one proxy through another adds a fragile upstream dependency and
   # can hide an otherwise healthy original image behind a remote 400 or 500.
   # Only the standard endpoint and an absolute HTTPS target are accepted. The
-  # decoded target still passes this server's normal public-address check when
-  # the signed local proxy request is handled.
+  # bounded loop also removes chains created when several forums proxy the same
+  # image. The final target still passes this server's normal public-address
+  # check when the signed local proxy request is handled.
   defp unwrap_remote_image_proxy_url(url) when is_binary(url) do
+    Enum.reduce_while(1..@max_nested_image_proxy_layers, url, fn _layer, current ->
+      next = unwrap_remote_image_proxy_url_once(current)
+
+      if next == current do
+        {:halt, current}
+      else
+        {:cont, next}
+      end
+    end)
+  rescue
+    _ -> url
+  end
+
+  defp unwrap_remote_image_proxy_url(url), do: url
+
+  defp unwrap_remote_image_proxy_url_once(url) do
     with {:ok, %URI{scheme: "https", path: path, query: query}} <- URI.new(url),
          true <- path in @nested_image_proxy_paths,
          %{"url" => target} <- URI.decode_query(query || ""),
@@ -320,8 +460,6 @@ defmodule Pleroma.Web.MediaProxy do
   rescue
     _ -> url
   end
-
-  defp unwrap_remote_image_proxy_url(url), do: url
 
   defp valid_nested_proxy_target?(target)
        when is_binary(target) and byte_size(target) <= @max_nested_proxy_url_bytes do
@@ -339,6 +477,11 @@ defmodule Pleroma.Web.MediaProxy do
 
   defp basename_matches?(path, filename) do
     basename = Path.basename(path)
-    basename == filename or URI.decode(basename) == filename or URI.encode(basename) == filename
+    # The builder may preserve existing escapes and encode other bytes in
+    # the same basename. Accept its exact output and compare decoded names
+    # for clients that send the equivalent spelling. Decode each side once.
+    basename == encoded_filename(filename) or URI.decode(basename) == URI.decode(filename)
   end
 end
+
+# end of media_proxy.ex

@@ -1,3 +1,9 @@
+# Project: Unfathomably ActivityPub processing
+# File: side_effects.ex
+# Purpose: Apply local effects of validated, persisted activities.
+# Responsibilities: Update relationships, objects, counters and delivery events.
+# Signature verification and remote transport do not belong in this module.
+#
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -19,18 +25,28 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
   alias Pleroma.GroupMembership
   alias Pleroma.Notification
   alias Pleroma.Object
+  alias Pleroma.Object.Updater
   alias Pleroma.QuoteAuthorization
+  alias Pleroma.RemoteObjectFetchRequests
   alias Pleroma.Repo
+  alias Pleroma.Search
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.ActivityPub
   alias Pleroma.Web.ActivityPub.ActorExtensions
+  alias Pleroma.Web.ActivityPub.AggregateFeedMembership
+  alias Pleroma.Web.ActivityPub.AppendableCollection
+  alias Pleroma.Web.ActivityPub.BookCatalogueStream
   alias Pleroma.Web.ActivityPub.Builder
   alias Pleroma.Web.ActivityPub.CustomObject
   alias Pleroma.Web.ActivityPub.ForgeFedOffer
+  alias Pleroma.Web.ActivityPub.NativeModelActor
   alias Pleroma.Web.ActivityPub.Pipeline
+  alias Pleroma.Web.ActivityPub.ReadingCollectionMembership
+  alias Pleroma.Web.ActivityPub.RemoteLikeState
   alias Pleroma.Web.ActivityPub.Utils
   alias Pleroma.Web.Federator
   alias Pleroma.Web.Push
+  alias Pleroma.Web.RichMedia.Card
   alias Pleroma.Web.Streamer
   alias Pleroma.Workers.ActorOutboxBackfillWorker
   alias Pleroma.Workers.EventReminderWorker
@@ -40,12 +56,67 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
   require Pleroma.Constants
   require Logger
 
-  @cachex Pleroma.Config.get([:cachex, :provider], Cachex)
+  defp cache_provider, do: Pleroma.Config.get([:cachex, :provider], Cachex)
   @logger Pleroma.Config.get([:side_effects, :logger], Logger)
 
   @behaviour Pleroma.Web.ActivityPub.SideEffects.Handling
 
   defp ap_streamer, do: Pleroma.Config.get([:side_effects, :ap_streamer], ActivityPub)
+
+  defp apply_accept_response(
+         %Activity{data: %{"type" => "QuoteRequest"}} = activity,
+         actor,
+         response
+       ) do
+    {:quote_response,
+     QuoteAuthorization.accept_from_activity(activity, actor, response.data["result"])}
+  end
+
+  defp apply_accept_response(activity, actor, response) do
+    case activity.data["type"] do
+      "FeatureRequest" ->
+        :ok
+
+      "Offer" ->
+        case ForgeFedOffer.accept(activity, actor, response.data["result"]) do
+          {:error, reason} ->
+            @logger.error("Could not apply ForgeFed Offer accept: #{inspect(reason)}")
+
+          _result ->
+            :ok
+        end
+
+      _ ->
+        handle_accepted(activity, actor)
+
+        if activity.data["type"] === "Join" do
+          Notification.create_notifications(response)
+        end
+    end
+  end
+
+  defp apply_reject_response(%Activity{data: %{"type" => "QuoteRequest"}} = activity, actor) do
+    {:quote_response, QuoteAuthorization.reject_from_activity(activity, actor)}
+  end
+
+  defp apply_reject_response(activity, actor) do
+    case activity.data["type"] do
+      "FeatureRequest" ->
+        :ok
+
+      "Offer" ->
+        case ForgeFedOffer.reject(activity, actor) do
+          {:error, reason} ->
+            @logger.error("Could not apply ForgeFed Offer reject: #{inspect(reason)}")
+
+          _result ->
+            :ok
+        end
+
+      _type ->
+        handle_rejected(activity, actor)
+    end
+  end
 
   @impl true
   def handle(object, meta \\ [])
@@ -58,34 +129,18 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
         %{data: %{"actor" => actor, "type" => "Accept", "object" => activity_id}} = object,
         meta
       ) do
-    with %Activity{} = activity <-
-           Activity.get_by_ap_id(activity_id) do
-      case activity.data["type"] do
-        "FeatureRequest" ->
-          :ok
-
-        "QuoteRequest" ->
-          QuoteAuthorization.accept_from_activity(activity, actor, object.data["result"])
-
-        "Offer" ->
-          case ForgeFedOffer.accept(activity, actor, object.data["result"]) do
-            {:error, reason} ->
-              @logger.error("Could not apply ForgeFed Offer accept: #{inspect(reason)}")
-
-            _result ->
-              :ok
-          end
-
-        _ ->
-          handle_accepted(activity, actor)
-
-          if activity.data["type"] === "Join" do
-            Notification.create_notifications(object)
-          end
+    result =
+      with %Activity{} = activity <-
+             Activity.get_by_ap_id(activity_id) do
+        apply_accept_response(activity, actor, object)
       end
-    end
 
-    {:ok, object, meta}
+    # Consent errors must reach the inbox transaction rather than acknowledge
+    # an Accept whose verification job was never durably stored.
+    case result do
+      {:quote_response, {:error, reason}} -> {:error, reason}
+      _ -> {:ok, object, meta}
+    end
   end
 
   # Task this handles
@@ -103,30 +158,16 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
         } = object,
         meta
       ) do
-    with %Activity{} = activity <-
-           Activity.get_by_ap_id(activity_id) do
-      case activity.data["type"] do
-        "FeatureRequest" ->
-          :ok
-
-        "QuoteRequest" ->
-          QuoteAuthorization.reject_from_activity(activity, actor)
-
-        "Offer" ->
-          case ForgeFedOffer.reject(activity, actor) do
-            {:error, reason} ->
-              @logger.error("Could not apply ForgeFed Offer reject: #{inspect(reason)}")
-
-            _result ->
-              :ok
-          end
-
-        _type ->
-          handle_rejected(activity, actor)
+    result =
+      with %Activity{} = activity <-
+             Activity.get_by_ap_id(activity_id) do
+        apply_reject_response(activity, actor)
       end
-    end
 
-    {:ok, object, meta}
+    case result do
+      {:quote_response, {:error, reason}} -> {:error, reason}
+      _ -> {:ok, object, meta}
+    end
   end
 
   @impl true
@@ -195,14 +236,18 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
           object,
         meta
       ) do
-    unless scoped_block?(object) do
+    if scoped_block?(object) do
+      {:ok, object, meta}
+    else
       with %User{} = blocker <- User.get_cached_by_ap_id(blocking_user),
-           %User{} = blocked <- User.get_cached_by_ap_id(blocked_user) do
-        User.block(blocker, blocked)
+           %User{} = blocked <- User.get_cached_by_ap_id(blocked_user),
+           {:ok, _} <- User.block(blocker, blocked) do
+        {:ok, object, meta}
+      else
+        nil -> {:error, :block_user_not_found}
+        {:error, _} = error -> error
       end
     end
-
-    {:ok, object, meta}
   end
 
   # Tasks this handles:
@@ -215,11 +260,15 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
   def handle(%{data: %{"type" => "Update", "object" => updated_object}} = object, meta) do
     updated_object_id = updated_object["id"]
 
-    with {_, true} <- {:has_id, is_binary(updated_object_id)},
-         %{"type" => type} <- updated_object,
-         {_, is_user} <- {:is_user, type in Pleroma.Constants.actor_types()} do
-      if is_user do
-        handle_update_user(object, meta)
+    with {_, true} <- {:has_id, is_binary(updated_object_id)} do
+      if Pleroma.Web.ActivityPub.ActorProfile.profile?(updated_object) do
+        # Keep the identity check at the mutation boundary as well. Internal
+        # callers must not bypass it by providing a prepared user changeset.
+        if Pleroma.Web.ActivityPub.ActorProfile.owned_by?(updated_object, object.data["actor"]) do
+          handle_update_user(object, meta)
+        else
+          {:error, :invalid_actor_profile_update}
+        end
       else
         handle_update_object(object, meta)
       end
@@ -234,7 +283,7 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
   # - Set up notification
   @impl true
   def handle(%{data: %{"type" => "Like"}} = object, meta) do
-    if activity_already_undone?(object) do
+    if activity_already_undone?(object) and RemoteLikeState.lookup(object) != :liked do
       delete_object(object)
     else
       liked_object = object.data["object"] |> object_ap_id() |> Object.get_by_ap_id()
@@ -259,14 +308,25 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
   # - Index incoming posts for search (if needed)
   @impl true
   def handle(%{data: %{"type" => "Create"}} = activity, meta) do
-    with {:ok, object, meta} <- handle_object_creation(meta[:object_data], activity, meta) do
+    # Inner object pipelines remove private caller metadata on return. Keep
+    # only the enclosing creation owner until its companion is prepared;
+    # the preparer still requires an active local owner and matching actor.
+    creation_owner = Keyword.take(meta, [:native_creation_owner])
+
+    with {:ok, object, meta} <- handle_object_creation(meta[:object_data], activity, meta),
+         {:ok, object, meta} <-
+           NativeModelActor.prepare_for_creation(
+             activity,
+             object,
+             Keyword.merge(meta, creation_owner)
+           ) do
       _ =
-        Pleroma.Web.ActivityPub.AppendableCollection.maybe_enqueue_confirmation(activity, object)
+        AppendableCollection.maybe_enqueue_confirmation(activity, object)
 
       if CustomObject.timeline_object?(object.data) do
         handle_timeline_object_creation(activity, object, meta)
       else
-        {:ok, activity, meta}
+        {:ok, activity, BookCatalogueStream.queue(meta, object)}
       end
     else
       e -> Repo.rollback(e)
@@ -279,10 +339,7 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
           object,
         meta
       ) do
-    case QuoteAuthorization.revoke_from_document(auth) do
-      {:ok, _quote_object} -> {:ok, object, meta}
-      {:error, reason} -> {:error, reason}
-    end
+    complete_quote_revocation(object, meta, auth)
   end
 
   # Tasks this handles:
@@ -290,55 +347,29 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
   # - Set up notification
   # - Stream out the announce
   @impl true
-  def handle(%{data: %{"type" => "Announce"}} = object, meta) do
-    announced_object = object.data["object"] |> object_ap_id() |> Object.get_by_ap_id()
-    user = User.get_cached_by_ap_id(object.data["actor"])
-
-    cond do
-      announced_object && group_actor?(user) ->
-        reconciled_object =
-          case Utils.reconcile_remote_group_announce(object, announced_object, user) do
-            {:ok, reconciled_object} ->
-              reconciled_object
-
-            {:error, reason} ->
-              Logger.warning(
-                "Could not reconcile late group Announce #{object.data["id"]}: #{inspect(reason)}"
-              )
-
-              announced_object
-          end
-
-        ensure_announce_counters(reconciled_object)
-
-      announced_object ->
-        Utils.add_announce_to_object(object, announced_object)
-
-      true ->
-        nil
-    end
-
-    if announced_object && !User.is_internal_user?(user) && !group_actor?(user) do
-      Notification.create_notifications(object)
-
-      ap_streamer().stream_out(object)
-    else
-      if announced_object && group_actor?(user) do
-        ap_streamer().stream_out(object)
-      end
-    end
-
-    {:ok, object, meta}
+  def handle(%{data: %{"type" => "Announce"}} = activity, meta) do
+    announced_object = activity.data["object"] |> object_ap_id() |> Object.get_by_ap_id()
+    user = User.get_cached_by_ap_id(activity.data["actor"])
+    prior_group_announce? = prior_group_announcement?(activity, announced_object, user)
+    apply_announcement_counters(activity, announced_object, user)
+    stream_announcement(activity, announced_object, user, prior_group_announce?)
+    {:ok, activity, meta}
   end
 
   @impl true
   def handle(%{data: %{"type" => "Undo", "object" => undone_object}} = object, meta) do
-    with undone_object_id when is_binary(undone_object_id) <- object_ap_id(undone_object),
-         %Activity{} = undone_object <- Activity.get_by_ap_id(undone_object_id),
-         :ok <- handle_undoing(undone_object) do
-      {:ok, object, meta}
-    else
-      _ -> {:ok, object, meta}
+    case Keyword.fetch(meta, :embedded_block_undo) do
+      {:ok, binding} ->
+        undo_uncached_user_block(object, meta, binding)
+
+      :error ->
+        with undone_object_id when is_binary(undone_object_id) <- object_ap_id(undone_object),
+             %Activity{} = undone_object <- Activity.get_by_ap_id(undone_object_id),
+             :ok <- handle_undoing_generation(undone_object, object) do
+          {:ok, object, meta}
+        else
+          _ -> {:ok, object, meta}
+        end
     end
   end
 
@@ -386,42 +417,46 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
 
   @impl true
   def handle(%{data: %{"type" => "Delete", "object" => deleted_object}} = object, meta) do
-    deleted_object =
-      Object.normalize(deleted_object, fetch: false) ||
-        User.get_cached_by_ap_id(deleted_object)
-
-    result =
-      case deleted_object do
-        %Object{data: %{"type" => "Tombstone"}} ->
-          Activity.delete_all_by_object_ap_id(deleted_object.data["id"])
-          :ok
-
-        %Object{} ->
-          if CustomObject.direct_resource?(deleted_object.data) do
-            delete_custom_resource(deleted_object, object)
-          else
-            delete_timeline_object(deleted_object, object)
-          end
-
-        %User{} ->
-          with :ok <- delete_native_resource_statuses(deleted_object, object),
-               {:ok, _} <- User.delete(deleted_object) do
-            :ok
-          end
-
-        nil ->
-          handle_missing_delete_target(meta)
-      end
-
-    if result == :ok do
-      # Only remove from index when deleting actual objects, not users or anything else
-      with %Pleroma.Object{} <- deleted_object do
-        Pleroma.Search.remove_from_index(deleted_object)
-      end
-
-      {:ok, object, meta}
+    if document = Keyword.get(meta, :quote_revocation_document) do
+      complete_quote_revocation(object, meta, document)
     else
-      {:error, result}
+      deleted_object =
+        fresh_deleted_object(deleted_object) ||
+          User.get_cached_by_ap_id(deleted_object)
+
+      result =
+        case deleted_object do
+          %Object{data: %{"type" => "Tombstone"}} ->
+            Activity.delete_all_by_object_ap_id(deleted_object.data["id"])
+            :ok
+
+          %Object{} ->
+            if CustomObject.direct_resource?(deleted_object.data) do
+              delete_custom_resource(deleted_object, object)
+            else
+              delete_timeline_object(deleted_object, object)
+            end
+
+          %User{} ->
+            with :ok <- delete_native_resource_statuses(deleted_object, object),
+                 {:ok, _} <- User.delete(deleted_object) do
+              :ok
+            end
+
+          nil ->
+            handle_missing_delete_target(meta)
+        end
+
+      if result == :ok do
+        # Only remove from index when deleting actual objects, not users or anything else
+        with %Pleroma.Object{} <- deleted_object do
+          Search.remove_from_index(deleted_object)
+        end
+
+        {:ok, object, BookCatalogueStream.queue(meta, deleted_object)}
+      else
+        {:error, result}
+      end
     end
   end
 
@@ -436,8 +471,8 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
 
       {:ok, object, meta}
     else
-      {:ignore, _reason} ->
-        {:ok, object, meta}
+      {:ignore, reason} ->
+        ignored_mutation_result(reason, object, meta)
 
       {:error, %Ecto.Changeset{} = changeset} ->
         if changeset.errors[:pinned_objects] do
@@ -463,7 +498,7 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
 
       {:ok, object, meta}
     else
-      {:ignore, _reason} -> {:ok, object, meta}
+      {:ignore, reason} -> ignored_mutation_result(reason, object, meta)
       error -> error
     end
   end
@@ -472,7 +507,7 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
   def handle(%{data: %{"type" => "Lock"} = data} = object, meta) do
     case set_comments_enabled(data, false) do
       :ok -> {:ok, object, meta}
-      {:ignore, _reason} -> {:ok, object, meta}
+      {:ignore, reason} -> ignored_mutation_result(reason, object, meta)
       error -> error
     end
   end
@@ -498,15 +533,7 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
   def handle(%{actor: actor_id, data: %{"type" => "Leave", "object" => event_id}} = object, meta) do
     with undone_object <- Utils.get_existing_join(actor_id, event_id),
          :ok <- handle_undoing(undone_object) do
-      case Object.get_by_ap_id(event_id) do
-        %Object{} = event ->
-          if Object.local?(event) and event.data["joinMode"] != "free" do
-            Utils.update_participation_request_count_in_object(event)
-          end
-
-        _ ->
-          :ok
-      end
+      maybe_update_leave_count(Object.get_by_ap_id(event_id))
 
       {:ok, object, meta}
     end
@@ -517,6 +544,81 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
   def handle(object, meta) do
     {:ok, object, meta}
   end
+
+  # A remote compatibility acknowledgement is not a local permission grant.
+  # Mark denied C2S mutations distinctly so Pipeline rolls back their envelope
+  # before any post-commit streaming, protocol export, or inbox delivery.
+  defp ignored_mutation_result(reason, object, meta) do
+    if meta[:local] == true and
+         reason in [
+           :unauthorized_group_collection_actor,
+           :unauthorized_lock_actor,
+           :unsupported_collection
+         ] do
+      {:error, {:client_mutation_denied, reason}}
+    else
+      {:ok, object, meta}
+    end
+  end
+
+  defp prior_group_announcement?(activity, target, user) do
+    case {user, target, Map.get(activity, :id)} do
+      {%User{actor_type: "Group", local: false, ap_id: actor}, %Object{} = target, id}
+      when is_binary(id) ->
+        not is_nil(Utils.get_existing_announce(actor, target, id))
+
+      _ ->
+        false
+    end
+  end
+
+  defp apply_announcement_counters(_activity, nil, _user), do: nil
+
+  defp apply_announcement_counters(activity, target, user) do
+    if group_actor?(user) do
+      ensure_announce_counters(reconcile_group_announcement(activity, target, user))
+    else
+      Utils.add_announce_to_object(activity, target)
+    end
+  end
+
+  defp reconcile_group_announcement(activity, target, user) do
+    case Utils.reconcile_remote_group_announce(activity, target, user) do
+      {:ok, reconciled} ->
+        reconciled
+
+      {:error, reason} ->
+        Logger.warning(
+          "Could not reconcile late group Announce #{activity.data["id"]}: #{inspect(reason)}"
+        )
+
+        target
+    end
+  end
+
+  defp stream_announcement(_activity, nil, _user, _prior), do: :ok
+
+  defp stream_announcement(activity, _target, user, prior) do
+    cond do
+      group_actor?(user) ->
+        unless prior, do: ap_streamer().stream_out(activity)
+
+      User.is_internal_user?(user) ->
+        :ok
+
+      true ->
+        Notification.create_notifications(activity)
+        ap_streamer().stream_out(activity)
+    end
+  end
+
+  defp maybe_update_leave_count(%Object{} = event) do
+    if Object.local?(event) and event.data["joinMode"] != "free" do
+      Utils.update_participation_request_count_in_object(event)
+    end
+  end
+
+  defp maybe_update_leave_count(_event), do: :ok
 
   defp handle_local_group_join(object, group) do
     with true <- GroupMembership.local_group?(group),
@@ -642,7 +744,8 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
   end
 
   defp follow_with_group_membership(%User{} = follower, %User{} = followed) do
-    with :ok <- GroupMembership.validate_federated_follow(followed, follower),
+    with :ok <- reject_follow_to_moved_account(followed),
+         :ok <- GroupMembership.validate_federated_follow(followed, follower),
          {:ok, follower, followed} <- User.follow(follower, followed, :follow_pending),
          {:ok, _membership} <-
            GroupMembership.sync_federated_follow(followed, follower, "pending") do
@@ -656,10 +759,56 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
     end
   end
 
+  defp reject_follow_to_moved_account(%User{local: true} = followed) do
+    if Pleroma.Web.ActivityPub.ActivityPub.latest_move(followed) do
+      {:error, :account_moved}
+    else
+      :ok
+    end
+  end
+
+  defp reject_follow_to_moved_account(%User{}), do: :ok
+
   # Custom resources and process objects do not participate in status counts,
   # pins, or conversations. Their authority can be expressed through owner or
   # attributedTo without an actor field. When the API exposed one as a status,
   # however, its trusted status ID must still leave connected clients.
+  defp complete_quote_revocation(activity, meta, document) do
+    with {:ok, quote} <- QuoteAuthorization.revoke_from_document(document),
+         :ok <-
+           Pleroma.Web.ActivityPub.Forwarder.maybe_forward_quote_revocation(
+             Keyword.get(meta, :quote_revocation_wire, activity.data),
+             activity,
+             quote
+           ) do
+      {:ok, activity, meta}
+    else
+      {:error, {:forward_enqueue_failed, _} = reason} -> Repo.rollback(reason)
+      {:error, {:invalid_forward_enqueue_result, _} = reason} -> Repo.rollback(reason)
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp fresh_deleted_object(target) do
+    # The pipeline serializes mutations, but another HA node can still have a
+    # pre-Delete cache entry. Re-read after acquiring the pipeline's object lock
+    # so the winning Delete cannot decrement counters a second time.
+    cached = Object.normalize(target, fetch: false)
+    id = if cached, do: cached.data["id"], else: target
+
+    case is_binary(id) && Object.get_by_ap_id(id) do
+      %Object{data: %{"type" => "Tombstone"}} = tombstone ->
+        Object.set_cache(tombstone)
+        tombstone
+
+      %Object{} = object ->
+        object
+
+      _ ->
+        nil
+    end
+  end
+
   defp delete_custom_resource(deleted_object, delete_activity) do
     case Object.delete(deleted_object) do
       {:ok, _tombstone, _activity} ->
@@ -673,29 +822,37 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
   end
 
   defp delete_timeline_object(deleted_object, delete_activity) do
-    with {_, {:ok, _tombstone, _activity}} <- {:object, Object.delete(deleted_object)},
-         {_, actor} when is_binary(actor) <- {:actor, timeline_object_actor(deleted_object.data)},
-         {_, %User{} = user} <- {:user, User.get_cached_by_ap_id(actor)} do
+    # Object.delete/1 removes the original Announce rows. Undo group relays
+    # while those rows still exist; nested pipelines share this transaction,
+    # so a failed deletion rolls back the group activities as well.
+    with {_, actor} when is_binary(actor) <- {:actor, timeline_object_actor(deleted_object.data)},
+         {_, %User{} = user} <- {:user, User.get_cached_by_ap_id(actor)},
+         {:groups, :ok} <- {:groups, Utils.maybe_handle_group_deletes(delete_activity)},
+         {_, {:ok, _tombstone, _activity}} <- {:object, Object.delete(deleted_object)} do
       User.remove_pinned_object_id(user, deleted_object.data["id"])
 
       {:ok, user} = ActivityPub.decrease_note_count_if_public(user, deleted_object)
 
-      if in_reply_to = deleted_object.data["inReplyTo"] do
+      in_reply_to = deleted_object.data["inReplyTo"]
+
+      if in_reply_to do
         Object.decrease_replies_count(in_reply_to)
       end
 
-      if quote_url =
-           deleted_object.data["quoteUrl"] &&
-             QuoteAuthorization.visible_state?(deleted_object.data) do
-        Object.decrease_quotes_count(quote_url)
-      end
+      decrease_deleted_quote_count(deleted_object.data)
 
       MessageReference.delete_for_object(deleted_object)
 
       ap_streamer().stream_out(delete_activity)
       ap_streamer().stream_out_participations(deleted_object, user)
-      Utils.maybe_handle_group_deletes(delete_activity)
+      :ok
     else
+      {:groups, {:error, _reason} = error} ->
+        error
+
+      {:groups, result} ->
+        {:error, {:invalid_group_delete_result, result}}
+
       {:actor, _} ->
         @logger.error("The object doesn't have an actor: #{inspect(deleted_object)}")
         :no_object_actor
@@ -713,6 +870,15 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
     end
   end
 
+  # && returns its right-hand operand. Bind the URI separately from the
+  # visibility decision so the counter receives the post ID, never true.
+  defp decrease_deleted_quote_count(%{"quoteUrl" => quote_url} = data)
+       when is_binary(quote_url) do
+    if QuoteAuthorization.visible_state?(data), do: Object.decrease_quotes_count(quote_url)
+  end
+
+  defp decrease_deleted_quote_count(_data), do: :ok
+
   # Manyfold publishes a 3D model as an actor and mirrors it as a status Note
   # authored by the model's Creator. A valid model actor Delete therefore also
   # owns cleanup of Notes bound to the cached canonical model URL. Exact URL
@@ -725,21 +891,21 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
        when is_binary(uri) do
     with "3DModel" <- ActorExtensions.concrete_type(extensions),
          true <- same_origin?(ap_id, uri) do
-      from(object in Object,
-        where: fragment("?->>'type' = 'Note'", object.data),
-        where: fragment("?->>'context' = ?", object.data, ^uri),
-        where: fragment("?->>'url' = ?", object.data, ^uri)
-      )
+      query =
+        from(object in Object,
+          where: fragment("?->>'type' = 'Note'", object.data),
+          where: fragment("?->>'context' = ?", object.data, ^uri),
+          where: fragment("?->>'url' = ?", object.data, ^uri)
+        )
+
+      query
       |> Repo.all()
       |> Enum.filter(fn %Object{data: data} ->
         same_origin?(ap_id, data["id"]) and
           same_origin?(ap_id, timeline_object_actor(data))
       end)
       |> Enum.reduce_while(:ok, fn compatibility_object, :ok ->
-        case delete_timeline_object(compatibility_object, delete_activity) do
-          :ok -> {:cont, :ok}
-          error -> {:halt, error}
-        end
+        delete_compatibility_status(compatibility_object, delete_activity)
       end)
     else
       _other -> :ok
@@ -748,98 +914,94 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
 
   defp delete_native_resource_statuses(_user, _delete_activity), do: :ok
 
+  defp delete_compatibility_status(object, activity) do
+    case delete_timeline_object(object, activity) do
+      :ok -> {:cont, :ok}
+      error -> {:halt, error}
+    end
+  end
+
   defp timeline_object_actor(%{} = object) do
     object["actor"] || List.first(CustomObject.authorities(object))
   end
 
   defp handle_timeline_object_creation(activity, object, meta) do
+    # Reuse the object created by this pipeline instead of resolving it again
+    # in notification, RichMedia, and search side effects.
+    activity = Map.put(activity, :object, object)
+
     with %User{} = user <- User.get_cached_by_ap_id(activity.data["actor"]) do
       surface_as_new? = surface_fetched_activity_as_new?(activity, object, meta)
-
-      notifications =
-        if surface_as_new? do
-          {:ok, notifications} = Notification.create_notifications(activity, do_send: false)
-          notifications
-        else
-          []
-        end
-
+      notifications = creation_notifications(activity, surface_as_new?)
       {:ok, _user} = ActivityPub.increase_note_count_if_public(user, object)
       {:ok, _user} = ActivityPub.update_last_status_at_if_public(user, object)
-
-      if in_reply_to = object.data["type"] != "Answer" && object.data["inReplyTo"] do
-        Object.increase_replies_count(in_reply_to)
-      end
-
-      {object, quote_counted?} =
-        case QuoteAuthorization.register(object, activity.local) do
-          {:ok, object, counted?} -> {object, counted?}
-          _ -> {object, false}
-        end
-
-      if quote_counted?, do: Object.increase_quotes_count(object.data["quoteUrl"])
-
-      if activity.local, do: QuoteAuthorization.maybe_request(object, true)
-
-      Pleroma.QuoteHydration.maybe_enqueue(object, quote_counted?, (meta[:depth] || 0) + 1)
-
-      reply_depth = (meta[:depth] || 0) + 1
-
-      # Remote reply prefetching follows the explicit replies collection when a
-      # server provides it. The depth guard keeps hostile or huge trees bounded.
-      if Pleroma.Web.Federator.allowed_thread_distance?(reply_depth) and
-           is_list(object.data["replies"]) do
-        Enum.each(object.data["replies"], fn
-          reply_id when is_binary(reply_id) ->
-            Pleroma.Workers.RemoteFetcherWorker.enqueue("fetch_remote", %{
-              "id" => reply_id,
-              "depth" => reply_depth,
-              "thread" => true
-            })
-
-          %{"id" => reply_id} when is_binary(reply_id) ->
-            Pleroma.Workers.RemoteFetcherWorker.enqueue("fetch_remote", %{
-              "id" => reply_id,
-              "depth" => reply_depth,
-              "thread" => true
-            })
-
-          _invalid_reply_reference ->
-            :ok
-        end)
-      end
-
-      if not activity.local do
-        current_depth = meta[:depth] || 1
-
-        RemoteRepliesFetcherWorker.enqueue_for_object(object, reply_depth)
-        RemoteRepliesFetcherWorker.enqueue_for_reply_ancestors(object, current_depth)
-      end
-
-      Pleroma.Web.RichMedia.Card.get_by_activity(activity)
-
-      Pleroma.Search.add_to_index(Map.put(activity, :object, object))
-
+      increase_created_reply_count(object.data)
+      {object, quote_counted?} = create_quote_bookkeeping(activity, object)
+      queue_creation_backfills(activity, object, quote_counted?, meta)
+      Card.get_by_activity(activity)
+      Search.add_to_index(activity)
       Utils.maybe_handle_group_posts(activity)
-
       meta = add_notifications(meta, notifications)
-
-      # ChatMessages are special, as they get streamed in handle_object_creation/3.
-      # Other Create activities stream here so clients see Articles, Events,
-      # Questions, and future object types without needing a release for each one.
-      meta =
-        if surface_as_new? && object.data["type"] != "ChatMessage" do
-          # The surrounding pipeline transaction has not committed yet. Keep
-          # the loaded object in the deferred activity so rendering does not
-          # need another lookup, then fan it out from handle_after_transaction/1.
-          add_activitypub_streamable(meta, Map.put(activity, :object, object))
-        else
-          meta
-        end
-
+      meta = defer_creation_stream(meta, activity, object, surface_as_new?)
       {:ok, activity, meta}
     else
-      e -> Repo.rollback(e)
+      error -> Repo.rollback(error)
+    end
+  end
+
+  defp creation_notifications(activity, true) do
+    {:ok, notifications} = Notification.create_notifications(activity, do_send: false)
+    notifications
+  end
+
+  defp creation_notifications(_activity, false), do: []
+
+  defp increase_created_reply_count(%{"type" => "Answer"}), do: :ok
+
+  defp increase_created_reply_count(%{"inReplyTo" => in_reply_to}) when is_binary(in_reply_to),
+    do: Object.increase_replies_count(in_reply_to)
+
+  defp increase_created_reply_count(_data), do: :ok
+
+  defp create_quote_bookkeeping(activity, object) do
+    {object, counted?} =
+      case QuoteAuthorization.register(object, activity.local) do
+        {:ok, object, counted?} -> {object, counted?}
+        _ -> {object, false}
+      end
+
+    if counted?, do: Object.increase_quotes_count(object.data["quoteUrl"])
+    if activity.local, do: QuoteAuthorization.maybe_request(object, true)
+    {object, counted?}
+  end
+
+  defp queue_creation_backfills(activity, object, counted?, meta) do
+    reply_depth = (meta[:depth] || 0) + 1
+
+    # Plan quote and replies together. Their locks must not follow wire order
+    # when overlapping incoming activities acquire the same object locks.
+    case RemoteObjectFetchRequests.enqueue(object, counted?, reply_depth) do
+      {:ok, _jobs} -> :ok
+      {:error, _reason} = error -> Repo.rollback(error)
+    end
+
+    queue_remote_creation_backfills(activity, object, reply_depth, meta)
+  end
+
+  defp queue_remote_creation_backfills(%{local: false}, object, reply_depth, meta) do
+    RemoteRepliesFetcherWorker.enqueue_for_object(object, reply_depth)
+    RemoteRepliesFetcherWorker.enqueue_for_reply_ancestors(object, meta[:depth] || 1)
+  end
+
+  defp queue_remote_creation_backfills(_activity, _object, _reply_depth, _meta), do: :ok
+
+  defp defer_creation_stream(meta, activity, object, surface_as_new?) do
+    # ChatMessages stream through their own object-creation path. Other objects
+    # retain a loaded snapshot and stream only after the transaction commits.
+    if surface_as_new? and object.data["type"] != "ChatMessage" do
+      add_activitypub_streamable(meta, Map.put(activity, :object, object))
+    else
+      meta
     end
   end
 
@@ -904,151 +1066,63 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
     end
   end
 
-  defp add_collection_object(data) do
+  defp add_collection_object(data), do: change_collection_object(data, "Add")
+  defp remove_collection_object(data), do: change_collection_object(data, "Remove")
+
+  defp change_collection_object(data, operation) do
     with %User{} = actor <- User.get_cached_by_ap_id(data["actor"]) do
-      cond do
-        Pleroma.Web.ActivityPub.AggregateFeedMembership.authorized?(
-          data["target"],
-          actor,
-          data["object"]
-        ) ->
-          case Pleroma.Web.ActivityPub.AggregateFeedMembership.apply_change(
-                 "Add",
-                 data["target"],
-                 actor,
-                 data["object"]
-               ) do
-            {:ok, membership} -> {:ok, {:aggregate_feed, membership}}
-            result -> result
-          end
-
-        Pleroma.Web.ActivityPub.AppendableCollection.authorized?(
-          data["target"],
-          actor,
-          data["object"]
-        ) ->
-          case Pleroma.Web.ActivityPub.AppendableCollection.apply_change(
-                 "Add",
-                 data["target"],
-                 actor,
-                 data["object"]
-               ) do
-            {:ok, membership} -> {:ok, {:appendable_collection, membership}}
-            result -> result
-          end
-
-        Pleroma.Web.ActivityPub.ReadingCollectionMembership.authorized?(
-          data["target"],
-          actor,
-          data["object"]
-        ) ->
-          case Pleroma.Web.ActivityPub.ReadingCollectionMembership.apply_change(
-                 "Add",
-                 data["target"],
-                 actor,
-                 data["object"]
-               ) do
-            {:ok, collection} -> {:ok, {:reading, collection}}
-            result -> result
-          end
-
-        true ->
-          case collection_target(data["target"], actor) do
-            {:featured, %User{} = group} ->
-              if collection_actor_allowed?(actor, group) do
-                add_pinned_object(group, collection_object_id(data["object"]))
-              else
-                {:ignore, :unauthorized_group_collection_actor}
-              end
-
-            {:moderators, %User{} = group} ->
-              if collection_actor_allowed?(actor, group) do
-                add_group_moderator(group, actor, data["object"])
-              else
-                {:ignore, :unauthorized_group_collection_actor}
-              end
-
-            :unsupported ->
-              {:ignore, :unsupported_collection}
-          end
+      case collection_handler(data, actor) do
+        nil -> change_group_collection(data, operation, actor)
+        handler -> apply_collection_change(handler, data, operation, actor)
       end
     else
       nil -> {:error, :user_not_found}
     end
   end
 
-  defp remove_collection_object(data) do
-    with %User{} = actor <- User.get_cached_by_ap_id(data["actor"]) do
-      cond do
-        Pleroma.Web.ActivityPub.AggregateFeedMembership.authorized?(
-          data["target"],
-          actor,
-          data["object"]
-        ) ->
-          case Pleroma.Web.ActivityPub.AggregateFeedMembership.apply_change(
-                 "Remove",
-                 data["target"],
-                 actor,
-                 data["object"]
-               ) do
-            {:ok, membership} -> {:ok, {:aggregate_feed, membership}}
-            result -> result
-          end
+  defp collection_handler(data, actor) do
+    # Collection kinds can overlap. Keep the existing specificity order and
+    # never try another handler after the first owner reports a write failure.
+    handlers = [
+      {AggregateFeedMembership, :aggregate_feed},
+      {AppendableCollection, :appendable_collection},
+      {ReadingCollectionMembership, :reading}
+    ]
 
-        Pleroma.Web.ActivityPub.AppendableCollection.authorized?(
-          data["target"],
-          actor,
-          data["object"]
-        ) ->
-          case Pleroma.Web.ActivityPub.AppendableCollection.apply_change(
-                 "Remove",
-                 data["target"],
-                 actor,
-                 data["object"]
-               ) do
-            {:ok, membership} -> {:ok, {:appendable_collection, membership}}
-            result -> result
-          end
+    Enum.find(handlers, fn {module, _kind} ->
+      module.authorized?(data["target"], actor, data["object"])
+    end)
+  end
 
-        Pleroma.Web.ActivityPub.ReadingCollectionMembership.authorized?(
-          data["target"],
-          actor,
-          data["object"]
-        ) ->
-          case Pleroma.Web.ActivityPub.ReadingCollectionMembership.apply_change(
-                 "Remove",
-                 data["target"],
-                 actor,
-                 data["object"]
-               ) do
-            {:ok, collection} -> {:ok, {:reading, collection}}
-            result -> result
-          end
-
-        true ->
-          case collection_target(data["target"], actor) do
-            {:featured, %User{} = group} ->
-              if collection_actor_allowed?(actor, group) do
-                User.remove_pinned_object_id(group, collection_object_id(data["object"]))
-              else
-                {:ignore, :unauthorized_group_collection_actor}
-              end
-
-            {:moderators, %User{} = group} ->
-              if collection_actor_allowed?(actor, group) do
-                remove_group_moderator(group, actor, data["object"])
-              else
-                {:ignore, :unauthorized_group_collection_actor}
-              end
-
-            :unsupported ->
-              {:ignore, :unsupported_collection}
-          end
-      end
-    else
-      nil -> {:error, :user_not_found}
+  defp apply_collection_change({module, kind}, data, operation, actor) do
+    case module.apply_change(operation, data["target"], actor, data["object"]) do
+      {:ok, membership} -> {:ok, {kind, membership}}
+      result -> result
     end
   end
+
+  defp change_group_collection(data, operation, actor) do
+    with {kind, %User{} = group} when kind in [:featured, :moderators] <-
+           collection_target(data["target"], actor),
+         true <- collection_actor_allowed?(actor, group) do
+      apply_group_collection_change(kind, operation, group, actor, data["object"])
+    else
+      false -> {:ignore, :unauthorized_group_collection_actor}
+      :unsupported -> {:ignore, :unsupported_collection}
+    end
+  end
+
+  defp apply_group_collection_change(:featured, "Add", group, _actor, object),
+    do: add_pinned_object(group, collection_object_id(object))
+
+  defp apply_group_collection_change(:featured, "Remove", group, _actor, object),
+    do: User.remove_pinned_object_id(group, collection_object_id(object))
+
+  defp apply_group_collection_change(:moderators, "Add", group, actor, object),
+    do: add_group_moderator(group, actor, object)
+
+  defp apply_group_collection_change(:moderators, "Remove", group, actor, object),
+    do: remove_group_moderator(group, actor, object)
 
   defp maybe_cancel_pinned_expiration(%User{}, meta) do
     if expiration = Pleroma.Workers.PurgeExpiredActivity.get_expiration(meta[:activity_id]) do
@@ -1215,12 +1289,32 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
            local: true
          } = collection_owner
        ) do
-    actor.ap_id == collection_owner.ap_id || GroupMembership.manager?(actor, collection_owner)
+    # Local accounts share a hostname, not ownership. Reload the persisted
+    # principal before consulting privileges; membership roles come from SQL.
+    with %User{} = current <- current_effect_actor(actor),
+         %User{actor_type: "Group", local: true} = group <-
+           User.get_by_id(collection_owner.id) do
+      same_effect_actor?(current, group) or
+        (current.is_active and GroupMembership.manager?(current, group))
+    else
+      _ -> false
+    end
   end
 
   defp collection_actor_allowed?(%User{} = actor, %User{} = collection_owner) do
-    actor.ap_id == collection_owner.ap_id ||
-      same_origin?(actor.ap_id, collection_owner.ap_id)
+    if collection_owner.local do
+      with %User{} = current <- current_effect_actor(actor),
+           %User{local: true} = owner <- User.get_by_id(collection_owner.id) do
+        same_effect_actor?(current, owner)
+      else
+        _ -> false
+      end
+    else
+      # Keep the existing remote-origin compatibility policy separate. It must
+      # never be used to authorize one local user's personal collection edits.
+      actor.ap_id == collection_owner.ap_id or
+        same_origin?(actor.ap_id, collection_owner.ap_id)
+    end
   end
 
   defp collection_actor_allowed?(_, _), do: false
@@ -1235,7 +1329,7 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
     with object_id when is_binary(object_id) <- collection_object_id(data["object"]),
          %Object{} = target <- Object.get_by_ap_id(object_id),
          %User{} = actor <- User.get_cached_by_ap_id(data["actor"]),
-         true <- lock_actor_allowed?(actor, target),
+         true <- lock_actor_allowed?(actor, target, enabled),
          {:ok, _object} <- Object.update_data(target, %{"commentsEnabled" => enabled}) do
       :ok
     else
@@ -1245,13 +1339,54 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
     end
   end
 
-  defp lock_actor_allowed?(%User{} = actor, %Object{} = target) do
-    actor.ap_id == target.data["actor"] ||
-      same_origin?(actor.ap_id, target.data["actor"]) ||
-      Enum.any?(object_group_candidates(target), fn group_ap_id ->
-        actor.ap_id == group_ap_id || same_origin?(actor.ap_id, group_ap_id)
-      end)
+  defp lock_actor_allowed?(%User{} = actor, %Object{} = target, enabled) do
+    # Revocation stops new local Locks, including cached-owner requests that
+    # reach side effects after deactivation. Withdrawal of an existing Lock
+    # remains possible; do not turn account cleanup into a permanent lock.
+    with %User{} = current <- current_effect_actor(actor),
+         true <- enabled or not current.local or current.is_active do
+      author_id = collection_object_id(target.data["actor"] || target.data["attributedTo"])
+      author = if is_binary(author_id), do: User.get_cached_by_ap_id(author_id)
+
+      groups =
+        target
+        |> object_group_candidates()
+        |> Enum.map(&User.get_cached_by_ap_id/1)
+        |> Enum.filter(&match?(%User{}, &1))
+
+      local_scope? =
+        current.local or match?(%User{local: true}, author) or
+          Enum.any?(groups, & &1.local)
+
+      if local_scope? do
+        # Check the stored root and its groups, never the request's audience
+        # or the ownership of a child reply. Sharing this server is no grant.
+        current.ap_id == author_id or same_effect_actor?(current, author) or
+          (current.local and current.is_active and User.privileged?(current, :messages_delete)) or
+          Enum.any?(groups, fn group ->
+            group.local and
+              (same_effect_actor?(current, group) or
+                 (current.is_active and GroupMembership.manager?(current, group)))
+          end)
+      else
+        current.ap_id == author_id or same_origin?(current.ap_id, author_id) or
+          Enum.any?(groups, fn group ->
+            current.ap_id == group.ap_id or same_origin?(current.ap_id, group.ap_id)
+          end)
+      end
+    else
+      _ -> false
+    end
   end
+
+  defp current_effect_actor(%User{id: id}) when not is_nil(id), do: User.get_by_id(id)
+  defp current_effect_actor(_actor), do: nil
+
+  defp same_effect_actor?(%User{id: left}, %User{id: right})
+       when not is_nil(left) and left == right,
+       do: true
+
+  defp same_effect_actor?(_left, _right), do: false
 
   defp object_group_candidates(%Object{data: data}) do
     ["audience", "to", "cc"]
@@ -1279,10 +1414,13 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
   defp same_origin?(_, _), do: false
 
   defp handle_accepted(
-         %Activity{actor: follower_id, data: %{"type" => "Follow"}} = follow_activity,
-         actor
+         %Activity{actor: follower_id, data: %{"type" => "Follow", "object" => followed_id}} =
+           follow_activity,
+         _actor
        ) do
-    with %User{} = followed <- User.get_cached_by_ap_id(actor),
+    # A Library owner may sign the response, but the Follow still targets the
+    # Library actor. Keep relationship side effects on that original target.
+    with %User{} = followed <- User.get_cached_by_ap_id(followed_id),
          %User{} = follower <- User.get_cached_by_ap_id(follower_id),
          {:ok, follow_activity} <- Utils.update_follow_state_for_all(follow_activity, "accept"),
          {:ok, _follower, followed} <-
@@ -1306,10 +1444,11 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
   end
 
   defp handle_rejected(
-         %Activity{actor: follower_id, data: %{"type" => "Follow"}} = follow_activity,
-         actor
+         %Activity{actor: follower_id, data: %{"type" => "Follow", "object" => followed_id}} =
+           follow_activity,
+         _actor
        ) do
-    with %User{} = followed <- User.get_cached_by_ap_id(actor),
+    with %User{} = followed <- User.get_cached_by_ap_id(followed_id),
          %User{} = follower <- User.get_cached_by_ap_id(follower_id),
          {:ok, _follow_activity} <- Utils.update_follow_state_for_all(follow_activity, "reject") do
       FollowingRelationship.update(follower, followed, :follow_reject)
@@ -1332,6 +1471,11 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
     end
   end
 
+  defp handle_rejected(%Activity{data: %{"type" => type}}, _actor) do
+    Logger.debug("Ignoring Reject for unsupported ActivityPub request type #{inspect(type)}")
+    :ok
+  end
+
   defp handle_update_user(
          %{data: %{"type" => "Update", "object" => updated_object}} = object,
          meta
@@ -1340,9 +1484,14 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
       changeset
       |> User.update_and_set_cache()
     else
-      {:ok, new_user_data} = ActivityPub.user_data_from_user_object(updated_object)
+      {:ok, new_user_data} =
+        updated_object
+        |> Pleroma.Web.ActivityPub.ActorProfile.normalize_type()
+        |> ActivityPub.user_data_from_user_object()
 
-      User.get_by_ap_id(updated_object["id"])
+      user = User.get_by_ap_id(updated_object["id"])
+
+      user
       |> User.remote_user_changeset(new_user_data)
       |> User.update_and_set_cache()
     end
@@ -1363,87 +1512,128 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
         # so we use the embedded object as-is.
         updated_object
       else
-        meta[:object_data]
+        preserve_attachments_on_invalid_remote_update(
+          orig_object,
+          updated_object,
+          meta[:object_data]
+        )
       end
 
     case orig_object do
-      %Object{data: %{"type" => type}} = orig_object ->
-        cond do
-          # Native worlds intentionally use standard ActivityStreams types such
-          # as Audio and Video. Their internal marker must take precedence over
-          # the status updater or extension fields will be silently discarded.
-          CustomObject.native_object?(orig_object.data) or
-              CustomObject.custom_object?(orig_object.data) ->
-            handle_custom_update_object(
-              orig_object,
-              updated_object,
-              object,
-              meta,
-              orig_object_ap_id
-            )
-
-          type in Pleroma.Constants.updatable_object_types() ->
-            {:ok, _, updated} =
-              Object.Updater.do_update_and_invalidate_cache(
-                orig_object,
-                updated_object,
-                false,
-                allow_inherited_timestamp_order: meta[:inherited_known_update_timestamp] == true
-              )
-
-            if updated do
-              if meta[:local] != true do
-                QuoteAuthorization.reconcile_implicit_update(orig_object, updated_object)
-              end
-
-              object
-              |> update_activity_for_streaming(updated_object, meta)
-              |> ActivityPub.notify_and_stream()
-            end
-
-            {:ok, object, meta}
-
-          true ->
-            {:ok, object, meta}
-        end
-
-      %Object{} = orig_object ->
-        if CustomObject.custom_object?(orig_object.data) do
-          handle_custom_update_object(
-            orig_object,
-            updated_object,
-            object,
-            meta,
-            orig_object_ap_id
-          )
-        else
-          {:ok, object, meta}
-        end
-
-      nil ->
-        # A recent Update can legitimately race ahead of its Create. Validation
-        # has already required the embedded object's actor to match the Update
-        # actor and bounded the object's age, so importing it here does not turn
-        # arbitrary old Updates into fresh timeline content.
-        case handle_object_creation(
-               updated_object,
-               object,
-               Keyword.put(meta, :do_not_federate, true)
-             ) do
-          {:ok, imported_object, imported_meta} ->
-            case reconcile_unknown_update(imported_object, updated_object) do
-              {:ok, _current_object, _updated} -> {:ok, object, imported_meta}
-              {:error, reason} -> {:error, reason}
-            end
-
-          error ->
-            error
-        end
-
-      _ ->
-        {:ok, object, meta}
+      %Object{} = original -> update_existing_object(original, updated_object, object, meta)
+      nil -> import_missing_update(updated_object, object, meta)
+      _ -> {:ok, object, meta}
     end
   end
+
+  defp update_existing_object(
+         %Object{data: %{"type" => type}} = original,
+         updated,
+         activity,
+         meta
+       ) do
+    cond do
+      # Native worlds can use ordinary Audio/Video types. Their native marker
+      # must retain precedence so extension data is not lost to the status path.
+      CustomObject.native_object?(original.data) or CustomObject.custom_object?(original.data) ->
+        handle_custom_update_object(original, updated, activity, meta, updated["id"])
+
+      type in Pleroma.Constants.updatable_object_types() ->
+        update_standard_object(original, updated, activity, meta)
+
+      true ->
+        {:ok, activity, meta}
+    end
+  end
+
+  defp update_existing_object(original, updated, activity, meta) do
+    if CustomObject.custom_object?(original.data) do
+      handle_custom_update_object(original, updated, activity, meta, updated["id"])
+    else
+      {:ok, activity, meta}
+    end
+  end
+
+  defp update_standard_object(original, updated_object, activity, meta) do
+    with {:ok, persisted_object, updated?} <-
+           Updater.do_update_and_invalidate_cache(original, updated_object, false,
+             allow_inherited_timestamp_order: meta[:inherited_known_update_timestamp] == true
+           ) do
+      # Grant transitions have already stored the stamp before this worker
+      # publishes it. A timestamp-only Update still refreshes their clients.
+      stream_update? =
+        (updated? and
+           (meta[:local] != false or
+              video_update_has_user_visible_change?(original, persisted_object))) or
+          (meta[:local] == true and meta[:quote_grant_update] == true)
+
+      if stream_update? do
+        finish_standard_update(original, updated_object, activity, meta)
+      else
+        {:ok, activity, meta}
+      end
+    end
+  end
+
+  defp video_update_has_user_visible_change?(
+         %Object{data: %{"type" => "Video"} = original},
+         %Object{data: updated}
+       ) do
+    volatile_fields =
+      ~w[updated likes dislikes shares replies comments views viewCount view_count likeCount dislikeCount shareCount commentCount interactionCount interactionStatistic]
+
+    Map.drop(original, volatile_fields) != Map.drop(updated, volatile_fields)
+  end
+
+  defp video_update_has_user_visible_change?(_original, _updated), do: true
+
+  defp finish_standard_update(original, updated_object, activity, meta) do
+    QuoteAuthorization.reconcile_withdrawn_quote(original, updated_object)
+
+    if meta[:local] != true do
+      QuoteAuthorization.reconcile_implicit_update(original, updated_object)
+    end
+
+    activity
+    |> update_activity_for_streaming(updated_object, meta)
+    |> ActivityPub.notify_and_stream()
+
+    # Refresh after commit too. An HTTP request can refill a pre-commit HTML
+    # cache while the object's transaction is still invisible to that request.
+    {:ok, activity, add_object_cache_refresh(meta, updated_object["id"])}
+  end
+
+  defp import_missing_update(updated_object, activity, meta) do
+    # A recent, author-bound Update may race its Create. Import under the
+    # existing validation gate, then use the updater's locks and timestamps.
+    with {:ok, imported, imported_meta} <-
+           handle_object_creation(
+             updated_object,
+             activity,
+             Keyword.put(meta, :do_not_federate, true)
+           ),
+         {:ok, _object, _updated?} <- reconcile_unknown_update(imported, updated_object) do
+      {:ok, activity, imported_meta}
+    end
+  end
+
+  # A non-empty wire replacement can normalize to no usable media. Keep the
+  # stored attachments in that case; an omitted or empty list still removes them.
+  defp preserve_attachments_on_invalid_remote_update(
+         %Object{data: %{"attachment" => original}},
+         %{"attachment" => supplied},
+         %{} = normalized
+       )
+       when is_list(original) and original != [] do
+    if supplied != nil and supplied != [] and Map.get(normalized, "attachment") in [nil, []] do
+      Map.put(normalized, "attachment", original)
+    else
+      normalized
+    end
+  end
+
+  defp preserve_attachments_on_invalid_remote_update(_original, _supplied, normalized),
+    do: normalized
 
   defp handle_custom_update_object(
          orig_object,
@@ -1469,7 +1659,10 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
 
     meta =
       if updated do
-        add_object_cache_refresh(meta, orig_object_ap_id)
+        meta
+        |> add_object_cache_refresh(orig_object_ap_id)
+        |> BookCatalogueStream.queue(orig_object)
+        |> BookCatalogueStream.queue(updated_object)
       else
         meta
       end
@@ -1541,11 +1734,20 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
 
   def handle_object_creation(%{"type" => "Answer"} = object_map, _activity, meta) do
     with {:ok, object, meta} <- Pipeline.common_pipeline(object_map, meta) do
-      Object.increase_vote_count(
-        object.data["inReplyTo"],
-        object.data["name"],
-        object.data["actor"]
-      )
+      case Object.increase_vote_count(
+             object.data["inReplyTo"],
+             object.data["name"],
+             object.data["actor"]
+           ) do
+        :noop ->
+          :noop
+
+        {:error, _reason} = error ->
+          error
+
+        _updated_poll ->
+          Pleroma.Workers.PollUpdateWorker.enqueue(object.data["inReplyTo"])
+      end
 
       {:ok, object, meta}
     end
@@ -1562,9 +1764,7 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
       when objtype in ~w[Audio Video Image Article Document Note Page] do
     meta = Keyword.put(meta, :preserve_internal_replies_collection, true)
 
-    with {:ok, object, meta} <- Pipeline.common_pipeline(object, meta) do
-      {:ok, object, meta}
-    end
+    Pipeline.common_pipeline(object, meta)
   end
 
   def handle_object_creation(%{"type" => _type} = object, activity, meta) do
@@ -1602,31 +1802,70 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
            object.data["to"] |> chat_message_recipient_id() |> User.get_cached_by_ap_id() do
       [[actor, recipient], [recipient, actor]]
       |> Enum.uniq()
-      |> Enum.map(fn [user, other_user] ->
-        if user.local do
-          {:ok, chat} = Chat.bump_or_create(user.id, other_user.ap_id)
-          {:ok, cm_ref} = MessageReference.create(chat, object, user.ap_id != actor.ap_id)
-
-          @cachex.put(
-            :chat_message_id_idempotency_key_cache,
-            cm_ref.id,
-            meta[:idempotency_key]
-          )
-
-          {
-            ["user", "user:pleroma_chat"],
-            {user, %{cm_ref | chat: chat, object: object}}
-          }
-        end
-      end)
+      |> Enum.map(&chat_participant_streamable(&1, actor.ap_id, object, meta))
       |> Enum.filter(& &1)
     else
       _ -> []
     end
   end
 
+  defp chat_participant_streamable(
+         [%User{local: true} = user, other_user],
+         actor_id,
+         object,
+         meta
+       ) do
+    {:ok, chat} = Chat.bump_or_create(user.id, other_user.ap_id)
+    {:ok, reference} = MessageReference.create(chat, object, user.ap_id != actor_id)
+
+    cache_provider().put(
+      :chat_message_id_idempotency_key_cache,
+      reference.id,
+      meta[:idempotency_key]
+    )
+
+    {
+      ["user", "user:pleroma_chat"],
+      {user, %{reference | chat: chat, object: object}}
+    }
+  end
+
+  defp chat_participant_streamable(_participants, _actor_id, _object, _meta), do: nil
+
   defp chat_message_recipient_id([recipient | _]) when is_binary(recipient), do: recipient
   defp chat_message_recipient_id(_), do: nil
+
+  defp handle_undoing_generation(%Activity{data: %{"type" => "Like"}} = like, undo) do
+    # A timestamp-free Like can name multiple generations. A previously
+    # recorded Undo and a fresh public vote prove that an older Undo must not
+    # remove the current generation. Unknown state keeps normal Undo behavior.
+    if earlier_like_undo?(like, undo) and RemoteLikeState.lookup(like) == :liked do
+      :ok
+    else
+      handle_undoing(like)
+    end
+  end
+
+  defp handle_undoing_generation(activity, _undo), do: handle_undoing(activity)
+
+  defp earlier_like_undo?(
+         %Activity{data: %{"id" => like_id, "actor" => actor}},
+         %{data: %{"id" => undo_id}}
+       )
+       when is_binary(like_id) and is_binary(undo_id) do
+    "Undo"
+    |> Activity.Queries.by_type()
+    |> Activity.Queries.by_object_id(like_id)
+    |> then(fn query ->
+      from(activity in query,
+        where: activity.actor == ^actor,
+        where: fragment("?->>'id'", activity.data) != ^undo_id
+      )
+    end)
+    |> Repo.exists?()
+  end
+
+  defp earlier_like_undo?(_like, _undo), do: false
 
   defp undo_like(nil, object), do: delete_object(object)
 
@@ -1693,12 +1932,49 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
   defp scoped_block?(%{data: %{"target" => target}}) when is_binary(target), do: target != ""
   defp scoped_block?(_), do: false
 
+  defp undo_uncached_user_block(
+         %{data: %{"type" => "Undo", "actor" => actor, "object" => block_id}} = object,
+         meta,
+         %{"actor" => actor, "object" => target, "id" => block_id}
+       ) do
+    # A canonical envelope can arrive after validation. Never let its inline
+    # replacement choose a different target or undo another actor's activity.
+    result =
+      case Activity.get_by_ap_id(block_id) do
+        nil ->
+          with %User{local: false, is_active: true} = blocker <- User.get_cached_by_ap_id(actor),
+               %User{local: true} = blocked <- User.get_cached_by_ap_id(target),
+               {:ok, _} <- User.unblock(blocker, blocked) do
+            :ok
+          else
+            _ -> {:error, :invalid_embedded_block_undo}
+          end
+
+        %Activity{data: %{"type" => "Block", "actor" => ^actor}} = cached ->
+          handle_undoing(cached)
+
+        _ ->
+          {:error, :invalid_embedded_block_undo}
+      end
+
+    case result do
+      :ok -> {:ok, object, meta}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp undo_uncached_user_block(_object, _meta, _binding),
+    do: {:error, :invalid_embedded_block_undo}
+
   defp undo_user_block(object, blocker, blocked) do
     with %User{} = blocker <- User.get_cached_by_ap_id(blocker),
          %User{} = blocked <- User.get_cached_by_ap_id(blocked),
          {:ok, _} <- User.unblock(blocker, blocked),
          {:ok, _} <- Repo.delete(object) do
       :ok
+    else
+      nil -> {:error, :block_user_not_found}
+      {:error, _} = error -> error
     end
   end
 
@@ -1721,7 +1997,9 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
   defp activity_already_undone?(_), do: false
 
   defp send_notifications(meta) do
-    Keyword.get(meta, :notifications, [])
+    notifications = Keyword.get(meta, :notifications, [])
+
+    notifications
     |> Enum.each(fn notification ->
       Streamer.stream(["user", "user:notification"], notification)
       Push.send(notification)
@@ -1731,7 +2009,9 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
   end
 
   defp send_streamables(meta) do
-    Keyword.get(meta, :streamables, [])
+    streamables = Keyword.get(meta, :streamables, [])
+
+    streamables
     |> Enum.each(fn {topics, items} ->
       Streamer.stream(topics, items)
     end)
@@ -1774,30 +2054,25 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
   defp refresh_object_caches(meta) do
     meta
     |> Keyword.get(:object_cache_refreshes, [])
-    |> Enum.each(fn object_id ->
-      with %Object{} = object <- Object.get_by_ap_id(object_id),
-           {:ok, _} <- Object.invalid_object_cache(object),
-           {:ok, _} <- Object.set_cache(object) do
-        invalidate_object_html_caches(object)
-      end
-    end)
+    |> Enum.each(&refresh_object_cache/1)
 
     Keyword.delete(meta, :object_cache_refreshes)
   end
 
-  defp invalidate_object_html_caches(%Object{data: %{"id" => object_id}} = object) do
-    #
-    # Status HTML is cached under the Create activity's database ID. Unknown
-    # vocabularies do not necessarily maintain formerRepresentations, so an
-    # Update can retain chronology slot zero and otherwise reuse the old HTML
-    # forever. This runs after commit, which also closes the window where a
-    # concurrent API request can repopulate the old value during the update.
-    #
-    Pleroma.Activity.HTML.invalidate_cache_for(object.id)
+  defp refresh_object_cache(object_id) do
+    with %Object{} = object <- Object.get_by_ap_id(object_id),
+         {:ok, _} <- Object.invalid_object_cache(object),
+         {:ok, _} <- Object.set_cache(object) do
+      invalidate_object_html_caches(object)
 
-    object_id
-    |> Activity.get_all_create_by_object_ap_id()
-    |> Enum.each(&Pleroma.Activity.HTML.invalidate_cache_for(&1.id))
+      if not Pleroma.Web.ActivityPub.Visibility.is_public?(object) do
+        Search.remove_from_index(object)
+      end
+    end
+  end
+
+  defp invalidate_object_html_caches(%Object{} = object) do
+    Pleroma.Activity.HTML.invalidate_cache_for_object(object)
   end
 
   @impl true
@@ -1809,3 +2084,5 @@ defmodule Pleroma.Web.ActivityPub.SideEffects do
     |> send_streamables()
   end
 end
+
+# end of side_effects.ex

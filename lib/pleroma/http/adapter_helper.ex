@@ -2,11 +2,19 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably outbound HTTP
+# File: adapter_helper.ex
+# Purpose: Build adapter options and parse configured proxy endpoints.
+# Responsibilities: Normalize legacy routes and select the adapter helper.
+# Does not open connections or decide whether a destination is trusted.
+
 defmodule Pleroma.HTTP.AdapterHelper do
   @moduledoc """
   Configure Tesla.Client with default and customized adapter options.
   """
-  @defaults [pool: :federation, connect_timeout: 5_000, recv_timeout: 5_000]
+  # Receive deadlines belong to the selected adapter and pool. A shared value
+  # here would override Gun's configured per-pool timeout for every request.
+  @defaults [pool: :federation, connect_timeout: 5_000]
 
   @type proxy_type() :: :socks4 | :socks5
   @type host() :: charlist() | :inet.ip_address()
@@ -21,7 +29,7 @@ defmodule Pleroma.HTTP.AdapterHelper do
   @callback options(keyword(), URI.t()) :: keyword()
 
   @spec format_proxy(String.t() | tuple() | nil) :: proxy() | nil
-  def format_proxy(nil), do: nil
+  def format_proxy(proxy) when proxy in [nil, false, ""], do: nil
 
   def format_proxy(proxy_url) do
     case parse_proxy(proxy_url) do
@@ -32,7 +40,8 @@ defmodule Pleroma.HTTP.AdapterHelper do
   end
 
   @spec maybe_add_proxy(keyword(), proxy() | nil) :: keyword()
-  def maybe_add_proxy(opts, nil), do: opts
+  # The administration UI can store a blank field when a proxy is cleared.
+  def maybe_add_proxy(opts, proxy) when proxy in [nil, false, ""], do: opts
   def maybe_add_proxy(opts, proxy), do: Keyword.put_new(opts, :proxy, proxy)
 
   @doc """
@@ -73,39 +82,50 @@ defmodule Pleroma.HTTP.AdapterHelper do
           | nil
 
   def parse_proxy(nil), do: nil
+  def parse_proxy(false), do: nil
 
   def parse_proxy(proxy) when is_binary(proxy) do
     with [host, port] <- String.split(proxy, ":"),
-         {port, ""} <- Integer.parse(port) do
+         {port, ""} when port in 1..65_535 <- Integer.parse(port),
+         true <- Pleroma.HTTP.ProxyPolicy.valid_host?(host) do
       {:ok, parse_host(host), port}
     else
       {_, _} ->
-        Logger.warning("Parsing port failed #{inspect(proxy)}")
+        Logger.warning("Invalid outbound proxy port configuration")
         {:error, :invalid_proxy_port}
 
       :error ->
-        Logger.warning("Parsing port failed #{inspect(proxy)}")
+        Logger.warning("Invalid outbound proxy port configuration")
         {:error, :invalid_proxy_port}
 
       _ ->
-        Logger.warning("Parsing proxy failed #{inspect(proxy)}")
+        Logger.warning("Invalid outbound proxy configuration")
         {:error, :invalid_proxy}
     end
   end
 
   def parse_proxy(proxy) when is_tuple(proxy) do
-    with {type, host, port} <- proxy do
+    with {type, host, port} when type in [:socks, :socks4, :socks5] <- proxy,
+         true <- Pleroma.HTTP.ProxyPolicy.valid_host?(host),
+         true <- Pleroma.HTTP.ProxyPolicy.valid_port?(port) do
       {:ok, type, parse_host(host), port}
     else
       _ ->
-        Logger.warning("Parsing proxy failed #{inspect(proxy)}")
+        Logger.warning("Invalid outbound proxy configuration")
         {:error, :invalid_proxy}
     end
   end
 
-  @spec parse_host(String.t() | atom() | charlist()) :: charlist() | :inet.ip_address()
+  def parse_proxy(_proxy) do
+    Logger.warning("Invalid outbound proxy configuration")
+    {:error, :invalid_proxy}
+  end
+
+  @spec parse_host(String.t() | atom() | charlist() | :inet.ip_address()) ::
+          charlist() | :inet.ip_address()
   def parse_host(host) when is_list(host), do: host
   def parse_host(host) when is_atom(host), do: to_charlist(host)
+  def parse_host(host) when is_tuple(host), do: host
 
   def parse_host(host) when is_binary(host) do
     host = to_charlist(host)
@@ -129,3 +149,5 @@ defmodule Pleroma.HTTP.AdapterHelper do
     end
   end
 end
+
+# end of adapter_helper.ex

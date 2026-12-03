@@ -1,9 +1,19 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: uploaded_media.ex
+# Purpose: Serve the operator-selected public-by-possession media namespace.
+# Owns static/proxy delivery and media bans, not post-audience authorization.
 
 defmodule Pleroma.Web.Plugs.UploadedMedia do
   @moduledoc """
+  Serves uploaded media independently of the audience of posts referencing it.
+
+  A known media URL is not a revocable, viewer-authenticated permission. Changing
+  a post's audience does not revoke that URL, including copies cached by peers.
+  Cleanup reclaims unreferenced owned files; it must not delete shared media as
+  a substitute for access control. Proxies and public S3 ACLs do not change this
+  contract into private storage.
   """
 
   import Plug.Conn
@@ -46,7 +56,9 @@ defmodule Pleroma.Web.Plugs.UploadedMedia do
         conn ->
           conn
       end
-      |> merge_resp_headers([{"content-security-policy", "sandbox"}])
+      |> merge_resp_headers([
+        {"content-security-policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'"}
+      ])
 
     config = Pleroma.Config.get(Pleroma.Upload)
 
@@ -69,8 +81,11 @@ defmodule Pleroma.Web.Plugs.UploadedMedia do
 
   def call(conn, _opts), do: conn
 
-  defp media_is_banned(%{request_path: path} = _conn, {:static_dir, _}) do
-    MediaProxy.in_banned_urls(Pleroma.Upload.base_url() <> path)
+  defp media_is_banned(%{request_path: <<"/", @path, "/", file::binary>>}, {:static_dir, _}) do
+    # base_url already includes the media namespace (or its configured alias).
+    # Appending request_path duplicated /media/ and missed canonical URL bans.
+    url = String.trim_trailing(Pleroma.Upload.base_url(), "/") <> "/" <> file
+    MediaProxy.in_banned_urls(url)
   end
 
   defp media_is_banned(_, {:url, url}), do: MediaProxy.in_banned_urls(url)
@@ -137,28 +152,32 @@ defmodule Pleroma.Web.Plugs.UploadedMedia do
       Path.type(relative_path) != :relative -> {:error, :unsafe_path}
       relative_path in ["", "."] -> {:error, :unsafe_path}
       ".." in Path.split(relative_path) -> {:error, :unsafe_path}
+      media_path_contains_symlink?(root, relative_path) -> {:error, :unsafe_path}
       true -> {:ok, path}
     end
   end
 
+  # Plug.Static's regular-file check follows symlinks. Keep every requested
+  # path component beneath the configured media root before delegating to it.
+  defp media_path_contains_symlink?(root, relative_path) do
+    result =
+      Enum.reduce_while(Path.split(relative_path), root, fn segment, parent ->
+        path = Path.join(parent, segment)
+
+        case File.lstat(path) do
+          {:ok, %{type: :symlink}} -> {:halt, true}
+          {:ok, _stat} -> {:cont, path}
+          {:error, _reason} -> {:halt, true}
+        end
+      end)
+
+    result == true
+  end
+
   defp get_media(conn, {:static_dir, directory}, _, opts, file) do
-    static_opts =
-      Map.get(opts, :static_plug_opts)
-      |> Map.put(:at, [@path])
-      |> Map.put(:from, directory)
-      |> Map.put(:content_types, false)
-
-    conn =
-      conn
-      |> set_content_type(opts, file, directory)
-      |> Plug.Static.call(static_opts)
-
-    if conn.halted do
-      conn
-    else
-      conn
-      |> send_resp(:not_found, dgettext("errors", "Not found"))
-      |> halt()
+    case local_media_path(directory, file) do
+      {:ok, _path} -> get_static_media(conn, directory, opts, file)
+      {:error, _reason} -> media_not_found(conn)
     end
   end
 
@@ -188,6 +207,27 @@ defmodule Pleroma.Web.Plugs.UploadedMedia do
     |> halt()
   end
 
+  defp get_static_media(conn, directory, opts, file) do
+    static_opts =
+      Map.get(opts, :static_plug_opts)
+      |> Map.put(:at, [@path])
+      |> Map.put(:from, directory)
+      |> Map.put(:content_types, false)
+
+    conn =
+      conn
+      |> set_content_type(opts, file, directory)
+      |> Plug.Static.call(static_opts)
+
+    if conn.halted do
+      conn
+    else
+      conn
+      |> send_resp(:not_found, dgettext("errors", "Not found"))
+      |> halt()
+    end
+  end
+
   defp media_not_found(conn) do
     conn
     |> send_resp(:not_found, dgettext("errors", "Not found"))
@@ -200,3 +240,5 @@ defmodule Pleroma.Web.Plugs.UploadedMedia do
     |> halt()
   end
 end
+
+# end of uploaded_media.ex

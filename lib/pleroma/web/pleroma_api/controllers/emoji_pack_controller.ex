@@ -2,6 +2,10 @@
 # Copyright Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: emoji_pack_controller.ex
+# Purpose: Expose emoji pack operations and distinguish client, peer and local failures.
+# Owns API responses, not archive decoding or filesystem publication.
+
 defmodule Pleroma.Web.PleromaAPI.EmojiPackController do
   use Pleroma.Web, :controller
 
@@ -32,10 +36,7 @@ defmodule Pleroma.Web.PleromaAPI.EmojiPackController do
            Pack.list_remote(url: params.url, page_size: params.page_size, page: params.page) do
       json(conn, packs)
     else
-      {:error, :not_shareable} ->
-        conn
-        |> put_status(:internal_server_error)
-        |> json(%{error: "The requested instance does not support sharing emoji packs"})
+      {:error, error} -> remote_error(conn, error)
     end
   end
 
@@ -78,6 +79,11 @@ defmodule Pleroma.Web.PleromaAPI.EmojiPackController do
         |> put_status(:bad_request)
         |> json(%{error: "pack name cannot be empty"})
 
+      {:error, :invalid_pack} ->
+        conn
+        |> put_status(:internal_server_error)
+        |> json(%{error: "Pack #{name} has an invalid manifest; its files have not been changed"})
+
       {:error, error} ->
         error_message =
           add_posix_error(
@@ -118,20 +124,7 @@ defmodule Pleroma.Web.PleromaAPI.EmojiPackController do
     with {:ok, _pack} <- Pack.download(name, url, Map.get(params, :as)) do
       json(conn, "ok")
     else
-      {:error, :not_shareable} ->
-        conn
-        |> put_status(:internal_server_error)
-        |> json(%{error: "The requested instance does not support sharing emoji packs"})
-
-      {:error, :invalid_checksum} ->
-        conn
-        |> put_status(:internal_server_error)
-        |> json(%{error: "SHA256 for the pack doesn't match the one sent by the server"})
-
-      {:error, error} ->
-        conn
-        |> put_status(:internal_server_error)
-        |> json(%{error: error})
+      {:error, error} -> remote_error(conn, error)
     end
   end
 
@@ -141,6 +134,12 @@ defmodule Pleroma.Web.PleromaAPI.EmojiPackController do
     with :ok <- Pack.download_zip(name, params) do
       json(conn, "ok")
     else
+      {:error, {:file_error, _} = error} ->
+        remote_error(conn, error)
+
+      {:error, :pack_transaction_conflict} ->
+        remote_error(conn, :pack_transaction_conflict)
+
       {:error, error} when is_binary(error) ->
         conn
         |> put_status(:bad_request)
@@ -215,6 +214,16 @@ defmodule Pleroma.Web.PleromaAPI.EmojiPackController do
         |> put_status(:bad_request)
         |> json(%{error: "The fallback archive does not have all files specified in pack.json"})
 
+      {:error, :invalid_metadata} ->
+        conn
+        |> put_status(:bad_request)
+        |> json(%{
+          error: "Pack metadata must be an object with an optional HTTP or HTTPS fallback URL"
+        })
+
+      {:error, error} when error in [:invalid_url, :download_failed] ->
+        remote_error(conn, error)
+
       {:error, error} ->
         error_message =
           add_posix_error(
@@ -249,4 +258,53 @@ defmodule Pleroma.Web.PleromaAPI.EmojiPackController do
     |> Enum.join(" ")
     |> String.trim()
   end
+
+  defp remote_error(conn, error) do
+    {status, message} =
+      case error do
+        :not_shareable ->
+          {:bad_request, "The requested instance does not support sharing emoji packs"}
+
+        :invalid_url ->
+          {:bad_request, "The instance URL must be an HTTP or HTTPS URL without credentials"}
+
+        :invalid_pack_name ->
+          {:bad_request, "Pack name must be a single directory name"}
+
+        :invalid_checksum ->
+          {:bad_gateway, "SHA256 for the pack doesn't match the one sent by the server"}
+
+        :invalid_remote_response ->
+          {:bad_gateway, "The remote instance returned an invalid emoji pack response"}
+
+        :invalid_remote_pack ->
+          {:bad_gateway, "The remote instance returned an invalid emoji pack inventory"}
+
+        :invalid_archive ->
+          {:bad_gateway, "The remote archive is invalid or missing declared files"}
+
+        :download_failed ->
+          {:bad_gateway, "Could not download the remote emoji pack"}
+
+        :pack_transaction_conflict ->
+          {:internal_server_error,
+           "An interrupted emoji pack update could not be recovered safely; files were retained"}
+
+        {:file_error, reason} ->
+          {:internal_server_error, add_posix_error("Could not install the emoji pack.", reason)}
+
+        reason when is_binary(reason) ->
+          {:bad_gateway, reason}
+
+        reason when is_atom(reason) ->
+          {:internal_server_error, add_posix_error("Could not install the emoji pack.", reason)}
+
+        _other ->
+          {:internal_server_error, "Could not install the emoji pack"}
+      end
+
+    conn |> put_status(status) |> json(%{error: message})
+  end
 end
+
+# end of emoji_pack_controller.ex

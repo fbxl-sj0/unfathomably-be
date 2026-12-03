@@ -1,3 +1,9 @@
+# Project: Unfathomably backend tests
+# File: emoji_reaction_controller_test.exs
+# Purpose: Exercise Pleroma emoji reaction API behavior.
+# Responsibilities: Cover reaction access, visibility, and rate-limit boundaries.
+# This file intentionally does not send federation requests to live peers.
+
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -424,4 +430,49 @@ defmodule Pleroma.Web.PleromaAPI.EmojiReactionControllerTest do
     assert result["disliked"] == false
     assert result["dislikes_count"] == 0
   end
+
+  describe "rate limiting" do
+    test "PUT and DELETE share a per-status limit", %{conn: conn} do
+      clear_config([:rate_limit, :status_id_action], {60_000, 2})
+      user = insert(:user)
+      token = insert(:oauth_token, user: user, scopes: ["write:statuses"])
+      %{id: activity_id} = insert(:note_activity)
+      %{id: other_activity_id} = insert(:note_activity)
+
+      conn = conn |> assign(:user, user) |> assign(:token, token)
+
+      conn
+      |> put("/api/v1/pleroma/statuses/#{activity_id}/reactions/☕")
+      |> json_response_and_validate_schema(200)
+
+      conn
+      |> delete("/api/v1/pleroma/statuses/#{activity_id}/reactions/☕")
+      |> json_response_and_validate_schema(200)
+
+      assert conn
+             |> put("/api/v1/pleroma/statuses/#{activity_id}/reactions/🐈")
+             |> json_response(429) == %{"error" => "Throttled"}
+
+      conn
+      |> put("/api/v1/pleroma/statuses/#{other_activity_id}/reactions/🐈")
+      |> json_response_and_validate_schema(200)
+    end
+
+    test "emoji reactions share the status action budget", %{conn: _conn} do
+      clear_config([:rate_limit, :statuses_actions], {60_000, 1})
+      %{conn: conn} = oauth_access(["write"])
+
+      status =
+        conn
+        |> put_req_header("content-type", "application/json")
+        |> post("/api/v1/statuses", %{status: "cofe"})
+        |> json_response(200)
+
+      assert conn
+             |> put("/api/v1/pleroma/statuses/#{status["id"]}/reactions/☕")
+             |> json_response(429) == %{"error" => "Throttled"}
+    end
+  end
 end
+
+# end of emoji_reaction_controller_test.exs

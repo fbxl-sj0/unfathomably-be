@@ -12,6 +12,7 @@
 #   * advertise the collection from eligible local objects
 #   * expose bounded EmojiReact collection pages
 #   * retain the target object and reacting actor on each item
+#   * enforce the target object's visibility before exposing reactions
 #
 # This file intentionally does not test the Mastodon reaction API.
 
@@ -78,6 +79,36 @@ defmodule Pleroma.Web.ActivityPub.EmojiReactionsCollectionTest do
              "object" => object.data["id"],
              "type" => "EmojiReact"
            } in page["orderedItems"]
+  end
+
+  test "does not expose follower-only emoji reactions to anonymous requests", %{conn: conn} do
+    author = insert(:user)
+    reaction_actor = insert(:user)
+    emoji = <<0x1F44D::utf8>>
+
+    note =
+      insert(:note,
+        user: author,
+        data_attrs: %{"to" => [author.follower_address], "cc" => []}
+      )
+
+    activity = insert(:note_activity, user: author, note: note)
+    object = Object.normalize(activity, fetch: false)
+
+    assert {:ok, _object} =
+             Utils.add_emoji_reaction_to_object(
+               %Activity{data: %{"actor" => reaction_actor.ap_id, "content" => emoji}},
+               object
+             )
+
+    uuid = object.data["id"] |> URI.parse() |> Map.fetch!(:path) |> Path.basename()
+
+    conn =
+      conn
+      |> put_req_header("accept", "application/activity+json")
+      |> get("/objects/#{uuid}/emojiReactions")
+
+    assert conn.status == 404
   end
 end
 

@@ -1,9 +1,17 @@
+# Project: Unfathomably BE account moderation
+# File: account_controller.ex
+# Purpose: Serve authorized staff account queries and actions.
+# Responsibilities: Build account filters and record moderation actions.
+# This file does not authorize ActivityPub ownership or expose public account search.
+
 # Pleroma: A lightweight social networking server
 # Copyright Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
 defmodule Pleroma.Web.MastodonAPI.Admin.AccountController do
   use Pleroma.Web, :controller
+
+  import Ecto.Query
 
   alias Pleroma.Activity
   alias Pleroma.ModerationLog
@@ -59,10 +67,13 @@ defmodule Pleroma.Web.MastodonAPI.Admin.AccountController do
   defp json_response(conn, status, json), do: ControllerHelper.json_response(conn, status, json)
 
   def index(conn, params) do
+    profile_search = parse_profile_search(params[:username])
+
     users =
       params
       |> build_criteria()
       |> User.Query.build()
+      |> apply_profile_search(profile_search)
       |> Pagination.fetch_paginated(params)
 
     conn
@@ -152,6 +163,65 @@ defmodule Pleroma.Web.MastodonAPI.Admin.AccountController do
     {:ok, user}
   end
 
+  defp parse_profile_search(search) when is_binary(search) do
+    case String.split(search, ":", parts: 2) do
+      [field, term] ->
+        term = String.trim(term)
+
+        case {String.downcase(field), term} do
+          {"bio", term} when term != "" -> {:bio, term}
+          {"website", term} when term != "" -> {:website, term}
+          _ -> nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp parse_profile_search(_search), do: nil
+
+  defp apply_profile_search(query, {:bio, term}) do
+    pattern = profile_search_pattern(term, :bio)
+    where(query, [user], fragment("? ILIKE ? ESCAPE '!'", user.bio, ^pattern))
+  end
+
+  defp apply_profile_search(query, {:website, term}) do
+    pattern = profile_search_pattern(term, :website)
+
+    # Profile metadata is stored as a JSONB array. Treat malformed legacy
+    # values as empty so they cannot break staff account search.
+    where(
+      query,
+      [user],
+      fragment(
+        "EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(?) = 'array' THEN ? ELSE '[]'::jsonb END) AS profile_field(value) WHERE lower(btrim(profile_field.value ->> 'name')) = 'website' AND (profile_field.value ->> 'value') ILIKE ? ESCAPE '!')",
+        user.fields,
+        user.fields,
+        ^pattern
+      )
+    )
+  end
+
+  defp apply_profile_search(query, _profile_search), do: query
+
+  defp profile_search_pattern(term, field) do
+    has_wildcard = String.contains?(term, "*")
+
+    pattern =
+      term
+      |> String.replace("!", "!!")
+      |> String.replace("%", "!%")
+      |> String.replace("_", "!_")
+      |> String.replace("*", "%")
+
+    if field == :bio and not has_wildcard do
+      "%" <> pattern <> "%"
+    else
+      pattern
+    end
+  end
+
   defp build_criteria(params) do
     %{}
     |> maybe_filter_local(params)
@@ -192,8 +262,13 @@ defmodule Pleroma.Web.MastodonAPI.Admin.AccountController do
   defp maybe_filter_deactivated(criteria, %{disabled: deactivated} = _params),
     do: Map.put(criteria, :deactivated, deactivated)
 
-  defp maybe_filter_nickname(criteria, %{username: nickname} = _params),
-    do: Map.put(criteria, :nickname, nickname)
+  defp maybe_filter_nickname(criteria, %{username: username} = _params) do
+    if parse_profile_search(username) do
+      criteria
+    else
+      Map.put(criteria, :nickname, username)
+    end
+  end
 
   defp maybe_filter_name(criteria, %{display_name: name} = _params),
     do: Map.put(criteria, :name, name)
@@ -223,3 +298,5 @@ defmodule Pleroma.Web.MastodonAPI.Admin.AccountController do
   defp resolve_report(_admin, _params) do
   end
 end
+
+# End of account_controller.ex

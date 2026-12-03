@@ -6,6 +6,7 @@ defmodule Pleroma.Frontend do
   alias Pleroma.Config
   alias Pleroma.ConfigDB
   alias Pleroma.Frontend
+  alias Pleroma.SafeZip
 
   require Logger
 
@@ -100,25 +101,53 @@ defmodule Pleroma.Frontend do
     end
   end
 
-  def unzip(zip, dest) do
-    with {:ok, unzipped} <- :zip.unzip(zip, [:memory]) do
-      File.rm_rf!(dest)
-      File.mkdir_p!(dest)
+  def unzip(zip, dest) when is_binary(zip) and is_binary(dest) do
+    staging_dir = staging_dir(dest)
+    File.mkdir_p!(Path.dirname(dest))
+    File.mkdir_p!(staging_dir)
 
-      Enum.each(unzipped, fn {filename, data} ->
-        path = to_string(filename)
-        new_file_path = Path.join(dest, path)
+    try do
+      with {:ok, _files} <- SafeZip.unzip_data(zip, staging_dir) do
+        replace_extracted_frontend(staging_dir, dest)
+      end
+    after
+      File.rm_rf!(staging_dir)
+    end
+  end
 
-        if String.ends_with?(path, "/") or File.dir?(new_file_path) do
-          File.mkdir_p!(new_file_path)
-        else
-          new_file_path
-          |> Path.dirname()
-          |> File.mkdir_p!()
+  def unzip(_zip, _dest), do: {:error, "Invalid frontend archive"}
 
-          File.write!(new_file_path, data)
+  defp staging_dir(dest) do
+    suffix = System.unique_integer([:positive, :monotonic])
+    Path.join(Path.dirname(dest), ".#{Path.basename(dest)}-extract-#{suffix}")
+  end
+
+  defp replace_extracted_frontend(staging_dir, dest) do
+    previous_dir = "#{staging_dir}.previous"
+
+    case File.rename(dest, previous_dir) do
+      :ok ->
+        case File.rename(staging_dir, dest) do
+          :ok ->
+            File.rm_rf!(previous_dir)
+            :ok
+
+          {:error, reason} = error ->
+            case File.rename(previous_dir, dest) do
+              :ok ->
+                error
+
+              {:error, restore_reason} ->
+                {:error,
+                 {:frontend_install_and_restore_failed, reason, restore_reason, previous_dir}}
+            end
         end
-      end)
+
+      {:error, :enoent} ->
+        File.rename(staging_dir, dest)
+
+      {:error, reason} ->
+        {:error, {:frontend_destination_rename_failed, reason}}
     end
   end
 

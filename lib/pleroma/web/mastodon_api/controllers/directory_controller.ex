@@ -2,6 +2,19 @@
 # Copyright Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably
+# File: directory_controller.ex
+#
+# Purpose:
+#   Serve paginated directory requests for discoverable accounts.
+#
+# Responsibilities:
+#   - Apply directory visibility and scope filters.
+#   - Keep directory pagination in a deterministic order.
+#
+# This file intentionally does not contain:
+#   - General account search or remote actor resolution.
+
 defmodule Pleroma.Web.MastodonAPI.DirectoryController do
   use Pleroma.Web, :controller
 
@@ -47,7 +60,7 @@ defmodule Pleroma.Web.MastodonAPI.DirectoryController do
 
   defp order_by_creation_date(query, _params) do
     query
-    |> order_by([u], desc_nulls_last: u.last_status_at)
+    |> order_by([u], desc_nulls_last: u.last_status_at, desc: u.id)
   end
 
   defp exclude_remote(query, %{local: true}) do
@@ -88,3 +101,5 @@ defmodule Pleroma.Web.MastodonAPI.DirectoryController do
     query
   end
 end
+
+# end of directory_controller.ex

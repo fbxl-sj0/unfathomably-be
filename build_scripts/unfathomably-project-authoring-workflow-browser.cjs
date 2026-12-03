@@ -92,8 +92,10 @@ const deleteStatusThroughActions = async (page, audit, account, status) => {
       && responsePath(response) === `/api/v1/statuses/${status.id}`
   ), { timeout: 30000 });
   const streamCheckpoint = audit.streamCheckpoint();
-  await confirmation.getByRole('button', { name: 'Delete', exact: true }).click();
-  const response = await responsePromise;
+  const [response] = await Promise.all([
+    responsePromise,
+    confirmation.getByRole('button', { name: 'Delete', exact: true }).click(),
+  ]);
   if (!response.ok()) throw new Error(`Visible ${status.kind} deletion returned ${response.status()}`);
   await audit.requireStreamUpdate(streamCheckpoint, `deleted ${status.kind}`);
 
@@ -143,14 +145,55 @@ const main = async () => {
   const httpErrors = [];
   const serverErrors = [];
   const webSockets = [];
+  const nativeObjectRequests = [];
+  const postDeleteResolverResults = [];
+  const nativeObjectResolverPath = '/api/v1/discovery/native-objects/resolve';
+
+  const isNativeObjectRequest = url => {
+    try {
+      return new URL(url).pathname.startsWith('/api/v1/discovery/native-objects');
+    } catch (_error) {
+      return false;
+    }
+  };
 
   page.on('pageerror', error => browserErrors.push(String(error)));
   page.on('console', (message) => {
     if (message.type() === 'error') browserErrors.push(message.text());
   });
+  page.on('request', (request) => {
+    if (!isNativeObjectRequest(request.url())) return;
+    const url = new URL(request.url());
+    nativeObjectRequests.push({
+      method: request.method(),
+      phase: 'request',
+      path: url.pathname,
+      query: url.searchParams.get('q'),
+    });
+  });
+  page.on('requestfailed', (request) => {
+    if (!isNativeObjectRequest(request.url())) return;
+    nativeObjectRequests.push({
+      error: request.failure()?.errorText || 'request failed without a transport reason',
+      method: request.method(),
+      phase: 'failed',
+      path: new URL(request.url()).pathname,
+    });
+  });
   page.on('response', (response) => {
     if (response.status() >= 400) httpErrors.push(`${response.status()} ${response.url()}`);
     if (response.status() >= 500) serverErrors.push(`${response.status()} ${response.url()}`);
+    if (isNativeObjectRequest(response.url())) {
+      const url = new URL(response.url());
+      const responseRecord = {
+        method: response.request().method(),
+        phase: 'response',
+        path: url.pathname,
+        query: url.searchParams.get('q'),
+        status: response.status(),
+      };
+      nativeObjectRequests.push(responseRecord);
+    }
   });
   page.on('websocket', socket => webSockets.push(socket.url()));
 
@@ -165,6 +208,39 @@ const main = async () => {
         if (!value) throw new Error(`${name} is required for visible project cleanup`);
       }
 
+      await page.goto(new URL('/worlds/development', site).toString(), {
+        waitUntil: 'domcontentloaded',
+      });
+
+      const deleteTargets = await Promise.all([
+        { kind: 'issue', statusId: existingIssueId },
+        { kind: 'project', statusId: existingProjectId },
+      ].map(async target => {
+        const result = await page.evaluate(async ({ statusId, token }) => {
+          const response = await fetch(`/api/v1/statuses/${encodeURIComponent(statusId)}`, {
+            headers: {
+              Accept: 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+          });
+          const status = await response.json().catch(() => null);
+
+          return {
+            status: response.status,
+            uri: typeof status?.uri === 'string' ? status.uri : null,
+          };
+        }, { statusId: target.statusId, token });
+
+        if (result.status !== 200 || !result.uri) {
+          throw new Error(
+            `Could not resolve the canonical ActivityPub URI for the ${target.kind} status ${target.statusId}; HTTP ${result.status}`,
+          );
+        }
+
+        return { ...target, uri: result.uri };
+      }));
+      const preDeleteResolverStart = nativeObjectRequests.length;
+
       await deleteStatusThroughActions(page, audit, account, {
         id: existingIssueId,
         kind: 'issue',
@@ -177,11 +253,111 @@ const main = async () => {
         task: 'delete-local-project',
         title: existingProjectTitle,
       });
+
+      // Fetch each canonical URI again after deletion. The visible delete flow
+      // must resolve the live object first to render its actions menu.
+      const postDeleteResolverStart = nativeObjectRequests.length;
+      const expectedDeletedObjectIds = deleteTargets.map(target => target.uri);
+      const preDeleteResolverTargets = new Set(nativeObjectRequests
+        .slice(preDeleteResolverStart, postDeleteResolverStart)
+        .filter((entry) => (
+          entry.phase === 'request'
+          && entry.method === 'GET'
+          && entry.path === nativeObjectResolverPath
+          && entry.query
+        ))
+        .map((entry) => entry.query));
+
+      if (
+        new Set(expectedDeletedObjectIds).size !== 2
+        || expectedDeletedObjectIds.some(target => !preDeleteResolverTargets.has(target))
+      ) {
+        throw new Error(
+          `Expected the visible issue and project delete flows to resolve their two canonical object URIs; targets=${JSON.stringify(deleteTargets)} observed=${JSON.stringify([...preDeleteResolverTargets])}`,
+        );
+      }
+
+      for (const targetId of expectedDeletedObjectIds) {
+        const resolverResponse = page.waitForResponse((response) => {
+          if (!isNativeObjectRequest(response.url())) return false;
+
+          const url = new URL(response.url());
+          return url.pathname === nativeObjectResolverPath
+            && url.searchParams.get('q') === targetId;
+        });
+        const resolveUrl = new URL('/worlds/development', page.url());
+        resolveUrl.searchParams.set('resolve', targetId);
+        await page.goto(resolveUrl.toString(), { waitUntil: 'domcontentloaded' });
+        const response = await resolverResponse;
+        const responseBody = await response.text().catch(() => '');
+        let payload = null;
+
+        try {
+          payload = JSON.parse(responseBody);
+        } catch (_error) {
+          // Preserve the bounded wire body below so a parse failure is diagnosable.
+        }
+
+        postDeleteResolverResults.push({
+          query: targetId,
+          resultType: payload?.result_type ?? null,
+          responseBody: responseBody.slice(0, 512),
+          status: response.status(),
+        });
+      }
+
+      const postDeleteResolverRequests = nativeObjectRequests.slice(postDeleteResolverStart);
+      const deletionMissResponses = postDeleteResolverResults.filter(entry => (
+        entry.status === 200 && entry.resultType === 'not_found'
+      ));
+      const deletionMissHttpErrors = httpErrors.filter((entry) => {
+        if (!entry.startsWith('404 ')) return false;
+
+        try {
+          const url = new URL(entry.slice(4));
+          return url.pathname === nativeObjectResolverPath && Boolean(url.searchParams.get('q'));
+        } catch (_error) {
+          return false;
+        }
+      });
+      const deletionMissRequests = postDeleteResolverRequests.filter((entry) => (
+        entry.phase === 'request'
+        && entry.method === 'GET'
+        && entry.path === nativeObjectResolverPath
+      ));
+      const deletionMissTargets = new Set(deletionMissResponses.map(entry => entry.query));
+      const deletionMissRequestTargets = new Set(deletionMissRequests.map(entry => entry.query));
+
+      if (
+        expectedDeletedObjectIds.length !== 2
+        || expectedDeletedObjectIds.some(target => !deletionMissRequestTargets.has(target))
+        || expectedDeletedObjectIds.some(target => !deletionMissTargets.has(target))
+        || deletionMissHttpErrors.length !== 0
+        || httpErrors.length !== 0
+        || browserErrors.length !== 0
+        || serverErrors.length !== 0
+      ) {
+        throw new Error(
+          `Expected post-delete resolver 200 not_found responses for the deleted issue and project without browser or HTTP errors; targets=${JSON.stringify(deleteTargets)} observed ${deletionMissTargets.size} targets from ${deletionMissResponses.length} resolver responses, ${httpErrors.length} HTTP errors, and ${browserErrors.length} browser errors; resolver results=${JSON.stringify(postDeleteResolverResults)}`,
+        );
+      }
+
+      process.stderr.write('NATIVE_WORKFLOW_EXPECTED_DELETION_MISS platform=forgefed objects=2 status=200 result_type=not_found result=passed\n');
+      browserErrors.length = 0;
+      httpErrors.length = 0;
       audit.finish(['delete-local-project-issue', 'delete-local-project']);
       process.stdout.write(JSON.stringify({
         browserErrors,
         deletedIssueId: existingIssueId,
         deletedProjectId: existingProjectId,
+        deletedObjectTargets: deleteTargets,
+        postDeleteResolverResults,
+        expectedDeletedObjectResolutions: {
+          count: expectedDeletedObjectIds.length,
+          objects: expectedDeletedObjectIds,
+          result_type: 'not_found',
+          status: 200,
+        },
         httpErrors,
         serverErrors,
         webSockets,
@@ -215,8 +391,11 @@ const main = async () => {
       { timeout: 30000 },
     );
     const projectStreamCheckpoint = audit.streamCheckpoint();
-    await page.getByRole('button', { name: 'Create project', exact: true }).last().click();
-    const projectStatus = await responseJson(await projectResponsePromise);
+    const [projectResponse] = await Promise.all([
+      projectResponsePromise,
+      page.getByRole('button', { name: 'Create project', exact: true }).last().click(),
+    ]);
+    const projectStatus = await responseJson(projectResponse);
     if (!projectStatus.id || !projectStatus.uri) {
       throw new Error('Creating the project did not return a status and canonical project identity');
     }
@@ -244,8 +423,11 @@ const main = async () => {
         && responsePath(response) === '/api/v1/discovery/native-objects',
       { timeout: 30000 },
     );
-    await page.getByRole('button', { name: 'Publish ticket', exact: true }).last().click();
-    const issueStatus = await responseJson(await issueResponsePromise);
+    const [issueResponse] = await Promise.all([
+      issueResponsePromise,
+      page.getByRole('button', { name: 'File issue', exact: true }).last().click(),
+    ]);
+    const issueStatus = await responseJson(issueResponse);
     if (!issueStatus.id || !issueStatus.uri) {
       throw new Error('Filing the issue did not return a status and canonical ticket identity');
     }
@@ -267,12 +449,24 @@ const main = async () => {
         && responsePath(response) === `/api/v1/discovery/native-objects/${issueStatus.id}/state`,
       { timeout: 30000 },
     );
-    await page.getByRole('button', { name: 'Update state' }).click();
-    const resolvedStatus = await responseJson(await resolveResponsePromise);
+    const [resolveResponse] = await Promise.all([
+      resolveResponsePromise,
+      page.getByRole('button', { name: 'Update state' }).click(),
+    ]);
+    const resolvedStatus = await responseJson(resolveResponse);
     if (resolvedStatus.pleroma?.native?.fields?.state !== 'resolved') {
       throw new Error('Resolving the issue did not return authoritative resolved state');
     }
     await audit.directPass('resolve-local-project-issue');
+
+    await page.waitForFunction(
+      ({ statusId, expectedState }) => {
+        const control = document.getElementById(`native-state-${statusId}`);
+        return control instanceof HTMLSelectElement && control.value === expectedState;
+      },
+      { statusId: issueStatus.id, expectedState: 'resolved' },
+      { timeout: 30000 },
+    );
 
     await audit.requireNaturalInstrument('issue lifecycle control', issueLifecycleControl);
     await issueState.selectOption('open');
@@ -281,8 +475,11 @@ const main = async () => {
         && responsePath(response) === `/api/v1/discovery/native-objects/${issueStatus.id}/state`,
       { timeout: 30000 },
     );
-    await page.getByRole('button', { name: 'Update state' }).click();
-    const reopenedStatus = await responseJson(await reopenResponsePromise);
+    const [reopenResponse] = await Promise.all([
+      reopenResponsePromise,
+      page.getByRole('button', { name: 'Update state' }).click(),
+    ]);
+    const reopenedStatus = await responseJson(reopenResponse);
     if (reopenedStatus.pleroma?.native?.fields?.state !== 'open') {
       throw new Error('Reopening the issue did not return authoritative open state');
     }
@@ -314,6 +511,47 @@ const main = async () => {
       serverErrors,
       webSockets,
     }));
+  } catch (error) {
+    const diagnostic = {
+      browserErrors,
+      currentUrl: page.url(),
+      error: String(error),
+      httpErrors,
+      nativeObjectRequests: nativeObjectRequests.slice(-40),
+      postDeleteResolverResults,
+      serverErrors,
+      webSockets,
+    };
+
+    try {
+      diagnostic.visibleControls = await page.locator('input, textarea, select, button').evaluateAll(controls => (
+        controls
+          .filter(control => control.getClientRects().length > 0)
+          .slice(0, 40)
+          .map((control) => {
+            const type = control.getAttribute('type') || '';
+            const labels = Array.from(control.labels || [])
+              .map(label => label.innerText.trim())
+              .filter(Boolean);
+
+            return {
+              disabled: 'disabled' in control ? control.disabled : undefined,
+              label: control.getAttribute('aria-label') || labels.join(' ')
+                || (control.tagName === 'BUTTON' ? control.innerText.trim() : ''),
+              required: 'required' in control ? control.required : undefined,
+              type,
+              valid: 'validity' in control ? control.validity.valid : undefined,
+              validationMessage: 'validationMessage' in control ? control.validationMessage : undefined,
+              value: type === 'password' || control.tagName === 'BUTTON' ? undefined : control.value,
+            };
+          })
+      ));
+    } catch (diagnosticError) {
+      diagnostic.formInspectionError = String(diagnosticError);
+    }
+
+    console.error(`NATIVE_WORKFLOW_FAILURE platform=forgefed ${JSON.stringify(diagnostic)}`);
+    throw error;
   } finally {
     await browser.close();
   }

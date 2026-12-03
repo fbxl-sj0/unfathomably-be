@@ -1,6 +1,8 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: controller.ex. Handles account confirmation and legacy session management.
+# OAuth grant exchange and token persistence are owned by the OAuth modules.
 
 defmodule Pleroma.Web.TwitterAPI.Controller do
   use Pleroma.Web, :controller
@@ -15,25 +17,41 @@ defmodule Pleroma.Web.TwitterAPI.Controller do
   plug(:skip_auth when action == :confirm_email)
 
   plug(
-    :skip_plug,
-    OAuthScopesPlug when action in [:oauth_tokens, :revoke_token, :revoke_all_tokens]
+    Pleroma.Web.Plugs.RateLimiter,
+    [name: :account_confirmation_resend, bucket_name: :account_confirmation_completion]
+    when action == :confirm_email
+  )
+
+  plug(OAuthScopesPlug, %{scopes: ["read:security"]} when action == :oauth_tokens)
+
+  plug(
+    OAuthScopesPlug,
+    %{scopes: ["write:security"]} when action in [:revoke_token, :revoke_all_tokens]
   )
 
   action_fallback(:errors)
 
   def confirm_email(conn, %{"user_id" => uid, "token" => token}) do
     with %User{} = user <- User.get_cached_by_id(uid),
-         true <- user.local and !user.is_confirmed and user.confirmation_token == token,
-         {:ok, _} <- User.confirm(user) do
-      redirect(conn, to: "/")
+         true <- user.local do
+      # Mail scanners and double-clicks can revisit a one-time link after it
+      # already confirmed the account. That repeat has no state change to make.
+      if user.is_confirmed do
+        redirect(conn, to: "/")
+      else
+        with true <- user.confirmation_token == token,
+             {:ok, _} <- User.confirm(user) do
+          redirect(conn, to: "/")
+        end
+      end
     end
   end
 
-  def oauth_tokens(%{assigns: %{user: user}} = conn, _params) do
+  def oauth_tokens(%{assigns: %{user: user, token: current_token}} = conn, _params) do
     with oauth_tokens <- Token.get_user_tokens(user) do
       conn
       |> put_view(TokenView)
-      |> render("index.json", %{tokens: oauth_tokens})
+      |> render("index.json", %{tokens: oauth_tokens, current_token: current_token})
     end
   end
 
@@ -79,3 +97,5 @@ defmodule Pleroma.Web.TwitterAPI.Controller do
     |> send_resp(status, json)
   end
 end
+
+# end of controller.ex

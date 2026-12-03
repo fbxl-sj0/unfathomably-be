@@ -1,9 +1,17 @@
+# Unfathomably BE - http_signature_plug.ex
+# Validates incoming HTTP signatures and enforces actor discovery policy.
+# Owns request admission, not key storage, object authorization or rendering.
 # Pleroma: A lightweight social networking server
-# Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
+# Copyright Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
 defmodule Pleroma.Web.Plugs.HTTPSignaturePlug do
+  @moduledoc """
+  Validates HTTP signatures and enforces the configured actor-discovery policy.
+  """
+
   alias Pleroma.Helpers.InetHelper
+  alias Pleroma.HTTP.MessageSignatures
 
   import Plug.Conn
   import Phoenix.Controller, only: [get_format: 1, text: 2]
@@ -20,6 +28,7 @@ defmodule Pleroma.Web.Plugs.HTTPSignaturePlug do
 
   def call(%{assigns: %{valid_signature: true}} = conn, _opts) do
     conn
+    |> maybe_reject_invalid_message_body_digest()
     |> maybe_assign_actor_id()
     |> maybe_filter_requests()
   end
@@ -27,6 +36,7 @@ defmodule Pleroma.Web.Plugs.HTTPSignaturePlug do
   def call(conn, _opts) do
     if get_format(conn) in ["json", "activity+json"] do
       conn
+      |> maybe_reject_invalid_message_body_digest()
       |> maybe_assign_valid_signature()
       |> maybe_assign_actor_id()
       |> maybe_reject_signature_error()
@@ -37,16 +47,38 @@ defmodule Pleroma.Web.Plugs.HTTPSignaturePlug do
     end
   end
 
+  # A bad body is not a stale signing key. DigestPlug has already compared the
+  # raw bytes, so reject this before key discovery or optimistic queue hand-off.
+  # Do not apply the modern body rule to legacy signatures or read-only fetches.
+  defp maybe_reject_invalid_message_body_digest(
+         %{method: method, assigns: %{content_digest_valid: false}} = conn
+       )
+       when method in ["POST", "PUT", "PATCH"] do
+    if MessageSignatures.present?(conn) do
+      conn
+      |> assign(:valid_signature, false)
+      |> assign(:signature_error, :invalid_content_digest)
+      |> maybe_reject_signature_error()
+    else
+      conn
+    end
+  end
+
+  defp maybe_reject_invalid_message_body_digest(conn), do: conn
+
+  defp maybe_assign_valid_signature(%{halted: true} = conn), do: conn
+
   defp maybe_assign_valid_signature(conn) do
     if has_signature_header?(conn) do
       # Replace wire digest values only after DigestPlug proved they describe
       # the parsed body. This gives both signature formats the same body view.
-      conn = put_computed_digests(conn)
+      conn = conn |> normalize_legacy_signature_parameters() |> put_computed_digests()
 
-      case Signature.validate_signature_result(conn) do
-        :ok ->
+      case Signature.validate_signature_identity_with_request(conn) do
+        {:ok, actor_id, conn} ->
           conn
           |> assign(:valid_signature, true)
+          |> assign(:actor_id, actor_id)
           |> assign(:signature_error, nil)
 
         {:error, reason} ->
@@ -86,45 +118,17 @@ defmodule Pleroma.Web.Plugs.HTTPSignaturePlug do
   defp maybe_reject_signature_error(%{halted: true} = conn), do: conn
 
   defp maybe_reject_signature_error(%{assigns: %{signature_error: :key_unavailable}} = conn) do
-    if unknown_actor_self_delete?(conn) do
-      Logger.info(
-        "Acknowledging self-delete for unknown actor with unavailable signing key " <>
-          "actor=#{inspect(log_value(conn.assigns[:actor_id]))} " <>
-          "activity_id=#{inspect(log_value(activity_value(conn, "id")))} " <>
-          "request_path=#{inspect(conn.request_path)}"
-      )
-
-      conn
-      |> put_status(:accepted)
-      |> text("Delete acknowledged for unknown actor")
-      |> halt()
-    else
-      Logger.info(
-        "Signing key temporarily unavailable " <>
-          "claimed_actor=#{inspect(log_value(conn.assigns[:actor_id]))} " <>
-          "payload_actor=#{inspect(log_value(activity_value(conn, "actor")))} " <>
-          "activity_id=#{inspect(log_value(activity_value(conn, "id")))} " <>
-          "type=#{inspect(log_value(activity_value(conn, "type")))} " <>
-          "request_path=#{inspect(conn.request_path)}"
-      )
-
-      conn
-      |> put_status(:service_unavailable)
-      |> text("Signing key temporarily unavailable")
-      |> halt()
+    cond do
+      unsigned_actor_discovery_allowed?(conn) -> serve_unsigned_actor_discovery(conn)
+      unknown_actor_self_delete?(conn) -> acknowledge_unknown_actor_self_delete(conn)
+      true -> reject_unavailable_signing_key(conn)
     end
   end
 
   defp maybe_reject_signature_error(%{assigns: %{signature_error: reason}} = conn)
        when reason not in [nil, :invalid_signature] do
     Logger.info(
-      "Malformed HTTP Signature " <>
-        "reason=#{inspect(reason)} " <>
-        "claimed_actor=#{inspect(log_value(conn.assigns[:actor_id]))} " <>
-        "payload_actor=#{inspect(log_value(activity_value(conn, "actor")))} " <>
-        "activity_id=#{inspect(log_value(activity_value(conn, "id")))} " <>
-        "type=#{inspect(log_value(activity_value(conn, "type")))} " <>
-        "request_path=#{inspect(conn.request_path)}"
+      "Malformed HTTP Signature reason=#{inspect(reason)} " <> signature_request_context(conn)
     )
 
     conn
@@ -134,6 +138,66 @@ defmodule Pleroma.Web.Plugs.HTTPSignaturePlug do
   end
 
   defp maybe_reject_signature_error(conn), do: conn
+
+  defp serve_unsigned_actor_discovery(conn) do
+    # A peer may need our actor key before it can make its own key
+    # discoverable. An unavailable key must not prevent a response that
+    # this same endpoint already permits without a signature. Never mark
+    # the requester authenticated, and retain essential-mode redaction.
+    Logger.info(
+      "Serving unsigned actor discovery with unavailable requester key " <>
+        "claimed_actor=#{inspect(log_value(conn.assigns[:actor_id]))} " <>
+        "request_path=#{inspect(conn.request_path)}"
+    )
+
+    conn = assign(conn, :valid_signature, false)
+
+    if Config.get([:activitypub, :authorized_fetch_mode]) in [:essential, "essential"],
+      do: redact_actor_response(conn),
+      else: conn
+  end
+
+  defp acknowledge_unknown_actor_self_delete(conn) do
+    Logger.info(
+      "Acknowledging self-delete for unknown actor with unavailable signing key " <>
+        "actor=#{inspect(log_value(conn.assigns[:actor_id]))} " <>
+        "activity_id=#{inspect(log_value(activity_value(conn, "id")))} " <>
+        "request_path=#{inspect(conn.request_path)}"
+    )
+
+    conn
+    |> put_status(:accepted)
+    |> text("Delete acknowledged for unknown actor")
+    |> halt()
+  end
+
+  defp reject_unavailable_signing_key(conn) do
+    Logger.info("Signing key temporarily unavailable " <> signature_request_context(conn))
+
+    conn
+    |> put_status(:service_unavailable)
+    |> text("Signing key temporarily unavailable")
+    |> halt()
+  end
+
+  defp signature_request_context(conn) do
+    "claimed_actor=#{inspect(log_value(conn.assigns[:actor_id]))} " <>
+      "payload_actor=#{inspect(log_value(activity_value(conn, "actor")))} " <>
+      "activity_id=#{inspect(log_value(activity_value(conn, "id")))} " <>
+      "type=#{inspect(log_value(activity_value(conn, "type")))} " <>
+      "request_path=#{inspect(conn.request_path)}"
+  end
+
+  defp unsigned_actor_discovery_allowed?(conn) do
+    Config.get([:activitypub, :authorized_fetch_mode], :disabled) in [
+      false,
+      nil,
+      :disabled,
+      "disabled",
+      :essential,
+      "essential"
+    ] and essential_actor_request?(conn)
+  end
 
   # Account deletion can make the remote actor document and its key disappear
   # before the Delete reaches us. A self-delete for an actor we have never
@@ -154,6 +218,20 @@ defmodule Pleroma.Web.Plugs.HTTPSignaturePlug do
 
   defp has_signature_header?(conn) do
     conn |> get_req_header("signature") |> Enum.at(0, false)
+  end
+
+  # The legacy verifier does not trim parameter names after splitting on commas.
+  # Normalize separator whitespace once so key lookup and signature verification
+  # see the same header. Leave multiple Signature headers to the rejection path.
+  defp normalize_legacy_signature_parameters(conn) do
+    case get_req_header(conn, "signature") do
+      [signature] ->
+        normalized = String.replace(signature, ~r/,[ \t]+(?=[A-Za-z][A-Za-z0-9_-]*=)/, ",")
+        put_req_header(conn, "signature", normalized)
+
+      _ ->
+        conn
+    end
   end
 
   defp put_computed_digests(conn) do
@@ -183,10 +261,7 @@ defmodule Pleroma.Web.Plugs.HTTPSignaturePlug do
         conn
 
       mode in [:essential, "essential"] and essential_actor_request?(conn) ->
-        conn
-        |> assign(:authorized_fetch_redacted, true)
-        |> put_resp_header("cache-control", "private, no-store")
-        |> put_resp_header("vary", "Accept, Authorization, Signature")
+        redact_actor_response(conn)
 
       mode in [true, :strict, "strict", :essential, "essential"] ->
         reject_unsigned_fetch(conn)
@@ -201,6 +276,13 @@ defmodule Pleroma.Web.Plugs.HTTPSignaturePlug do
     |> put_status(:unauthorized)
     |> text("Request not signed")
     |> halt()
+  end
+
+  defp redact_actor_response(conn) do
+    conn
+    |> assign(:authorized_fetch_redacted, true)
+    |> put_resp_header("cache-control", "private, no-store")
+    |> put_resp_header("vary", "Accept, Authorization, Signature")
   end
 
   # Hybrid authorized fetch must reveal enough information to locate an inbox
@@ -218,7 +300,9 @@ defmodule Pleroma.Web.Plugs.HTTPSignaturePlug do
   end
 
   defp authorized_fetch_exception?(remote_ip) do
-    Config.get([:activitypub, :authorized_fetch_mode_exceptions], [])
+    exceptions = Config.get([:activitypub, :authorized_fetch_mode_exceptions], [])
+
+    exceptions
     |> Enum.map(&InetHelper.parse_cidr/1)
     |> Enum.any?(&InetCidr.contains?(&1, remote_ip))
   end
@@ -229,7 +313,8 @@ defmodule Pleroma.Web.Plugs.HTTPSignaturePlug do
     if authorized_fetch_enabled?() do
       host = uri_host(actor_id)
 
-      if is_binary(host) and MRF.subdomain_match?(rejected_domains(), host) do
+      if is_binary(host) and
+           (MRF.subdomain_match?(rejected_domains(), host) or not MRF.instance_allowed?(host)) do
         conn
         |> put_status(:unauthorized)
         |> text("Request rejected")
@@ -268,7 +353,9 @@ defmodule Pleroma.Web.Plugs.HTTPSignaturePlug do
   defp log_value(_value), do: nil
 
   defp rejected_domains do
-    Config.get([:instance, :rejected_instances])
+    instances = Config.get([:instance, :rejected_instances])
+
+    instances
     |> MRF.instance_list_from_tuples()
     |> MRF.subdomains_regex()
   end
@@ -281,3 +368,5 @@ defmodule Pleroma.Web.Plugs.HTTPSignaturePlug do
     URI.Error -> nil
   end
 end
+
+# end of http_signature_plug.ex

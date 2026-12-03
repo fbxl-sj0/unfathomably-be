@@ -92,7 +92,7 @@ cleanup_wanderer_smoke() {
         cleanup "$status"
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$WANDERER_FE_CONTAINER" \
         "$WANDERER_WEB_CONTAINER" \
         "$WANDERER_DB_CONTAINER" \
@@ -125,6 +125,19 @@ const asJson = async response => {
   if (!response.ok) throw new Error(`${response.request().method()} ${response.url()} returned ${response.status()}: ${body.slice(0, 500)}`);
   return JSON.parse(body);
 };
+
+const expandDisclosureAncestors = async locator => locator.evaluate(element => {
+  const disclosures = [];
+  for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+    if (parent instanceof HTMLDetailsElement) disclosures.push(parent);
+  }
+
+  for (const disclosure of disclosures.reverse()) {
+    if (disclosure.open) continue;
+    const summary = disclosure.querySelector(':scope > summary');
+    if (summary instanceof HTMLElement) summary.click();
+  }
+});
 
 const main = async () => {
   if (!site || !token || !receivedTitle || !createdTitle) throw new Error('Wanderer browser workflow environment is incomplete');
@@ -193,22 +206,28 @@ const main = async () => {
     const moreWays = page.getByText('More ways to find things', { exact: true });
     if (await moreWays.isVisible().catch(() => false)) await moreWays.click();
 
-    const routeCard = page.locator('article')
-      .filter({ hasText: receivedTitle })
-      .filter({ has: page.getByRole('link', { name: /Download GPX/ }) })
-      .last();
-    await routeCard.waitFor({ timeout: 60000 });
-    const routeText = await routeCard.innerText();
-    for (const fact of ['1.9 km', 'difficult', 'Ottawa ridge']) {
-      if (!routeText.includes(fact)) throw new Error(`Received route card did not expose ${fact}`);
+    const routeSearch = page.getByLabel('Search received trails');
+    await routeSearch.fill(receivedTitle);
+    await page.getByRole('button', { name: 'Search trails' }).click();
+    const statusCard = page.getByTestId('status').last();
+    await statusCard.waitFor({ state: 'visible', timeout: 60000 });
+    const routeCard = statusCard;
+    await page.getByText('Catalogue details', { exact: true }).last().click();
+    const localRoute = page.getByRole('link', { name: 'View here' }).filter({ visible: true }).last();
+    await routeCard.waitFor({ state: 'visible', timeout: 60000 });
+    const routeText = (await routeCard.innerText()).toLowerCase();
+    for (const fact of ['wanderer trail', '1.9 km', 'difficult', '140 m', '95 m']) {
+      if (!routeText.includes(fact)) throw new Error(`Visible Wanderer post did not expose ${fact}`);
     }
 
-    const routeStartLink = routeCard.getByRole('link', { name: 'Open route start' });
-    const mapLink = await routeStartLink.count() > 0
-      ? routeStartLink
-      : routeCard.getByRole('link', { name: 'Open trail' });
+    const sourceRoute = statusCard.getByRole('link', { name: 'Open resource' });
+    await audit.requireVisibleControl('Open authoritative Wanderer trail', sourceRoute);
+    if (!(await sourceRoute.getAttribute('href'))?.startsWith('https://')) {
+      throw new Error('Received trail did not expose its secure authoritative resource link');
+    }
+    const mapLink = page.getByRole('link', { name: 'Open route start' }).filter({ visible: true }).last();
     const mapHref = await mapLink.getAttribute('href');
-    const gpxLink = routeCard.getByRole('link', { name: /Download GPX/ });
+    const gpxLink = statusCard.getByRole('link', { name: /Download GPX/ });
     await audit.requireVisibleControl('Download GPX', gpxLink);
     const gpxHref = await gpxLink.getAttribute('href');
     if (!mapHref?.startsWith('https://')) throw new Error('Received route did not expose a map-capable trail handoff');
@@ -222,10 +241,9 @@ const main = async () => {
     await gpxRequest;
     await audit.directPass('download-gpx');
 
-    const localRoute = routeCard.getByRole('link', { name: 'Open here' });
     await audit.requireVisibleControl('Open route locally', localRoute);
     const localRouteHref = await localRoute.getAttribute('href');
-    if (!localRouteHref) throw new Error('Received route did not expose its local page');
+    if (!localRouteHref?.includes('/posts/')) throw new Error('Received route did not expose its local status permalink');
     await page.goto(new URL(localRouteHref, site).toString(), { waitUntil: 'domcontentloaded', timeout: 60000 });
     const routeMap = page.getByTestId('native-route-map');
     await routeMap.waitFor({ timeout: 60000 });
@@ -247,20 +265,20 @@ const main = async () => {
     await audit.directPass('inspect-local-map');
 
     await page.goto(`${site}/worlds/routes?view=search`, { waitUntil: 'domcontentloaded', timeout: 60000 });
-    await routeCard.waitFor({ timeout: 60000 });
+    await statusCard.waitFor({ timeout: 60000 });
 
     const firstStateResponse = page.waitForResponse(
       response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
         && response.request().method() === 'PUT',
       { timeout: 30000 },
     );
-    await routeCard.locator('button').filter({ hasText: /Save|Add/ }).first().click();
+    await statusCard.locator('button').filter({ hasText: /Save|Add/ }).first().click();
     const firstState = await asJson(await firstStateResponse);
     const statusesAfterSave = await accountStatuses();
     if (statusesAfterSave.length !== statusesBefore.length) throw new Error('Saving a route unexpectedly published a status');
 
-    await routeCard.getByRole('button', { name: 'Update' }).click();
-    const routeState = routeCard
+    await statusCard.getByRole('button', { name: 'Update' }).click();
+    const routeState = statusCard
       .getByTestId('world-object-state-control')
       .getByRole('combobox')
       .first();
@@ -280,7 +298,9 @@ const main = async () => {
     await audit.directPass('track-route-without-posting');
 
     await page.goto(`${site}/worlds/routes?view=library`, { waitUntil: 'domcontentloaded', timeout: 60000 });
-    await page.locator('article').filter({ hasText: receivedTitle }).first().waitFor({ timeout: 30000 });
+    const libraryDetails = page.getByText('Route details', { exact: true }).filter({ visible: true }).last();
+    if (await libraryDetails.count()) await expandDisclosureAncestors(libraryDetails);
+    await page.locator('article').filter({ hasText: receivedTitle, visible: true }).last().waitFor({ state: 'visible', timeout: 30000 });
     audit.pass('revisit-route-in-library');
 
     await page.goto(`${site}/worlds/routes?view=create`, { waitUntil: 'domcontentloaded', timeout: 60000 });
@@ -381,7 +401,9 @@ const main = async () => {
     await audit.directPass('edit-published-route');
 
     await page.goto(`${site}/worlds/routes?view=library`, { waitUntil: 'domcontentloaded', timeout: 60000 });
-    const libraryCard = page.locator('article').filter({ hasText: receivedTitle }).first();
+    const editDetails = page.getByText('Route details', { exact: true }).filter({ visible: true }).last();
+    if (await editDetails.count()) await expandDisclosureAncestors(editDetails);
+    const libraryCard = page.locator('article').filter({ hasText: receivedTitle, visible: true }).last();
     await libraryCard.getByRole('button', { name: 'Update' }).click();
     const removeStateResponse = page.waitForResponse(
       response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
@@ -695,9 +717,13 @@ poll_relationship_not_following() {
     local token="$2"
     local account_id="$3"
     local message="$4"
+    local encoded_account_id
+
+    encoded_account_id="$(urlencode "$account_id")"
 
     poll_json_assert \
-        "http_form GET '$base/api/v1/accounts/relationships?id[]=$account_id' '$token' 200" \
+        "$base/api/v1/accounts/relationships?id%5B%5D=$encoded_account_id" \
+        "$token" \
         'len(data) >= 1 and data[0].get("following") is not True and data[0].get("requested") is not True' \
         "$message" >/dev/null
 }
@@ -833,7 +859,7 @@ run_wanderer_smoke() {
     write_proxy_configs
 
     log "Creating isolated Wanderer federation network"
-    docker rm -f \
+    docker rm -f -v \
         "$WANDERER_FE_CONTAINER" \
         "$GTS_PROXY_CONTAINER" \
         "$WANDERER_WEB_CONTAINER" \
@@ -988,7 +1014,8 @@ run_wanderer_smoke() {
     json_assert "$updated" 'data.get("difficulty") == "difficult" and data.get("distance") == 1900' \
         "Wanderer native Trail update did not change application state"
     poll_json_assert \
-        "http_form GET '$BE_BASE/api/v1/statuses/$trail_status_id' '$ALICE_TOKEN' 200" \
+        "$BE_BASE/api/v1/statuses/$trail_status_id" \
+        "$ALICE_TOKEN" \
         '"WANDERER-TRAIL-UPDATED" in (data.get("content") or "") and data.get("pleroma", {}).get("native", {}).get("fields", {}).get("difficulty") == "difficult" and data.get("pleroma", {}).get("native", {}).get("fields", {}).get("gpx_url")' \
         "Unfathomably did not apply the Wanderer Trail Update and GPX metadata" >/dev/null
 
@@ -1027,7 +1054,8 @@ run_wanderer_smoke() {
     browser_created_uri="$(json_get "$browser_created" uri)"
     browser_created_path="${browser_created_uri#https://$BE_HOST}"
     poll_json_assert \
-        "http_form GET '$BE_BASE/api/v1/statuses/$browser_created_id' '$ALICE_TOKEN' 200" \
+        "$BE_BASE/api/v1/statuses/$browser_created_id" \
+        "$ALICE_TOKEN" \
         'data.get("uri") == "'$browser_created_uri'" and "BROWSER-WANDERER-ROUTE-UPDATED" in (data.get("content") or "") and data.get("pleroma", {}).get("native", {}).get("fields", {}).get("route_kind") == "trail" and data.get("pleroma", {}).get("native", {}).get("fields", {}).get("difficulty") == "moderate" and data.get("pleroma", {}).get("native", {}).get("fields", {}).get("gpx_url")' \
         "The browser-published route lost its native route or GPX metadata" >/dev/null
     browser_created_ap="$(curl -fsS \

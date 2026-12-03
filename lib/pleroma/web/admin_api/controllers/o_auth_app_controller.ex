@@ -8,6 +8,7 @@ defmodule Pleroma.Web.AdminAPI.OAuthAppController do
   alias Pleroma.Web.ControllerHelper
   alias Pleroma.Web.OAuth.App
   alias Pleroma.Web.Plugs.OAuthScopesPlug
+  plug(Pleroma.Web.Plugs.AdminOwnedOAuthAppGuard)
 
   require Logger
 

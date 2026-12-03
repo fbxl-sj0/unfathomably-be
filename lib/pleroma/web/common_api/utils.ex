@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: common_api/utils.ex
+# Purpose: Share post and account helpers used by CommonAPI and controllers.
+# Responsibilities: Normalize post data and dispatch account credential proof.
+# Does not own controller routing or configured authenticator transport.
+
 defmodule Pleroma.Web.CommonAPI.Utils do
   import Pleroma.Web.Gettext
 
@@ -17,9 +22,9 @@ defmodule Pleroma.Web.CommonAPI.Utils do
   alias Pleroma.Web.ActivityPub.ContentLinks
   alias Pleroma.Web.ActivityPub.Utils
   alias Pleroma.Web.ActivityPub.Visibility
+  alias Pleroma.Web.Auth.WrapperAuthenticator, as: Authenticator
   alias Pleroma.Web.CommonAPI.ActivityDraft
   alias Pleroma.Web.MediaProxy
-  alias Pleroma.Web.Plugs.AuthenticationPlug
   alias Pleroma.Web.Utils.Params
 
   require Logger
@@ -58,12 +63,28 @@ defmodule Pleroma.Web.CommonAPI.Utils do
 
   def attachments_from_ids_descs([], _, _), do: []
 
-  def attachments_from_ids_descs(ids, descs_str, user) do
-    {_, descs} = Jason.decode(descs_str)
+  def attachments_from_ids_descs(ids, descs_input, user) do
+    descs =
+      case descs_input do
+        %{} = descriptions ->
+          descriptions
+
+        value when is_binary(value) ->
+          case Jason.decode(value) do
+            {:ok, %{} = descriptions} -> descriptions
+            _ -> %{}
+          end
+
+        _ ->
+          %{}
+      end
 
     Enum.map(ids, fn media_id ->
       with %Object{data: data} <- get_attachment(media_id, user) do
-        Map.put(data, "name", descs[media_id])
+        case Map.fetch(descs, media_id) do
+          {:ok, description} when is_binary(description) -> Map.put(data, "name", description)
+          _ -> data
+        end
       end
     end)
     |> Enum.reject(&is_nil/1)
@@ -289,8 +310,11 @@ defmodule Pleroma.Web.CommonAPI.Utils do
       String.starts_with?(target, ["http://", "https://"]) ->
         User.get_cached_by_ap_id(target)
 
-      true ->
+      Regex.match?(~r/\A[0-9A-Za-z]{1,32}\z/, target) ->
         User.get_cached_by_id(target) || User.get_cached_by_nickname(target)
+
+      true ->
+        User.get_cached_by_nickname(target)
     end
   end
 
@@ -384,7 +408,6 @@ defmodule Pleroma.Web.CommonAPI.Utils do
   defp normalize_poll_option(option) when is_binary(option) do
     option
     |> HtmlEntities.decode()
-    |> Pleroma.HTML.strip_tags()
     |> String.trim()
   end
 
@@ -511,7 +534,7 @@ defmodule Pleroma.Web.CommonAPI.Utils do
 
   def format_input(text, "text/x.misskeymarkdown", options) do
     text
-    |> Formatter.markdown_to_html(%{breaks: true})
+    |> Formatter.markdown_to_html(%{breaks: true, strip_email_autolinks: true})
     |> safe_mfm_to_html()
     |> Formatter.linkify(options)
     |> Formatter.html_escape("text/x.misskeymarkdown")
@@ -604,9 +627,8 @@ defmodule Pleroma.Web.CommonAPI.Utils do
 
   @spec confirm_current_password(User.t(), String.t()) :: {:ok, User.t()} | {:error, String.t()}
   def confirm_current_password(user, password) do
-    with %User{local: true} = db_user <- User.get_cached_by_id(user.id),
-         true <- AuthenticationPlug.checkpw(password, db_user.password_hash) do
-      {:ok, db_user}
+    with {:ok, %User{} = current} <- Authenticator.confirm_current_password(user, password) do
+      {:ok, current}
     else
       _ -> {:error, dgettext("errors", "Invalid password.")}
     end
@@ -808,7 +830,14 @@ defmodule Pleroma.Web.CommonAPI.Utils do
   end
 
   def get_valid_language(language) when is_binary(language) do
-    case language |> String.split("_") |> Enum.at(0) do
+    # Validate the complete token before reducing a regional variant. Otherwise
+    # an invalid suffix, including a newline, could hide behind a valid prefix.
+    code =
+      if language =~ ~r/\A[a-zA-Z]{2,3}(?:[-_][a-zA-Z0-9]{1,8})*\z/ do
+        language |> String.split(~r/[-_]/, parts: 2) |> hd() |> String.downcase()
+      end
+
+    case code do
       locale when locale in @supported_locales -> locale
       _ -> nil
     end
@@ -816,3 +845,5 @@ defmodule Pleroma.Web.CommonAPI.Utils do
 
   def get_valid_language(_), do: nil
 end
+
+# end of common_api/utils.ex

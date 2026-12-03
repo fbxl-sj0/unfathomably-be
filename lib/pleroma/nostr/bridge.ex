@@ -20,6 +20,7 @@ defmodule Pleroma.Nostr.Bridge do
   import Ecto.Query
 
   alias Pleroma.Activity
+  alias Pleroma.BridgeFollowNotification
   alias Pleroma.FollowingRelationship
   alias Pleroma.Nostr
   alias Pleroma.Nostr.Community
@@ -95,7 +96,7 @@ defmodule Pleroma.Nostr.Bridge do
          {:ok, stored, inserted?} <- Store.put(event, relay_url: relay_url, local: false),
          :ok <- Identity.promote_native_relay(event, relay_url),
          :ok <- maybe_translate(event, stored, relay_url, inserted?) do
-      RelayHub.broadcast(event)
+      RelayHub.broadcast(event, relay_url)
       {:ok, event}
     else
       false -> {:error, "restricted", "relay is not approved"}
@@ -116,7 +117,7 @@ defmodule Pleroma.Nostr.Bridge do
          :ok <- Identity.promote_native_relay(event, relay_url),
          projection_event = approved_projection_event(event, definition),
          :ok <- maybe_translate_approved(projection_event, stored, relay_url, inserted?) do
-      RelayHub.broadcast(event)
+      RelayHub.broadcast(event, relay_url)
       {:ok, event}
     else
       false -> {:error, "restricted", "relay is not approved"}
@@ -152,7 +153,8 @@ defmodule Pleroma.Nostr.Bridge do
   defp approved_projection_event(event, _definition), do: event
 
   def follow(%User{} = follower, %User{} = followed) do
-    with %Entity{kind: "mirror_profile"} <- Identity.get_by_user(followed),
+    with {:ok, follower} <- current_publish_actor(follower, false),
+         %Entity{kind: "mirror_profile"} <- Identity.get_by_user(followed),
          {:ok, follower, _followed} <- User.follow(follower, followed, :follow_accept),
          :ok <- publish_contacts(follower) do
       NostrProfileBackfillWorker.enqueue(followed)
@@ -194,7 +196,9 @@ defmodule Pleroma.Nostr.Bridge do
 
   def publish_activity(%Activity{} = activity) do
     with true <- Nostr.bridge_enabled?(),
-         %User{} = actor <- User.get_cached_by_ap_id(activity.data["actor"]),
+         %User{id: id} when not is_nil(id) <- User.get_cached_by_ap_id(activity.data["actor"]),
+         %User{} = actor <- User.get_by_id(id),
+         true <- actor.is_active or activity.data["type"] in ["Delete", "Undo"],
          false <- Identity.mirror?(actor),
          false <- Pleroma.ATProto.Identities.mirror?(actor),
          false <- Pleroma.Diaspora.Identities.mirror?(actor),
@@ -261,21 +265,51 @@ defmodule Pleroma.Nostr.Bridge do
 
   def publish_unfollow(_activity, _actor, _target), do: :ok
 
-  def publish_actor_event(actor, kind, tags, content, relays, mapping \\ []) do
-    with {:ok, entity} <- Identity.local_actor(actor),
-         {:ok, private_key} <- Keys.private_key("actor:#{actor.id}"),
-         metadata_relays = actor_metadata_relays(),
-         :ok <- ensure_profile_event(actor, entity, private_key, metadata_relays),
-         :ok <- ensure_relay_list_event(entity, private_key, metadata_relays),
-         {:ok, event} <- Protocol.sign_event(kind, tags, content, private_key) do
-      publish_signed(event, relays, mapping)
+  # Proxy reconciliation also represents active remote ActivityPub authors.
+  # Reload persisted activation without imposing a local-only signing policy.
+  defp current_publish_actor(%User{id: id}, cleanup?) when not is_nil(id) do
+    case User.get_by_id(id) do
+      %User{is_active: true} = actor -> {:ok, actor}
+      %User{is_active: false} = actor when cleanup? -> {:ok, actor}
+      %User{} -> {:error, :inactive_user}
+      nil -> {:error, :user_not_found}
     end
   end
 
-  def publish_profile(%User{local: true, is_active: true} = actor) do
+  defp current_publish_actor(_actor, _cleanup?), do: {:error, :user_not_found}
+
+  defp publication_metadata(%User{is_active: false}, _entity, _key, _relays), do: :ok
+
+  defp publication_metadata(actor, entity, private_key, relays) do
+    with :ok <- ensure_profile_event(actor, entity, private_key, relays),
+         :ok <- ensure_relay_list_event(entity, private_key, relays) do
+      :ok
+    end
+  end
+
+  def publish_actor_event(actor, kind, tags, content, relays, mapping \\ []) do
+    # Deletion is intrinsically cleanup. Contacts, NIP-29 leave and group-list
+    # snapshots require explicit removal provenance, not merely a familiar kind.
+    cleanup? =
+      kind == 5 or
+        (kind in [3, 9_022, 10_009] and Keyword.get(mapping, :cleanup, false) == true)
+
+    with {:ok, actor} <- current_publish_actor(actor, cleanup?),
+         {:ok, entity} <- Identity.local_actor(actor),
+         {:ok, private_key} <- Keys.private_key("actor:#{actor.id}"),
+         metadata_relays = actor_metadata_relays(),
+         :ok <- publication_metadata(actor, entity, private_key, metadata_relays),
+         {:ok, event} <- Protocol.sign_event(kind, tags, content, private_key) do
+      publish_signed(event, relays, Keyword.delete(mapping, :cleanup))
+    end
+  end
+
+  def publish_profile(%User{} = requested_actor) do
     relays = actor_metadata_relays()
 
-    with true <- Nostr.bridge_enabled?(),
+    with {:ok, actor} <- current_publish_actor(requested_actor, false),
+         true <- actor.local,
+         true <- Nostr.bridge_enabled?(),
          false <- Identity.mirror?(actor),
          false <- internal_actor?(actor),
          {:ok, entity} <- Identity.local_actor(actor),
@@ -301,6 +335,7 @@ defmodule Pleroma.Nostr.Bridge do
       :ok
     else
       false -> :ok
+      {:error, reason} when reason in [:inactive_user, :user_not_found] -> :ok
       error -> error
     end
   end
@@ -365,7 +400,19 @@ defmodule Pleroma.Nostr.Bridge do
 
     local_actor_pubkeys =
       Entity
-      |> where(kind: "local_actor")
+      |> join(:inner, [entity], user in assoc(entity, :user))
+      |> where([entity, user], entity.kind == "local_actor" and user.local and user.is_active)
+      |> select([entity], entity.pubkey)
+      |> Repo.all()
+
+    private_actor_pubkeys =
+      Entity
+      |> join(:inner, [entity], user in assoc(entity, :user))
+      |> where([entity, user], entity.kind == "local_actor" and user.local and user.is_active)
+      |> where(
+        [_entity, user],
+        is_nil(user.accepts_chat_messages) or user.accepts_chat_messages != false
+      )
       |> select([entity], entity.pubkey)
       |> Repo.all()
 
@@ -399,13 +446,16 @@ defmodule Pleroma.Nostr.Bridge do
             "since" => local_response_subscription_since()
           }
         end) ++
-        chunk_filter(local_actor_pubkeys, fn pubkeys ->
+        chunk_filter(private_actor_pubkeys, fn pubkeys ->
           %{
             "#p" => pubkeys,
             "kinds" => [1_059],
             "limit" => 500,
             "since" => PrivateMessages.subscription_since()
           }
+        end) ++
+        chunk_filter(private_actor_pubkeys, fn pubkeys ->
+          %{"#p" => pubkeys, "kinds" => [21_059], "limit" => 0}
         end) ++
         Enum.flat_map(@group_metadata_kinds, fn kind ->
           chunk_filter(groups, fn group_chunk ->
@@ -529,7 +579,7 @@ defmodule Pleroma.Nostr.Bridge do
          relay_url,
          false
        )
-       when kind in @content_kinds do
+       when kind in @content_kinds or kind == 1_059 do
     maybe_translate(event, stored, relay_url, true)
   end
 
@@ -959,8 +1009,16 @@ defmodule Pleroma.Nostr.Bridge do
       Enum.each(contacts -- previous, fn pubkey ->
         with {:ok, followed} <-
                Identity.resolve(%{type: :profile, pubkey: pubkey, relays: [relay_url]}),
-             false <- followed.id == actor.id do
-          User.follow(actor, followed, :follow_accept)
+             false <- followed.id == actor.id,
+             {:ok, _actor, _followed} <- User.follow(actor, followed, :follow_accept) do
+          _ =
+            BridgeFollowNotification.ensure(
+              :nostr,
+              actor,
+              followed,
+              event["pubkey"],
+              DateTime.from_unix!(event["created_at"])
+            )
         end
       end)
 
@@ -995,6 +1053,13 @@ defmodule Pleroma.Nostr.Bridge do
         |> Pleroma.Nostr.Events.outbound_destination(object.data)
 
       content = outbound_content(object.data)
+
+      # NIP-52 calendar and NIP-53 live events already carry native metadata.
+      # Community/plain-note destinations still need a readable event fallback.
+      content =
+        if kind in [31_922, 31_923, 30_311],
+          do: content,
+          else: Pleroma.EventText.plain(object.data, content)
 
       content = append_external_reply_reference(content, target)
 
@@ -1231,18 +1296,18 @@ defmodule Pleroma.Nostr.Bridge do
                [["h", group_id]],
                "",
                [relay_url],
-               ap_activity_id: activity.id
+               ap_activity_id: activity.id,
+               cleanup: true
              ) do
           :ok ->
-            _ = publish_simple_groups(actor)
-            :ok
+            publish_simple_groups(actor, cleanup: true)
 
           error ->
             error
         end
 
       %Entity{kind: "mirror_profile"} ->
-        publish_contacts(actor, ap_activity_id: activity.id)
+        publish_contacts(actor, ap_activity_id: activity.id, cleanup: true)
 
       _ ->
         :ok
@@ -1537,15 +1602,18 @@ defmodule Pleroma.Nostr.Bridge do
       |> Enum.reject(&(&1 == ""))
       |> Enum.uniq()
 
-    publish_actor_event(actor, 3, tags, "", [Nostr.relay_url() | relays], mapping)
-    _ = @cachex.del(@subscription_cache, @followed_profiles_cache_key)
-    Pleroma.Nostr.RelayManager.sync_now()
-    :ok
+    # A durable event without a queued relay write is not a sent contact list.
+    # Preserve that error so the owning worker can retry instead of losing it.
+    with :ok <- publish_actor_event(actor, 3, tags, "", [Nostr.relay_url() | relays], mapping) do
+      _ = @cachex.del(@subscription_cache, @followed_profiles_cache_key)
+      Pleroma.Nostr.RelayManager.sync_now()
+      :ok
+    end
   end
 
-  defp publish_simple_groups(actor) do
+  defp publish_simple_groups(actor, mapping \\ []) do
     {tags, relays} = Pleroma.Nostr.Lists.simple_groups(actor)
-    publish_actor_event(actor, 10_009, tags, "", [Nostr.relay_url() | relays])
+    publish_actor_event(actor, 10_009, tags, "", [Nostr.relay_url() | relays], mapping)
   end
 
   defp ensure_profile_event(actor, entity, private_key, relays) do
@@ -1559,13 +1627,16 @@ defmodule Pleroma.Nostr.Bridge do
       publication_destinations(entity, "profile_published_relays", relays, force?, now)
 
     if destinations != [] do
+      picture = image_url(actor.avatar)
+      banner = image_url(actor.banner)
+
       content =
         %{
           name: actor.nickname |> to_string() |> String.split("@", parts: 2) |> List.first(),
           display_name: actor.name,
           about: profile_about(actor),
-          picture: image_url(actor.avatar),
-          banner: image_url(actor.banner),
+          picture: picture,
+          banner: banner,
           website: profile_website(actor),
           nip05: Identity.local_nip05(actor),
           lud16: profile_lud16(actor),
@@ -1576,7 +1647,12 @@ defmodule Pleroma.Nostr.Bridge do
         |> Map.new()
         |> Jason.encode!()
 
-      tags = profile_emoji_tags(actor)
+      tags =
+        profile_emoji_tags(actor) ++
+          Pleroma.Nostr.Media.profile_image_tags(
+            [actor.avatar, actor.banner],
+            [picture, banner]
+          )
 
       with {:ok, event} <- Protocol.sign_event(0, tags, content, private_key),
            :ok <- publish_signed(event, destinations, []) do
@@ -1789,9 +1865,12 @@ defmodule Pleroma.Nostr.Bridge do
              ap_activity_id: ap_activity_id,
              ap_activity_uri: ap_activity_uri,
              ap_object_id: Keyword.get(mapping, :ap_object_id)
-           ) do
+           ),
+         :ok <- RelayManager.publish(event, relays) do
+      # Announce only after delivery work is durable. The signed local event
+      # remains available if enqueueing fails, and callers must see that
+      # operational failure rather than treating a lost queue write as sent.
       RelayHub.broadcast(event)
-      RelayManager.publish(event, relays)
       :ok
     end
   end
@@ -1952,6 +2031,7 @@ defmodule Pleroma.Nostr.Bridge do
   defp map_translation_activity({:ok, :already_liked}, _stored), do: :ok
   defp map_translation_activity(result, _stored), do: normalize_translation_result(result)
 
+  defp error_prefix(reason) when reason in [:expired_event, :invalid_event], do: "invalid"
   defp error_prefix(reason) when reason in [:duplicate, :already_exists], do: "duplicate"
   defp error_prefix(reason) when reason in [:forbidden, :unauthorized], do: "restricted"
   defp error_prefix(_reason), do: "error"

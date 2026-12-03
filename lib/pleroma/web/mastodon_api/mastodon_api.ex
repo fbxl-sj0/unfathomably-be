@@ -488,12 +488,16 @@ defmodule Pleroma.Web.MastodonAPI.MastodonAPI do
     changeset.changes
   end
 
-  defp restrict(query, :types, %{types: mastodon_types = [_ | _]}) do
-    where(query, [n], n.type in ^mastodon_types)
+  # Clients can send Mastodon types this server does not store. Filter those
+  # before binding PostgreSQL enums so the queries can still use the type index.
+  defp restrict(query, :types, %{types: requested_types = [_ | _]}) do
+    types = Enum.filter(requested_types, &Notification.known_type?/1)
+    where(query, [n], n.type in ^types)
   end
 
-  defp restrict(query, :exclude_types, %{exclude_types: mastodon_types = [_ | _]}) do
-    where(query, [n], n.type not in ^mastodon_types)
+  defp restrict(query, :exclude_types, %{exclude_types: requested_types = [_ | _]}) do
+    types = Enum.filter(requested_types, &Notification.known_type?/1)
+    where(query, [n], n.type not in ^types)
   end
 
   defp restrict(query, :account_ap_id, %{account_ap_id: account_ap_id}) do

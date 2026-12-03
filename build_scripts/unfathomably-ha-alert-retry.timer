@@ -1,0 +1,17 @@
+# Unfathomably HA proxy alarms
+# File: unfathomably-ha-alert-retry.timer
+# Purpose: Retry pending proxy alerts after short backend outages.
+# Responsibility: Schedule one local reporter attempt per minute.
+# This file intentionally does not generate new alert events.
+[Unit]
+Description=Schedule pending Unfathomably proxy alert delivery
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+Unit=unfathomably-ha-alert-retry.service
+
+[Install]
+WantedBy=timers.target
+
+# end of unfathomably-ha-alert-retry.timer

@@ -1,3 +1,9 @@
+# Project: Unfathomably ActivityPub federation
+# File: publisher.ex
+# Purpose: Prepare and schedule outbound ActivityPub inbox deliveries.
+# Responsibilities: Recipient selection, signed delivery, and enqueue outcomes.
+# This file does not authorize local actions or receive remote activities.
+#
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -7,9 +13,11 @@
 defmodule Pleroma.Web.ActivityPub.Publisher do
   alias Pleroma.Activity
   alias Pleroma.Config
+  alias Pleroma.Constants
   alias Pleroma.Delivery
   alias Pleroma.Helpers.UriHelper
-  alias Pleroma.HTTP
+  alias Pleroma.HTTP.RemoteDocument, as: HTTP
+  alias Pleroma.HTTP.DocumentBudget
   alias Pleroma.HTTP.SignatureNegotiation
   alias Pleroma.Instances
   alias Pleroma.Instances.Instance
@@ -17,8 +25,11 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
   alias Pleroma.Repo
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.ActivityPub
+  alias Pleroma.Web.ActivityPub.BlindRecipients
+  alias Pleroma.Web.ActivityPub.BlockSynchronization.Outbound
   alias Pleroma.Web.ActivityPub.FollowersSynchronization
   alias Pleroma.Web.ActivityPub.Marketplace
+  alias Pleroma.Web.ActivityPub.MRF
   alias Pleroma.Web.ActivityPub.MRF.QuoteToLinkTagPolicy
   alias Pleroma.Web.ActivityPub.Relay
   alias Pleroma.Web.ActivityPub.Transmogrifier
@@ -54,6 +65,7 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
   # not followed as an ordinary HTTP redirect with stale request semantics.
   @delivery_http_options [
     redirect_middleware: nil,
+    public_only: true,
     adapter: [follow_redirect: false, force_redirect: false]
   ]
 
@@ -81,7 +93,13 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
     {:cancel, :bad_request}
   end
 
-  def publish_one(%{inbox: inbox, json: json, actor: %User{} = actor, id: id} = params) do
+  def publish_one(%{actor: %User{local: false}, id: id}) do
+    Logger.metadata(activity: UriHelper.log_safe_url(id))
+    Logger.warning("Publisher refused to sign an outbound delivery as a remote actor")
+    {:cancel, :remote_actor_cannot_publish}
+  end
+
+  def publish_one(%{inbox: inbox, json: json, actor: %User{local: true} = actor, id: id} = params) do
     safe_id = UriHelper.log_safe_url(id)
     safe_inbox = UriHelper.log_safe_url(inbox)
     Logger.debug("Federating #{safe_id} to #{safe_inbox}")
@@ -94,6 +112,13 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
         deliver_to_inbox(params, inbox, json, actor, uri, path, safe_id, safe_inbox)
       end)
     else
+      {:cancel, reason} ->
+        # Oban treats :ok as completion even though no request was sent.
+        # A terminal cancellation preserves that distinction without retrying.
+        Logger.metadata(activity: safe_id, inbox: safe_inbox)
+        Logger.debug("Publisher skipped incompatible delivery: #{inspect(reason)}")
+        {:cancel, reason}
+
       {:skip, reason} ->
         Logger.metadata(activity: safe_id, inbox: safe_inbox)
         Logger.debug("Publisher skipped incompatible delivery: #{inspect(reason)}")
@@ -130,24 +155,41 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
   end
 
   defp deliver_to_inbox(params, inbox, json, actor, uri, path, safe_id, safe_inbox) do
-    collection_synchronization = FollowersSynchronization.outbound_header(actor, inbox)
-    digest = "SHA-256=" <> (:crypto.hash(:sha256, json) |> Base.encode64())
+    synchronization =
+      %{
+        "collection-synchronization" => FollowersSynchronization.outbound_header(actor, inbox),
+        "block-synchronization" => Outbound.outbound_header(actor, inbox, json)
+      }
+      |> Enum.reject(fn {_name, value} -> is_nil(value) end)
+      |> Map.new()
+
+    body_hash = :crypto.hash(:sha256, json)
+    digest = "SHA-256=" <> Base.encode64(body_hash)
 
     date = Pleroma.Signature.signed_date()
 
+    # HTTP Signatures cover the path and query actually sent to the inbox.
+    # Some peers advertise query-bearing inbox URLs; signing only the path
+    # makes an otherwise valid delivery fail their signature check.
+    signed_path =
+      if is_binary(uri.query) and not String.contains?(path, "?") do
+        "#{path}?#{uri.query}"
+      else
+        path
+      end
+
     signature_headers =
       %{
-        "(request-target)": "post #{path}",
+        "(request-target)": "post #{signed_path}",
         host: signature_host(uri),
         "content-length": byte_size(json),
         digest: digest,
         date: date
       }
-      |> maybe_put_collection_synchronization(collection_synchronization)
+      |> maybe_put_synchronization(synchronization)
 
-    signature = Pleroma.Signature.sign(actor, signature_headers)
-
-    with {:ok, %{status: code}} = result when code in 200..299 <-
+    with signature when is_binary(signature) <- Pleroma.Signature.sign(actor, signature_headers),
+         {:ok, %{status: code}} = result when code in 200..299 <-
            post_with_signature_fallback(
              inbox,
              json,
@@ -155,7 +197,7 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
              date,
              signature,
              digest,
-             collection_synchronization
+             synchronization
            ),
          :ok <- publish_compatibility_companions(params) do
       if not Map.has_key?(params, :unreachable_since) || params[:unreachable_since] do
@@ -164,32 +206,41 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
 
       result
     else
-      {_post_result, %{status: code} = response} ->
-        Logger.metadata(activity: safe_id, inbox: safe_inbox, status: code)
+      {:error, :invalid_signing_key} ->
+        Logger.metadata(activity: safe_id, inbox: safe_inbox)
 
-        Logger.debug(fn ->
-          "Publisher failed to inbox #{safe_inbox} with status #{code}: " <>
-            delivery_error_body(response)
-        end)
+        Logger.error(
+          "Publisher cancelled delivery because the local actor has no valid signing key"
+        )
 
-        case Map.fetch(@terminal_delivery_statuses, code) do
-          {:ok, :gone} ->
-            Instances.record_gone(inbox, source: "publisher", status: code)
-            {:cancel, :gone}
+        {:cancel, :invalid_signing_key}
 
-          {:ok, reason} ->
-            {:cancel, reason}
+      {:error, reason} when reason in [:invalid_address, :private_network_address] ->
+        # Address admission refused this request before a remote delivery.
+        # It must not poison host reachability or its delivery backoff.
+        {:cancel, reason}
 
-          :error ->
-            unless known_unreachable?(params) do
-              Instances.record_delivery_failure(inbox, {:http, code},
-                source: "publisher",
-                status: code
-              )
-            end
+      {:error, {:error, reason}} when reason in [:invalid_address, :private_network_address] ->
+        {:cancel, reason}
 
-            {:error, response}
+      {_post_result, %{status: status} = response} when status in [404, 405] ->
+        case direct_inbox_shared_fallback(params, inbox) do
+          fallback when is_binary(fallback) ->
+            Logger.debug(
+              "Publisher retrying unavailable direct inbox #{safe_inbox} at its same-origin shared inbox"
+            )
+
+            params
+            |> Map.put(:inbox, fallback)
+            |> Map.put(:shared_inbox_fallback, true)
+            |> publish_one()
+
+          nil ->
+            handle_delivery_http_failure(params, inbox, safe_id, safe_inbox, response)
         end
+
+      {_post_result, %{status: _code} = response} ->
+        handle_delivery_http_failure(params, inbox, safe_id, safe_inbox, response)
 
       {:error, {:already_started, _}} ->
         Logger.debug("Publisher snoozing worker job due worker :already_started race condition")
@@ -212,6 +263,68 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
     end
   end
 
+  defp handle_delivery_http_failure(params, inbox, safe_id, safe_inbox, response) do
+    code = response.status
+    Logger.metadata(activity: safe_id, inbox: safe_inbox, status: code)
+
+    if is_integer(code) and code < 500 do
+      Instances.record_delivery_response(inbox, code, source: "publisher")
+    end
+
+    Logger.debug(fn ->
+      "Publisher failed to inbox #{safe_inbox} with status #{code}: " <>
+        delivery_error_body(response)
+    end)
+
+    case Map.fetch(@terminal_delivery_statuses, code) do
+      {:ok, :gone} ->
+        Instances.record_gone(inbox, source: "publisher", status: code)
+        {:cancel, :gone}
+
+      {:ok, reason} ->
+        {:cancel, reason}
+
+      :error ->
+        unless known_unreachable?(params) do
+          Instances.record_delivery_failure(inbox, {:http, code},
+            source: "publisher",
+            status: code
+          )
+        end
+
+        {:error, response}
+    end
+  end
+
+  defp direct_inbox_shared_fallback(%{shared_inbox_fallback: true}, _inbox), do: nil
+
+  defp direct_inbox_shared_fallback(_params, inbox) when is_binary(inbox) do
+    with %User{shared_inbox: shared_inbox} when is_binary(shared_inbox) <-
+           Repo.get_by(User, inbox: inbox),
+         false <- shared_inbox == inbox,
+         direct_uri <- URI.parse(inbox),
+         shared_uri <- URI.parse(shared_inbox),
+         true <- same_inbox_origin?(direct_uri, shared_uri) do
+      shared_inbox
+    else
+      _other -> nil
+    end
+  rescue
+    URI.Error -> nil
+  end
+
+  defp direct_inbox_shared_fallback(_params, _inbox), do: nil
+
+  defp same_inbox_origin?(
+         %URI{scheme: scheme, host: host, port: direct_port},
+         %URI{scheme: scheme, host: host, port: shared_port}
+       )
+       when scheme in ["http", "https"] and is_binary(host) do
+    (direct_port || URI.default_port(scheme)) == (shared_port || URI.default_port(scheme))
+  end
+
+  defp same_inbox_origin?(_direct_uri, _shared_uri), do: false
+
   defp delivery_lock_id(id, json, uri) do
     object_id =
       case Jason.decode(json) do
@@ -225,9 +338,20 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
   end
 
   defp prepare_delivery_json(json, inbox) do
-    json = Marketplace.prepare_delivery_json(json, inbox)
+    software = delivery_software(inbox)
 
-    case delivery_software(inbox) do
+    if proof_covered_delivery?(json) do
+      # An HTTP signature from this server cannot replace the original
+      # document proof. Preserve the queued bytes, but still apply delivery
+      # rules that can decline the original without converting it.
+      if software == "bonfire", do: prepare_bonfire_delivery_json(json), else: {:ok, json}
+    else
+      prepare_unsigned_delivery_json(Marketplace.prepare_delivery_json(json, inbox), software)
+    end
+  end
+
+  defp prepare_unsigned_delivery_json(json, software) do
+    case software do
       "activitypods" -> {:ok, prepare_activitypods_delete_json(json)}
       "bonfire" -> prepare_bonfire_delivery_json(json)
       "bookwyrm" -> {:ok, prepare_bookwyrm_flag_json(json)}
@@ -235,9 +359,71 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
       "funkwhale" -> prepare_funkwhale_delivery_json(json)
       "ghost" -> {:ok, prepare_ghost_delivery_json(json)}
       "ibis" -> {:ok, prepare_link_delete_json(json)}
+      "gancio" -> {:ok, prepare_gancio_event_json(json)}
       _ -> {:ok, json}
     end
   end
+
+  defp proof_covered_delivery?(json) do
+    case Jason.decode(json) do
+      {:ok, document} -> proof_covered_document?(document)
+      _ -> false
+    end
+  end
+
+  defp proof_covered_document?(%{} = document) do
+    proof_present?(document["proof"]) or
+      proof_present?(document["signature"]) or
+      proof_covered_document?(document["object"])
+  end
+
+  defp proof_covered_document?(documents) when is_list(documents),
+    do: Enum.any?(documents, &proof_covered_document?/1)
+
+  defp proof_covered_document?(_document), do: false
+
+  defp proof_present?(%{} = proof), do: map_size(proof) > 0
+  defp proof_present?(proofs) when is_list(proofs), do: Enum.any?(proofs, &proof_present?/1)
+  defp proof_present?(_proof), do: false
+
+  defp prepare_gancio_event_json(json) when is_binary(json) do
+    with {:ok,
+          %{"type" => type, "object" => %{"type" => "Event", "location" => location} = object} =
+            activity}
+         when type in ["Create", "Update"] <- Jason.decode(json) do
+      normalized_location = normalize_gancio_location(location)
+
+      if normalized_location == location do
+        json
+      else
+        activity
+        |> Map.put("object", Map.put(object, "location", normalized_location))
+        |> Jason.encode()
+        |> case do
+          {:ok, encoded} -> encoded
+          {:error, _reason} -> json
+        end
+      end
+    else
+      _ -> json
+    end
+  end
+
+  defp normalize_gancio_location(%{"type" => type} = location)
+       when type in ["Place", "VirtualLocation"] do
+    Enum.reduce(["id", "url", "address"], location, fn field, acc ->
+      case Map.fetch(acc, field) do
+        {:ok, nil} -> Map.delete(acc, field)
+        _ -> acc
+      end
+    end)
+  end
+
+  defp normalize_gancio_location(locations) when is_list(locations) do
+    Enum.map(locations, &normalize_gancio_location/1)
+  end
+
+  defp normalize_gancio_location(location), do: location
 
   # BookWyrm models a Flag's `to` field as one actor URI rather than the
   # ActivityStreams one-or-many form. Pleroma reports normally put the reported
@@ -300,13 +486,26 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
   defp prepare_funkwhale_delivery_json(json) do
     case funkwhale_audio_update_activities(json) do
       {:ok, [track_update | _companions]} -> {:ok, Jason.encode!(track_update)}
-      :not_applicable -> {:ok, json}
+      :not_applicable -> {:ok, prepare_funkwhale_audio_create_json(json)}
       {:error, reason} -> {:skip, reason}
     end
   end
 
+  defp prepare_funkwhale_audio_create_json(json) do
+    with {:ok, %{"type" => "Create", "object" => %{} = object} = activity} <-
+           Jason.decode(json),
+         prepared <- Transmogrifier.prefer_playable_audio_url(object),
+         false <- prepared == object do
+      activity
+      |> Map.put("object", prepared)
+      |> Jason.encode!()
+    else
+      _ -> json
+    end
+  end
+
   defp publish_compatibility_companions(%{inbox: inbox, json: json} = params) do
-    if delivery_software(inbox) == "funkwhale" do
+    if delivery_software(inbox) == "funkwhale" and not proof_covered_delivery?(json) do
       case funkwhale_audio_update_activities(json) do
         {:ok, [_track_update | companions]} -> publish_companions(params, companions)
         :not_applicable -> :ok
@@ -392,7 +591,7 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
          when is_binary(object_id) <- Jason.decode(json),
          true <- valueflows_proposal?(object),
          state when state in ["fulfilled", "cancelled"] <- valueflows_state(object) do
-      {:skip, :bonfire_valueflows_terminal_update}
+      {:cancel, :bonfire_valueflows_terminal_update}
     else
       _ -> {:ok, json}
     end
@@ -501,50 +700,132 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
          date,
          signature,
          digest,
-         collection_synchronization
+         synchronization
        ) do
-    if SignatureNegotiation.prefers_rfc9421?(inbox) do
-      case post_rfc9421(inbox, json, actor, date, collection_synchronization) do
-        {:ok, %{status: status}} when status in [400, 401] ->
-          SignatureNegotiation.forget(inbox)
-          post_legacy(inbox, json, date, signature, digest, collection_synchronization)
+    case DocumentBudget.run(fn budget ->
+           with :ok <- DocumentBudget.start(budget, inbox) do
+             request = fn ->
+               if SignatureNegotiation.prefers_rfc9421?(inbox) do
+                 post_rfc9421_first(
+                   inbox,
+                   json,
+                   actor,
+                   date,
+                   signature,
+                   digest,
+                   synchronization,
+                   budget
+                 )
+               else
+                 post_legacy_first(
+                   inbox,
+                   json,
+                   actor,
+                   date,
+                   signature,
+                   digest,
+                   synchronization,
+                   budget
+                 )
+               end
+             end
 
-        {:error, _reason} ->
-          SignatureNegotiation.forget(inbox)
-          post_legacy(inbox, json, date, signature, digest, collection_synchronization)
+             # Every signature attempt and the one connection-close retry share the
+             # same deadline. Otherwise an inbox can renew its delivery time budget
+             # by rejecting each signature format in turn.
+             {result, action} =
+               case request.() do
+                 {{:error, :closed}, _action} -> request.()
+                 result -> result
+               end
 
-        result ->
-          result
-      end
-    else
-      legacy_result =
-        post_legacy(inbox, json, date, signature, digest, collection_synchronization)
+             {:delivery_result, result, action}
+           end
+         end) do
+      {:delivery_result, result, action} ->
+        apply_signature_action(inbox, action)
+        result
 
-      case legacy_result do
-        {:ok, %{status: status}} when status in [400, 401] ->
-          case post_rfc9421(inbox, json, actor, date, collection_synchronization) do
-            {:ok, %{status: successful_status}} = result when successful_status in 200..299 ->
-              SignatureNegotiation.remember_rfc9421(inbox)
-              result
-
-            {:error, _reason} ->
-              legacy_result
-
-            result ->
-              result
-          end
-
-        {:ok, response} = result ->
-          SignatureNegotiation.observe_response(inbox, response)
-          result
-
-        result ->
-          result
-      end
+      result ->
+        result
     end
   end
 
-  defp post_legacy(inbox, json, date, signature, digest, collection_synchronization) do
+  defp apply_signature_action(inbox, :forget), do: SignatureNegotiation.forget(inbox)
+
+  defp apply_signature_action(inbox, :remember),
+    do: SignatureNegotiation.remember_rfc9421(inbox)
+
+  defp apply_signature_action(inbox, {:observe_response, response}),
+    do: SignatureNegotiation.observe_response(inbox, response)
+
+  defp apply_signature_action(_inbox, :none), do: :ok
+
+  defp post_rfc9421_first(
+         inbox,
+         json,
+         actor,
+         date,
+         signature,
+         digest,
+         synchronization,
+         budget
+       ) do
+    case post_rfc9421(inbox, json, actor, date, synchronization, budget) do
+      {:ok, %{status: status}} when status in [400, 401] ->
+        {post_legacy(inbox, json, date, signature, digest, synchronization, budget), :forget}
+
+      {:error, {:rfc9421_signing, _reason}} ->
+        {post_legacy(inbox, json, date, signature, digest, synchronization, budget), :forget}
+
+      result ->
+        {result, :none}
+    end
+  end
+
+  defp post_legacy_first(
+         inbox,
+         json,
+         actor,
+         date,
+         signature,
+         digest,
+         synchronization,
+         budget
+       ) do
+    legacy_result = post_legacy(inbox, json, date, signature, digest, synchronization, budget)
+
+    case legacy_result do
+      {:ok, %{status: status}} when status in [400, 401] ->
+        retry_rfc9421(legacy_result, inbox, json, actor, date, synchronization, budget)
+
+      {:ok, response} = result ->
+        {result, {:observe_response, response}}
+
+      result ->
+        {result, :none}
+    end
+  end
+
+  defp retry_rfc9421(legacy_result, inbox, json, actor, date, synchronization, budget) do
+    case post_rfc9421(inbox, json, actor, date, synchronization, budget) do
+      {:ok, %{status: status}} = result when status in 200..299 ->
+        {result, :remember}
+
+      {:error, {:rfc9421_signing, _reason}} ->
+        {legacy_result, :none}
+
+      {:error, _reason} = error ->
+        # The second attempt's transport failure is retryable. Returning the
+        # earlier authentication rejection would discard an undelivered post.
+        {error, :none}
+
+      result ->
+        {result, :none}
+    end
+  end
+
+  defp post_legacy(inbox, json, date, signature, digest, synchronization, budget) do
     headers =
       [
         {"Content-Type", "application/activity+json"},
@@ -552,22 +833,24 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
         {"signature", signature},
         {"digest", digest}
       ]
-      |> maybe_add_collection_synchronization_header(collection_synchronization)
+      |> maybe_add_synchronization_header(synchronization)
 
     HTTP.post(
       inbox,
       json,
       headers,
-      Keyword.put(@delivery_http_options, :public_only, true)
+      @delivery_http_options
+      |> Keyword.put(:public_only, true)
+      |> Keyword.put(:document_budget, budget)
     )
   end
 
-  defp post_rfc9421(inbox, json, actor, date, collection_synchronization) do
+  defp post_rfc9421(inbox, json, actor, date, synchronization, budget) do
     content_digest = Pleroma.HTTP.MessageSignatures.content_digest(json)
 
     signed_headers =
       %{"content-digest" => content_digest}
-      |> maybe_put_collection_synchronization(collection_synchronization)
+      |> maybe_put_synchronization(synchronization)
 
     with {:ok, signature_headers} <-
            Pleroma.Signature.sign_rfc9421(actor, "POST", inbox, signed_headers) do
@@ -578,27 +861,33 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
           {"Date", date}
           | signature_headers
         ]
-        |> maybe_add_collection_synchronization_header(collection_synchronization)
+        |> maybe_add_synchronization_header(synchronization)
 
       HTTP.post(
         inbox,
         json,
         headers,
-        Keyword.put(@delivery_http_options, :public_only, true)
+        @delivery_http_options
+        |> Keyword.put(:public_only, true)
+        |> Keyword.put(:document_budget, budget)
       )
+    else
+      {:error, reason} -> {:error, {:rfc9421_signing, reason}}
+      error -> error
     end
   end
 
-  defp maybe_put_collection_synchronization(headers, nil), do: headers
+  defp maybe_put_synchronization(headers, synchronization),
+    do: Map.merge(headers, synchronization)
 
-  defp maybe_put_collection_synchronization(headers, value) when is_binary(value) do
-    Map.put(headers, "collection-synchronization", value)
-  end
+  defp maybe_add_synchronization_header(headers, synchronization) do
+    Enum.reduce(synchronization, headers, fn
+      {"collection-synchronization", value}, headers ->
+        [{"Collection-Synchronization", value} | headers]
 
-  defp maybe_add_collection_synchronization_header(headers, nil), do: headers
-
-  defp maybe_add_collection_synchronization_header(headers, value) when is_binary(value) do
-    [{"Collection-Synchronization", value} | headers]
+      {"block-synchronization", value}, headers ->
+        [{"Block-Synchronization", value} | headers]
+    end)
   end
 
   defp signature_uri(inbox) when is_binary(inbox) do
@@ -654,26 +943,39 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
 
   def should_federate?(nil, _), do: false
 
-  def should_federate?(inbox, public) when is_binary(inbox) do
-    host = uri_host(inbox)
-
-    rejected_instances =
-      Config.get([:mrf_simple, :reject], [])
-      |> Pleroma.Web.ActivityPub.MRF.instance_list_from_tuples()
-      |> Pleroma.Web.ActivityPub.MRF.subdomains_regex()
-
-    quarantined_instances =
-      Config.get([:instance, :quarantined_instances], [])
-      |> Pleroma.Web.ActivityPub.MRF.instance_list_from_tuples()
-      |> Pleroma.Web.ActivityPub.MRF.subdomains_regex()
-
-    is_binary(host) and
-      !Pleroma.Web.ActivityPub.MRF.subdomain_match?(rejected_instances, host) and
-      (public or !Pleroma.Web.ActivityPub.MRF.subdomain_match?(quarantined_instances, host))
-  end
+  def should_federate?(inbox, public) when is_binary(inbox),
+    do: federation_filter(public).(inbox)
 
   def should_federate?(_, true), do: true
   def should_federate?(_, _), do: false
+
+  defp federation_filter(public) do
+    simple_policy_allowed? = MRF.instance_filter()
+
+    rejected_instances =
+      [:mrf_simple, :reject]
+      |> Config.get([])
+      |> MRF.instance_list_from_tuples()
+      |> MRF.subdomains_regex()
+
+    quarantined_instances =
+      [:instance, :quarantined_instances]
+      |> Config.get([])
+      |> MRF.instance_list_from_tuples()
+      |> MRF.subdomains_regex()
+
+    fn
+      inbox when is_binary(inbox) ->
+        host = uri_host(inbox)
+
+        is_binary(host) and simple_policy_allowed?.(host) and
+          !MRF.subdomain_match?(rejected_instances, host) and
+          (public or !MRF.subdomain_match?(quarantined_instances, host))
+
+      _inbox ->
+        false
+    end
+  end
 
   @context_actor_types ["Application", "Group", "Organization", "Service"]
 
@@ -688,13 +990,20 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
         []
       end
 
-    delete_recipients =
-      with %Activity{data: %{"type" => "Delete"}} <- activity,
+    # A remote interaction means that server has a cached copy of this
+    # globally public object, even when its actor does not follow the author.
+    # Send public edits to those known readers; private Updates retain their
+    # original audience. Deletes continue to reach all known interactors.
+    interaction_recipients =
+      with %Activity{data: %{"type" => type}} <- activity,
+           true <-
+             type == "Delete" or
+               (type == "Update" and
+                  Pleroma.Constants.as_public() in List.wrap(activity.recipients)),
            %Object{id: object_id, data: %{"id" => object_ap_id}} <-
              Object.normalize(activity, fetch: false),
            delivered_users <- User.get_delivered_users_by_object_id(object_id),
-           interacting_users <- User.get_remote_interactors_by_object_ap_id(object_ap_id),
-           _ <- Delivery.delete_all_by_object_id(object_id) do
+           interacting_users <- User.get_remote_interactors_by_object_ap_id(object_ap_id) do
         Enum.uniq_by(delivered_users ++ interacting_users, & &1.id)
       else
         _ ->
@@ -704,7 +1013,7 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
     mentioned = Pleroma.Web.Federator.Publisher.remote_users(actor, activity)
 
     non_mentioned =
-      (followers ++ (delete_recipients -- mentioned))
+      (followers ++ (interaction_recipients -- mentioned))
       |> maybe_skip_reply_target_host_followers(mentioned, activity)
 
     [mentioned, non_mentioned]
@@ -792,6 +1101,15 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
     end
   end
 
+  # A shared inbox cannot identify a blind recipient after bto/bcc are removed.
+  defp blind_safe_inbox(activity, user, visible_recipients) do
+    if MapSet.member?(visible_recipients, user.ap_id) do
+      determine_inbox(activity, user)
+    else
+      user.inbox
+    end
+  end
+
   defp maybe_use_sharedinbox(%User{shared_inbox: nil, inbox: inbox}), do: inbox
   defp maybe_use_sharedinbox(%User{shared_inbox: shared_inbox}), do: shared_inbox
 
@@ -818,19 +1136,20 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
       type == "Accept" && flohmarkt_service_actor?(user) ->
         flohmarkt_instance_inbox(inbox)
 
-      type == "Delete" ->
-        maybe_use_sharedinbox(user)
-
-      Pleroma.Constants.as_public() in to || Pleroma.Constants.as_public() in cc ->
-        maybe_use_sharedinbox(user)
-
-      length(to) + length(cc) > 1 ->
+      shared_inbox_delivery?(type, to, cc) ->
         maybe_use_sharedinbox(user)
 
       true ->
         inbox
     end
   end
+
+  defp shared_inbox_delivery?(type, to, cc) do
+    type == "Delete" or public_audience?(to, cc) or length(to) + length(cc) > 1
+  end
+
+  defp public_audience?(to, cc),
+    do: Constants.as_public() in to or Constants.as_public() in cc
 
   # Flohmarkt 0.21 advertises a personal inbox for its instance actor, but that
   # route acknowledges Accept activities without processing them. Its root
@@ -860,17 +1179,106 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
   end
 
   @doc """
-  Publishes an activity with BCC to all relevant peers.
+  Publishes an activity to its visible and blind recipients.
   """
 
   def publish(%User{} = actor, %Activity{} = activity), do: publish(actor, activity, [])
 
+  def publish(%User{local: false}, %Activity{}, options) when is_list(options),
+    do: {:cancel, :remote_actor_cannot_publish}
+
   def publish(%User{} = actor, %Activity{} = activity, options) when is_list(options) do
-    if Pleroma.Federation.enabled?(), do: do_publish(actor, activity, options), else: :ok
+    if Pleroma.Federation.enabled?() do
+      with :ok <- do_publish(actor, activity, options),
+           :ok <- record_outbound_create_receipts(actor, activity) do
+        clear_delete_delivery_receipts(activity)
+        :ok
+      end
+    else
+      :ok
+    end
   end
 
-  defp do_publish(%User{} = actor, %{data: %{"bcc" => bcc}} = activity, options)
-       when is_list(bcc) and bcc != [] do
+  # Receipts include non-followers who fetched an object. Failed or partial
+  # scheduling must preserve them so a retry selects the same recipients.
+  # Once every inbox job is stored, its payload owns the remaining delivery.
+  defp clear_delete_delivery_receipts(%Activity{data: %{"type" => "Delete"}} = activity) do
+    case Object.normalize(activity, fetch: false) do
+      %Object{id: object_id} -> Delivery.delete_all_by_object_id(object_id)
+      _ -> :ok
+    end
+  end
+
+  defp clear_delete_delivery_receipts(_activity), do: :ok
+
+  # Keep one compact receipt per reachable inbox for directly addressed Create
+  # recipients. A later Delete must still reach a peer that received the post
+  # even if the address is no longer present in the Delete audience.
+  defp record_outbound_create_receipts(
+         %User{} = actor,
+         %Activity{data: %{"type" => "Create"}} = activity
+       ) do
+    case Object.normalize(activity, fetch: false) do
+      %Object{id: object_id} when is_integer(object_id) ->
+        record_outbound_create_receipts(actor, activity, object_id)
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp record_outbound_create_receipts(_actor, _activity), do: :ok
+
+  defp record_outbound_create_receipts(actor, activity, object_id) do
+    data = activity.data
+    visible_recipients = MapSet.new(List.wrap(data["to"]) ++ List.wrap(data["cc"]))
+    should_federate? = federation_filter(is_public?(activity))
+
+    receipt_recipients =
+      actor
+      |> Pleroma.Web.Federator.Publisher.remote_users(activity)
+      |> Enum.filter(& &1.is_active)
+      |> Enum.map(fn user ->
+        {user, blind_safe_inbox(activity, user, visible_recipients)}
+      end)
+      |> Enum.filter(fn {_user, inbox} ->
+        is_binary(inbox) and should_federate?.(inbox)
+      end)
+      |> Enum.uniq_by(&elem(&1, 1))
+
+    reachable_inboxes =
+      receipt_recipients
+      |> Enum.map(&elem(&1, 1))
+      |> Instances.filter_reachable()
+      |> Enum.map(fn {inbox, _unreachable_since} -> inbox end)
+      |> MapSet.new()
+
+    receipt_recipients
+    |> Enum.filter(fn {_user, inbox} -> MapSet.member?(reachable_inboxes, inbox) end)
+    |> Enum.reduce_while(:ok, fn {user, _inbox}, :ok ->
+      case Delivery.create(object_id, user.id) do
+        {:ok, _receipt} ->
+          {:cont, :ok}
+
+        {:error, reason} ->
+          {:halt, {:error, {:outbound_delivery_receipt_failed, user.ap_id, reason}}}
+      end
+    end)
+  end
+
+  defp do_publish(actor, %Activity{data: data} = activity, options) do
+    if blind_audience?(data) do
+      publish_blind(actor, activity, options)
+    else
+      publish_visible(actor, activity, options)
+    end
+  end
+
+  defp blind_audience?(data) do
+    List.wrap(data["bto"]) != [] or List.wrap(data["bcc"]) != []
+  end
+
+  defp publish_blind(actor, activity, options) do
     public = is_public?(activity)
     {:ok, data} = Transmogrifier.prepare_outgoing(activity.data)
     data = QuoteToLinkTagPolicy.add_object_link_tag(data)
@@ -878,90 +1286,63 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
 
     [priority_recipients, recipients] = recipients(actor, activity)
     all_recipients = priority_recipients ++ recipients
+    visible_recipients = MapSet.new(List.wrap(data["to"]) ++ List.wrap(data["cc"]))
+    should_federate? = federation_filter(public)
 
     inboxes =
       [priority_recipients, recipients]
       |> Enum.map(fn recipients ->
         recipients
         |> Enum.map(fn %User{} = user ->
-          determine_inbox(activity, user)
+          blind_safe_inbox(activity, user, visible_recipients)
         end)
         |> Enum.uniq()
-        |> Enum.filter(fn inbox -> should_federate?(inbox, public) end)
+        |> Enum.filter(should_federate?)
         |> Instances.filter_reachable()
       end)
 
     [priority_inboxes, inboxes] = inboxes
     inboxes = [priority_inboxes, Map.drop(inboxes, Map.keys(priority_inboxes))]
 
-    Repo.checkout(fn ->
-      Enum.reduce_while(Enum.with_index(inboxes), :ok, fn {inboxes, priority}, :ok ->
-        result =
-          Enum.reduce_while(inboxes, :ok, fn {inbox, unreachable_since}, :ok ->
-            %User{ap_id: ap_id} =
-              Enum.find(all_recipients, fn user ->
-                determine_inbox(activity, user) == inbox
-              end)
+    delivery = %{
+      actor: actor,
+      activity: activity,
+      data: data,
+      recipients: all_recipients,
+      visible_recipients: visible_recipients,
+      options: options
+    }
 
-            # Get all recipients on the same host and add them to cc. Otherwise, a remote
-            # instance may accept only the first recipient and ignore the rest.
-            cc = get_cc_ap_ids(ap_id, all_recipients)
-
-            cc =
-              if Pleroma.Constants.as_public() in Map.get(data, "cc", []) and
-                   Pleroma.Constants.as_public() not in cc do
-                [Pleroma.Constants.as_public() | cc]
-              else
-                cc
-              end
-
-            json =
-              data
-              |> Map.put("cc", cc)
-              |> Jason.encode!()
-
-            enqueue_delivery(
-              actor,
-              activity.data["id"],
-              inbox,
-              json,
-              unreachable_since,
-              priority,
-              options
-            )
-            |> continue_enqueue()
-          end)
-
-        case result do
-          :ok -> {:cont, :ok}
-          {:error, _reason} = error -> {:halt, error}
-        end
-      end)
-    end)
+    Repo.checkout(fn -> enqueue_blind_groups(inboxes, delivery) end)
   end
 
   # Publishes an activity to all relevant peers.
-  defp do_publish(%User{} = actor, %Activity{} = activity, options) do
+  defp publish_visible(actor, activity, options) do
     public = is_public?(activity)
 
     {:ok, data} = Transmogrifier.prepare_outgoing(activity.data)
+    data = Pleroma.Web.ActivityPub.PollVoteWire.prepare(data)
     {actor, activity, data} = maybe_replace_actor(actor, activity, data)
     activity = delivery_activity(activity, data)
 
     json =
       data
       |> Map.put_new("cc", [])
+      |> BlindRecipients.omit()
       |> Jason.encode!()
 
+    should_federate? = federation_filter(public)
+
     [priority_inboxes, inboxes] =
-      recipients(actor, activity)
+      actor
+      |> recipients(activity)
       |> Enum.map(fn recipients ->
         recipients
         |> Enum.map(fn %User{} = user ->
           determine_inbox(activity, user)
         end)
         |> Enum.uniq()
-        |> Enum.filter(fn inbox -> should_federate?(inbox, public) end)
+        |> Enum.filter(should_federate?)
       end)
 
     inboxes = inboxes -- priority_inboxes
@@ -973,16 +1354,18 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
           inboxes
           |> Instances.filter_reachable()
           |> Enum.reduce_while(:ok, fn {inbox, unreachable_since}, :ok ->
-            enqueue_delivery(
-              actor,
-              activity.data["id"],
-              inbox,
-              json,
-              unreachable_since,
-              priority,
-              options
-            )
-            |> continue_enqueue()
+            result =
+              enqueue_delivery(
+                actor,
+                activity.data["id"],
+                inbox,
+                json,
+                unreachable_since,
+                priority,
+                options
+              )
+
+            continue_enqueue(result)
           end)
 
         case result do
@@ -992,8 +1375,77 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
       end)
 
     with :ok <- result do
-      maybe_publish_relay(public, activity)
+      maybe_publish_relay(public, activity, actor, json, options)
     end
+  end
+
+  defp enqueue_blind_groups(groups, delivery) do
+    groups
+    |> Enum.with_index()
+    |> Enum.reduce_while(:ok, fn {inboxes, priority}, :ok ->
+      result = enqueue_blind_group(inboxes, priority, delivery)
+      continue_enqueue(result)
+    end)
+  end
+
+  defp enqueue_blind_group(inboxes, priority, delivery) do
+    Enum.reduce_while(inboxes, :ok, fn {inbox, unreachable_since}, :ok ->
+      json = blind_delivery_json(inbox, delivery)
+      options = blind_delivery_options(inbox, delivery)
+
+      result =
+        enqueue_delivery(
+          delivery.actor,
+          delivery.activity.data["id"],
+          inbox,
+          json,
+          unreachable_since,
+          priority,
+          options
+        )
+
+      continue_enqueue(result)
+    end)
+  end
+
+  defp blind_delivery_options(inbox, delivery) do
+    if Enum.any?(delivery.recipients, fn user ->
+         user.inbox == inbox and not MapSet.member?(delivery.visible_recipients, user.ap_id)
+       end) do
+      # Both HA nodes understand this flag on queued jobs during a rolling
+      # upgrade. It prevents a second route attempt after a personal inbox
+      # rejects delivery, since shared inboxes cannot identify blind recipients.
+      Keyword.put(delivery.options, :personal_inbox_only, true)
+    else
+      delivery.options
+    end
+  end
+
+  defp blind_delivery_json(inbox, delivery) do
+    %User{ap_id: ap_id} =
+      Enum.find(delivery.recipients, fn user ->
+        blind_safe_inbox(delivery.activity, user, delivery.visible_recipients) == inbox
+      end)
+
+    # Only openly addressed actors may appear in cc. List-expanded BCC
+    # recipients stay private even when they share a host.
+    cc =
+      delivery.recipients
+      |> Enum.filter(&MapSet.member?(delivery.visible_recipients, &1.ap_id))
+      |> then(&get_cc_ap_ids(ap_id, &1))
+
+    cc =
+      if Constants.as_public() in Map.get(delivery.data, "cc", []) and
+           Constants.as_public() not in cc do
+        [Constants.as_public() | cc]
+      else
+        cc
+      end
+
+    delivery.data
+    |> Map.put("cc", cc)
+    |> BlindRecipients.omit()
+    |> Jason.encode!()
   end
 
   defp enqueue_delivery(
@@ -1014,6 +1466,7 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
         unreachable_since: unreachable_since
       }
       |> maybe_put_delivery_key(options)
+      |> maybe_disable_shared_inbox_fallback(options)
 
     case Pleroma.Web.Federator.Publisher.enqueue_one(
            __MODULE__,
@@ -1028,6 +1481,14 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
 
       result ->
         {:error, {:invalid_delivery_enqueue_result, UriHelper.log_safe_url(inbox), result}}
+    end
+  end
+
+  defp maybe_disable_shared_inbox_fallback(params, options) do
+    if Keyword.get(options, :personal_inbox_only) == true do
+      Map.put(params, :shared_inbox_fallback, true)
+    else
+      params
     end
   end
 
@@ -1051,7 +1512,10 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
   # delivery jobs prevent already-inserted work from being duplicated.
   defp maybe_publish_relay(
          true,
-         %Activity{id: id, data: %{"type" => "Create"}} = activity
+         %Activity{id: id, data: %{"type" => "Create"}} = activity,
+         _actor,
+         _json,
+         _options
        )
        when is_binary(id) do
     if Config.get([:instance, :allow_relay]) do
@@ -1072,9 +1536,86 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
   # Some compatibility callers prepare a valid Create before it has a local
   # database identifier. Direct inbox delivery can use its ActivityPub id, but
   # relay mirroring cannot repeat an activity that does not yet exist locally.
-  defp maybe_publish_relay(true, %Activity{data: %{"type" => "Create"}}), do: :ok
+  defp maybe_publish_relay(
+         true,
+         %Activity{data: %{"type" => "Create"}},
+         _actor,
+         _json,
+         _options
+       ),
+       do: :ok
 
-  defp maybe_publish_relay(_public, _activity), do: :ok
+  # ActivityRelay forwards Update and Delete verbatim rather than wrapping
+  # them in Announce. Send those public lifecycle activities to followed relay
+  # actors so relay-only subscribers do not retain stale or deleted objects.
+  # Current ActivityRelay releases model `tag` and `audience` as one object and
+  # crash while deserializing the valid empty-list forms used by
+  # ActivityStreams. Omitting those semantically empty fields only from the
+  # relay copy preserves ordinary peer payloads and lets the relay forward the
+  # lifecycle activity.
+  # Other verbs remain excluded: a relay must not amplify likes, follows,
+  # private traffic, or application-specific control activities.
+  defp maybe_publish_relay(
+         true,
+         %Activity{data: %{"type" => type}} = activity,
+         %User{} = actor,
+         json,
+         options
+       )
+       when type in ["Update", "Delete"] do
+    if Config.get([:instance, :allow_relay]) do
+      should_federate? = federation_filter(true)
+      relay_json = prepare_relay_delivery_json(json)
+
+      relay_followers = Relay.following()
+
+      relay_followers
+      |> Enum.map(&User.get_cached_by_ap_id/1)
+      |> Enum.filter(&match?(%User{local: false}, &1))
+      |> Enum.map(&determine_inbox(activity, &1))
+      |> Enum.uniq()
+      |> Enum.filter(should_federate?)
+      |> Instances.filter_reachable()
+      |> Enum.reduce_while(:ok, fn {inbox, unreachable_since}, :ok ->
+        result =
+          enqueue_delivery(
+            actor,
+            activity.data["id"],
+            inbox,
+            relay_json,
+            unreachable_since,
+            1,
+            options
+          )
+
+        continue_enqueue(result)
+      end)
+    else
+      :ok
+    end
+  end
+
+  defp maybe_publish_relay(_public, _activity, _actor, _json, _options), do: :ok
+
+  defp prepare_relay_delivery_json(json) do
+    with {:ok, %{"type" => type} = activity} <- Jason.decode(json),
+         false <- proof_covered_document?(activity),
+         true <- type in ["Update", "Delete"] do
+      activity
+      |> drop_empty_relay_field("audience")
+      |> Map.update("object", nil, fn
+        %{"tag" => []} = object -> Map.delete(object, "tag")
+        object -> object
+      end)
+      |> Jason.encode!()
+    else
+      _ -> json
+    end
+  end
+
+  defp drop_empty_relay_field(data, key) do
+    if Map.get(data, key) == [], do: Map.delete(data, key), else: data
+  end
 
   defp delivery_activity(%Activity{} = activity, data) do
     # Transmogrifier may translate both an object's identifier and its audience
@@ -1100,7 +1641,7 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
       {actor, activity, data}
     else
       case User.get_cached_by_ap_id(data["actor"]) do
-        %User{} = replacement ->
+        %User{local: true} = replacement ->
           {replacement, %Activity{activity | actor: replacement.ap_id}, data}
 
         _ ->
@@ -1132,3 +1673,5 @@ defmodule Pleroma.Web.ActivityPub.Publisher do
 
   defp uri_host(_), do: nil
 end
+
+# end of publisher.ex

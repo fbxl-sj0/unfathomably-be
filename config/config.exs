@@ -1,3 +1,8 @@
+# Project: Unfathomably default configuration
+# File: config.exs
+# Purpose: Define shared application defaults and public configuration contracts.
+# Does not contain operator secrets or node-owned runtime overrides.
+
 #                                 .i;;;;i.
 #                               iYcviii;vXY:
 #                             .YXi       .i1c.
@@ -60,9 +65,51 @@ config :pleroma, Pleroma.SystemMemoryMonitor,
   alarm_threshold: 0.10,
   clear_threshold: 0.15
 
+# Critical administrator alerts use Oban uniqueness so active-active nodes,
+# process restarts, and repeated OTP alarm transitions cannot create a message
+# storm. The minimum accepted cooldown is one hour.
+config :pleroma, Pleroma.AdminAlertNotifier,
+  enabled: true,
+  cooldown_seconds: 86_400,
+  retry_interval: :timer.minutes(5),
+  notify_recovery: true,
+  infrastructure_token: nil,
+  infrastructure_sources: [],
+  infrastructure_nodes: []
+
+config :pleroma, Pleroma.ClusterHealthMonitor,
+  enabled: false,
+  check_interval: :timer.seconds(10),
+  alarm_grace: :timer.minutes(1),
+  maximum_planned_downtime: :timer.hours(2),
+  rpc_timeout: 2_000
+
+config :pleroma, Pleroma.DatabaseAuthorityMonitor,
+  enabled: false,
+  check_interval: :timer.seconds(30),
+  alarm_grace: :timer.minutes(1),
+  query_timeout: 5_000,
+  identity_file: "/var/lib/pleroma/postgres-writer.identity",
+  maintenance_file: "/var/lib/pleroma/postgres-failover.maintenance"
+
+# Ecto query logs include bind values, which can contain persisted signing keys.
+# Keep SQL query logging disabled while retaining repository telemetry.
 config :pleroma, Pleroma.Repo,
   telemetry_event: [Pleroma.Repo.Instrumenter],
-  migration_lock: nil
+  migration_lock: nil,
+  log: false
+
+config :pleroma, Pleroma.HighAvailability,
+  enabled: false,
+  node_id: nil,
+  drain_file: "/var/lib/pleroma/node.draining",
+  expected_nodes: 1,
+  readiness_timeout: 2_000,
+  media_storage: :single_node
+
+config :pleroma, Pleroma.ClusterConnector,
+  nodes: [],
+  reconnect_interval: 10_000
 
 config :pleroma, Pleroma.Captcha,
   enabled: true,
@@ -158,6 +205,7 @@ config :logger, :console,
     :content_type,
     :delay_ms,
     :event_id,
+    :events,
     :failed,
     :follower,
     :group,
@@ -197,6 +245,7 @@ config :logger, :ex_syslogger,
     :content_type,
     :delay_ms,
     :event_id,
+    :events,
     :failed,
     :follower,
     :group,
@@ -231,6 +280,7 @@ config :mime, :types, %{
 config :tesla, adapter: Tesla.Adapter.Gun, disable_deprecated_builder_warning: true
 
 config :hackney, tls_session_resumption: false
+config :hackney, default_protocols: [:http1]
 
 config :pleroma, :cachex, provider: Pleroma.CachexProxy
 
@@ -373,6 +423,7 @@ config :pleroma, :instance,
   birthday_min_age: 0,
   max_media_attachments: 1_000,
   group_post_default_visibility: "unlisted",
+  max_owned_groups: 100,
   migration_cooldown_period: 30
 
 config :pleroma, :instances, cache_refresh_interval: :timer.minutes(5)
@@ -611,9 +662,13 @@ config :pleroma, :media_preview_proxy,
   enabled: false,
   thumbnail_max_width: 600,
   thumbnail_max_height: 600,
+  image_sizes: [480, 960, 1600],
+  avif: false,
   image_quality: 85,
   min_content_length: 100 * 1024,
-  operation_timeout: 2_000
+  operation_timeout: 2_000,
+  max_input_bytes: 25 * 1024 * 1024,
+  max_output_bytes: 8 * 1024 * 1024
 
 config :pleroma, :shout,
   enabled: false,
@@ -623,7 +678,16 @@ config :phoenix, :format_encoders, json: Jason, "activity+json": Jason, ics: ICa
 
 config :phoenix, :json_library, Jason
 
-config :phoenix, :filter_parameters, ["password", "confirm"]
+config :phoenix, :filter_parameters, [
+  "password",
+  "confirm",
+  "configs",
+  "admin_token",
+  "secret",
+  "token",
+  "authorization",
+  "code_verifier"
+]
 
 config :pleroma, :gopher,
   enabled: false,
@@ -660,6 +724,7 @@ config :cors_plug,
     "X-RateLimit-Limit",
     "X-RateLimit-Remaining",
     "X-Request-Id",
+    "X-Search-Ranking-Expired",
     "Idempotency-Key"
   ],
   credentials: true,
@@ -724,6 +789,7 @@ config :pleroma, Oban,
     event_reminders: 1,
     notifications: 8,
     background: 20,
+    cache_repair: 1,
     reachability: 3,
     remote_fetcher: 5,
     nostr: 4,
@@ -737,16 +803,25 @@ config :pleroma, Oban,
   ],
   # The Pruner :max_age must be longer than Worker :unique
   # value or it cannot enforce uniqueness.
-  plugins: [{Oban.Plugins.Pruner, max_age: 900}, Oban.Plugins.Lifeline],
-  reindexer: [schedule: "@weekly"],
+  plugins: [
+    {Oban.Plugins.Pruner, max_age: 900},
+    Oban.Plugins.Lifeline,
+    {Oban.Plugins.Reindexer, schedule: "@weekly"}
+  ],
   crontab: [
     {"*/5 * * * *", Pleroma.Workers.ATProtoSyncWorker},
+    {"23 4 * * *", Pleroma.Workers.BridgeFollowNotificationWorker},
     {"*/10 * * * *", Pleroma.Workers.NostrProfileSweepWorker},
     {"*/30 * * * *", Pleroma.Workers.NostrCommunityDiscoveryWorker},
     {"0 0 * * 0", Pleroma.Workers.Cron.DigestEmailsWorker},
     {"0 0 * * *", Pleroma.Workers.Cron.NewUsersDigestWorker},
     {"*/10 * * * *", Pleroma.Workers.Cron.AppCleanupWorker},
     {"17 * * * *", Pleroma.Workers.Cron.ObanCleanupWorker},
+    {"*/5 * * * *", Pleroma.Workers.Cron.SharedRateLimitCleanupWorker},
+    {"29 * * * *", Pleroma.Workers.Cron.BlockSynchronizationStateCleanupWorker},
+    {"43 3 * * *", Pleroma.Workers.Cron.LocalStateCleanupWorker},
+    {"* * * * *", Pleroma.Workers.Cron.SearchIndexCleanupWorker},
+    {"*/5 * * * *", Pleroma.Workers.Cron.SearchIndexRepairWorker},
     {"*/15 * * * *", Pleroma.Workers.Cron.RssSourceIngestWorker},
     {"0 3 * * *", Pleroma.Workers.Cron.ScheduleReachabilityWorker},
     {"7 * * * *", Pleroma.Workers.Cron.RemotePostCleanupWorker},
@@ -775,6 +850,9 @@ config :pleroma, Pleroma.Nostr,
   allow_user_relays: false,
   publish_public_posts: true,
   relay_publish_timeout_ms: 10_000,
+  relay_reconnect_base_ms: 500,
+  relay_reconnect_max_ms: 900_000,
+  relay_keepalive_interval_ms: 25_000,
   max_event_bytes: 65_536,
   max_content_bytes: 50_000,
   max_tags: 128,
@@ -810,8 +888,12 @@ config :pleroma, Pleroma.ATProto,
   local_pds_enabled: false,
   auto_provision_local_accounts: true,
   auto_provision_batch_size: 10,
+  base_post_repair_batch_size: 20,
+  base_post_repair_window_seconds: 86_400,
+  follower_sync_max_pages: 20,
   local_pds_url: nil,
   local_handle_domain: nil,
+  local_managed_email_address: nil,
   local_pds_admin_password: nil,
   local_pds_admin_password_file: nil,
   blob_timeout_ms: 30_000,
@@ -856,6 +938,24 @@ config :pleroma, Pleroma.Workers.Cron.GroupDiscussionCleanupWorker,
   continuation_enabled: true,
   continuation_delay_seconds: 60
 
+config :pleroma, Pleroma.Workers.Cron.LocalStateCleanupWorker,
+  enabled: true,
+  oauth_batch_size: 500,
+  used_authorization_retention_hours: 24,
+  unconfirmed_account_max_age_days: 30,
+  unconfirmed_account_batch_size: 20,
+  backup_batch_size: 100,
+  account_counter_batch_size: 50,
+  reply_counter_batch_size: 100
+
+config :pleroma, Pleroma.Workers.Cron.SearchIndexCleanupWorker,
+  enabled: true,
+  batch_size: 200
+
+config :pleroma, Pleroma.Workers.Cron.SearchIndexRepairWorker,
+  enabled: true,
+  batch_size: 200
+
 config :pleroma, Pleroma.Workers.RemoteFetcherWorker, timeout_ms: 30_000
 config :pleroma, Pleroma.Workers.ReceiverWorker, timeout_ms: 90_000
 
@@ -880,7 +980,7 @@ config :pleroma, Pleroma.Web.ActivityPub.FediBuzzConnector,
 config :pleroma, :workers,
   retries: [
     federator_incoming: 5,
-    federator_outgoing: 5,
+    federator_outgoing: 21,
     search_indexing: 2
   ]
 
@@ -907,7 +1007,8 @@ config :pleroma, :ldap,
   cacertfile: System.get_env("LDAP_CACERTFILE")
 
 oauth_consumer_strategies =
-  System.get_env("OAUTH_CONSUMER_STRATEGIES")
+  "OAUTH_CONSUMER_STRATEGIES"
+  |> System.get_env()
   |> to_string()
   |> String.split()
   |> Enum.map(&hd(String.split(&1, ":")))
@@ -966,6 +1067,7 @@ config :pleroma, :email_notifications,
 
 config :pleroma, :oauth2,
   token_expires_in: 3600 * 24 * 365 * 100,
+  authorization_expires_in: 600,
   issue_new_refresh_token: true,
   clean_expired_tokens: false,
   max_active_tokens_per_user: 100
@@ -1021,8 +1123,12 @@ config :pleroma, :fasp,
   max_pending_registrations: 100
 
 config :pleroma, :rate_limit,
+  block_sync_auth: {60_000, 30},
+  captcha_configuration_test: [{60_000, 2}, {60_000, 6}],
+  block_sync_peer: {60_000, 10},
   authentication: {60_000, 15},
   oauth_token: [{60_000, 10}, {3_600_000, 60}],
+  mfa_challenge: {60_000, 10},
   fasp_registration: {3_600_000, 5},
   timeline: {500, 3},
   search: [{1000, 10}, {1000, 30}],
@@ -1037,14 +1143,15 @@ config :pleroma, :rate_limit,
   password_reset: {1_800_000, 5},
   account_confirmation_resend: {8_640_000, 5},
   account_confirmation_resend_target: {8_640_000, 5},
-  ap_routes: {60_000, 15}
+  ap_routes: {60_000, 15},
+  feed: {60_000, 30}
 
 config :pleroma, Pleroma.Workers.PurgeExpiredActivity, enabled: true, min_lifetime: 600
 
 config :pleroma, Pleroma.Web.Plugs.RemoteIp,
   enabled: true,
   headers: ["x-forwarded-for"],
-  clients: ["192.168.250.0/24"],
+  clients: [],
   proxies: [],
   reserved: [
     "127.0.0.0/8",
@@ -1239,6 +1346,7 @@ config :pleroma, Pleroma.User.PostArchiveImport,
   dir: nil
 
 config :pleroma, ConcurrentLimiter, [
+  {Pleroma.Helpers.MediaHelper, [max_running: 2, max_waiting: 0]},
   {Pleroma.Search, [max_running: 30, max_waiting: 50]},
   {Pleroma.Webhook.Notify, [max_running: 5, max_waiting: 200]}
 ]
@@ -1306,3 +1414,5 @@ config :pleroma, :database_config_whitelist, [
 # Import environment specific config. This must remain at the bottom
 # of this file so it overrides the configuration defined above.
 import_config "#{Mix.env()}.exs"
+
+# end of config.exs

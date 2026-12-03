@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: worker_helper.ex
+# Purpose: Share worker defaults and the ordinary Oban enqueue contract.
+# Responsibilities: Retry configuration and overridable enqueue adapters.
+# Does not fetch remote data or implement worker-specific scheduling policy.
 
 defmodule Pleroma.Workers.WorkerHelper do
   alias Pleroma.Config
@@ -43,10 +47,22 @@ defmodule Pleroma.Workers.WorkerHelper do
         queue_atom = String.to_atom(unquote(queue))
         worker_args = worker_args ++ WorkerHelper.worker_args(queue_atom)
 
+        # Oban's unique insert opens its own SQL transaction. Retrying a
+        # serialization error inside an already-aborted outer transaction hides
+        # the original failure and cannot repair that transaction. The owning
+        # activity/worker must retry the complete operation instead.
+        insert_options = if Pleroma.Repo.in_transaction?(), do: [retry: false], else: []
+
         unquote(caller_module)
         |> apply(:new, [params, worker_args])
-        |> Oban.insert()
+        |> Oban.insert(insert_options)
       end
+
+      # Scheduling adapters may be refined without adding database work to
+      # the worker's pure new/2 changeset constructor.
+      defoverridable enqueue: 2, enqueue: 3
     end
   end
 end
+
+# end of worker_helper.ex

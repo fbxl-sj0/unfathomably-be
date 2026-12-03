@@ -1,6 +1,9 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: transmogrifier.ex, Unfathomably ActivityPub representation conversion.
+# Normalize incoming and outgoing wire shapes without granting actor authority.
+# Object validation, persistence and delivery belong to their pipeline owners.
 
 defmodule Pleroma.Web.ActivityPub.Transmogrifier do
   @moduledoc """
@@ -28,6 +31,7 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
   alias Pleroma.Web.ActivityPub.Pipeline
   alias Pleroma.Web.ActivityPub.Type
   alias Pleroma.Web.ActivityPub.Utils
+  alias Pleroma.Web.ActivityPub.VideoCommentPolicy
   alias Pleroma.Web.ActivityPub.Visibility
   alias Pleroma.Web.FederatedTarget
   alias Pleroma.Web.Federator
@@ -313,9 +317,15 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
 
   defp valid_http_url?(_), do: false
 
+  # Remote ActivityPub objects are untrusted. Keep normalization bounded while
+  # allowing room for albums and specialized world objects with many files.
+  @max_remote_attachments 100
+
   def fix_attachments(%{"attachment" => attachment} = object) when is_list(attachment) do
     attachments =
-      Enum.map(attachment, fn
+      attachment
+      |> Enum.take(@max_remote_attachments)
+      |> Enum.map(fn
         %{"href" => href} = data when is_binary(href) ->
           if valid_http_url?(href) do
             media_type =
@@ -390,6 +400,12 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
       |> Enum.filter(& &1)
 
     Map.put(object, "attachment", attachments)
+  end
+
+  def fix_attachments(%{"attachment" => attachment} = object) when is_binary(attachment) do
+    object
+    |> Map.put("attachment", [%{"type" => "Document", "url" => attachment}])
+    |> fix_attachments()
   end
 
   def fix_attachments(%{"attachment" => attachment} = object) when is_map(attachment) do
@@ -560,12 +576,16 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
 
   defp fix_type(%{"type" => "Note", "inReplyTo" => reply_id, "name" => _} = object, options)
        when is_binary(reply_id) do
-    options = Keyword.put(options, :fetch, true)
+    if Map.get(object, "content") in [nil, ""] do
+      options = Keyword.put(options, :fetch, true)
 
-    with %Object{data: %{"type" => "Question"}} <- Object.normalize(reply_id, options) do
-      Map.put(object, "type", "Answer")
+      with %Object{data: %{"type" => "Question"}} <- Object.normalize(reply_id, options) do
+        Map.put(object, "type", "Answer")
+      else
+        _ -> object
+      end
     else
-      _ -> object
+      object
     end
   end
 
@@ -846,6 +866,23 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
     end
   end
 
+  # Hubzilla also places edits in conversation collections. The owner checks
+  # above apply, while the wrapped Update follows the existing Announce path.
+  def handle_incoming(
+        %{
+          "type" => "Add",
+          "target" => %{"type" => collection_type},
+          "object" => %{"type" => "Update"}
+        } = data,
+        options
+      )
+      when collection_type in ["Collection", "OrderedCollection"] do
+    with {:ok, announce} <-
+           Pleroma.Web.ActivityPub.ConversationContainer.to_announce(data) do
+      handle_incoming(announce, options)
+    end
+  end
+
   def handle_incoming(
         %{"type" => "Announce", "object" => %{"type" => type} = object} = announce,
         options
@@ -864,8 +901,27 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
              "Lock",
              "ChooseAnswer"
            ] do
+    group_verification_options =
+      case User.get_cached_by_ap_id(Utils.get_ap_id(announce["actor"])) do
+        %User{actor_type: "Group", local: false} ->
+          [
+            allow_same_origin_create_object_fallback: true,
+            allow_same_origin_delete_object_fallback: true,
+            allow_same_origin_vote_announce_fallback: true,
+            allow_group_moderation_delete_fallback: true
+          ]
+
+        _ ->
+          []
+      end
+
     with {:ok, object} <-
-           Pleroma.Web.ActivityPub.GroupActivityVerifier.canonicalize(announce, object) do
+           Pleroma.Web.ActivityPub.GroupActivityVerifier.canonicalize(
+             announce,
+             object,
+             &Pleroma.Object.Fetcher.fetch_and_contain_remote_object_from_id/1,
+             group_verification_options
+           ) do
       object = maybe_fix_embedded_group_create_addressing(announce, object)
       object_id = embedded_ap_id(object["object"])
 
@@ -1045,16 +1101,16 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
         options
       ) do
     if CustomActivity.custom_activity?(object) do
-      handle_incoming(object, options)
+      # The wrapper's signature authenticates the announcer, not the process
+      # activity's author. Resolve a foreign author's canonical activity before
+      # recording it, just as we do for ordinary group-wrapped activities.
+      with {:ok, canonical} <-
+             Pleroma.Web.ActivityPub.GroupActivityVerifier.canonicalize(announce, object) do
+        handle_incoming(canonical, options)
+      end
     else
       handle_object_action(announce, options)
     end
-  end
-
-  def handle_incoming(%{"type" => "Announce", "object" => object} = data, options)
-      when is_binary(object) do
-    prefetch_announced_object(object, options)
-    handle_object_action(data, options)
   end
 
   def handle_incoming(%{"type" => type} = data, options)
@@ -1143,10 +1199,81 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
   end
 
   def handle_incoming(
+        %{
+          "type" => "Accept",
+          "actor" => accepting_actor,
+          "object" => %{
+            "id" => follow_id,
+            "type" => "Follow",
+            "actor" => follow_actor,
+            "object" => follow_object
+          }
+        } = data,
+        options
+      )
+      when is_binary(accepting_actor) and is_binary(follow_id) do
+    stored_follow = Pleroma.Activity.get_by_ap_id(follow_id)
+
+    with follower_actor when is_binary(follower_actor) <- Utils.get_ap_id(follow_actor),
+         followed_actor when is_binary(followed_actor) <- Utils.get_ap_id(follow_object),
+         %User{local: true} = follower <- User.get_cached_by_ap_id(follower_actor),
+         %User{local: false} = followed <- User.get_cached_by_ap_id(followed_actor),
+         true <-
+           accepting_actor == followed.ap_id or
+             (followed.actor_type == "Library" and
+                followed.attributed_to_address == accepting_actor),
+         %Pleroma.Activity{
+           data: %{
+             "type" => "Follow",
+             "id" => stored_follow_id,
+             "state" => "pending",
+             "actor" => stored_follower,
+             "object" => stored_followed
+           }
+         } <- stored_follow || Utils.fetch_latest_follow(follower, followed),
+         true <- not is_nil(stored_follow) or stored_follow_id != follow_id,
+         true <- Utils.get_ap_id(stored_follower) == follower.ap_id,
+         true <- Utils.get_ap_id(stored_followed) == followed.ap_id do
+      data
+      |> Map.put("object", stored_follow_id)
+      |> handle_incoming(options)
+    else
+      _ -> handle_actor_activity(data, options)
+    end
+  end
+
+  def handle_incoming(
+        %{
+          "type" => "Accept",
+          "actor" => accepting_actor,
+          "object" => %{"id" => local_actor_id, "type" => object_type}
+        } = data,
+        options
+      )
+      when is_binary(accepting_actor) and is_binary(local_actor_id) do
+    # Some relays return the followed local actor instead of the Follow. A
+    # pending Follow to the signer is the only safe way to recover its ID.
+    if object_type in Pleroma.Constants.actor_types() do
+      with %User{local: true} = follower <- User.get_cached_by_ap_id(local_actor_id),
+           %User{local: false} = followed <- User.get_cached_by_ap_id(accepting_actor),
+           %Activity{data: %{"id" => follow_id, "state" => "pending"}} <-
+             Utils.fetch_latest_follow(follower, followed) do
+        data
+        |> Map.put("object", follow_id)
+        |> handle_incoming(options)
+      else
+        _ -> handle_actor_activity(data, options)
+      end
+    else
+      handle_actor_activity(data, options)
+    end
+  end
+
+  def handle_incoming(
         %{"type" => type} = data,
         options
       )
-      when type in ~w{Update Follow Accept Reject Join} do
+      when type in ~w{Update Follow Accept Reject Join FeatureRequest QuoteRequest} do
     handle_actor_activity(data, options)
   end
 
@@ -1269,7 +1396,9 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
         _options
       ) do
     with %User{} = origin_user <- User.get_cached_by_ap_id(origin_actor),
-         {:ok, %User{} = target_user} <- User.get_or_fetch_by_ap_id(target_actor),
+         true <- is_binary(target_actor) and origin_user.ap_id != target_actor,
+         {:ok, %User{} = target_user} <- resolve_move_target(target_actor, origin_actor),
+         true <- origin_user.ap_id != target_user.ap_id,
          true <- origin_actor in List.wrap(target_user.also_known_as) do
       ActivityPub.move(origin_user, target_user, false)
     else
@@ -1282,6 +1411,28 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
   end
 
   def handle_incoming(_, _), do: :error
+
+  defp resolve_move_target(target_actor, origin_actor) do
+    case User.get_cached_by_ap_id(target_actor) do
+      %User{local: false} = target ->
+        # A Move can arrive immediately after the destination adds the alias.
+        # Refresh the cached destination once through normal actor containment.
+        if origin_actor in List.wrap(target.also_known_as) do
+          {:ok, target}
+        else
+          case User.fetch_by_ap_id(target_actor) do
+            {:ok, %User{ap_id: ^target_actor}} = result -> result
+            _ -> :error
+          end
+        end
+
+      %User{} = target ->
+        {:ok, target}
+
+      nil ->
+        User.get_or_fetch_by_ap_id(target_actor)
+    end
+  end
 
   # Mobilizon signs group events as the organizing member while attributing
   # the Event to the Group. Accept that useful distinction only inside one
@@ -1639,12 +1790,16 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
     |> set_emoji_reactions
     |> set_voters_count
     |> strip_internal_fields
+    # Blind delivery addresses are retained locally for routing and validation,
+    # but must not be exposed in the federated or publicly rendered object.
+    |> Map.drop(["bto", "bcc"])
     |> strip_internal_tags
     |> set_type
     |> maybe_process_history
     |> restore_zenpub_document_license(original_object)
     |> restore_mobilizon_event_attribution(original_object)
     |> restore_peertube_video_attribution(original_object)
+    |> VideoCommentPolicy.prepare()
     |> restore_funkwhale_audio_upload(original_object)
     |> restore_wanderer_route_location(original_object)
     |> restore_wanderer_gpx_attachment(original_object)
@@ -1678,8 +1833,11 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
   defp set_emoji_reactions(object), do: object
 
   # The internal media validator separates a playable representation from an
-  # Audio object's browser page. Funkwhale's Upload serializer instead expects
-  # that playable Link in the top-level url array. It also expands the compact
+  # Audio object's browser page. Microblog clients need the browser page first;
+  # library consumers need the playable Link first. Keep the generic status
+  # representation browser-first and adapt explicit library representations.
+  # Private Audio keeps only the playable Link to avoid advertising a page
+  # that cannot be opened anonymously. It also expands the compact
   # Library, Track, Album, and ArtistCredit terms through its own JSON-LD
   # vocabulary. Preserve both pieces only for complete Funkwhale-style Audio
   # objects so unrelated native object families keep their existing terms.
@@ -1691,13 +1849,51 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
     prepared_object = put_funkwhale_audio_context(prepared_object)
 
     case first_prepared_audio_link(prepared_object) do
-      %{} = link -> Map.put(prepared_object, "url", [link])
-      nil -> prepared_object
+      %{} = link ->
+        links =
+          if public_addressed?(prepared_object) and is_binary(prepared_object["id"]) do
+            # Mastodon uses the first Audio URL as the status link. The object
+            # ID negotiates to JSON for peers and redirects browsers to the post.
+            [
+              %{"type" => "Link", "href" => prepared_object["id"], "mediaType" => "text/html"},
+              link
+            ]
+          else
+            [link]
+          end
+
+        Map.put(prepared_object, "url", links)
+
+      nil ->
+        prepared_object
     end
   end
 
   defp restore_funkwhale_audio_upload(prepared_object, _original_object),
     do: prepared_object
+
+  @doc false
+  def prefer_playable_audio_url(
+        %{"type" => "Audio", "library" => library, "track" => %{}, "url" => urls} = object
+      )
+      when is_binary(library) and is_list(urls) do
+    # Funkwhale selects the first URL rather than searching for an audio MIME
+    # type. Reorder only existing valid links, retaining the browser URL and
+    # every other representation. Generic post rendering does not call this.
+    {audio, other} =
+      Enum.split_with(urls, fn
+        %{"href" => href, "mediaType" => media_type}
+        when is_binary(href) and is_binary(media_type) ->
+          not is_nil(make_prepared_audio_link(href, media_type))
+
+        _ ->
+          false
+      end)
+
+    if audio == [], do: object, else: Map.put(object, "url", audio ++ other)
+  end
+
+  def prefer_playable_audio_url(object), do: object
 
   defp put_funkwhale_audio_context(object) do
     context =
@@ -2112,6 +2308,22 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
     {:ok, data}
   end
 
+  def prepare_outgoing(
+        %{"type" => activity_type, "object" => %{"id" => _id, "type" => _type} = object} = data
+      )
+      when activity_type == "Create" do
+    # A queued event may carry its original object rather than a reference.
+    # Re-fetching it here would replace that event with a later edit.
+    object = prepare_object(object)
+
+    {:ok,
+     data
+     |> Map.put("object", object)
+     |> normalize_native_valueflows_activity(object)
+     |> Map.merge(Utils.make_json_ld_header(data))
+     |> Map.delete("bcc")}
+  end
+
   def prepare_outgoing(%{"type" => activity_type, "object" => object_id} = data)
       when activity_type in ["Create", "Listen"] do
     object =
@@ -2210,6 +2422,20 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
     {:ok, data}
   end
 
+  # FEP-044f revocations must not disclose the grant's quote or target. Keep
+  # the validated document internally for side effects, but publish its URI
+  # rather than the relationship-bearing authorization document.
+  def prepare_outgoing(
+        %{"type" => "Delete", "object" => %{"type" => "QuoteAuthorization", "id" => id}} =
+          data
+      )
+      when is_binary(id) do
+    data
+    |> Map.put("object", id)
+    |> Map.delete("bcc")
+    |> prepare_generic_outgoing()
+  end
+
   #
   # A string-valued Delete object is a valid Link, but some applications use
   # that shape only for actor deletion. An embedded Tombstone is equally valid
@@ -2254,6 +2480,39 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
          stripped_activity <- Utils.maybe_anonymize_reporter(stripped_activity),
          stripped_activity <- Map.merge(stripped_activity, Utils.make_json_ld_header()) do
       {:ok, stripped_activity}
+    end
+  end
+
+  # Smithereen's JSON-LD converter currently fails to compact its own
+  # board transaction types when the activity carries our broad shared
+  # context. This activity is a Smithereen-specific transaction, so retain the
+  # small vocabulary context used by Smithereen itself instead of advertising
+  # unrelated extension terms that its converter cannot consume.
+  def prepare_outgoing(%{"type" => type} = data)
+      when type in ["TopicCreationRequest", "TopicRenameRequest"] do
+    with {:ok, data} <- prepare_generic_outgoing(data) do
+      smithereen_terms = %{"sm" => "http://smithereen.software/ns#", type => "sm:#{type}"}
+
+      smithereen_terms =
+        if type == "TopicRenameRequest" do
+          Map.merge(smithereen_terms, %{
+            "BoardTopic" => "sm:BoardTopic",
+            "author" => %{"@id" => "sm:author", "@type" => "@id"},
+            "firstComment" => %{"@id" => "sm:firstComment", "@type" => "@id"},
+            "isLocked" => "sm:isLocked",
+            "pinnedAt" => "sm:pinnedAt"
+          })
+        else
+          smithereen_terms
+        end
+
+      context = [
+        "https://www.w3.org/ns/activitystreams",
+        "https://w3id.org/security/v1",
+        smithereen_terms
+      ]
+
+      {:ok, Map.put(data, "@context", context)}
     end
   end
 
@@ -2413,19 +2672,6 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
   end
 
   defp owncast_stream_lifecycle?(_), do: false
-
-  defp prefetch_announced_object(object, options) do
-    case get_obj_helper(object, options) do
-      {:ok, _object} ->
-        :ok
-
-      _ ->
-        with {:error, reason} <- Pleroma.Object.Fetcher.fetch_object_from_id(object, options),
-             true <- reason == "Object containment failed." do
-          Logger.debug("Object containment failed")
-        end
-    end
-  end
 
   defp maybe_expand_undo_object(%{"type" => "Undo", "object" => object_id} = data)
        when is_binary(object_id) do
@@ -2736,8 +2982,13 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
       object["to"]
       |> ap_id_values()
       |> User.get_users_from_set(local_only: false)
-      |> Enum.reject(&FederatedTarget.group?/1)
-      |> Enum.reject(&Addressing.suppress_implicit_mention_user?(&1, object))
+      |> Enum.reject(fn user ->
+        if FederatedTarget.group?(user) do
+          not explicit_group_root_recipient?(user, object)
+        else
+          Addressing.suppress_implicit_mention_user?(user, object)
+        end
+      end)
 
     mentions = Enum.map(mentioned, &build_mention_tag/1)
 
@@ -2746,8 +2997,21 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
       |> tag_values()
       |> Enum.reject(&group_mention_tag?/1)
 
-    Map.put(object, "tag", tags ++ mentions)
+    Map.put(object, "tag", Enum.uniq(tags ++ mentions))
   end
+
+  # Forum relays can require a Mention on an opening post before accepting it
+  # for their Group. That is protocol addressing, not a human-visible mention:
+  # API rendering still suppresses Group recipients. Require both the explicit
+  # audience and a direct recipient, and leave replies and cc-only delivery
+  # unchanged so this cannot turn incidental recipients into new forum roots.
+  defp explicit_group_root_recipient?(%User{actor_type: "Group", ap_id: ap_id}, object) do
+    object["inReplyTo"] in [nil, ""] and
+      ap_id in ap_id_values(object["audience"]) and
+      ap_id in ap_id_values(object["to"])
+  end
+
+  defp explicit_group_root_recipient?(_user, _object), do: false
 
   defp group_mention_tag?(%{"type" => "Mention", "href" => href}) when is_binary(href) do
     href
@@ -2978,3 +3242,5 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier do
 
   defp get_language_from_content(_), do: nil
 end
+
+# end of transmogrifier.ex

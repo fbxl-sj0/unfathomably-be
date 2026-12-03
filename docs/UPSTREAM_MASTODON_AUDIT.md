@@ -70,3 +70,18 @@ The next Mastodon audit should begin after
 `8e592b88d625c4d437ef5dcc115096656b8607da`.
 
 <!-- end of docs/UPSTREAM_MASTODON_AUDIT.md -->
+
+## Mastodon current-slice follow-up, 2026-10-20
+
+Inspected these upstream diffs from the 2026-10-13 through 2026-10-20 slice. The matching local paths were checked; no aggregate open-count decrement is claimed until exact SHAs are reconciled with the existing current-day receipts.
+
+- Mastodon PR 41151, commit fe0f104619e06ca72e75815fa05c4915f8fdc1e6, fixes a status-results section rendered under an empty-result condition. The Unfathomably FE status search already renders the section only when the immutable status set is non-empty.
+- Mastodon PR 41170, commits e6785fc6ae8f2a24c56cdb07ed413ed8ef679b32, 571648fc750097493eddf4e6fe8e1f13fa1aea16, d004b14ed71b51204c619876e056c7290ecbf7c8, and 6ab1f9a6ac6dd54a26f1ba3cadda03eb356d2b53, adds Safari IME handling and its lint/format cleanup. The FE composer guards isComposing, the Process key, and keyCode 229; lifecycle coverage exists.
+- Mastodon PR 41165, commit e4287837913ee16a3d26bf9ef951db1f57e8350e, makes media attachment meta optional. Unfathomably normalizes malformed or missing attachment metadata at the Zod boundary and validates aspect ratios before use.
+
+Two follow-ups remain open:
+
+- Mastodon PR 41132, commit cd72a2faf88675483f306c6445a13b4a5068f196, pushes tag timeline cursor predicates into the tag join before grouping. Local integer-ID cursor handling addresses pagination type correctness, but does not by itself prove equivalent query-plan performance. Compare the local joined-tag query and a representative EXPLAIN before deciding on a targeted query change.
+- Mastodon PR 41119, commit ed6f3be007001e3e9b96e63cd0e8c4cef23752cd, adds ML-DSA-44 to RFC 9421 verification. Local ActivityPub data-integrity proof verification already has runtime-gated ML-DSA-44 crypto support; the HTTP Message Signatures path still accepts RSA and Ed25519 only. End-to-end actor-key parsing, key-family matching, size bounds, and supported-runtime tests are needed before a safe port. The upstream ML-DSA request spec was marked skipped pending Ubuntu 26.04 runners.
+
+The focused WriteFreely redirect test remains unqualified on this Windows host. A short drive mapping and the already-installed Git Unix utilities passed the earlier path/utility blockers, but compiling dependency majic failed on missing POSIX arpa/inet.h before ExUnit. No new compiler or package was installed; the mapping was removed.

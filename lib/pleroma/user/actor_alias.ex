@@ -85,25 +85,31 @@ defmodule Pleroma.User.ActorAlias do
   end
 
   def normalize(actor_alias) when is_binary(actor_alias) do
-    actor_alias =
-      actor_alias
-      |> String.replace(~r/\p{C}+/u, "")
-      |> String.trim()
-      |> String.trim_leading("acct:")
-      |> String.trim_leading("@")
+    # A verified handle must not turn into a different handle by dropping
+    # control characters or repeated prefixes after WebFinger validation.
+    if String.valid?(actor_alias) and not String.match?(actor_alias, ~r/\p{C}/u) do
+      actor_alias =
+        actor_alias
+        |> String.trim()
+        |> String.replace_prefix("acct:", "")
+        |> String.replace_prefix("@", "")
 
-    case String.split(actor_alias, "@", parts: 2) do
-      [name, host] when name != "" and host != "" ->
-        normalized = "#{name}@#{String.downcase(host)}"
+      case String.split(actor_alias, "@") do
+        [name, host] when name != "" and host != "" ->
+          normalized = "#{name}@#{String.downcase(host)}"
 
-        if byte_size(normalized) <= @maximum_alias_bytes do
-          {:ok, normalized}
-        else
+          if not String.starts_with?(name, "@") and not String.contains?(name, ":") and
+               byte_size(normalized) <= @maximum_alias_bytes do
+            {:ok, normalized}
+          else
+            {:error, :invalid_actor_alias}
+          end
+
+        _ ->
           {:error, :invalid_actor_alias}
-        end
-
-      _ ->
-        {:error, :invalid_actor_alias}
+      end
+    else
+      {:error, :invalid_actor_alias}
     end
   end
 

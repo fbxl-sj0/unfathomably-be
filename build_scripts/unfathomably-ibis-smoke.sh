@@ -171,7 +171,7 @@ cleanup() {
         exit "$status"
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$GTS_PROXY_CONTAINER" \
         "$GTS_CONTAINER" \
         "$IBIS_DB_CONTAINER" \
@@ -314,6 +314,37 @@ ibis_request() {
     printf '%s\n' "$body"
 }
 
+ibis_local_iri_url() {
+    local iri="$1"
+
+    python3 - "$iri" "$GTS_HOST" "$GTS_BASE" <<'PY'
+import sys
+from urllib.parse import urlsplit
+
+iri, expected_host, local_base = sys.argv[1:]
+parsed = urlsplit(iri)
+
+try:
+    valid_port = parsed.port in (None, 443)
+except ValueError:
+    valid_port = False
+
+if (
+    parsed.scheme != "https"
+    or (parsed.hostname or "").lower() != expected_host.lower()
+    or parsed.username is not None
+    or parsed.password is not None
+    or not valid_port
+    or not parsed.path.startswith("/")
+    or parsed.query
+    or parsed.fragment
+):
+    raise SystemExit(1)
+
+print(f"{local_base}{parsed.path}")
+PY
+}
+
 login_ibis() {
     local response
 
@@ -394,7 +425,7 @@ run_ibis_smoke() {
     write_proxy_configs
 
     log "Creating isolated Ibis federation network"
-    docker rm -f \
+    docker rm -f -v \
         "$GTS_PROXY_CONTAINER" \
         "$GTS_CONTAINER" \
         "$IBIS_DB_CONTAINER" \
@@ -471,9 +502,18 @@ run_ibis_smoke() {
     [ -n "$group_actor_id" ] || fail "Unfathomably did not create its local Group actor"
 
     log "Following the Ibis instance Group and Person actors"
-    ibis_group_account_id="$(resolve_account_id "$BE_BASE" "$ALICE_TOKEN" \
-        "wiki@$GTS_HOST" "Unfathomably could not resolve the Ibis instance actor")"
+    ibis_group_account="$(http_form GET \
+        "$BE_BASE/api/v1/accounts/lookup?acct=$(urlencode "wiki@$GTS_HOST")" \
+        "$ALICE_TOKEN" 200)"
+    ibis_group_account_id="$(json_get "$ibis_group_account" id)"
     [ -n "$ibis_group_account_id" ] || fail "Ibis Group account resolution returned no identifier"
+    ibis_group_actor_ap_id="$(json_get "$ibis_group_account" pleroma.ap_id)"
+    [ "$(json_get "$ibis_group_account" pleroma.is_local)" = "false" ] || \
+        fail "Ibis Group lookup resolved a local account instead of a remote actor"
+    case "$ibis_group_actor_ap_id" in
+        "https://$GTS_HOST/"*) ;;
+        *) fail "Ibis Group lookup returned an actor on the wrong origin: $ibis_group_actor_ap_id" ;;
+    esac
     ibis_group="$(http_form GET \
         "$BE_BASE/api/v1/groups/lookup?uri=$(urlencode "$group_actor")" \
         "$ALICE_TOKEN" 200)"
@@ -483,8 +523,16 @@ run_ibis_smoke() {
         "SELECT COUNT(*) FROM instance_follow f JOIN instance i ON i.id=f.instance_id JOIN person p ON p.id=f.follower_id WHERE i.local AND p.ap_id='$alice_ap_id' AND NOT f.pending" \
         1 "Ibis did not accept Unfathomably's instance Group follow"
 
-    ibis_person_account_id="$(resolve_account_id "$BE_BASE" "$ALICE_TOKEN" \
-        "editor@$GTS_HOST" "Unfathomably could not resolve the Ibis Person actor")"
+    ibis_person_account="$(http_form GET \
+        "$BE_BASE/api/v1/accounts/lookup?acct=$(urlencode "editor@$GTS_HOST")" \
+        "$ALICE_TOKEN" 200)"
+    ibis_person_account_id="$(json_get "$ibis_person_account" id)"
+    [ -n "$ibis_person_account_id" ] || fail "Ibis Person lookup returned no account identifier"
+    ibis_person_actor_ap_id="$(json_get "$ibis_person_account" pleroma.ap_id)"
+    [ "$ibis_person_actor_ap_id" = "https://$GTS_HOST/user/editor" ] || \
+        fail "Ibis Person lookup returned an unexpected actor: $ibis_person_actor_ap_id"
+    [ "$(json_get "$ibis_person_account" pleroma.is_local)" = "false" ] || \
+        fail "Ibis Person lookup resolved a local account instead of the remote editor"
     http_form POST "$BE_BASE/api/v1/accounts/$ibis_person_account_id/follow" \
         "$ALICE_TOKEN" 200 >/dev/null
     poll_ibis_sql \
@@ -577,22 +625,111 @@ run_ibis_smoke() {
 
     ibis_request PATCH /api/v1/comment 200 \
         "id=$ibis_comment_id" 'deleted=true' >/dev/null
-    poll_status_missing "$BE_BASE" "$ALICE_TOKEN" "$ibis_comment_status_id" \
-        "Unfathomably retained the deleted Ibis comment"
+    poll_ibis_sql \
+        "SELECT COUNT(*) FROM comment WHERE ap_id='$ibis_comment_ap_id' AND deleted" \
+        1 "Stock Ibis did not persist the native Comment deletion"
+    poll_ibis_sql \
+        "SELECT COUNT(*) FROM sent_activity WHERE json::jsonb->>'type'='Announce' AND json::jsonb->'object'->>'type'='Delete' AND json::jsonb->'object'->>'object'='$ibis_comment_ap_id'" \
+        1 "Stock Ibis did not emit its Group-wrapped Comment Delete"
+
+    ibis_delete_activity_id="$(ibis_sql_value \
+        "SELECT json::jsonb->'object'->>'id' FROM sent_activity WHERE json::jsonb->>'type'='Announce' AND json::jsonb->'object'->>'type'='Delete' AND json::jsonb->'object'->>'object'='$ibis_comment_ap_id' ORDER BY published DESC LIMIT 1")"
+    [ -n "$ibis_delete_activity_id" ] || fail "Stock Ibis did not expose its Comment Delete activity identifier"
+
+    ibis_delete_activity_url="$(ibis_local_iri_url "$ibis_delete_activity_id")" || \
+        fail "Ibis Delete activity ID did not use the expected canonical origin"
+    ibis_comment_object_url="$(ibis_local_iri_url "$ibis_comment_ap_id")" || \
+        fail "Ibis Comment object ID did not use the expected canonical origin"
+    ibis_delete_activity_status="$(curl -sS -o "$WORK_DIR/ibis-delete-activity.json" -w '%{http_code}' \
+        -H "Host: $GTS_HOST" -H 'Accept: application/activity+json' \
+        "$ibis_delete_activity_url" || true)"
+    ibis_delete_object_status="$(curl -sS -o "$WORK_DIR/ibis-delete-object.json" -w '%{http_code}' \
+        -H "Host: $GTS_HOST" -H 'Accept: application/activity+json' \
+        "$ibis_comment_object_url" || true)"
+
+    ibis_comment_delete_applied=0
+    for _ in $(seq 1 60); do
+        ibis_status_response="$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $ALICE_TOKEN" \
+            -H 'Accept: application/json' \
+            "$BE_BASE/api/v1/statuses/$ibis_comment_status_id" || true)"
+
+        if [ "$ibis_status_response" = "404" ] || [ "$ibis_status_response" = "410" ]; then
+            ibis_comment_delete_applied=1
+            break
+        fi
+
+        sleep 2
+    done
+
+    if [ "$ibis_comment_delete_applied" = "1" ]; then
+        log "Ibis native Comment Delete was applied"
+    elif [ "$ibis_delete_activity_status" = "500" ] &&
+        [ "$ibis_delete_object_status" = "200" ] &&
+        [ "$(json_get "$(cat "$WORK_DIR/ibis-delete-object.json")" type)" = "Note" ] &&
+        grep -qiF 'Record not found' "$WORK_DIR/ibis-delete-activity.json"; then
+        log "stock_limitation: Ibis 0.3.3 marks the Comment deleted and emits a Group Announce, but its Delete activity URL returns HTTP 500 while the canonical Note remains live. Unfathomably preserves the status rather than trusting an unverifiable author Delete."
+    else
+        fail "Ibis Comment Delete remained visible without matching the known safe stock limitation (activity=$ibis_delete_activity_status object=$ibis_delete_object_status)"
+    fi
 
     log "Testing Article removal and the stock reversible Delete boundary"
     ibis_request POST /api/v1/article/remove 200 \
         "article_id=$article_id" 'remove=true' >/dev/null
-    sleep 5
-    removed_status="$(curl -sS -o /dev/null -w '%{http_code}' \
-        -H "Authorization: Bearer $ALICE_TOKEN" \
-        "$BE_BASE/api/v1/statuses/$article_status_id")"
-    [ "$removed_status" = "404" ] || [ "$removed_status" = "410" ] || \
-        fail "Unfathomably retained the Ibis Article after its native Delete"
+    poll_ibis_sql \
+        "SELECT COUNT(*) FROM article WHERE ap_id='$article_ap_id' AND removed" \
+        1 "Stock Ibis did not persist removal of its native Article"
+    poll_ibis_sql \
+        "SELECT COUNT(*) FROM sent_activity WHERE json::jsonb->>'type'='Announce' AND json::jsonb->'object'->>'type'='Delete' AND json::jsonb->'object'->>'object'='$article_ap_id'" \
+        1 "Stock Ibis did not emit its Group-wrapped Article Delete"
+
+    ibis_article_delete_activity_id="$(ibis_sql_value \
+        "SELECT json::jsonb->'object'->>'id' FROM sent_activity WHERE json::jsonb->>'type'='Announce' AND json::jsonb->'object'->>'type'='Delete' AND json::jsonb->'object'->>'object'='$article_ap_id' ORDER BY published DESC LIMIT 1")"
+    [ -n "$ibis_article_delete_activity_id" ] || \
+        fail "Stock Ibis did not expose its Article Delete activity identifier"
+
+    ibis_article_delete_activity_url="$(ibis_local_iri_url "$ibis_article_delete_activity_id")" || \
+        fail "Ibis Article Delete activity ID did not use the expected canonical origin"
+    ibis_article_object_url="$(ibis_local_iri_url "$article_ap_id")" || \
+        fail "Ibis Article ID did not use the expected canonical origin"
+    ibis_article_delete_activity_status="$(curl -sS -o "$WORK_DIR/ibis-article-delete-activity.json" \
+        -w '%{http_code}' -H "Host: $GTS_HOST" \
+        -H 'Accept: application/activity+json' "$ibis_article_delete_activity_url" || true)"
+    ibis_article_delete_object_status="$(curl -sS -o "$WORK_DIR/ibis-article-delete-object.json" \
+        -w '%{http_code}' -H "Host: $GTS_HOST" \
+        -H 'Accept: application/activity+json' "$ibis_article_object_url" || true)"
+
+    ibis_article_delete_applied=0
+    for _ in $(seq 1 60); do
+        removed_status="$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $ALICE_TOKEN" \
+            -H 'Accept: application/json' \
+            "$BE_BASE/api/v1/statuses/$article_status_id" || true)"
+
+        if [ "$removed_status" = "404" ] || [ "$removed_status" = "410" ]; then
+            ibis_article_delete_applied=1
+            break
+        fi
+
+        sleep 2
+    done
+
+    if [ "$ibis_article_delete_applied" = "1" ]; then
+        log "Ibis native Article Delete was applied"
+    elif [ "$ibis_article_delete_activity_status" = "500" ] &&
+        [ "$ibis_article_delete_object_status" = "500" ] &&
+        grep -qiF 'Record not found' "$WORK_DIR/ibis-article-delete-activity.json" &&
+        grep -qiF 'Record not found' "$WORK_DIR/ibis-article-delete-object.json"; then
+        log "stock_limitation: Ibis 0.3.3 marks its Article removed and emits an admin Delete inside a Group Announce, but both canonical URLs return HTTP 500 Record not found. Unfathomably preserves the status rather than treating an opaque failure as an authenticated Delete."
+    else
+        fail "Ibis Article Delete remained visible without matching the known safe stock limitation (activity=$ibis_article_delete_activity_status object=$ibis_article_delete_object_status)"
+    fi
 
     ibis_request POST /api/v1/article/remove 200 \
         "article_id=$article_id" 'remove=false' >/dev/null
-    sleep 5
+    poll_ibis_sql \
+        "SELECT COUNT(*) FROM article WHERE ap_id='$article_ap_id' AND NOT removed" \
+        1 "Stock Ibis did not restore its native Article after Undo Delete"
 
     log "Cleaning up instance and Person follows"
     http_form POST "$BE_BASE/api/v1/groups/$ibis_group_id/leave" "$ALICE_TOKEN" 200 >/dev/null
@@ -624,14 +761,15 @@ Covered against stock Ibis $IBIS_IMAGE:
 * supported: inline Article and ordered Patch collections remain bounded without recursive fetching
 * supported: native Article and Patch representations are semantically separated on the status surface
 * supported: sequential edits advance versions and stale edits become native Ibis conflicts
-* supported: comments and comment Deletes round-trip into native application state
-* supported: stock Article removal emitted a Delete and returned HTTP $removed_status at Unfathomably
+* supported: Ibis comments and Unfathomably-originated comment Deletes round-trip into native state
+* stock_limitation: Ibis 0.3.3 persists Comment and Article removals but emits Group Announces whose author Delete activity URLs return HTTP 500; Comment URLs remain live Notes and removed Article URLs return HTTP 500, so Unfathomably preserves both rather than trusting unverifiable Deletes
+* stock_limitation: Ibis Article removal emitted a Group-wrapped Delete and HTTP 200, but its non-dereferenceable Delete activity and removed object prevent Unfathomably from safely verifying and applying the deletion
 * not_supported: stock Ibis does not expose Like or Undo Like activities
 * not_supported: stock Ibis has no actor Block, Undo Block, Flag, or federated moderation UI
 * not_supported: Ibis protected Articles restrict editing but do not provide non-public visibility
 * not_supported: stock Ibis only follows remote instance actors that expose its required instances collection
 * not_supported: stock Ibis domain blocking is static configuration and gives the blocked peer no durable signal
-* not_supported: Ibis Undo Delete restoration is measured separately because ActivityPub Delete is normally terminal
+* not_tested: Ibis Article restoration after Undo Delete is verified in native storage; cross-peer resurrection remains untested because ActivityPub Delete is normally terminal
 EOF
 }
 

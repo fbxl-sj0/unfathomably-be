@@ -4,11 +4,12 @@
 # File: test/pleroma/atproto/rich_text_test.exs
 #
 # Purpose:
-#   Verify safe translation of AT Protocol account mention facets.
+#   Verify safe translation of supported AT Protocol rich-text facets.
 #
 # Responsibilities:
 #   - preserve UTF-8 byte-index semantics
 #   - reject malformed facet boundaries
+#   - expose only validated, author-owned Bluemoji blob references
 #   - emit native facets for ActivityPub mention tags
 #
 # This file intentionally does NOT contact an AppView or write repository data.
@@ -22,6 +23,7 @@ defmodule Pleroma.ATProto.RichTextTest do
   @did "did:plc:alice"
   @handle "alice.example"
   @ap_id "https://social.example/users/atproto_alice"
+  @bluemoji_cid "bafkreibjfgx2gprinfvicegelk5kosd6y2frmqpqzwqkg7usac74l3t2v4"
 
   test "rewrites a valid UTF-8 byte-indexed mention through the local actor" do
     text = "caf\u00E9 says hello to @alice.example"
@@ -94,6 +96,72 @@ defmodule Pleroma.ATProto.RichTextTest do
              Enum.map(object["tag"], &Map.take(&1, ["type", "href"]))
   end
 
+  test "maps a valid author-owned Bluemoji facet to a PDS blob URL" do
+    shortcode = ":wafrn+blue-moji:"
+    text = "hello #{shortcode}"
+    {start, length} = :binary.match(text, shortcode)
+
+    record = %{
+      "text" => text,
+      "facets" => [
+        bluemoji_facet(start, start + length, @did, shortcode, %{"png_128" => @bluemoji_cid})
+      ]
+    }
+
+    pds_resolver = fn @did -> {:ok, "https://pds.example"} end
+
+    object = RichText.put_inbound_bluemojis(%{"emoji" => %{}}, record, @did, pds_resolver)
+    emoji_url = object["emoji"][shortcode]
+
+    assert %{"cid" => @bluemoji_cid, "did" => @did} =
+             URI.decode_query(URI.parse(emoji_url).query)
+
+    assert URI.parse(emoji_url).path == "/xrpc/com.atproto.sync.getBlob"
+  end
+
+  test "ignores foreign-DID facets without resolving a PDS" do
+    shortcode = ":foreign:"
+    text = shortcode
+    {start, length} = :binary.match(text, shortcode)
+
+    record = %{
+      "text" => text,
+      "facets" => [
+        bluemoji_facet(start, start + length, "did:plc:other", shortcode, %{
+          "png_128" => @bluemoji_cid
+        })
+      ]
+    }
+
+    pds_resolver = fn did ->
+      send(self(), {:unexpected_pds_resolution, did})
+      {:ok, "https://pds.example"}
+    end
+
+    object = %{"emoji" => %{}}
+    assert RichText.put_inbound_bluemojis(object, record, @did, pds_resolver) == object
+    refute_received {:unexpected_pds_resolution, _did}
+  end
+
+  test "rejects non-HTTPS or private PDS origins for Bluemoji media" do
+    shortcode = ":wafrn:"
+    text = shortcode
+    {start, length} = :binary.match(text, shortcode)
+
+    record = %{
+      "text" => text,
+      "facets" => [
+        bluemoji_facet(start, start + length, @did, shortcode, %{"png_128" => @bluemoji_cid})
+      ]
+    }
+
+    for pds_url <- ["http://pds.example", "https://127.0.0.1"] do
+      pds_resolver = fn @did -> {:ok, pds_url} end
+      object = %{"emoji" => %{}}
+      assert RichText.put_inbound_bluemojis(object, record, @did, pds_resolver) == object
+    end
+  end
+
   test "emits non-overlapping URL and hashtag facets" do
     text = "Read https://example.com/story, then discuss #books."
 
@@ -120,6 +188,20 @@ defmodule Pleroma.ATProto.RichTextTest do
     %{
       "index" => %{"byteStart" => start, "byteEnd" => stop},
       "features" => [%{"$type" => "app.bsky.richtext.facet#mention", "did" => @did}]
+    }
+  end
+
+  defp bluemoji_facet(start, stop, did, name, formats) do
+    %{
+      "index" => %{"byteStart" => start, "byteEnd" => stop},
+      "features" => [
+        %{
+          "$type" => "blue.moji.richtext.facet",
+          "did" => did,
+          "name" => name,
+          "formats" => formats
+        }
+      ]
     }
   end
 end

@@ -2,10 +2,16 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Unfathomably rich media parser tests
+# File: parser_test.exs
+# Exercises the configured parser pipeline using local provider responses.
+# Provider network availability is outside these tests.
+
 defmodule Pleroma.Web.RichMedia.ParserTest do
   use Pleroma.DataCase
 
   alias Pleroma.Web.RichMedia.Parser
+  alias Pleroma.Web.RichMedia.Parsers.OEmbed
 
   import ExUnit.CaptureLog
   import Tesla.Mock
@@ -20,8 +26,15 @@ defmodule Pleroma.Web.RichMedia.ParserTest do
     assert {:error, _} = Parser.parse("https://example.com/empty")
   end
 
-  test "doesn't just add a title" do
-    assert {:error, :invalid_metadata} = Parser.parse("https://example.com/non-ogp")
+  test "uses ordinary HTML description metadata when social tags are absent" do
+    assert Parser.parse("https://example.com/non-ogp") ==
+             {:ok,
+              %{
+                "description" =>
+                  "BlueAngelLove's webcam homepage on MyFreeCams.com - your #1 adult webcam community",
+                "title" => "BlueAngelLove's Homepage on MyFreeCams.com",
+                "url" => "https://example.com/non-ogp"
+              }}
   end
 
   test "parses ogp" do
@@ -35,6 +48,12 @@ defmodule Pleroma.Web.RichMedia.ParserTest do
                 "type" => "video.movie",
                 "url" => "https://example.com/ogp"
               }}
+  end
+
+  test "drops NUL bytes from fetched HTML before parsing a preview" do
+    assert {:ok, parsed} = Parser.parse("https://example.com/ogp-nul")
+    assert parsed["title"] == "The Rock"
+    assert String.starts_with?(parsed["description"], "Directed by Michael Bay")
   end
 
   test "falls back to <title> when ogp:title is missing" do
@@ -69,7 +88,7 @@ defmodule Pleroma.Web.RichMedia.ParserTest do
     assert String.length(parsed["description"]) == 200
   end
 
-  test "parses OEmbed and filters HTML tags" do
+  test "parses photo OEmbed metadata and removes unsupported embed HTML" do
     assert Parser.parse("https://example.com/oembed") ==
              {:ok,
               %{
@@ -77,8 +96,7 @@ defmodule Pleroma.Web.RichMedia.ParserTest do
                 "author_url" => "https://www.flickr.com/photos/bees/",
                 "cache_age" => 3600,
                 "height" => 768,
-                "html" =>
-                  "<a href=\"https://www.flickr.com/photos/bees/2362225867/\" title=\"Bacon Lollys by \u202E\u202D\u202Cbees\u202C, on Flickr\"><img src=\"https://farm4.staticflickr.com/3040/2362225867_4a87ab8baf_b.jpg\" width=\"1024\" height=\"768\" alt=\"Bacon Lollys\"/></a>",
+                "html" => "",
                 "provider_name" => "Flickr",
                 "provider_url" => "https://www.flickr.com/",
                 "thumbnail_height" => 150,
@@ -95,6 +113,50 @@ defmodule Pleroma.Web.RichMedia.ParserTest do
 
   test "rejects invalid OGP data" do
     assert {:error, _} = Parser.parse("https://example.com/malformed")
+  end
+
+  test "looks up supported YouTube URLs by video ID and preserves the original card URL" do
+    watch = "https://www.youtube.com/watch?v=jNQXAC9IVRw&t=10"
+    short = "https://youtu.be/jNQXAC9IVRw"
+    query = URI.encode_query(url: "https://www.youtube.com/watch?v=jNQXAC9IVRw", format: "json")
+    endpoint = "https://www.youtube.com/oembed?" <> query
+    headers = [{"content-type", "application/json"}]
+
+    mock_global(fn
+      %{method: :head, url: ^endpoint} ->
+        {:ok, %Tesla.Env{status: 200, headers: headers}}
+
+      %{method: :get, url: ^endpoint} ->
+        body = Jason.encode!(%{"title" => "Zoo visit", "type" => "link"})
+        {:ok, %Tesla.Env{status: 200, headers: headers, body: body}}
+    end)
+
+    for original <- [watch, short] do
+      assert {:ok, %{"title" => "Zoo visit", "url" => ^original}} = Parser.parse(original)
+    end
+  end
+
+  test "uses page metadata when the provider is unavailable or its parser is disabled" do
+    page = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+    html = ~s(<html><head><meta property="og:title" content="From the page"></head></html>)
+
+    mock_global(fn
+      %{method: :head, url: ^page} -> {:ok, %Tesla.Env{status: 200}}
+      %{method: :get, url: ^page} -> {:ok, %Tesla.Env{status: 200, body: html}}
+      %{method: :head} -> {:ok, %Tesla.Env{status: 404}}
+    end)
+
+    assert {:ok, %{"title" => "From the page"}} = Parser.parse(page)
+
+    parsers = Pleroma.Config.get([:rich_media, :parsers])
+    clear_config([:rich_media, :parsers], List.delete(parsers, OEmbed))
+
+    mock_global(fn
+      %{method: :head, url: ^page} -> {:ok, %Tesla.Env{status: 200}}
+      %{method: :get, url: ^page} -> {:ok, %Tesla.Env{status: 200, body: html}}
+    end)
+
+    assert {:ok, %{"title" => "From the page"}} = Parser.parse(page)
   end
 
   test "returns error if getting page was not successful" do
@@ -140,3 +202,5 @@ defmodule Pleroma.Web.RichMedia.ParserTest do
     assert match?({:error, :rich_media_disabled}, Parser.parse("https://example.com/ogp"))
   end
 end
+
+# end of test/pleroma/web/rich_media/parser_test.exs

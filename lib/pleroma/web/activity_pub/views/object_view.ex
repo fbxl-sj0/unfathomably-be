@@ -1,3 +1,9 @@
+# Project: Unfathomably ActivityPub object representations
+# File: object_view.ex
+# Purpose: Render protocol objects and their paginated collections.
+# Responsibilities: Preserve canonical IDs and omit internal access metadata.
+# Does not authorize requests, persist objects or schedule federation.
+
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -7,20 +13,29 @@ defmodule Pleroma.Web.ActivityPub.ObjectView do
   alias Pleroma.Activity
   alias Pleroma.Object
   alias Pleroma.Web.ActivityPub.ActivityPub
+  alias Pleroma.Web.ActivityPub.BlindRecipients
   alias Pleroma.Web.ActivityPub.CollectionViewHelper
   alias Pleroma.Web.ActivityPub.Transmogrifier
+  alias Pleroma.Web.ActivityPub.Utils
   alias Pleroma.Web.ControllerHelper
 
+  def render("object.json", %{object: %Object{data: %{"type" => "Tombstone"} = data}}) do
+    # The persisted audience is an access rule, not part of the deletion
+    # representation. Do not run normal post enrichment on erased content.
+    Utils.make_json_ld_header()
+    |> Map.merge(Map.take(data, ["id", "type", "formerType", "deleted"]))
+  end
+
   def render("object.json", %{object: %Object{} = object}) do
-    base = Pleroma.Web.ActivityPub.Utils.make_json_ld_header(object.data)
+    base = Utils.make_json_ld_header(object.data)
 
     additional = Transmogrifier.prepare_object(object.data)
-    Map.merge(base, additional)
+    base |> Map.merge(additional) |> BlindRecipients.omit()
   end
 
   def render("object.json", %{object: %Activity{} = activity}) do
     {:ok, ap_data} = Transmogrifier.prepare_outgoing(activity.data)
-    ap_data
+    BlindRecipients.omit(ap_data)
   end
 
   def render("object_replies.json", %{
@@ -76,17 +91,17 @@ defmodule Pleroma.Web.ActivityPub.ObjectView do
     if params[:skip_ap_ctx] do
       collection
     else
-      Map.merge(collection, Pleroma.Web.ActivityPub.Utils.make_json_ld_header())
+      Map.merge(collection, Utils.make_json_ld_header())
     end
   end
 
   def render("context.json", %{conn: conn, context: context, activities: activities}) do
     first = context_page(conn, context, activities, %{"page" => true})
 
-    Pleroma.Web.ActivityPub.Utils.make_json_ld_header()
+    Utils.make_json_ld_header()
     |> Map.merge(%{
       "id" => context,
-      "type" => "Collection",
+      "type" => "OrderedCollection",
       "first" => first
     })
   end
@@ -98,16 +113,16 @@ defmodule Pleroma.Web.ActivityPub.ObjectView do
         page: true
       }) do
     context_page(conn, context, activities, %{})
-    |> Map.merge(Pleroma.Web.ActivityPub.Utils.make_json_ld_header())
+    |> Map.merge(Utils.make_json_ld_header())
   end
 
   def render("context_items.json", %{conn: conn, context: context, activities: activities}) do
     first = context_page(conn, context, activities, %{"page" => true})
 
-    Pleroma.Web.ActivityPub.Utils.make_json_ld_header()
+    Utils.make_json_ld_header()
     |> Map.merge(%{
       "id" => context <> "/items",
-      "type" => "Collection",
+      "type" => "OrderedCollection",
       "first" => first
     })
   end
@@ -127,8 +142,12 @@ defmodule Pleroma.Web.ActivityPub.ObjectView do
 
     %{
       "id" => Phoenix.Controller.current_url(conn, extra_params),
-      "type" => "CollectionPage",
+      "type" => "OrderedCollectionPage",
       "partOf" => context <> "/items",
+      # Context queries have a stable keyset order. Advertise it explicitly
+      # for peers that store ordered remote threads, while retaining the
+      # older items alias for clients of our previous collection response.
+      "orderedItems" => items,
       "items" => items
     }
     |> Map.merge(pagination)
@@ -159,3 +178,5 @@ defmodule Pleroma.Web.ActivityPub.ObjectView do
     end
   end
 end
+
+# end of object_view.ex

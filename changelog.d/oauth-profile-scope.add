@@ -1,0 +1,1 @@
+Add a `profile` OAuth scope for account sign-in. It grants access only to the authenticated user's public account representation from `verify_credentials`.

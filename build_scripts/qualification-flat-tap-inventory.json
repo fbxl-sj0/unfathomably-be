@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "suites": [
+    {
+      "id": "flat-tap",
+      "type": "tap",
+      "cases": [
+        "flat_tap_accepts_complete_leading_plan",
+        "flat_tap_accepts_complete_trailing_plan",
+        "flat_tap_rejects_missing_plan",
+        "flat_tap_rejects_duplicate_plan",
+        "flat_tap_rejects_empty_plan",
+        "flat_tap_rejects_missing_case",
+        "flat_tap_rejects_duplicate_case",
+        "flat_tap_rejects_wrong_ordinal",
+        "flat_tap_rejects_failed_case",
+        "flat_tap_rejects_skipped_case",
+        "flat_tap_rejects_todo_case",
+        "flat_tap_rejects_bailout",
+        "flat_tap_rejects_unregistered_case",
+        "flat_tap_rejects_empty_expectations",
+        "flat_tap_rejects_node_summary_without_records",
+        "flat_tap_runner_uses_actual_transcript"
+      ]
+    }
+  ]
+}

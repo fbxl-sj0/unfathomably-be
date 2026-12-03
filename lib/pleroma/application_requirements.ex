@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: application_requirements.ex
+# Purpose: Check runtime dependencies and schema compatibility before startup.
+# Responsibilities: Reject missing required schema and report optional index work.
+# This file does not apply migrations or manage deployment processes.
 
 defmodule Pleroma.ApplicationRequirements do
   @moduledoc """
@@ -16,10 +20,20 @@ defmodule Pleroma.ApplicationRequirements do
 
   require Logger
 
+  # These audited migrations add only secondary indexes. Their concurrent
+  # builds can outlive a rolling application update without changing any data
+  # contract. Keep every other pending migration fatal, including future ones;
+  # an index-like filename alone is not evidence of schema compatibility.
+  @online_index_migrations %{
+    20_261_020_160_000 => "add_summary_fts_index",
+    20_261_022_120_000 => "index_nostr_tag_candidates"
+  }
+
   @spec verify!() :: :ok | VerifyError.t()
   def verify! do
     :ok
     |> check_system_commands!()
+    |> check_html_parser!()
     |> check_confirmation_accounts!()
     |> check_migrations_applied!()
     |> check_welcome_message_config!()
@@ -31,6 +45,28 @@ defmodule Pleroma.ApplicationRequirements do
 
   defp handle_result(:ok), do: :ok
   defp handle_result({:error, message}), do: raise(VerifyError, message: message)
+
+  # Floki's Elixir modules can survive an incomplete build while its generated
+  # Erlang selector lexer is missing. Exercise selectors before accepting any
+  # traffic, rather than discovering the broken artifact on a profile request.
+  def check_html_parser!(:ok) do
+    # The lexer is shared by every HTML parser. Use the in-process parser here
+    # so this probe also works before a native parser's worker pool is started.
+    {:ok, document} =
+      Floki.parse_document(~s(<a href="https://example.test/" rel="external me">Profile</a>),
+        html_parser: Floki.HTMLParser.Mochiweb
+      )
+
+    ["https://example.test/"] = Floki.attribute(document, "a[rel~=me]", "href")
+    :ok
+  rescue
+    _error in [UndefinedFunctionError, MatchError] ->
+      {:error,
+       "Floki HTML selector dependency is incomplete. " <>
+         "Rebuild with MIX_ENV=prod mix deps.compile floki --force before starting the server."}
+  end
+
+  def check_html_parser!(result), do: result
 
   defp check_welcome_message_config!(:ok) do
     if Pleroma.Config.get([:welcome, :email, :enabled], false) and
@@ -88,6 +124,16 @@ defmodule Pleroma.ApplicationRequirements do
               {:down, _, _} -> false
             end)
 
+          {online_indexes, down_migrations} =
+            Enum.split_with(down_migrations, &online_index_migration?/1)
+
+          Enum.each(online_indexes, fn {:down, id, name} ->
+            Logger.warning(
+              "Online index migration pending: #{name} (#{id}). " <>
+                "Startup remains compatible; complete the index build for normal performance."
+            )
+          end)
+
           if down_migrations != [] do
             down_migrations_text =
               Enum.map(down_migrations, fn {:down, id, name} -> "- #{name} (#{id})\n" end)
@@ -111,6 +157,13 @@ defmodule Pleroma.ApplicationRequirements do
   end
 
   def check_migrations_applied!(result), do: result
+
+  defp online_index_migration?({:down, version, name}) do
+    case Map.fetch(@online_index_migrations, version) do
+      {:ok, ^name} -> true
+      _ -> false
+    end
+  end
 
   # Checks for settings of RUM indexes.
   #
@@ -286,3 +339,5 @@ defmodule Pleroma.ApplicationRequirements do
 
   defp check_mrfs(result), do: result
 end
+
+# end of application_requirements.ex

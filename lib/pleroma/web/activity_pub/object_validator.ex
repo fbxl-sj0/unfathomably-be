@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: object_validator.ex
+# Purpose: Select validators for incoming ActivityPub objects and activities.
+# Responsibilities: Casting, ownership checks, and bounded validation metadata.
+# Excludes: Database persistence and federation delivery side effects.
 
 defmodule Pleroma.Web.ActivityPub.ObjectValidator do
   @moduledoc """
@@ -17,6 +21,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidator do
   alias Pleroma.EctoType.ActivityPub.ObjectValidators
   alias Pleroma.Object
   alias Pleroma.Object.Containment
+  alias Pleroma.QuoteAuthorization
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.CustomActivity
   alias Pleroma.Web.ActivityPub.CustomObject
@@ -34,6 +39,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidator do
   alias Pleroma.Web.ActivityPub.ObjectValidators.CustomActivityValidator
   alias Pleroma.Web.ActivityPub.ObjectValidators.CustomObjectValidator
   alias Pleroma.Web.ActivityPub.ObjectValidators.DeleteValidator
+  alias Pleroma.Web.ActivityPub.ObjectValidators.EmbeddedBlockUndoValidator
   alias Pleroma.Web.ActivityPub.ObjectValidators.EmojiReactValidator
   alias Pleroma.Web.ActivityPub.ObjectValidators.EventValidator
   alias Pleroma.Web.ActivityPub.ObjectValidators.FeatureRequestValidator
@@ -47,11 +53,20 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidator do
   alias Pleroma.Web.ActivityPub.ObjectValidators.QuoteRequestValidator
   alias Pleroma.Web.ActivityPub.ObjectValidators.UndoValidator
   alias Pleroma.Web.ActivityPub.ObjectValidators.UpdateValidator
+  alias Pleroma.Web.ActivityPub.ObjectValidators.UserValidator
 
   @normalized_standard_input_fields ~w[approvedBy contentMap nameMap summaryMap]
 
   @impl true
   def validate(object, meta)
+
+  # A singleton JSON-LD array carries the same value as its scalar form.
+  # Leave multi-value object arrays intact because some activities use them
+  # to address multiple objects and must not silently lose their extra values.
+  def validate(%{"object" => [object]} = activity, meta)
+      when is_binary(object) or is_map(object) do
+    validate(Map.put(activity, "object", object), meta)
+  end
 
   def validate(%{"type" => "QuoteRequest"} = object, meta) do
     with {:ok, object} <-
@@ -75,11 +90,13 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidator do
         %{"type" => "Delete", "object" => %{"type" => "QuoteAuthorization"}} = object,
         meta
       ) do
+    original_wire = object
+
     with {:ok, object} <-
            object
            |> QuoteAuthorizationDeleteValidator.cast_and_validate()
            |> Ecto.Changeset.apply_action(:insert) do
-      {:ok, stringify_keys(object), meta}
+      {:ok, stringify_keys(object), Keyword.put(meta, :quote_revocation_wire, original_wire)}
     end
   end
 
@@ -111,6 +128,31 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidator do
     end
   end
 
+  def validate(
+        %{"type" => "Undo", "object" => %{"type" => "Block", "id" => id}} = object,
+        meta
+      )
+      when is_binary(id) do
+    case Activity.get_by_ap_id(id) do
+      nil ->
+        with false <- Keyword.get(meta, :local, true),
+             {:ok, undo, block} <- EmbeddedBlockUndoValidator.validate(object) do
+          meta =
+            meta
+            |> Keyword.put(:object_data, block)
+            |> Keyword.put(:embedded_block_undo, Map.take(block, ["id", "actor", "object"]))
+
+          {:ok, undo, meta}
+        else
+          _ -> {:error, :invalid_embedded_block_undo}
+        end
+
+      %Activity{} ->
+        # Stored content remains authoritative over a conflicting inline copy.
+        validate(Map.put(object, "object", id), meta)
+    end
+  end
+
   def validate(%{"type" => "Undo"} = object, meta) do
     with {:ok, object} <-
            object
@@ -124,6 +166,15 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidator do
             meta
             |> Keyword.put(:object_data, undone_object.data)
 
+          # Undo must follow the same outbound policy as the stored Block.
+          meta =
+            if undone_object.data["type"] == "Block" and
+                 not Pleroma.Config.get([:activitypub, :outgoing_blocks]) do
+              Keyword.put(meta, :do_not_federate, true)
+            else
+              meta
+            end
+
           {:ok, object, meta}
 
         _ ->
@@ -135,19 +186,38 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidator do
   def validate(%{"type" => "Delete"} = object, meta) do
     original_object = object
 
-    with cng <- DeleteValidator.cast_and_validate(object),
-         do_not_federate <- DeleteValidator.do_not_federate?(cng),
-         {:ok, object} <- Ecto.Changeset.apply_action(cng, :insert) do
-      object = stringify_keys(object)
-      object = preserve_empty_delete_summary(object, original_object)
-      object = preserve_trusted_deleted_activity_id(object, meta)
+    case QuoteAuthorization.revocation_document(object["object"], object["actor"]) do
+      {:ok, document} ->
+        with {:ok, validated} <-
+               object
+               |> Map.put("object", document)
+               |> QuoteAuthorizationDeleteValidator.cast_and_validate()
+               |> Ecto.Changeset.apply_action(:insert) do
+          validated = stringify_keys(validated) |> Map.put("object", original_object["object"])
 
-      meta =
-        meta
-        |> Keyword.put(:do_not_federate, do_not_federate)
-        |> Keyword.put(:delete_target, DeleteValidator.classify_target(original_object))
+          meta =
+            meta
+            |> Keyword.put(:quote_revocation_document, document)
+            |> Keyword.put(:quote_revocation_wire, original_object)
 
-      {:ok, object, meta}
+          {:ok, validated, meta}
+        end
+
+      :not_found ->
+        with cng <- DeleteValidator.cast_and_validate(object),
+             do_not_federate <- DeleteValidator.do_not_federate?(cng),
+             {:ok, object} <- Ecto.Changeset.apply_action(cng, :insert) do
+          object = stringify_keys(object)
+          object = preserve_empty_delete_summary(object, original_object)
+          object = preserve_trusted_deleted_activity_id(object, meta)
+
+          meta =
+            meta
+            |> Keyword.put(:do_not_federate, do_not_federate)
+            |> Keyword.put(:delete_target, DeleteValidator.classify_target(original_object))
+
+          {:ok, object, meta}
+        end
     end
   end
 
@@ -253,32 +323,47 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidator do
         %{"type" => "Update", "object" => %{"type" => objtype} = object} = update_activity,
         meta
       )
-      when objtype in ~w[Question Answer Audio Video Event Article Document Note Page Track] do
+      when objtype in ~w[Question Answer Audio Video Image Event Article Document Note Page Track] do
     object = CreateGenericValidator.inherit_public_object_addressing(object, update_activity)
     {object, meta} = inherit_known_object_update_timestamp(object, update_activity, meta)
     update_activity = Map.put(update_activity, "object", object)
 
     with {_, false} <- {:local, Access.get(meta, :local, false)},
          {_, {:ok, object_data, _}} <- {:object_validation, validate(object, meta)},
+         object_data = preserve_explicit_stamp_withdrawal(object_data, object),
          meta = Keyword.put(meta, :object_data, object_data),
+         {:video_authority, {:ok, meta}} <-
+           {:video_authority,
+            maybe_fetch_video_update_authority(update_activity, object_data, meta)},
          {:ok, update_activity} <-
            update_activity
            |> UpdateValidator.cast_and_validate(meta)
            |> Ecto.Changeset.apply_action(:insert) do
-      update_activity = stringify_keys(update_activity)
+      update_activity =
+        update_activity
+        |> stringify_keys()
+        |> Map.update!("object", &preserve_explicit_stamp_withdrawal(&1, object))
+
       {:ok, update_activity, meta}
     else
       {:local, _} ->
-        with {:ok, object} <-
+        with {:ok, validated} <-
                update_activity
                |> UpdateValidator.cast_and_validate(meta)
                |> Ecto.Changeset.apply_action(:insert) do
-          object = stringify_keys(object)
-          {:ok, object, meta}
+          validated =
+            validated
+            |> stringify_keys()
+            |> Map.update!("object", &preserve_explicit_stamp_withdrawal(&1, object))
+
+          {:ok, validated, meta}
         end
 
       {:object_validation, e} ->
         e
+
+      {:video_authority, error} ->
+        error
 
       {:error, %Ecto.Changeset{} = changeset} ->
         {:error, changeset}
@@ -379,7 +464,8 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidator do
   def validate(o, m), do: {:error, {:validator_not_set, {o, m}}}
 
   defp validate_generic_update(object, meta) do
-    with {:ok, object} <-
+    with :ok <- validate_actor_profile_update(object, meta),
+         {:ok, object} <-
            object
            |> UpdateValidator.cast_and_validate(meta)
            |> Ecto.Changeset.apply_action(:insert) do
@@ -387,6 +473,57 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidator do
       {:ok, object, meta}
     end
   end
+
+  defp validate_actor_profile_update(%{"object" => %{} = actor}, meta) do
+    actor_profile? =
+      Enum.any?(List.wrap(actor["type"]), &(&1 in Pleroma.Constants.actor_types()))
+
+    if actor_profile? and not Access.get(meta, :local, false) do
+      with {:ok, _actor, _meta} <- UserValidator.validate(actor, meta), do: :ok
+    else
+      :ok
+    end
+  end
+
+  defp validate_actor_profile_update(_object, _meta), do: :ok
+
+  # A PeerTube uploader can sign an edit for a video attributed locally to its
+  # channel. Only a fresh, ID-bound origin document can prove that both actors
+  # still own the video. Pass that document to the validator, and propagate
+  # transient fetch failures so the receiver can retry rather than discard it.
+  defp maybe_fetch_video_update_authority(
+         %{"actor" => editor},
+         %{"id" => object_id, "type" => "Video"} = object,
+         meta
+       )
+       when is_binary(editor) and is_binary(object_id) do
+    case Object.get_cached_by_ap_id(object_id) do
+      %Object{data: %{"type" => "Video", "actor" => group}}
+      when is_binary(group) and group != editor ->
+        if (object["actor"] == editor or object["attributedTo"] == editor) and
+             match?(%User{actor_type: "Group"}, User.get_cached_by_ap_id(group)) and
+             Containment.contain_origin(object_id, %{"actor" => editor}) == :ok and
+             Containment.contain_origin(object_id, %{"actor" => group}) == :ok do
+          case Pleroma.Object.Fetcher.fetch_and_contain_remote_object_from_id(object_id) do
+            {:ok, %{} = canonical} ->
+              {:ok, Keyword.put(meta, :canonical_video_object, canonical)}
+
+            {:error, _} = error ->
+              error
+
+            _ ->
+              {:error, :remote_object_unavailable}
+          end
+        else
+          {:ok, meta}
+        end
+
+      _ ->
+        {:ok, meta}
+    end
+  end
+
+  defp maybe_fetch_video_update_authority(_activity, _object, meta), do: {:ok, meta}
 
   # Wanderer timestamps an outer Update with published but omits object.updated.
   # Only borrow that timestamp for an object already known locally.  Unknown
@@ -594,6 +731,15 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidator do
 
   def cast_and_apply(o), do: {:error, {:validator_not_set, o}}
 
+  # Null has Update semantics here: it withdraws a stamp. Restoring only this
+  # marker after validation leaves ordinary nil cleanup and partial Updates
+  # unchanged, and cannot turn a replacement URI into an accepted grant.
+  defp preserve_explicit_stamp_withdrawal(validated, %{"quoteAuthorization" => nil})
+       when is_map(validated),
+       do: Map.put(validated, "quoteAuthorization", nil)
+
+  defp preserve_explicit_stamp_withdrawal(validated, _incoming), do: validated
+
   def stringify_keys(object) when is_struct(object) do
     object
     |> Map.from_struct()
@@ -626,6 +772,27 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidator do
     fetch_actor(object)
     fetch_object_or_user(object["object"])
     :ok
+  end
+
+  def fetch_actor_and_object(
+        %{"type" => "Update", "object" => %{"type" => type, "id" => object_id}} = activity
+      )
+      when type in ~w[Question Answer Audio Video Image Event Article Document Note Page Track] and
+             is_binary(object_id) do
+    fetch_actor(activity)
+
+    case Object.get_cached_by_ap_id(object_id) do
+      %Object{} ->
+        :ok
+
+      nil ->
+        case Pleroma.Object.Fetcher.fetch_object_from_id(object_id) do
+          {:ok, %Object{}} -> :ok
+          {:error, _} = error -> error
+          {:reject, _} = error -> error
+          _ -> {:error, :remote_object_unavailable}
+        end
+    end
   end
 
   def fetch_actor_and_object(object) when is_map(object) do
@@ -733,3 +900,5 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidator do
     end
   end
 end
+
+# end of object_validator.ex

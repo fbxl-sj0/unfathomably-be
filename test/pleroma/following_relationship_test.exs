@@ -1,6 +1,8 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: following_relationship_test.exs
+# Qualify follow state, counters and discovery without live federation traffic.
 
 defmodule Pleroma.FollowingRelationshipTest do
   use Oban.Testing, repo: Pleroma.Repo
@@ -41,6 +43,40 @@ defmodule Pleroma.FollowingRelationshipTest do
   end
 
   describe "following/1" do
+    test "repeated unfollow preserves other follows and their counters" do
+      follower = insert(:user)
+      followed = insert(:user)
+      other = insert(:user)
+      assert {:ok, _, _} = FollowingRelationship.follow(follower, followed)
+      assert {:ok, _, _} = FollowingRelationship.follow(follower, other)
+
+      assert {:ok, _, _} = FollowingRelationship.unfollow(follower, followed)
+      assert {:ok, nil} = FollowingRelationship.unfollow(follower, followed)
+      assert FollowingRelationship.get(follower, followed) == nil
+      assert FollowingRelationship.get(follower, other)
+      assert User.get_by_id(follower.id).following_count == 1
+      assert User.get_by_id(followed.id).follower_count == 0
+      assert User.get_by_id(other.id).follower_count == 1
+    end
+
+    test "removing a pending follow does not decrement accepted follow counters" do
+      follower = insert(:user)
+      followed = insert(:user)
+      assert {:ok, _, _} = FollowingRelationship.follow(follower, followed, :follow_pending)
+
+      assert {:ok, _, _} = FollowingRelationship.unfollow(follower, followed)
+      assert {:ok, nil} = FollowingRelationship.unfollow(follower, followed)
+      assert User.get_by_id(follower.id).following_count == 0
+      assert User.get_by_id(followed.id).follower_count == 0
+    end
+
+    test "unfollowing a missing relationship returns the existing no-op shape" do
+      follower = insert(:user)
+      followed = insert(:user)
+
+      assert {:ok, nil} = FollowingRelationship.unfollow(follower, followed)
+    end
+
     test "following the same account twice leaves one relationship row" do
       user = insert(:user)
       followed = insert(:user)
@@ -189,3 +225,5 @@ defmodule Pleroma.FollowingRelationshipTest do
     end
   end
 end
+
+# end of following_relationship_test.exs

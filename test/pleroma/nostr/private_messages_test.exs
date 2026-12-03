@@ -17,6 +17,8 @@
 defmodule Pleroma.Nostr.PrivateMessagesTest do
   use Pleroma.DataCase
 
+  import Pleroma.Factory
+
   alias Nostr.Event
   alias Nostr.NIP17
   alias Nostr.Tag
@@ -64,6 +66,7 @@ defmodule Pleroma.Nostr.PrivateMessagesTest do
     local_relay = "wss://local.example/relay"
     profile_relay = "wss://profiles.example"
     group_relay = "wss://groups.example"
+    actor = insert(:user, local: true)
 
     clear_config([Pleroma.Nostr, :relay_url], local_relay)
     clear_config([Pleroma.Nostr, :external_relays], [profile_relay])
@@ -79,7 +82,7 @@ defmodule Pleroma.Nostr.PrivateMessagesTest do
 
     assert :ok =
              PrivateMessages.publish_relay_list(
-               %User{local: true},
+               actor,
                %Entity{},
                @sender_key,
                [local_relay, profile_relay],
@@ -90,6 +93,19 @@ defmodule Pleroma.Nostr.PrivateMessagesTest do
     assert Enum.sort(relays) == Enum.sort([local_relay, profile_relay])
     refute group_relay in relays
     refute ["relay", group_relay] in event["tags"]
+  end
+
+  test "does not query or advertise an actor without a stored identity" do
+    publisher = fn _event, _relays, _mapping -> flunk("Missing actor was advertised") end
+
+    assert :ok =
+             PrivateMessages.publish_relay_list(
+               %User{local: true},
+               %Entity{},
+               @sender_key,
+               ["wss://profiles.example"],
+               publisher
+             )
   end
 
   test "accepts bounded interoperable metadata on a NIP-17 relay list" do

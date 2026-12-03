@@ -47,9 +47,12 @@ defmodule Pleroma.Web.ActivityPub.CoordinationDiscovery do
       Object
       |> where(
         [object],
-        fragment("unfathomably_native_discoverable(?)", object.data)
+        fragment("unfathomably_native_discoverable_v2(?)", object.data)
       )
-      |> where([object], fragment("unfathomably_native_family(?) = 'coordination'", object.data))
+      |> where(
+        [object],
+        fragment("unfathomably_native_family_v2(?) = 'coordination'", object.data)
+      )
       |> maybe_search(query)
       |> order_by([object], desc: object.id)
       |> limit(^scan_limit)

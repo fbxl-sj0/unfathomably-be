@@ -2,6 +2,10 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: common_api.ex, Unfathomably authenticated application actions.
+# CommonAPI translates authenticated user actions into validated activities.
+# Follow-request actions preserve pending-state ownership; explicit follower
+# removal remains separate. Wire validation and delivery belong to Pipeline.
 defmodule Pleroma.Web.CommonAPI do
   alias Pleroma.Activity
   alias Pleroma.Config
@@ -24,6 +28,7 @@ defmodule Pleroma.Web.CommonAPI do
   alias Pleroma.Web.ActivityPub.Utils
   alias Pleroma.Web.ActivityPub.Visibility
   alias Pleroma.Web.CommonAPI.ActivityDraft
+  alias Pleroma.Web.CommonAPI.EventUpdate
   alias Pleroma.Web.FederatedTarget
   alias Pleroma.Web.Utils.Params
 
@@ -85,10 +90,28 @@ defmodule Pleroma.Web.CommonAPI do
       |> Map.put("unfathomably:nostr_ingest", true)
       |> Map.put("unfathomably:nostr_event_id", opts[:nostr_event_id])
       |> maybe_put_chat_published(opts[:published])
+      |> maybe_put_nostr_message_id(opts)
     else
       activity_data
     end
   end
+
+  # Only the trusted native importer supplies this digest. Stable object IDs
+  # let Pipeline's SQL object lock reuse a committed Create after a retry or
+  # rewrap, instead of relying on the otherwise unused idempotency_key option.
+  defp maybe_put_nostr_message_id(%{"object" => %{} = object} = activity_data, opts) do
+    message_id = opts[:nostr_message_id]
+
+    if opts[:local] == false and is_binary(message_id) and byte_size(message_id) == 64 and
+         Regex.match?(~r/\A[0-9a-f]{64}\z/, message_id) do
+      id = "#{Pleroma.Web.Endpoint.url()}/objects/nostr-dm-#{message_id}"
+      Map.put(activity_data, "object", Map.put(object, "id", id))
+    else
+      activity_data
+    end
+  end
+
+  defp maybe_put_nostr_message_id(activity_data, _opts), do: activity_data
 
   defp maybe_put_chat_published(activity_data, %DateTime{} = published) do
     update_in(activity_data, ["object"], fn
@@ -226,19 +249,79 @@ defmodule Pleroma.Web.CommonAPI do
     end
   end
 
-  def accept_follow_request(follower, followed) do
-    with %Activity{} = follow_activity <- Utils.fetch_latest_follow(follower, followed),
-         {:ok, accept_data, _} <- Builder.accept(followed, follow_activity),
-         {:ok, _activity, _} <- Pipeline.common_pipeline(accept_data, local: true) do
+  def accept_follow_request(follower, followed, opts \\ []) do
+    request_only = opts[:request_only] == true
+
+    if request_only and User.get_follow_state(follower, followed) != :follow_pending do
+      {:ok, follower}
+    else
+      with %Activity{} = follow_activity <- Utils.fetch_latest_follow(follower, followed),
+           {:ok, accept_data, _} <- Builder.accept(followed, follow_activity),
+           {:ok, _activity, _} <-
+             Pipeline.common_pipeline(accept_data,
+               local: true,
+               follow_request_only: request_only
+             ) do
+        {:ok, follower}
+      else
+        nil -> {:error, dgettext("errors", "Follow request not found")}
+        {:error, :follow_request_already_handled} -> {:ok, follower}
+        error -> error
+      end
+    end
+  end
+
+  def reject_follow_request(follower, followed, opts \\ []) do
+    request_only = opts[:request_only] == true
+
+    case User.get_follow_state(follower, followed) do
+      :follow_accept when request_only ->
+        {:ok, follower}
+
+      state when state in [:follow_pending, :follow_accept] ->
+        case Utils.fetch_latest_follow(follower, followed) do
+          %Activity{} = follow_activity ->
+            with {:ok, reject_data, _} <- Builder.reject(followed, follow_activity),
+                 {:ok, _activity, _} <-
+                   Pipeline.common_pipeline(reject_data,
+                     local: true,
+                     follow_request_only: request_only
+                   ) do
+              {:ok, follower}
+            else
+              {:error, :follow_request_already_handled} -> {:ok, follower}
+              error -> error
+            end
+
+          nil ->
+            # Compatibility relationships can survive without their Follow activity.
+            reject_missing_follow_request(follower, followed, request_only)
+        end
+
+      _ ->
+        {:ok, follower}
+    end
+  end
+
+  defp reject_missing_follow_request(follower, followed, true) do
+    case Repo.transaction(fn ->
+           reject_missing_pending_request(follower, followed)
+         end) do
+      {:ok, result} -> result
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp reject_missing_follow_request(follower, followed, false) do
+    with {:ok, follower, _activity} <- User.unfollow(follower, followed) do
       {:ok, follower}
     end
   end
 
-  def reject_follow_request(follower, followed) do
-    with %Activity{} = follow_activity <- Utils.fetch_latest_follow(follower, followed),
-         {:ok, reject_data, _} <- Builder.reject(followed, follow_activity),
-         {:ok, _activity, _} <- Pipeline.common_pipeline(reject_data, local: true) do
-      {:ok, follower}
+  defp reject_missing_pending_request(follower, followed) do
+    case FollowingRelationship.lock_pending_request(follower, followed) do
+      nil -> {:ok, follower}
+      %FollowingRelationship{} -> reject_missing_follow_request(follower, followed, false)
     end
   end
 
@@ -260,6 +343,7 @@ defmodule Pleroma.Web.CommonAPI do
            |> Keyword.put(:deleted_activity_id, activity.id),
          {:ok, delete, _} <- Pipeline.common_pipeline(delete_data, delete_opts) do
       Pleroma.Web.ActivityPub.NativeModelActor.maybe_delete(object)
+      Pleroma.QuoteAuthorization.enqueue_target_revocations(object)
 
       if User.privileged?(user, :messages_delete) and user.ap_id != object.data["actor"] do
         action =
@@ -316,6 +400,7 @@ defmodule Pleroma.Web.CommonAPI do
   def repeat(id, user, params \\ %{}) do
     with %Activity{data: %{"type" => "Create"}} = activity <- repeat_target_activity(id),
          object = %Object{} <- Object.normalize(activity, fetch: false),
+         {_, true} <- {:visibility_error, activity_visible_to_actor(object, user)},
          :ok <- ensure_interaction_federation_allowed(user, activity, object),
          {_, nil} <- {:existing_announce, Utils.get_existing_announce(user.ap_id, object)},
          visibility = announce_visibility(object, params),
@@ -356,7 +441,8 @@ defmodule Pleroma.Web.CommonAPI do
   defp do_unrepeat(id, user) do
     with {_, %Activity{data: %{"type" => "Create"}} = activity} <-
            {:find_activity, repeat_target_activity(id)},
-         %Object{} = note <- Object.normalize(activity, fetch: false) do
+         %Object{} = note <- Object.normalize(activity, fetch: false),
+         {_, true} <- {:visibility_error, activity_visible_to_actor(note, user)} do
       case Utils.get_existing_announce(user.ap_id, note) do
         %Activity{} = announce ->
           with {_, {:ok, _}} <- {:cancel_jobs, maybe_cancel_jobs(announce)},
@@ -375,6 +461,7 @@ defmodule Pleroma.Web.CommonAPI do
       end
     else
       {:find_activity, _} -> {:error, :not_found}
+      {:visibility_error, _} -> {:error, :not_found}
       _ -> {:error, dgettext("errors", "Could not unrepeat")}
     end
   end
@@ -386,16 +473,27 @@ defmodule Pleroma.Web.CommonAPI do
   defp repeat_target_activity(id) do
     case Activity.get_by_id(id) do
       %Activity{data: %{"type" => "Create"}} = activity ->
-        activity
+        preload_repeat_object(activity)
 
       %Activity{data: %{"type" => "Announce", "object" => object_id}}
       when is_binary(object_id) ->
-        Activity.get_create_by_object_ap_id(object_id)
+        object_id
+        |> Activity.get_create_by_object_ap_id()
+        |> preload_repeat_object()
 
       _ ->
         nil
     end
   end
+
+  defp preload_repeat_object(%Activity{data: %{"object" => object}} = activity) do
+    case Object.normalize(object, fetch: false) do
+      %Object{} = normalized_object -> %{activity | object: normalized_object}
+      _ -> activity
+    end
+  end
+
+  defp preload_repeat_object(activity), do: activity
 
   @spec favorite(User.t(), binary()) :: {:ok, Activity.t() | :already_liked} | {:error, any()}
   def favorite(%User{} = user, id) do
@@ -568,6 +666,11 @@ defmodule Pleroma.Web.CommonAPI do
     end
   end
 
+  # Legacy cached objects can bypass current wire normalization. Preserve an
+  # explicit terminal boolean rather than accepting a vote into a closed poll.
+  defp validate_poll_open(%{data: %{"closed" => true}}),
+    do: {:error, dgettext("errors", "Poll has expired")}
+
   defp validate_poll_open(%{data: %{"closed" => closed}}) when is_binary(closed) do
     with {:ok, normalized} <-
            Pleroma.EctoType.ActivityPub.ObjectValidators.DateTime.cast(closed),
@@ -704,6 +807,9 @@ defmodule Pleroma.Web.CommonAPI do
 
   defp validate_event_join_capacity(%User{ap_id: participant_ap_id}, %Object{data: data}) do
     cond do
+      data["joinMode"] == "external" ->
+        {:error, dgettext("errors", "Registration for this event is handled at its source")}
+
       Utils.get_existing_join(participant_ap_id, data["id"]) != nil ->
         :ok
 
@@ -793,19 +899,51 @@ defmodule Pleroma.Web.CommonAPI do
        when is_list(one_of) and one_of != [],
        do: {one_of, 1}
 
-  defp normalize_and_validate_choices(choices, object) do
-    choices = Enum.map(choices, fn i -> if is_binary(i), do: String.to_integer(i), else: i end)
-    {options, max_count} = get_options_and_max_count(object)
-    count = Enum.count(options)
+  defp normalize_and_validate_choices(choices, object) when is_list(choices) do
+    with {:ok, choices} <- normalize_choice_indices(choices) do
+      {options, max_count} = get_options_and_max_count(object)
+      count = Enum.count(options)
 
-    with {_, true} <- {:valid_choice, Enum.all?(choices, &(&1 < count))},
-         {_, true} <- {:count_check, Enum.count(choices) <= max_count} do
-      {:ok, options, choices}
+      if Enum.all?(choices, &(&1 >= 0 and &1 < count)) do
+        if Enum.count(choices) <= max_count do
+          {:ok, options, choices}
+        else
+          {:error, dgettext("errors", "Too many choices")}
+        end
+      else
+        {:error, dgettext("errors", "Invalid indices")}
+      end
     else
-      {:valid_choice, _} -> {:error, dgettext("errors", "Invalid indices")}
-      {:count_check, _} -> {:error, dgettext("errors", "Too many choices")}
+      _ -> {:error, dgettext("errors", "Invalid indices")}
     end
   end
+
+  defp normalize_and_validate_choices(_choices, _object),
+    do: {:error, dgettext("errors", "Invalid indices")}
+
+  defp normalize_choice_indices(choices) do
+    Enum.reduce_while(choices, {:ok, []}, fn choice, {:ok, normalized} ->
+      case normalize_choice_index(choice) do
+        {:ok, index} -> {:cont, {:ok, [index | normalized]}}
+        :error -> {:halt, :error}
+      end
+    end)
+    |> case do
+      {:ok, normalized} -> {:ok, Enum.reverse(normalized)}
+      :error -> :error
+    end
+  end
+
+  defp normalize_choice_index(index) when is_integer(index), do: {:ok, index}
+
+  defp normalize_choice_index(index) when is_binary(index) do
+    case Integer.parse(index) do
+      {parsed, ""} -> {:ok, parsed}
+      _ -> :error
+    end
+  end
+
+  defp normalize_choice_index(_index), do: :error
 
   def announce_visibility(_, %{visibility: visibility})
       when visibility in ~w{public unlisted private direct local},
@@ -828,7 +966,21 @@ defmodule Pleroma.Web.CommonAPI do
 
   def get_visibility(params, in_reply_to, _) when not is_nil(in_reply_to) do
     visibility = get_replied_to_visibility(in_reply_to)
-    {default_group_visibility(visibility, params, in_reply_to), visibility}
+
+    # Group-feed preferences cannot broaden a reply's inherited audience.
+    # Apply the same privacy ceiling used for explicitly requested visibility.
+    reply_visibility =
+      if visibility == "direct" do
+        # Omitted visibility inherits a direct parent. Explicit non-direct
+        # requests still take the existing rejection path above.
+        "direct"
+      else
+        visibility
+        |> default_group_visibility(params, in_reply_to)
+        |> restrict_visibility(visibility)
+      end
+
+    {reply_visibility, visibility}
   end
 
   def get_visibility(params, in_reply_to, _) do
@@ -961,6 +1113,7 @@ defmodule Pleroma.Web.CommonAPI do
       listen(user, %{
         title: object.data["name"] || object.data["title"] || "Federated track",
         track_ap_id: track_ap_id,
+        listen_source_object: object,
         visibility: listen_visibility(activity)
       })
     else
@@ -1364,20 +1517,29 @@ defmodule Pleroma.Web.CommonAPI do
     expires_in = Map.get(params, :expires_in, 0)
 
     with true <- activity_visible_to_actor(activity, user),
-         {:ok, _} <- ThreadMute.add_mute(user.id, activity.data["context"]),
-         _ <- Pleroma.Notification.mark_context_as_read(user, activity.data["context"]) do
-      if expires_in > 0 do
-        Pleroma.Workers.MuteExpireWorker.enqueue(
-          "unmute_conversation",
-          %{"user_id" => user.id, "activity_id" => activity.id},
-          schedule_in: expires_in
-        )
-      end
-
+         {:ok, expires_at} <- Pleroma.Workers.MuteExpireWorker.expiration_at(expires_in),
+         {:ok, _mute} <-
+           Repo.transaction(fn ->
+             with {:ok, mute} <- ThreadMute.add_mute(user.id, activity.data["context"]),
+                  {:ok, _job} <-
+                    Pleroma.Workers.MuteExpireWorker.schedule_conversation(
+                      user.id,
+                      activity.id,
+                      mute.id,
+                      expires_at
+                    ) do
+               mute
+             else
+               {:error, reason} -> Repo.rollback(reason)
+             end
+           end) do
+      Pleroma.Notification.mark_context_as_read(user, activity.data["context"])
       {:ok, activity}
     else
       {:error, :visibility_error} -> {:error, :visibility_error}
-      {:error, _} -> {:error, dgettext("errors", "conversation is already muted")}
+      {:error, :invalid_duration} -> {:error, dgettext("errors", "Invalid mute duration")}
+      {:error, %Ecto.Changeset{}} -> {:error, dgettext("errors", "conversation is already muted")}
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -1493,11 +1655,20 @@ defmodule Pleroma.Web.CommonAPI do
   end
 
   def update_activity_scope(activity_id, opts \\ %{}) do
-    with %Activity{} = activity <- Activity.get_by_id_with_object(activity_id),
-         {:ok, activity} <- toggle_sensitive(activity, opts) do
-      set_visibility(activity, opts)
-    else
-      nil -> {:error, :not_found}
+    case Repo.transaction(fn ->
+           with %Activity{} = activity <- Activity.get_by_id_with_object(activity_id),
+                {:ok, retraction} <- prepare_scope_retraction(activity, opts),
+                {:ok, activity} <- toggle_sensitive(activity, opts),
+                {:ok, activity} <- set_visibility(activity, opts),
+                :ok <- maybe_publish_scope_retraction(retraction) do
+             activity
+           else
+             nil -> Repo.rollback(:not_found)
+             {:error, reason} -> Repo.rollback(reason)
+           end
+         end) do
+      {:ok, activity} -> {:ok, activity}
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -1507,14 +1678,9 @@ defmodule Pleroma.Web.CommonAPI do
 
   defp toggle_sensitive(%Activity{object: object} = activity, %{sensitive: sensitive})
        when is_boolean(sensitive) do
-    new_data = Map.put(object.data, "sensitive", sensitive)
-
-    {:ok, object} =
-      object
-      |> Object.change(%{data: new_data})
-      |> Object.update_and_set_cache()
-
-    {:ok, Map.put(activity, :object, object)}
+    with {:ok, object} <- Object.set_sensitive_override(object, sensitive) do
+      {:ok, Map.put(activity, :object, object)}
+    end
   end
 
   defp toggle_sensitive(activity, _), do: {:ok, activity}
@@ -1524,6 +1690,40 @@ defmodule Pleroma.Web.CommonAPI do
   end
 
   defp set_visibility(activity, _), do: {:ok, activity}
+
+  defp prepare_scope_retraction(
+         %Activity{
+           data: %{"type" => "Create", "actor" => actor_id},
+           object: %Pleroma.Object{data: %{"id" => object_id, "type" => object_type}}
+         } = activity,
+         %{visibility: visibility}
+       )
+       when visibility not in ["public", "unlisted"] and object_type != "Tombstone" do
+    if Pleroma.Web.ActivityPub.Visibility.get_visibility(activity) in ["public", "unlisted"] do
+      case User.get_cached_by_ap_id(actor_id) do
+        %User{local: true} = actor ->
+          {:ok, delete_data, _meta} = Builder.delete(actor, object_id, bcc: activity.data["bcc"])
+          {:ok, delete_data}
+
+        _ ->
+          {:ok, nil}
+      end
+    else
+      {:ok, nil}
+    end
+  end
+
+  defp prepare_scope_retraction(_activity, _opts), do: {:ok, nil}
+
+  defp maybe_publish_scope_retraction(nil), do: :ok
+
+  defp maybe_publish_scope_retraction(%{"type" => "Delete"} = delete_data) do
+    with {:ok, delete_activity} <-
+           Pleroma.Web.ActivityPub.ActivityPub.insert(delete_data),
+         :ok <- Utils.maybe_federate(delete_activity) do
+      :ok
+    end
+  end
 
   def hide_reblogs(%User{} = user, %User{} = target) do
     UserRelationship.create_reblog_mute(user, target)
@@ -1556,14 +1756,25 @@ defmodule Pleroma.Web.CommonAPI do
   end
 
   def update_event(user, orig_activity, changes, location \\ nil) do
-    with orig_object <- Object.normalize(orig_activity),
-         {:ok, new_object} <- make_update_event_data(user, orig_object, changes, location),
-         {:ok, update_data, _} <- Builder.update(user, new_object),
-         {:ok, update, _} <- Pipeline.common_pipeline(update_data, local: true),
-         :ok <- Utils.maybe_handle_group_updates(update) do
-      {:ok, update}
+    with %Object{data: %{"type" => "Event"}} = object <-
+           Object.normalize(orig_activity, fetch: false) do
+      # Build the patch against the locked current row, not a preloaded status
+      # from an earlier request. Otherwise two partial edits can erase each
+      # other's unrelated fields even though persistence itself takes a lock.
+      Object.with_locked_object(object, fn current ->
+        if current.data["actor"] == user.ap_id do
+          with {:ok, new_object} <- make_update_event_data(user, current, changes, location),
+               {:ok, update_data, _} <- Builder.update(user, new_object),
+               {:ok, update, _} <- Pipeline.common_pipeline(update_data, local: true),
+               :ok <- Utils.maybe_handle_group_updates(update) do
+            {:ok, update}
+          end
+        else
+          {:error, :forbidden}
+        end
+      end)
     else
-      _ -> {:error, nil}
+      _ -> {:error, :invalid_event}
     end
   end
 
@@ -1580,15 +1791,19 @@ defmodule Pleroma.Web.CommonAPI do
         end
     }
 
-    params = Map.merge(changes, kept_params)
+    with {:ok, params, patch} <- EventUpdate.prepare(orig_object.data, changes, kept_params) do
+      case ActivityDraft.event(user, params, location) do
+        {:ok, draft} ->
+          object = EventUpdate.apply(orig_object.data, draft.object, patch, location)
 
-    with {:ok, draft} <- ActivityDraft.event(user, params, location) do
-      change =
-        Object.Updater.make_update_object_data(orig_object.data, draft.object, Utils.make_date())
+          {:ok,
+           Object.Updater.make_update_object_data(orig_object.data, object, Utils.make_date())}
 
-      {:ok, change}
-    else
-      _ -> {:error, nil}
+        {:error, reason} ->
+          {:error, {:invalid_event, reason}}
+      end
     end
   end
 end
+
+# End of common_api.ex.

@@ -2,11 +2,25 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: backup_worker.ex
+# Purpose: Process account exports and schedule their eventual deletion.
+# Responsibilities: Keep deletion work unique and advance urgent cleanup safely.
+# This file intentionally does NOT choose retention policy or implement archive storage.
+
 defmodule Pleroma.Workers.BackupWorker do
   use Oban.Worker, queue: :backup, max_attempts: 1
 
   alias Oban.Job
+  alias Pleroma.Repo
   alias Pleroma.User.Backup
+
+  import Ecto.Query, only: [from: 2]
+
+  @delete_unique [
+    period: :infinity,
+    fields: [:worker, :args],
+    states: [:available, :scheduled, :executing, :retryable, :suspended]
+  ]
 
   defguardp valid_job_id(id) when (is_binary(id) and byte_size(id) > 0) or is_integer(id)
 
@@ -22,15 +36,33 @@ defmodule Pleroma.Workers.BackupWorker do
     scheduled_at = Calendar.NaiveDateTime.add!(backup.inserted_at, time)
 
     %{"op" => "delete", "backup_id" => backup.id}
-    |> new(scheduled_at: scheduled_at)
+    |> new(scheduled_at: scheduled_at, unique: @delete_unique)
     |> Oban.insert()
   end
 
   def delete(backup) do
     %{"op" => "delete", "backup_id" => backup.id}
-    |> new()
+    |> new(unique: @delete_unique)
     |> Oban.insert()
+    |> activate_scheduled_deletion()
   end
+
+  defp activate_scheduled_deletion(
+         {:ok, %Job{id: job_id, conflict?: true, state: "scheduled"} = job}
+       ) do
+    # Retention already queued this delete, but an obsolete export must not
+    # wait for that future deadline. The state predicate is checked atomically
+    # by Oban, so a concurrent execution or completion cannot be resurrected.
+    query =
+      from(candidate in Job, where: candidate.id == ^job_id and candidate.state == "scheduled")
+
+    with {:ok, _count} <- Oban.retry_all_jobs(query) do
+      current = Repo.get(Job, job_id) || job
+      {:ok, %{current | conflict?: true}}
+    end
+  end
+
+  defp activate_scheduled_deletion(result), do: result
 
   @impl Oban.Worker
   def perform(%Job{
@@ -87,3 +119,5 @@ defmodule Pleroma.Workers.BackupWorker do
     end
   end
 end
+
+# end of backup_worker.ex

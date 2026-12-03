@@ -56,6 +56,12 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.DeleteValidationTest do
 
       assert {:ok, _delete, meta} = ObjectValidator.validate(pruned_delete, [])
       assert %{state: :pruned_object_with_create, object_id: ^object_id} = meta[:delete_target]
+
+      other = insert(:user)
+      spoofed_delete = Map.put(pruned_delete, "actor", other.ap_id)
+
+      assert {:error, changeset} = ObjectValidator.validate(spoofed_delete, [])
+      assert {:actor, {"is not allowed to modify object", []}} in changeset.errors
     end
 
     test "it marks a repeated delete for a tombstoned object as idempotent", %{
@@ -139,6 +145,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.DeleteValidationTest do
 
       assert {:ok, _delete, meta} = ObjectValidator.validate(delete, [])
       assert %{state: :remote_tombstone} = meta[:delete_target]
+      assert meta[:do_not_federate]
     end
 
     test "it rejects malformed embedded tombstones without raising", %{
@@ -152,7 +159,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.DeleteValidationTest do
       refute cng.valid?
     end
 
-    test "it's invalid if the actor of the object and the actor of delete are from different domains",
+    test "it rejects a different actor even on the same domain",
          %{valid_post_delete: valid_post_delete} do
       valid_user = insert(:user)
 
@@ -160,7 +167,8 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.DeleteValidationTest do
         valid_post_delete
         |> Map.put("actor", valid_user.ap_id)
 
-      assert match?({:ok, _, _}, ObjectValidator.validate(valid_other_actor, []))
+      {:error, same_domain_changeset} = ObjectValidator.validate(valid_other_actor, [])
+      assert {:actor, {"is not allowed to modify object", []}} in same_domain_changeset.errors
 
       invalid_other_actor =
         valid_post_delete
@@ -169,6 +177,171 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.DeleteValidationTest do
       {:error, cng} = ObjectValidator.validate(invalid_other_actor, [])
 
       assert {:actor, {"is not allowed to modify object", []}} in cng.errors
+    end
+
+    test "a remote account cannot delete another account's post on the same domain" do
+      author =
+        insert(:user,
+          local: false,
+          ap_id: "https://posts.example/users/alice",
+          follower_address: "https://posts.example/users/alice/followers"
+        )
+
+      other =
+        insert(:user,
+          local: false,
+          ap_id: "https://posts.example/users/bob",
+          follower_address: "https://posts.example/users/bob/followers"
+        )
+
+      {:ok, object} =
+        Object.create(%{
+          "id" => "https://posts.example/objects/post-1",
+          "type" => "Note",
+          "actor" => author.ap_id,
+          "to" => [Pleroma.Constants.as_public()],
+          "cc" => [],
+          "content" => "A post"
+        })
+
+      delete = %{
+        "id" => "https://posts.example/activities/delete-post-1",
+        "type" => "Delete",
+        "actor" => other.ap_id,
+        "object" => object.data["id"],
+        "to" => [Pleroma.Constants.as_public()],
+        "cc" => []
+      }
+
+      assert {:error, changeset} = ObjectValidator.validate(delete, [])
+      assert {:actor, {"is not allowed to modify object", []}} in changeset.errors
+      assert {:ok, _, _} = ObjectValidator.validate(Map.put(delete, "actor", author.ap_id), [])
+    end
+
+    test "a PeerTube channel owner can delete its Video but another same-origin account cannot" do
+      owner =
+        insert(:user,
+          local: false,
+          ap_id: "https://peertube.example/accounts/owner",
+          follower_address: "https://peertube.example/accounts/owner/followers"
+        )
+
+      channel =
+        insert(:user,
+          local: false,
+          actor_type: "Group",
+          ap_id: "https://peertube.example/video-channels/owner",
+          follower_address: "https://peertube.example/video-channels/owner/followers",
+          actor_extensions: %{"attributedTo" => [owner.ap_id]}
+        )
+
+      outsider =
+        insert(:user,
+          local: false,
+          ap_id: "https://peertube.example/accounts/outsider",
+          follower_address: "https://peertube.example/accounts/outsider/followers"
+        )
+
+      video_id = "https://peertube.example/videos/watch/video-1"
+
+      {:ok, object} =
+        Object.create(%{
+          "id" => video_id,
+          "type" => "Video",
+          "actor" => channel.ap_id,
+          "attributedTo" => channel.ap_id,
+          "to" => [Pleroma.Constants.as_public()],
+          "cc" => []
+        })
+
+      assert object.data["id"] == video_id
+
+      delete = %{
+        "id" => "#{video_id}/delete",
+        "type" => "Delete",
+        "actor" => owner.ap_id,
+        "object" => video_id,
+        "to" => [Pleroma.Constants.as_public()],
+        "cc" => []
+      }
+
+      assert {:ok, _, _} = ObjectValidator.validate(delete, [])
+
+      assert {:error, changeset} =
+               ObjectValidator.validate(Map.put(delete, "actor", outsider.ap_id), [])
+
+      assert {:actor, {"is not allowed to modify object", []}} in changeset.errors
+    end
+
+    test "a remote account cannot delete another actor on the same domain" do
+      author =
+        insert(:user,
+          local: false,
+          ap_id: "https://actors.example/users/alice",
+          follower_address: "https://actors.example/users/alice/followers"
+        )
+
+      other =
+        insert(:user,
+          local: false,
+          ap_id: "https://actors.example/users/bob",
+          follower_address: "https://actors.example/users/bob/followers"
+        )
+
+      delete = %{
+        "id" => "https://actors.example/activities/delete-alice",
+        "type" => "Delete",
+        "actor" => other.ap_id,
+        "object" => author.ap_id,
+        "to" => [Pleroma.Constants.as_public()],
+        "cc" => []
+      }
+
+      assert {:error, changeset} = ObjectValidator.validate(delete, [])
+      assert {:actor, {"is not allowed to modify object", []}} in changeset.errors
+      assert {:ok, _, _} = ObjectValidator.validate(Map.put(delete, "actor", author.ap_id), [])
+    end
+
+    test "a remote account cannot delete another account's chat message on the same domain" do
+      author =
+        insert(:user,
+          local: false,
+          ap_id: "https://chat.example/users/alice",
+          follower_address: "https://chat.example/users/alice/followers"
+        )
+
+      other =
+        insert(:user,
+          local: false,
+          ap_id: "https://chat.example/users/bob",
+          follower_address: "https://chat.example/users/bob/followers"
+        )
+
+      recipient = insert(:user)
+
+      {:ok, object} =
+        Object.create(%{
+          "id" => "https://chat.example/objects/message-1",
+          "type" => "ChatMessage",
+          "actor" => author.ap_id,
+          "to" => [recipient.ap_id],
+          "content" => "private message"
+        })
+
+      delete = %{
+        "id" => "https://chat.example/activities/delete-message-1",
+        "type" => "Delete",
+        "actor" => other.ap_id,
+        "object" => object.data["id"],
+        "to" => [recipient.ap_id],
+        "cc" => []
+      }
+
+      assert {:error, cng} = ObjectValidator.validate(delete, [])
+      assert {:actor, {"is not allowed to modify object", []}} in cng.errors
+
+      author_delete = Map.put(delete, "actor", author.ap_id)
+      assert {:ok, _, _} = ObjectValidator.validate(author_delete, [])
     end
 
     test "it allows local group managers to remove remote group posts" do

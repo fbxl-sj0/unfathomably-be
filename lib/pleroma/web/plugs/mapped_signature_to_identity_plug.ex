@@ -1,3 +1,6 @@
+# Unfathomably BE - mapped_signature_to_identity_plug.ex
+# Maps verified request signers to users and checks payload actor identity.
+# Owns identity mapping, not signature verification or object authorization.
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -68,6 +71,15 @@ defmodule Pleroma.Web.Plugs.MappedSignatureToIdentityPlug do
   # no signature at all
   def call(conn, _opts), do: conn
 
+  # HTTPSignaturePlug resolved this identity for the verified request. Repeating
+  # key discovery can fail or return different WebFinger data between plugs.
+  # An actor_id on an unsigned or failed request is only a claim, not evidence.
+  defp key_actor_id_from_conn(%{
+         assigns: %{valid_signature: true, actor_id: actor_id}
+       })
+       when is_binary(actor_id) and actor_id != "",
+       do: actor_id
+
   defp key_actor_id_from_conn(conn) do
     case Signature.get_actor_id(conn) do
       {:ok, ap_id} when is_binary(ap_id) ->
@@ -97,3 +109,5 @@ defmodule Pleroma.Web.Plugs.MappedSignatureToIdentityPlug do
     end
   end
 end
+
+# end of mapped_signature_to_identity_plug.ex

@@ -33,7 +33,8 @@ defmodule Pleroma.Web.ActivityPub.QuotePolicy do
   end
 
   @spec name(map() | nil, Object.t() | nil) :: String.t()
-  def name(%{"canQuote" => can_quote}, %Object{} = object) when is_map(can_quote) do
+  def name(policy, %Object{} = object) when is_map(policy) do
+    can_quote = quote_rules(policy)
     automatic = collection(can_quote["automaticApproval"])
     manual = collection(can_quote["manualApproval"])
     author = User.get_cached_by_ap_id(object.data["actor"])
@@ -101,6 +102,7 @@ defmodule Pleroma.Web.ActivityPub.QuotePolicy do
       document["attributedTo"] == quoted_actor and
       document["interactingObject"] == quote_object.data["id"] and
       document["interactionTarget"] == quoted_object.data["id"] and
+      quote_object.data["quoteUrl"] == quoted_object.data["id"] and
       same_origin?(expected_id, quoted_actor)
   end
 
@@ -120,7 +122,7 @@ defmodule Pleroma.Web.ActivityPub.QuotePolicy do
   end
 
   defp explicit_decision(%Object{data: %{"interactionPolicy" => policy}}, author, actor) do
-    can_quote = policy["canQuote"] || %{}
+    can_quote = quote_rules(policy)
     automatic = collection(can_quote["automaticApproval"])
     manual = collection(can_quote["manualApproval"])
 
@@ -132,7 +134,7 @@ defmodule Pleroma.Web.ActivityPub.QuotePolicy do
   end
 
   defp anonymous_decision(%Object{data: %{"interactionPolicy" => policy}}) when is_map(policy) do
-    can_quote = policy["canQuote"] || %{}
+    can_quote = quote_rules(policy)
 
     cond do
       @public in collection(can_quote["automaticApproval"]) -> :automatic
@@ -151,6 +153,15 @@ defmodule Pleroma.Web.ActivityPub.QuotePolicy do
     @public in values or actor.ap_id in values or
       (author.follower_address in values and User.following?(actor, author)) or
       (following_address(author) in values and User.following?(author, actor))
+  end
+
+  # A malformed explicit wire policy is not the absence of a policy. Deny it
+  # without calling Access on a scalar or advertising legacy permission.
+  defp quote_rules(policy) do
+    case policy["canQuote"] do
+      rules when is_map(rules) -> rules
+      _ -> %{}
+    end
   end
 
   defp collection(values) do
@@ -182,7 +193,11 @@ defmodule Pleroma.Web.ActivityPub.QuotePolicy do
     left = URI.parse(left)
     right = URI.parse(right)
 
-    is_binary(left.host) and is_binary(right.host) and
+    # An explicit port can make HTTP and HTTPS URLs share a host and port,
+    # but they are still different origins for quote authorization.
+    left.scheme in ["http", "https"] and left.scheme == right.scheme and
+      is_nil(left.userinfo) and is_nil(right.userinfo) and
+      is_binary(left.host) and is_binary(right.host) and
       String.downcase(left.host) == String.downcase(right.host) and
       (left.port || URI.default_port(left.scheme)) ==
         (right.port || URI.default_port(right.scheme))

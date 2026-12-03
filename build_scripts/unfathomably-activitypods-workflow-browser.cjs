@@ -244,7 +244,9 @@ const main = async () => {
         && responsePath(response) === '/api/v1/discovery/native-objects',
       { timeout: 30000 },
     );
-    await page.getByRole('button', { name: 'Publish ticket', exact: true }).last().click();
+    const submitIssue = issueForm.getByRole('button', { name: 'File issue', exact: true });
+    await audit.requireVisibleControl('Submit project issue', submitIssue);
+    await submitIssue.click();
     const localIssueStatus = await responseJson(await issueResponsePromise);
     if (!localIssueStatus.id || !localIssueStatus.uri) {
       throw new Error('Filing the local issue did not return a status and canonical ticket identity');
@@ -349,9 +351,20 @@ const main = async () => {
       { timeout: 30000 },
     );
     await page.getByRole('button', { name: 'Update state' }).click();
-    const resolvedStatus = await responseJson(await resolveResponsePromise);
+  const resolveResponse = await resolveResponsePromise;
+  const resolvedStatus = await responseJson(resolveResponse);
     if (resolvedStatus.pleroma?.native?.fields?.state !== 'resolved') {
-      throw new Error('Resolving the issue did not return authoritative resolved state');
+    const native = resolvedStatus.pleroma?.native;
+    const responseError = resolvedStatus.error || '';
+    const conflictState = resolvedStatus.current_state || '';
+    const conflictRevision = resolvedStatus.current_updated_at || '';
+
+    throw new Error(
+      `Resolving the issue returned HTTP ${resolveResponse.status()} without authoritative resolved state ` +
+      `(state=${String(native?.fields?.state)}, revision=${String(native?.revision)}, ` +
+      `error=${String(responseError)}, current_state=${String(conflictState)}, ` +
+      `current_updated_at=${String(conflictRevision)})`,
+    );
     }
     await audit.directPass('resolve-local-project-issue');
 

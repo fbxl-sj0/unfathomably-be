@@ -22,6 +22,12 @@ defmodule Pleroma.Search.SearchBackend do
   """
   @callback remove_from_index(object :: Pleroma.Object.t()) :: {:ok, any()} | {:error, any()}
 
+  @doc "Remove an indexed document after its source object has already been pruned."
+  @callback remove_from_index_id(object_id :: String.t() | integer()) ::
+              :ok | {:error, any()}
+
+  @optional_callbacks remove_from_index_id: 1
+
   @doc """
   Healthcheck endpoints of search backend infrastructure to monitor for controlling
   processing of jobs in the Oban queue.

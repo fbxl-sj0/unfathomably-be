@@ -39,7 +39,7 @@ defmodule Pleroma.Web.MediaProxy.Invalidation.Script do
 
   defp handle_result(error, _) do
     Logger.error("Error while cache purge: #{inspect(error)}")
-    {:error, inspect(error)}
+    {:error, "Media proxy cache invalidation failed"}
   end
 
   def maybe_format_urls(urls, :htcacheclean) do

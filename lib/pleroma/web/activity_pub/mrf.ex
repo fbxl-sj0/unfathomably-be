@@ -100,6 +100,8 @@ defmodule Pleroma.Web.ActivityPub.MRF do
   end
 
   def filter(policies, %{} = message) do
+    message = normalize_recipient_collections(message)
+
     policies
     |> Enum.reduce({:ok, message}, fn
       policy, {:ok, message} -> filter_one(policy, message)
@@ -108,6 +110,67 @@ defmodule Pleroma.Web.ActivityPub.MRF do
   end
 
   def filter(%{} = object), do: get_policies() |> filter(object)
+
+  @recipient_collection_fields ["to", "cc", "bto", "bcc", "audience"]
+
+  defp normalize_recipient_collections(message) do
+    message = normalize_recipient_fields(message)
+
+    case Map.get(message, "object") do
+      object when is_map(object) -> Map.put(message, "object", normalize_recipient_fields(object))
+      _ -> message
+    end
+  end
+
+  defp normalize_recipient_fields(message) do
+    Enum.reduce(@recipient_collection_fields, message, fn field, acc ->
+      case Map.fetch(acc, field) do
+        {:ok, value} -> Map.put(acc, field, normalize_recipient_collection(value))
+        :error -> acc
+      end
+    end)
+  end
+
+  # Numeric object keys can be a PHP artifact of sparse arrays after deduplication.
+  defp normalize_recipient_collection(value) when is_map(value) and map_size(value) > 0 do
+    case Enum.reduce_while(value, [], fn {key, item}, acc ->
+           case recipient_index(key) do
+             {:ok, index} -> {:cont, [{index, item} | acc]}
+             :error -> {:halt, :not_an_array}
+           end
+         end) do
+      :not_an_array ->
+        value
+
+      entries ->
+        indices = Enum.map(entries, &elem(&1, 0))
+
+        if length(indices) == length(Enum.uniq(indices)) do
+          entries
+          |> Enum.sort_by(&elem(&1, 0))
+          |> Enum.map(&elem(&1, 1))
+        else
+          value
+        end
+    end
+  end
+
+  defp normalize_recipient_collection(value), do: value
+
+  defp recipient_index(index) when is_integer(index) and index >= 0, do: {:ok, index}
+
+  defp recipient_index(index) when is_binary(index) and byte_size(index) in 1..19 do
+    # Bound parsing so arbitrary property names do not create huge integers.
+    case Integer.parse(index) do
+      {value, ""} when value >= 0 ->
+        if Integer.to_string(value) == index, do: {:ok, value}, else: :error
+
+      _ ->
+        :error
+    end
+  end
+
+  defp recipient_index(_index), do: :error
 
   def id_filter(policies, id) when is_binary(id) do
     policies
@@ -142,6 +205,39 @@ defmodule Pleroma.Web.ActivityPub.MRF do
     |> Enum.concat([Pleroma.Web.ActivityPub.MRF.HashtagPolicy])
   end
 
+  @doc """
+  Builds a predicate for hosts allowed by the active SimplePolicy lists.
+
+  Delivery and authorized-fetch checks use the same compiled patterns as the
+  inbound policy. When SimplePolicy is disabled, these lists do not gate hosts.
+  """
+  def instance_filter do
+    if Pleroma.Web.ActivityPub.MRF.SimplePolicy in get_policies() do
+      rejected_domains = simple_policy_domains(:reject)
+      accepted_domains = simple_policy_domains(:accept)
+
+      fn
+        host when is_binary(host) ->
+          not subdomain_match?(rejected_domains, host) and
+            (accepted_domains == [] or subdomain_match?(accepted_domains, host))
+
+        _host ->
+          false
+      end
+    else
+      &is_binary/1
+    end
+  end
+
+  def instance_allowed?(host), do: instance_filter().(host)
+
+  defp simple_policy_domains(key) do
+    Pleroma.Config.get([:mrf_simple, key], [])
+    |> List.wrap()
+    |> instance_list_from_tuples()
+    |> subdomains_regex()
+  end
+
   defp get_policies(policy) when is_atom(policy), do: [policy]
   defp get_policies(policies) when is_list(policies), do: policies
   defp get_policies(_), do: []
@@ -149,19 +245,42 @@ defmodule Pleroma.Web.ActivityPub.MRF do
   @spec subdomains_regex([String.t()]) :: [Regex.t()]
   def subdomains_regex(domains) when is_list(domains) do
     for domain <- domains do
-      try do
-        target = String.replace(domain, "*.", "(.*\\.)*")
-        ~r<^#{target}$>i
-      rescue
-        e ->
-          Logger.error("MRF: Invalid subdomain Regex: #{domain}")
-          reraise e, __STACKTRACE__
-      end
+      domain = normalize_domain_for_matching(domain)
+
+      # Only a leading wildcard is syntax; configured domain text stays literal.
+      target =
+        case domain do
+          "*." <> rest -> "(.*\\.)?" <> Regex.escape(rest)
+          _ -> Regex.escape(domain)
+        end
+
+      ~r<^#{target}$>i
     end
   end
 
+  # Match Unicode and A-label spellings as the same DNS hostname without
+  # changing the URL that the caller will fetch. Wildcards are not IDNA labels.
+  defp normalize_domain_for_matching(domain) when is_binary(domain) do
+    wildcard = if String.starts_with?(domain, "*."), do: "*.", else: ""
+    hostname = String.replace_prefix(domain, wildcard, "")
+
+    case :idna.encode(String.to_charlist(hostname)) do
+      encoded when is_list(encoded) -> wildcard <> List.to_string(encoded)
+      _other -> domain
+    end
+  rescue
+    _error -> domain
+  catch
+    # IDNA reports invalid labels with exits as well as exceptions. Legacy
+    # block patterns still need a literal match rather than crashing the caller.
+    :exit, _reason -> domain
+  end
+
+  defp normalize_domain_for_matching(domain), do: domain
+
   @spec subdomain_match?([Regex.t()], String.t()) :: boolean()
   def subdomain_match?(domains, host) do
+    host = normalize_domain_for_matching(host)
     Enum.any?(domains, fn domain -> Regex.match?(domain, host) end)
   end
 

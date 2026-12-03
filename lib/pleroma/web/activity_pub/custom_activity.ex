@@ -17,6 +17,7 @@ defmodule Pleroma.Web.ActivityPub.CustomActivity do
 
   @activity_types ~w[
     Apply Assign Edit Grant Invite Offer Push Resolve Revoke
+    TopicCreationRequest TopicRenameRequest
   ]
 
   @capability_types ~w[Grant Invite Revoke]
@@ -98,6 +99,8 @@ defmodule Pleroma.Web.ActivityPub.CustomActivity do
     %{}
     |> put_reference(:target, activity["target"])
     |> put_reference(:result, activity["result"])
+    |> put_reference(:object, activity["object"])
+    |> put_scalar(:name, activity["name"])
     |> put_scalar(:hash_before, activity["hashBefore"])
     |> put_scalar(:hash_after, activity["hashAfter"])
   end

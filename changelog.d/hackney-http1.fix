@@ -1,0 +1,1 @@
+Use HTTP/1.1 as Hackney's default protocol while preserving explicit per-request protocol settings.

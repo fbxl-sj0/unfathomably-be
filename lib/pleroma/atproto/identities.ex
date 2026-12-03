@@ -206,18 +206,45 @@ defmodule Pleroma.ATProto.Identities do
   end
 
   defp update_profile(identity, user, attrs) do
-    atproto_extension = get_in(attrs.user, [:actor_extensions, "atproto"])
-
-    user_attrs =
-      Map.put(
-        attrs.user,
-        :actor_extensions,
-        Map.put(user.actor_extensions || %{}, "atproto", atproto_extension)
-      )
-
     Repo.transaction(fn ->
-      with {:ok, user} <- user |> Changeset.change(user_attrs) |> Repo.update(),
-           {:ok, _identity} <- identity |> Identity.changeset(attrs.identity) |> Repo.update() do
+      # Profile HTTP runs before this transaction. Reload in User-then-Identity
+      # order so a waiting refresh merges the committed rows, not its earlier
+      # account snapshot, and cannot rebind a mapping to another owner.
+      current_user =
+        Repo.one(from(current in User, where: current.id == ^user.id, lock: "FOR UPDATE"))
+
+      current_identity =
+        Repo.one(
+          from(current in Identity,
+            where:
+              current.id == ^identity.id and current.user_id == ^user.id and
+                current.did == ^identity.did,
+            lock: "FOR UPDATE"
+          )
+        )
+
+      unless match?(%User{}, current_user) and match?(%Identity{}, current_identity),
+        do: Repo.rollback(:not_found)
+
+      atproto_extension = get_in(attrs.user, [:actor_extensions, "atproto"])
+
+      user_attrs =
+        Map.put(
+          attrs.user,
+          :actor_extensions,
+          Map.put(current_user.actor_extensions || %{}, "atproto", atproto_extension)
+        )
+
+      identity_attrs =
+        Map.put(
+          attrs.identity,
+          :metadata,
+          Map.merge(current_identity.metadata || %{}, attrs.identity.metadata)
+        )
+
+      with {:ok, user} <- current_user |> Changeset.change(user_attrs) |> Repo.update(),
+           {:ok, _identity} <-
+             current_identity |> Identity.changeset(identity_attrs) |> Repo.update() do
         user
       else
         {:error, error} -> Repo.rollback(error)

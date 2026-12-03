@@ -2,6 +2,10 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: user_operation.ex
+# Describe account administration requests and their actual response shapes.
+# Authorization and account rendering remain in their controller/view modules.
+
 defmodule Pleroma.Web.ApiSpec.Admin.UserOperation do
   alias OpenApiSpex.Operation
   alias OpenApiSpex.Schema
@@ -419,7 +423,8 @@ defmodule Pleroma.Web.ApiSpec.Admin.UserOperation do
             type: :array,
             items: %Schema{type: :string}
           }),
-        403 => Operation.response("Forbidden", "application/json", ApiError)
+        403 => Operation.response("Forbidden", "application/json", ApiError),
+        404 => Operation.response("Not Found", "application/json", ApiError)
       }
     }
   end
@@ -429,7 +434,9 @@ defmodule Pleroma.Web.ApiSpec.Admin.UserOperation do
       type: :object,
       properties: %{
         id: %Schema{type: :string},
-        email: %Schema{type: :string, format: :email},
+        # Remote actors and local service/group actors need not have an email.
+        # This is a response contract, not relaxed registration validation.
+        email: %Schema{type: :string, format: :email, nullable: true},
         avatar: %Schema{type: :string, format: :uri},
         nickname: %Schema{type: :string},
         display_name: %Schema{type: :string},
@@ -452,3 +459,5 @@ defmodule Pleroma.Web.ApiSpec.Admin.UserOperation do
     }
   end
 end
+
+# end of user_operation.ex

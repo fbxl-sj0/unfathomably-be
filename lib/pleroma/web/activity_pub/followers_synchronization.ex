@@ -18,12 +18,13 @@ defmodule Pleroma.Web.ActivityPub.FollowersSynchronization do
 
   alias Pleroma.Config
   alias Pleroma.FollowingRelationship
+  alias Pleroma.HTTP.AuthenticatedHeaders
   alias Pleroma.Repo
   alias Pleroma.User
 
   @header "collection-synchronization"
   @maximum_header_bytes 2_048
-  @header_pattern ~r/^collectionId="(?<collection>[^"]+)",\s*url="(?<url>[^"]+)",\s*digest="(?<digest>[0-9a-f]{64})"$/
+  @header_pattern ~r/\AcollectionId="(?<collection>[^"]+)",[ \t]*url="(?<url>[^"]+)",[ \t]*digest="(?<digest>[0-9a-f]{64})"\z/
 
   def enabled? do
     managed_origin = Config.get([__MODULE__, :managed_origin])
@@ -67,9 +68,10 @@ defmodule Pleroma.Web.ActivityPub.FollowersSynchronization do
          true <- sender_id == sender.ap_id,
          [header] <- Plug.Conn.get_req_header(conn, @header),
          true <- byte_size(header) <= @maximum_header_bytes,
-         true <- header_covered?(conn),
+         true <- AuthenticatedHeaders.covered?(conn, @header),
          {:ok, values} <- parse_header(header),
          true <- values.collection == sender.follower_address,
+         true <- same_origin?(sender.ap_id, values.collection),
          true <- same_origin?(values.collection, values.url),
          false <- digest(local_follower_ids(sender)) == values.digest do
       %{"actor" => sender.ap_id, "url" => values.url, "digest" => values.digest}
@@ -100,6 +102,16 @@ defmodule Pleroma.Web.ActivityPub.FollowersSynchronization do
   end
 
   def parse_header(header) when is_binary(header) do
+    if byte_size(header) <= @maximum_header_bytes and String.valid?(header) do
+      parse_header_values(header)
+    else
+      {:error, :invalid_header}
+    end
+  end
+
+  def parse_header(_header), do: {:error, :invalid_header}
+
+  defp parse_header_values(header) do
     case Regex.named_captures(@header_pattern, header) do
       %{"collection" => collection, "url" => url, "digest" => digest} ->
         if valid_https_url?(collection) and valid_https_url?(url) do
@@ -113,43 +125,24 @@ defmodule Pleroma.Web.ActivityPub.FollowersSynchronization do
     end
   end
 
-  def parse_header(_header), do: {:error, :invalid_header}
-
   def same_origin?(left, right), do: origin(left) != nil and origin(left) == origin(right)
 
   defp partial_follower_ids(actor, receiver) do
-    FollowingRelationship.followers_ap_ids(actor)
+    actor
+    |> FollowingRelationship.followers_ap_ids()
     |> Enum.filter(&same_origin?(&1, receiver))
   end
 
-  defp header_covered?(conn) do
-    legacy_header_covered?(conn) or rfc9421_header_covered?(conn)
-  end
-
-  defp legacy_header_covered?(conn) do
-    signature = HTTPSignatures.signature_for_conn(conn)
-    headers = signature["headers"] || signature[:headers]
-    is_binary(headers) and @header in (headers |> String.downcase() |> String.split())
-  rescue
-    _ -> false
-  end
-
-  defp rfc9421_header_covered?(conn) do
-    conn
-    |> Plug.Conn.get_req_header("signature-input")
-    |> Enum.any?(fn value -> String.contains?(String.downcase(value), ~s("#{@header}")) end)
-  end
-
   defp valid_https_url?(value) do
-    case URI.parse(value) do
-      %URI{scheme: "https", host: host, userinfo: nil} when is_binary(host) -> true
+    case URI.new(value) do
+      {:ok, %URI{scheme: "https", host: host, userinfo: nil}} when is_binary(host) -> true
       _ -> false
     end
   end
 
   defp origin(value) when is_binary(value) do
-    case URI.parse(value) do
-      %URI{scheme: scheme, host: host, port: port}
+    case URI.new(value) do
+      {:ok, %URI{scheme: scheme, host: host, port: port, userinfo: nil}}
       when scheme in ["http", "https"] and is_binary(host) ->
         {scheme, String.downcase(host), port || URI.default_port(scheme)}
 

@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime as _dt
+import ipaddress
 import json
 import os
 import sys
@@ -119,11 +120,49 @@ class ApiError(RuntimeError):
         self.body = body
 
 
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Keep bearer-token API requests from crossing redirect boundaries."""
+
+    def redirect_request(self, request, file_pointer, code, message, headers, new_url):
+        return None
+
+
+def validate_base_url(base_url: str) -> str:
+    """Require HTTPS except for explicit loopback test endpoints."""
+    try:
+        parsed = urllib.parse.urlsplit(base_url)
+        hostname = (parsed.hostname or "").rstrip(".").lower()
+        parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid federation audit base URL") from exc
+
+    if not hostname or parsed.username is not None or parsed.password is not None:
+        raise ValueError("Federation audit base URL must have a host and no user info")
+
+    if parsed.query or parsed.fragment:
+        raise ValueError("Federation audit base URL cannot contain a query or fragment")
+
+    if parsed.scheme == "https":
+        return base_url.rstrip("/")
+
+    is_loopback = hostname == "localhost"
+    try:
+        is_loopback = is_loopback or ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        pass
+
+    if parsed.scheme == "http" and is_loopback:
+        return base_url.rstrip("/")
+
+    raise ValueError("Federation audit requires HTTPS; HTTP is allowed only for loopback tests")
+
+
 class ApiClient:
     def __init__(self, base_url: str, token: str, timeout: float) -> None:
-        self.base_url = base_url.rstrip("/")
+        self.base_url = validate_base_url(base_url)
         self.token = token
         self.timeout = timeout
+        self.opener = urllib.request.build_opener(NoRedirectHandler())
 
     def get(self, path: str, params: dict[str, Any] | None = None) -> Any:
         return self.request("GET", path, params=params)
@@ -163,7 +202,7 @@ class ApiClient:
         request = urllib.request.Request(url, data=body, headers=headers, method=method)
 
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with self.opener.open(request, timeout=self.timeout) as response:
                 raw = response.read().decode("utf-8", "replace")
                 if not raw:
                     return {}
@@ -229,6 +268,27 @@ def ensure_following(client: ApiClient, candidate: Candidate, target: dict[str, 
     if relationship.get("following") or relationship.get("requested"):
         return relationship
     return client.post_form(f"{base}/{target_id}/follow")
+
+
+def follow_relationship(client: ApiClient, candidate: Candidate, target: dict[str, Any]) -> dict[str, Any]:
+    """Read authenticated state rather than infer ownership from a cached card."""
+    target_id = str(target["id"])
+    rows = client.get(f"{endpoint_base(candidate)}/relationships", {"id[]": target_id})
+    if not isinstance(rows, list):
+        raise RuntimeError("Relationship lookup did not return a list")
+    matches = [row for row in rows if isinstance(row, dict) and str(row.get("id")) == target_id]
+    if len(matches) != 1:
+        raise RuntimeError("Relationship lookup did not return exactly one matching target")
+    relationship = matches[0]
+    active = "member" if candidate.lane == "group" else "following"
+    if any(type(relationship.get(field)) is not bool for field in (active, "requested")):
+        raise RuntimeError("Relationship lookup omitted boolean follow/request state")
+    return relationship
+
+
+def has_follow(candidate: Candidate, relationship: dict[str, Any]) -> bool:
+    active = "member" if candidate.lane == "group" else "following"
+    return relationship.get(active) is True or relationship.get("requested") is True
 
 
 def remove_following(client: ApiClient, candidate: Candidate, target: dict[str, Any]) -> dict[str, Any]:
@@ -317,16 +377,23 @@ def perform_status_actions(
         result["unfavourite"] = "preserved"
     else:
         try:
-            client.post_form(f"/api/v1/statuses/{status_id}/favourite")
+            response = client.post_form(f"/api/v1/statuses/{status_id}/favourite")
+            if not isinstance(response, dict) or response.get("favourited") is not True:
+                raise RuntimeError("Favourite response did not confirm the requested state")
             result["favourite"] = "ok"
         except Exception as exc:
             result["favourite"] = f"failed: {exc}"
 
-        try:
-            client.post_form(f"/api/v1/statuses/{status_id}/unfavourite")
-            result["unfavourite"] = "ok"
-        except Exception as exc:
-            result["unfavourite"] = f"failed: {exc}"
+        # Never undo a failed or unconfirmed action. The initial status may
+        # have become favourited through another client while the request ran.
+        if result["favourite"] == "ok":
+            try:
+                response = client.post_form(f"/api/v1/statuses/{status_id}/unfavourite")
+                if not isinstance(response, dict) or response.get("favourited") is not False:
+                    raise RuntimeError("Unfavourite response did not confirm cleanup")
+                result["unfavourite"] = "ok"
+            except Exception as exc:
+                result["unfavourite"] = f"failed: {exc}"
 
     if not enable_replies or not candidate.allow_reply:
         return result
@@ -388,6 +455,9 @@ def audit_candidate(
         "actionable": False,
         "ok": False,
     }
+    target = None
+    follow_attempted = False
+    follow_preexisting = None
 
     try:
         target = resolve_target(client, candidate)
@@ -403,14 +473,16 @@ def audit_candidate(
             }
         )
 
+        initial_relationship = follow_relationship(client, candidate, target)
+        follow_preexisting = has_follow(candidate, initial_relationship)
+        row["follow_preexisting"] = follow_preexisting
+        target = dict(target, relationship=initial_relationship)
+        follow_attempted = not follow_preexisting
         relationship = ensure_following(client, candidate, target)
-        row["followed"] = bool(
-            relationship.get("member")
-            or relationship.get("following")
-            or relationship.get("requested")
-            or relationship.get("id")
-        )
+        row["followed"] = has_follow(candidate, relationship)
         row["relationship"] = relationship
+        if not row["followed"]:
+            raise RuntimeError("Follow response did not confirm membership or a pending request")
 
         envelope = fetch_items(client, candidate, target, limit)
         items = normalized_items(envelope)
@@ -453,16 +525,34 @@ def audit_candidate(
                 enable_public_replies,
             )
 
-        if cleanup_follow:
-            try:
-                row["follow_cleanup"] = remove_following(client, candidate, target)
-            except Exception as exc:
-                row["follow_cleanup_error"] = str(exc)
-
-        row["ok"] = row["resolved"] and row["followed"] and row["items_count"] > 0
     except Exception as exc:
         row["error"] = str(exc)
         row["traceback"] = traceback.format_exc()
+    finally:
+        # Use a dedicated audit account: the API has no compare-and-swap for
+        # concurrent clients changing the same relationship. Preserve every
+        # relationship present before this run. Compensate our own attempt even
+        # if a later preview fails or a successful join response was lost.
+        if cleanup_follow and follow_preexisting is True:
+            row["follow_cleanup"] = {"preserved": True}
+            row["follow_cleanup_mode"] = "preserved_preexisting"
+        elif cleanup_follow and follow_attempted:
+            try:
+                current = follow_relationship(client, candidate, target)
+                if has_follow(candidate, current):
+                    remove_following(client, candidate, target)
+                    current = follow_relationship(client, candidate, target)
+                    if has_follow(candidate, current):
+                        raise RuntimeError("The audit-created follow remained after cleanup")
+                    row["follow_cleanup_mode"] = "removed_created"
+                else:
+                    row["follow_cleanup_mode"] = "no_created_follow"
+                row["follow_cleanup"] = current
+            except Exception as exc:
+                row["follow_cleanup_error"] = str(exc)
+
+    row["ok"] = (row["resolved"] and row["followed"] and row["items_count"] > 0
+                 and "error" not in row and "follow_cleanup_error" not in row)
 
     row["elapsed_ms"] = int((time.monotonic() - started) * 1000)
     return row

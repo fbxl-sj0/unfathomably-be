@@ -1,3 +1,7 @@
+# Unfathomably Mastodon-compatible search endpoints
+# File: search_controller.ex
+# Purpose: coordinate resource searches and bounded continuation links.
+# Database ranking and remote actor resolution remain in their resource owners.
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -17,6 +21,8 @@ defmodule Pleroma.Web.MastodonAPI.SearchController do
   require Logger
 
   @search_limit 40
+  # Deep offsets make PostgreSQL and Meilisearch walk past results nobody can see.
+  @max_search_offset 1_000
 
   plug(Pleroma.Web.ApiSpec.CastAndValidate)
 
@@ -43,15 +49,45 @@ defmodule Pleroma.Web.MastodonAPI.SearchController do
   defdelegate open_api_operation(action), to: Pleroma.Web.ApiSpec.SearchOperation
 
   def account_search(%{assigns: %{user: user}} = conn, %{q: query} = params) do
-    accounts = with_fallback(fn -> User.search(query, search_options(params, user)) end)
+    result =
+      if search_offset(params) > @max_search_offset do
+        {:ok, [], nil}
+      else
+        with_fallback(
+          fn -> User.Search.search_page(query, search_options(params, user)) end,
+          {:error, :ranking_unavailable}
+        )
+      end
 
-    conn
-    |> put_view(AccountView)
-    |> render("index.json",
-      users: accounts,
-      for: user,
-      as: :user
-    )
+    case result do
+      {:ok, accounts, token} ->
+        conn =
+          if is_binary(token) do
+            %{conn | query_params: Map.put(conn.query_params, "ranking_token", token)}
+          else
+            conn
+          end
+
+        conn
+        |> add_search_link_header(Map.put(params, :type, "accounts"), %{"accounts" => accounts})
+        |> put_resp_header("cache-control", "private, no-store")
+        |> put_view(AccountView)
+        |> render("index.json", users: accounts, for: user, as: :user)
+
+      {:error, :ranking_expired} ->
+        conn
+        |> put_resp_header("cache-control", "private, no-store")
+        |> put_resp_header("x-search-ranking-expired", "true")
+        |> put_status(:gone)
+        |> json(%{error: "Search continuation expired; restart the search."})
+
+      {:error, :ranking_unavailable} ->
+        conn
+        |> put_resp_header("cache-control", "private, no-store")
+        |> put_resp_header("retry-after", "5")
+        |> put_status(:service_unavailable)
+        |> json(%{error: "Account search is temporarily unavailable."})
+    end
   end
 
   def search2(conn, params), do: do_search(:v2, conn, params)
@@ -64,25 +100,29 @@ defmodule Pleroma.Web.MastodonAPI.SearchController do
     default_values = %{"statuses" => [], "accounts" => [], "hashtags" => []}
 
     result =
-      default_values
-      |> Enum.map(fn {resource, default_value} ->
-        if params[:type] in [nil, resource] do
-          {resource, fn -> resource_search(version, resource, query, options) end}
-        else
-          {resource, fn -> default_value end}
-        end
-      end)
-      |> Task.async_stream(fn {resource, f} -> {resource, with_fallback(f)} end,
-        timeout: timeout,
-        on_timeout: :kill_task
-      )
-      |> Enum.reduce(default_values, fn
-        {:ok, {resource, result}}, acc ->
-          Map.put(acc, resource, result)
+      if search_offset(params) > @max_search_offset do
+        default_values
+      else
+        default_values
+        |> Enum.map(fn {resource, default_value} ->
+          if query != "" and params[:type] in [nil, resource] do
+            {resource, fn -> resource_search(version, resource, query, options) end}
+          else
+            {resource, fn -> default_value end}
+          end
+        end)
+        |> Task.async_stream(fn {resource, f} -> {resource, with_fallback(f)} end,
+          timeout: timeout,
+          on_timeout: :kill_task
+        )
+        |> Enum.reduce(default_values, fn
+          {:ok, {resource, result}}, acc ->
+            Map.put(acc, resource, result)
 
-        _error, acc ->
-          acc
-      end)
+          _error, acc ->
+            acc
+        end)
+      end
 
     conn
     |> add_search_link_header(params, result)
@@ -90,18 +130,23 @@ defmodule Pleroma.Web.MastodonAPI.SearchController do
   end
 
   defp add_search_link_header(conn, params, result) do
-    limit = params[:limit] || 20
-    limit = limit |> min(@search_limit) |> max(1)
-    offset = params[:offset] || 0
+    offset = search_offset(params)
 
-    links =
-      []
-      |> maybe_add_next_search_link(conn, result, params[:type], offset, limit)
-      |> maybe_add_previous_search_link(conn, offset, limit)
+    if offset > @max_search_offset do
+      conn
+    else
+      limit = params[:limit] || 20
+      limit = limit |> min(@search_limit) |> max(1)
 
-    case links do
-      [] -> conn
-      links -> put_resp_header(conn, "link", Enum.join(links, ", "))
+      links =
+        []
+        |> maybe_add_next_search_link(conn, result, params[:type], offset, limit)
+        |> maybe_add_previous_search_link(conn, offset, limit)
+
+      case links do
+        [] -> conn
+        links -> put_resp_header(conn, "link", Enum.join(links, ", "))
+      end
     end
   end
 
@@ -133,10 +178,11 @@ defmodule Pleroma.Web.MastodonAPI.SearchController do
 
   defp search_options(params, user) do
     [
-      resolve: params[:resolve],
+      resolve: params[:resolve] in [true, "true"] or params["resolve"] in [true, "true"],
       following: params[:following],
       limit: min(params[:limit], @search_limit),
-      offset: params[:offset],
+      offset: search_offset(params),
+      ranking_token: params[:ranking_token],
       type: params[:type],
       capabilities: params[:capabilities],
       author: get_author(params),
@@ -145,6 +191,15 @@ defmodule Pleroma.Web.MastodonAPI.SearchController do
     ]
     |> Enum.filter(&elem(&1, 1))
   end
+
+  defp search_offset(params) when is_map(params) do
+    case Map.get(params, :offset) || Map.get(params, "offset") do
+      offset when is_integer(offset) and offset >= 0 -> offset
+      _ -> 0
+    end
+  end
+
+  defp search_offset(_params), do: 0
 
   defp resource_search(_, "accounts", query, options) do
     accounts = with_fallback(fn -> User.search(query, options) end)
@@ -216,7 +271,8 @@ defmodule Pleroma.Web.MastodonAPI.SearchController do
 
   # If `query` is a URI, returns last component of its path, otherwise returns `query`
   defp preprocess_uri_query(query) do
-    if query =~ ~r/https?:\/\// do
+    # URI schemes are case-insensitive, including when users paste URLs into search.
+    if query =~ ~r/https?:\/\//i do
       query
       |> String.trim_trailing("/")
       |> URI.parse()
@@ -249,3 +305,5 @@ defmodule Pleroma.Web.MastodonAPI.SearchController do
 
   defp get_author(_params), do: nil
 end
+
+# end of search_controller.ex

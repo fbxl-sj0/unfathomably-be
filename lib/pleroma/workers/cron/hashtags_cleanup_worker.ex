@@ -1,3 +1,6 @@
+# Unfathomably: hashtags_cleanup_worker.ex
+# Removes stale tag links and bounded batches of old unused tags.
+# Subscription locking belongs to Hashtag; this worker does not publish posts.
 # Pleroma: A lightweight social networking server
 # Copyright (C) 2017-2026 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -12,16 +15,21 @@ defmodule Pleroma.Workers.Cron.HashtagsCleanupWorker do
 
   use Oban.Worker, queue: "background", max_attempts: 1
 
+  alias Pleroma.Hashtag
   alias Pleroma.Repo
 
   @unused_hashtag_age_seconds 24 * 60 * 60
 
+  # Bound tag locks per run; subsequent scheduled runs continue the backlog.
+  @cleanup_batch_size 1_000
+
   @impl Oban.Worker
   def perform(%Oban.Job{}) do
     hashtags_objects = delete_stale_hashtag_object_links()
-    hashtags = delete_old_unused_hashtags()
 
-    {:ok, %{hashtags_objects: hashtags_objects, hashtags: hashtags}}
+    with {:ok, hashtags} <- delete_old_unused_hashtags() do
+      {:ok, %{hashtags_objects: hashtags_objects, hashtags: hashtags}}
+    end
   end
 
   defp delete_stale_hashtag_object_links do
@@ -50,10 +58,10 @@ defmodule Pleroma.Workers.Cron.HashtagsCleanupWorker do
       |> NaiveDateTime.add(-@unused_hashtag_age_seconds, :second)
       |> NaiveDateTime.truncate(:second)
 
-    %{num_rows: count} =
+    %{rows: rows} =
       Repo.query!(
         """
-        DELETE FROM hashtags AS hashtag
+        SELECT hashtag.id FROM hashtags AS hashtag
         WHERE hashtag.updated_at < $1
           AND NOT EXISTS (
             SELECT 1 FROM hashtags_objects AS link WHERE link.hashtag_id = hashtag.id
@@ -61,10 +69,16 @@ defmodule Pleroma.Workers.Cron.HashtagsCleanupWorker do
           AND NOT EXISTS (
             SELECT 1 FROM user_follows_hashtag AS follow WHERE follow.hashtag_id = hashtag.id
           )
+        ORDER BY hashtag.id
+        LIMIT $2
         """,
-        [stale_before]
+        [stale_before, @cleanup_batch_size]
       )
 
-    count
+    # Candidates may gain followers after this snapshot. The shared helper
+    # locks them and rechecks references before deleting anything.
+    Hashtag.delete_unreferenced(Enum.map(rows, fn [id] -> id end))
   end
 end
+
+# end of hashtags_cleanup_worker.ex

@@ -26,13 +26,24 @@ defmodule Pleroma.Nostr.RelayManager do
   alias Pleroma.Nostr.Identity
   alias Pleroma.Nostr.Protocol
   alias Pleroma.Nostr.RelayConnection
+  alias Pleroma.Repo
 
   @supervisor Pleroma.Nostr.RelayConnectionSupervisor
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
   def sync_now do
-    if Process.whereis(__MODULE__), do: GenServer.cast(__MODULE__, :sync)
+    # Subscriptions are a derived view of committed identities and follows.
+    # An inner transaction returning is not enough: the manager's independent
+    # SQL pool cannot see its rows yet. Coalesce this refresh until outer commit;
+    # periodic reconciliation recovers a lost request, not an event publication.
+    if Process.whereis(__MODULE__) do
+      Repo.after_commit_cache({__MODULE__, :subscriptions}, fn ->
+        if Process.whereis(__MODULE__), do: GenServer.cast(__MODULE__, :sync)
+        :ok
+      end)
+    end
+
     :ok
   end
 
@@ -45,10 +56,12 @@ defmodule Pleroma.Nostr.RelayManager do
   end
 
   def publish(event, relays) when is_list(relays) do
+    policy = Nostr.relay_policy()
+
     relays
     |> Enum.map(&Protocol.normalize_relay_url/1)
-    |> Enum.filter(&Nostr.allowed_relay?/1)
-    |> Enum.reject(&(&1 == Nostr.relay_url()))
+    |> Enum.filter(&Nostr.allowed_relay?(&1, policy))
+    |> Enum.reject(&(&1 == policy.local))
     |> Enum.uniq()
     |> Enum.reduce_while(:ok, fn relay_url, :ok ->
       case Pleroma.Workers.NostrRelayPublishWorker.enqueue_delivery(event, relay_url) do
@@ -109,14 +122,7 @@ defmodule Pleroma.Nostr.RelayManager do
 
   def ensure_connection(relay_url) do
     if Nostr.allowed_relay?(relay_url) and relay_url != Nostr.relay_url() do
-      case Registry.lookup(Pleroma.Nostr.ProcessRegistry, {:relay, relay_url}) do
-        [{_pid, _value}] ->
-          :ok
-
-        [] ->
-          Logger.info("Starting missing Nostr relay connection", relay: relay_url)
-          DynamicSupervisor.start_child(@supervisor, {RelayConnection, relay_url})
-      end
+      ensure_allowed_connection(relay_url)
     end
 
     :ok
@@ -127,15 +133,21 @@ defmodule Pleroma.Nostr.RelayManager do
   end
 
   defp sync_relays(refresh_subscriptions?, state) do
+    # Build one policy snapshot per reconciliation, rather than rebuilding and
+    # normalizing every configured list for every relay. Do not cache across
+    # reconciliations: administrator policy changes must take effect promptly.
+    policy = Nostr.relay_policy()
+
     relays =
       Identity.all_relay_urls()
       |> Kernel.++(Nostr.configured_relays())
       |> Enum.map(&Protocol.normalize_relay_url/1)
-      |> Enum.filter(&Nostr.allowed_relay?/1)
+      |> Enum.filter(&Nostr.allowed_relay?(&1, policy))
+      |> Enum.reject(&(&1 == policy.local))
       |> Enum.uniq()
 
     Enum.reduce(relays, state, fn relay_url, state ->
-      ensure_connection(relay_url)
+      ensure_allowed_connection(relay_url)
 
       if refresh_subscriptions? do
         start_subscription_refresh(relay_url, state)
@@ -145,6 +157,17 @@ defmodule Pleroma.Nostr.RelayManager do
     end)
   rescue
     _ -> state
+  end
+
+  defp ensure_allowed_connection(relay_url) do
+    case Registry.lookup(Pleroma.Nostr.ProcessRegistry, {:relay, relay_url}) do
+      [{_pid, _value}] ->
+        :ok
+
+      [] ->
+        Logger.info("Starting missing Nostr relay connection", relay: relay_url)
+        DynamicSupervisor.start_child(@supervisor, {RelayConnection, relay_url})
+    end
   end
 
   defp start_subscription_refresh(relay_url, state) do

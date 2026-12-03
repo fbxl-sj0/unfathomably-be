@@ -33,6 +33,7 @@ defmodule Pleroma.ATProto.Record do
     field(:ap_activity_uri, :string)
     field(:ap_object_id, :string)
     field(:indexed_at, :utc_datetime_usec)
+    field(:last_engagement_checked_at, :utc_datetime_usec)
 
     timestamps(type: :utc_datetime_usec)
   end

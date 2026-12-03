@@ -20,6 +20,10 @@ defmodule Pleroma.Web.ApiSpec.CastAndValidate do
 
   require Logger
 
+  # Keep permissive query cleanup bounded when each validation pass reports
+  # only part of the unexpected parameter set.
+  @max_permissive_retries 20
+
   @impl Plug
   def init(opts) do
     opts
@@ -111,12 +115,16 @@ defmodule Pleroma.Web.ApiSpec.CastAndValidate do
   end
 
   defp cast_and_validate(spec, operation, conn, content_type, false = _strict, cast_opts) do
-    case OpenApiSpex.cast_and_validate(spec, operation, conn, content_type) do
+    cast_and_validate_permissive(spec, operation, conn, content_type, cast_opts, 0)
+  end
+
+  defp cast_and_validate_permissive(spec, operation, conn, content_type, cast_opts, retries) do
+    case OpenApiSpex.cast_and_validate(spec, operation, conn, content_type, cast_opts) do
       {:ok, conn} ->
         {:ok, conn}
 
       # Remove unexpected query params and cast/validate again
-      {:error, errors} ->
+      {:error, errors} when retries < @max_permissive_retries ->
         query_params =
           Enum.reduce(errors, conn.query_params, fn
             %{reason: :unexpected_field, name: name, path: [name]}, params ->
@@ -149,8 +157,23 @@ defmodule Pleroma.Web.ApiSpec.CastAndValidate do
               params
           end)
 
-        conn = %Conn{conn | query_params: query_params}
-        OpenApiSpex.cast_and_validate(spec, operation, conn, content_type, cast_opts)
+        if query_params == conn.query_params do
+          {:error, errors}
+        else
+          conn = %Conn{conn | query_params: query_params}
+
+          cast_and_validate_permissive(
+            spec,
+            operation,
+            conn,
+            content_type,
+            cast_opts,
+            retries + 1
+          )
+        end
+
+      {:error, errors} ->
+        {:error, errors}
     end
   end
 

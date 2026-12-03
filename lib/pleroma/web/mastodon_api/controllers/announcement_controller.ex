@@ -15,7 +15,7 @@ defmodule Pleroma.Web.MastodonAPI.AnnouncementController do
   # As the op `|` requires at least one scope to be present, we use `&` here.
   plug(
     OAuthScopesPlug,
-    %{scopes: [], op: :&}
+    %{scopes: [], op: :&, allow_any_scope: true}
     when action in [:index]
   )
 

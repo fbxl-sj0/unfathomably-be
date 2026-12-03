@@ -1,3 +1,9 @@
+# Project: Unfathomably BE live stream dispatch
+# File: streamer.ex
+# Purpose: Authorize and fan out viewer-specific live stream events.
+# Responsibilities: Topics, cluster dispatch, and current-recipient filtering.
+# This file does not create activities or own websocket transport lifecycle.
+#
 # Pleroma: A lightweight social networking server
 # Copyright Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -16,6 +22,7 @@ defmodule Pleroma.Web.Streamer do
   alias Pleroma.Hashtag
   alias Pleroma.Marker
   alias Pleroma.Notification
+  alias Pleroma.Notification.Policy
   alias Pleroma.Object
   alias Pleroma.Repo
   alias Pleroma.User
@@ -29,8 +36,10 @@ defmodule Pleroma.Web.Streamer do
 
   @mix_env Mix.env()
   @registry Pleroma.Web.StreamerRegistry
+  @cluster_topic "pleroma:streamer:v1"
 
   def registry, do: @registry
+  def cluster_topic, do: @cluster_topic
 
   @public_streams Pleroma.Constants.public_streams()
   @local_streams ["public:local", "public:local:media"]
@@ -126,18 +135,29 @@ defmodule Pleroma.Web.Streamer do
       when stream in @user_streams do
     # Note: "read" works for all user streams (not mentioning it since it's an ancestor scope)
     required_scopes =
-      if stream == "user:notification" do
-        ["read:notifications"]
-      else
-        ["read:statuses"]
+      case stream do
+        "user" -> ["read:statuses", "read:notifications"]
+        "user:notification" -> ["read:notifications"]
+        "user:pleroma_chat" -> ["read:chats"]
+        _ -> ["read:statuses"]
       end
 
-    if OAuthScopesPlug.filter_descendants(required_scopes, oauth_token.scopes) == [] do
+    if OAuthScopesPlug.filter_descendants(required_scopes, oauth_token.scopes) != required_scopes do
       {:error, :unauthorized}
     else
       {:ok, stream <> ":" <> to_string(user.id)}
     end
   end
+
+  def get_topic("books:catalogue", %User{id: id}, %Token{user_id: id} = token, _params) do
+    if OAuthScopesPlug.filter_descendants(["read:statuses"], token.scopes) == [] do
+      {:error, :unauthorized}
+    else
+      {:ok, "books:catalogue"}
+    end
+  end
+
+  def get_topic("books:catalogue", _user, _token, _params), do: {:error, :unauthorized}
 
   def get_topic("group:" <> id, user, oauth_token, params) do
     get_topic("group", user, oauth_token, Map.put(params, "group", id))
@@ -185,7 +205,9 @@ defmodule Pleroma.Web.Streamer do
         %{"list" => id}
       ) do
     cond do
-      OAuthScopesPlug.filter_descendants(["read", "read:lists"], oauth_token.scopes) == [] ->
+      # List management uses read:lists, but the live list feed delivers
+      # statuses and follows the streaming API's read:statuses scope.
+      OAuthScopesPlug.filter_descendants(["read:statuses"], oauth_token.scopes) == [] ->
         {:error, :unauthorized}
 
       Pleroma.List.get(id, user) ->
@@ -228,6 +250,11 @@ defmodule Pleroma.Web.Streamer do
   end
 
   def stream(topics, items) do
+    cluster_broadcast({:streamer_stream, node(), topics, items})
+    do_stream_topics(topics, items)
+  end
+
+  def stream_from_cluster(topics, items) do
     do_stream_topics(topics, items)
   end
 
@@ -239,6 +266,11 @@ defmodule Pleroma.Web.Streamer do
   a public ActivityPub Update.
   """
   def stream_status_update(%User{id: user_id}, %Activity{} = activity) do
+    cluster_broadcast({:streamer_status_update, node(), %User{id: user_id}, activity})
+    stream_status_update_from_cluster(%User{id: user_id}, activity)
+  end
+
+  def stream_status_update_from_cluster(%User{id: user_id}, %Activity{} = activity) do
     topic = "user:#{user_id}"
 
     Registry.dispatch(@registry, topic, fn sockets ->
@@ -262,7 +294,6 @@ defmodule Pleroma.Web.Streamer do
 
     recipient_blocks = MapSet.new(blocked_ap_ids ++ muted_ap_ids)
     recipients = MapSet.new(item.recipients)
-    domain_blocks = Pleroma.Web.ActivityPub.MRF.subdomains_regex(user.domain_blocks)
 
     following_ap_ids =
       if user.domain_blocks == [], do: [], else: User.get_cached_user_friends_ap_ids(user)
@@ -277,14 +308,12 @@ defmodule Pleroma.Web.Streamer do
                parent.data["actor"] == user.ap_id),
          true <- Enum.all?([blocked_ap_ids, muted_ap_ids], &(parent.data["actor"] not in &1)),
          true <- MapSet.disjoint?(recipients, recipient_blocks),
-         %{host: item_host} <- URI.parse(item_actor),
-         %{host: parent_host} <- URI.parse(parent_actor),
          false <-
            item_actor not in following_ap_ids and
-             Pleroma.Web.ActivityPub.MRF.subdomain_match?(domain_blocks, item_host),
+             User.blocks_domain?(user, item_actor),
          false <-
            parent_actor not in following_ap_ids and
-             Pleroma.Web.ActivityPub.MRF.subdomain_match?(domain_blocks, parent_host),
+             User.blocks_domain?(user, parent_actor),
          true <- thread_containment(item, user),
          false <- CommonAPI.thread_muted?(user, parent) do
       false
@@ -293,13 +322,22 @@ defmodule Pleroma.Web.Streamer do
     end
   end
 
-  def filtered_by_user?(%User{} = user, %Notification{activity: activity}, _) do
-    filtered_by_user?(user, activity, :notification)
+  def filtered_by_user?(%User{id: user_id}, %Notification{user_id: user_id} = notification, _) do
+    # An account switch or a role change can happen while a render message is
+    # waiting in the socket mailbox. Check ownership and current recipient state
+    # at consumption time, not only when the producer emitted the notification.
+    case Policy.authorize_delivery(notification) do
+      {:ok, user} -> filtered_by_user?(user, notification.activity, :notification)
+      _ -> true
+    end
   end
+
+  def filtered_by_user?(%User{}, %Notification{}, _), do: true
 
   defp do_stream("direct", item) do
     recipient_topics =
-      User.get_recipients_from_activity(item)
+      item
+      |> User.get_recipients_from_activity()
       |> Enum.map(fn %{id: id} -> "direct:#{id}" end)
 
     Enum.each(recipient_topics, fn user_topic ->
@@ -314,10 +352,8 @@ defmodule Pleroma.Web.Streamer do
 
     Logger.debug("Trying to push follow relationship update to #{user_topic}\n\n")
 
-    Registry.dispatch(@registry, user_topic, fn list ->
-      Enum.each(list, fn {pid, _auth} ->
-        send(pid, {:text, text})
-      end)
+    dispatch_private_event(user_topic, item.follower.id, ["read:follows"], fn pid ->
+      send(pid, {:text, text})
     end)
   end
 
@@ -336,7 +372,8 @@ defmodule Pleroma.Web.Streamer do
           Pleroma.List.get_lists_from_activity(item)
 
         _ ->
-          Pleroma.List.get_lists_from_activity(item)
+          item
+          |> Pleroma.List.get_lists_from_activity()
           |> Enum.filter(fn list ->
             owner = User.get_cached_by_id(list.user_id)
 
@@ -356,13 +393,13 @@ defmodule Pleroma.Web.Streamer do
 
   defp do_stream(topic, %Notification{} = item)
        when topic in ["user", "user:notification"] do
-    user_topic = "#{topic}:#{item.user_id}"
+    with {:ok, _user} <- Policy.authorize_delivery(item) do
+      user_topic = "#{topic}:#{item.user_id}"
 
-    Registry.dispatch(@registry, user_topic, fn list ->
-      Enum.each(list, fn {pid, _auth} ->
+      dispatch_private_event(user_topic, item.user_id, ["read:notifications"], fn pid ->
         send(pid, {:render_with_user, StreamerView, "notification.json", item, user_topic})
       end)
-    end)
+    end
   end
 
   defp do_stream(topic, {user, %MessageReference{} = cm_ref})
@@ -371,10 +408,8 @@ defmodule Pleroma.Web.Streamer do
 
     text = StreamerView.render("chat_update.json", %{chat_message_reference: cm_ref}, topic)
 
-    Registry.dispatch(@registry, topic, fn list ->
-      Enum.each(list, fn {pid, _auth} ->
-        send(pid, {:text, text})
-      end)
+    dispatch_private_event(topic, user.id, ["read:chats"], fn pid ->
+      send(pid, {:text, text})
     end)
   end
 
@@ -392,7 +427,8 @@ defmodule Pleroma.Web.Streamer do
     Logger.debug("Trying to push to users")
 
     recipient_topics =
-      User.get_recipients_from_activity(item)
+      item
+      |> User.get_recipients_from_activity()
       |> Enum.map(fn %{id: id} -> "user:#{id}" end)
 
     hashtag_recipients =
@@ -419,6 +455,19 @@ defmodule Pleroma.Web.Streamer do
   defp do_stream("source:" <> source_id = topic, %Activity{} = item) do
     stream_followed_target("user:sources", source_id, item)
     stream_target(topic, item)
+  end
+
+  defp do_stream("books:catalogue" = topic, :book_catalogue_changed) do
+    # The invalidation carries no IDs or content. REST remains authoritative
+    # for each reader's visibility, blocks, ownership and current search.
+    text = Jason.encode!(%{event: "book_catalogue.changed", payload: "{}"})
+
+    Registry.dispatch(@registry, topic, fn sockets ->
+      Enum.each(sockets, fn
+        {_pid, false} -> :ok
+        {pid, _token_id} -> send(pid, {:text, text})
+      end)
+    end)
   end
 
   defp do_stream(topic, item) do
@@ -459,6 +508,42 @@ defmodule Pleroma.Web.Streamer do
 
   defp aggregate_target_item?(%Activity{}), do: true
 
+  # A combined stream is not consent to every private extension. Check the
+  # current credentials before fanout, covering every registry consumer rather
+  # than only WebSockets. Batch token reads; ordinary status frames do not use
+  # this path or incur a query per post/socket.
+  defp dispatch_private_event(topic, user_id, scopes, callback) do
+    Registry.dispatch(@registry, topic, fn sockets ->
+      ids =
+        sockets
+        |> Enum.map(fn {_pid, token_id} -> token_id end)
+        |> Enum.filter(&(is_integer(&1) and &1 > 0))
+        |> Enum.uniq()
+
+      allowed =
+        if ids == [] do
+          MapSet.new()
+        else
+          now = NaiveDateTime.utc_now()
+
+          from(token in Token,
+            where: token.id in ^ids and token.user_id == ^user_id and token.valid_until >= ^now,
+            select: {token.id, token.scopes}
+          )
+          |> Repo.all()
+          |> Enum.filter(fn {_id, granted} ->
+            is_list(granted) and Enum.all?(granted, &is_binary/1) and
+              OAuthScopesPlug.filter_descendants(scopes, granted) == scopes
+          end)
+          |> MapSet.new(fn {id, _scopes} -> id end)
+        end
+
+      Enum.each(sockets, fn {pid, token_id} ->
+        if MapSet.member?(allowed, token_id), do: callback.(pid)
+      end)
+    end)
+  end
+
   defp local_follower_ids(target_id) do
     FollowingRelationship
     |> join(:inner, [r], follower in User, on: r.follower_id == follower.id)
@@ -471,11 +556,13 @@ defmodule Pleroma.Web.Streamer do
   defp push_to_socket(topic, %Participation{} = participation) do
     rendered = StreamerView.render("conversation.json", participation, topic)
 
-    Registry.dispatch(@registry, topic, fn list ->
-      Enum.each(list, fn {pid, _} ->
-        send(pid, {:text, rendered})
+    # The render boundary rechecks current DM visibility. A suppressed thread
+    # is not a socket frame and must not become an unread/null conversation.
+    if is_binary(rendered) do
+      Registry.dispatch(Pleroma.Web.StreamerRegistry, topic, fn list ->
+        Enum.each(list, fn {pid, _} -> send(pid, {:text, rendered}) end)
       end)
-    end)
+    end
   end
 
   defp push_to_socket(topic, %Activity{
@@ -498,18 +585,7 @@ defmodule Pleroma.Web.Streamer do
         create_activity = Map.put(create_activity, :object, item.object)
         anon_render = StreamerView.render("status_update.json", create_activity, topic)
 
-        Registry.dispatch(@registry, topic, fn list ->
-          Enum.each(list, fn {pid, auth?} ->
-            if auth? do
-              send(
-                pid,
-                {:render_with_user, StreamerView, "status_update.json", create_activity, topic}
-              )
-            else
-              send(pid, {:text, anon_render})
-            end
-          end)
-        end)
+        dispatch_status(topic, create_activity, "status_update.json", anon_render)
 
       nil ->
         :noop
@@ -519,19 +595,30 @@ defmodule Pleroma.Web.Streamer do
   defp push_to_socket(topic, item) do
     Registry.dispatch(@registry, topic, fn list ->
       anon_render =
-        if Enum.any?(list, fn {_pid, auth?} -> !auth? end) do
-          StreamerView.render("update.json", item, topic)
-        end
+        anonymous_status(list, item, topic)
 
-      Enum.each(list, fn {pid, auth?} ->
-        if auth? do
-          send(pid, {:render_with_user, StreamerView, "update.json", item, topic})
-        else
-          send(pid, {:text, anon_render})
-        end
-      end)
+      Enum.each(list, &send_status(&1, item, topic, "update.json", anon_render))
     end)
   end
+
+  defp dispatch_status(topic, item, template, anon_render) do
+    Registry.dispatch(@registry, topic, fn sockets ->
+      Enum.each(sockets, &send_status(&1, item, topic, template, anon_render))
+    end)
+  end
+
+  defp send_status({pid, auth?}, item, topic, template, anon_render) do
+    if auth? do
+      send(pid, {:render_with_user, StreamerView, template, item, topic})
+    else
+      send_anonymous_status(pid, anon_render)
+    end
+  end
+
+  defp send_anonymous_status(pid, rendered) when is_binary(rendered),
+    do: send(pid, {:text, rendered})
+
+  defp send_anonymous_status(_pid, _rendered), do: :ok
 
   defp thread_containment(_activity, %User{skip_thread_containment: true}), do: true
 
@@ -544,13 +631,19 @@ defmodule Pleroma.Web.Streamer do
   end
 
   def close_streams_by_oauth_token(oauth_token) do
+    cluster_broadcast({:streamer_close_token, node(), oauth_token})
+    do_close_streams_by_oauth_token(oauth_token)
+  end
+
+  def close_streams_from_cluster(oauth_token) do
     do_close_streams_by_oauth_token(oauth_token)
   end
 
   def close_streams_by_user(%User{id: user_id}) do
-    Token.Query.get_by_user(user_id)
+    user_id
+    |> Token.Query.get_by_user()
     |> Repo.all()
-    |> Enum.each(&do_close_streams_by_oauth_token/1)
+    |> Enum.each(&close_streams_by_oauth_token/1)
 
     :ok
   end
@@ -558,6 +651,18 @@ defmodule Pleroma.Web.Streamer do
   defp register_socket(topic, oauth_token) do
     oauth_token_id = if oauth_token, do: oauth_token.id, else: false
     Registry.register(@registry, topic, oauth_token_id)
+  end
+
+  defp cluster_broadcast(message) do
+    if Process.whereis(Pleroma.PubSub) do
+      Phoenix.PubSub.broadcast(Pleroma.PubSub, @cluster_topic, message)
+    else
+      :ok
+    end
+  catch
+    :exit, reason ->
+      Logger.debug("Unable to broadcast clustered stream event: #{inspect(reason)}")
+      :ok
   end
 
   defp stream_topics(topics, items) do
@@ -572,6 +677,21 @@ defmodule Pleroma.Web.Streamer do
   defp run_streamer(topic, item, retries_left) do
     do_stream(topic, item)
   rescue
+    error in ArgumentError ->
+      # A restarted registry may already exist by the time this rescue runs.
+      # Retry once against that replacement; if it is still down, its sockets
+      # are gone too. Unrelated argument errors must still reach the caller.
+      cond do
+        Exception.message(error) != "unknown registry: #{inspect(@registry)}" ->
+          reraise error, __STACKTRACE__
+
+        retries_left > 0 and streamer_registry_started?() ->
+          run_streamer(topic, item, retries_left - 1)
+
+        true ->
+          :ok
+      end
+
     _error in DBConnection.ConnectionError ->
       if retries_left > 0 do
         Process.sleep(@streamer_database_retry_delay)
@@ -632,21 +752,55 @@ defmodule Pleroma.Web.Streamer do
     end
 
     defp spawn_streamer(topic, item) do
-      owner = self()
+      observer = Application.get_env(:pleroma, :streamer_test_observer)
 
+      if is_atom(observer) and not is_nil(observer) and Process.whereis(observer) do
+        spawn_observed_test_streamer(Process.whereis(observer), topic, item)
+      else
+        owner = self()
+
+        pid =
+          spawn(fn ->
+            try do
+              run_streamer(topic, item, @streamer_database_retries)
+            rescue
+              _ -> :ok
+            catch
+              _, _ -> :ok
+            end
+          end)
+
+        track_test_streamer(owner, pid)
+        pid
+      end
+    end
+
+    defp spawn_observed_test_streamer(observer, topic, item) do
+      # Register the monitor before releasing work. The observer is supervised,
+      # unlike the transient RPC caller/legacy ETS owner on a private peer.
       pid =
         spawn(fn ->
-          try do
-            run_streamer(topic, item, @streamer_database_retries)
-          rescue
-            _ -> :ok
-          catch
-            _, _ -> :ok
+          receive do
+            :run -> :ok
+          after
+            5_000 -> exit(:qualification_worker_not_released)
           end
+
+          outcome =
+            try do
+              run_streamer(topic, item, @streamer_database_retries)
+              :ok
+            rescue
+              exception -> {:error, Exception.message(exception)}
+            catch
+              kind, reason -> {:error, {kind, reason}}
+            end
+
+          GenServer.cast(observer, {:finished, self(), outcome})
         end)
 
-      track_test_streamer(owner, pid)
-
+      :ok = GenServer.call(observer, {:track, pid}, 5_000)
+      send(pid, :run)
       pid
     end
 
@@ -675,16 +829,14 @@ defmodule Pleroma.Web.Streamer do
   end
 
   defp close_streams(oauth_token) do
-    Registry.select(
-      @registry,
-      [
-        {
-          {:"$1", :"$2", :"$3"},
-          [{:==, :"$3", oauth_token.id}],
-          [:"$2"]
-        }
-      ]
-    )
+    @registry
+    |> Registry.select([
+      {
+        {:"$1", :"$2", :"$3"},
+        [{:==, :"$3", oauth_token.id}],
+        [:"$2"]
+      }
+    ])
     |> Enum.each(fn pid -> send(pid, :close) end)
   end
 
@@ -695,51 +847,28 @@ defmodule Pleroma.Web.Streamer do
     end
   end
 
-  cond do
-    @mix_env == :test ->
-      defp do_add_socket(topic, oauth_token) do
-        if streamer_registry_started?() do
-          register_socket(topic, oauth_token)
-        end
+  if @mix_env == :benchmark do
+    defp do_add_socket(topic, _oauth_token), do: {:ok, topic}
+    defp do_remove_socket(_topic), do: :ok
+    defp do_stream_topics(_topics, _items), do: :ok
+    defp do_close_streams_by_oauth_token(_oauth_token), do: :ok
+  else
+    defp do_add_socket(topic, oauth_token) do
+      if streamer_registry_started?(), do: register_socket(topic, oauth_token)
+      {:ok, topic}
+    end
 
-        {:ok, topic}
-      end
+    defp do_remove_socket(topic) do
+      if streamer_registry_started?(), do: Registry.unregister(@registry, topic)
+    end
 
-      defp do_remove_socket(topic) do
-        if streamer_registry_started?(), do: Registry.unregister(@registry, topic)
-      end
+    defp do_stream_topics(topics, items) do
+      if streamer_registry_started?(), do: stream_topics(topics, items)
+    end
 
-      defp do_stream_topics(topics, items) do
-        if streamer_registry_started?(), do: stream_topics(topics, items)
-      end
-
-      defp do_close_streams_by_oauth_token(oauth_token) do
-        if streamer_registry_started?(), do: close_streams(oauth_token)
-      end
-
-    @mix_env == :benchmark ->
-      defp do_add_socket(topic, _oauth_token), do: {:ok, topic}
-      defp do_remove_socket(_topic), do: :ok
-      defp do_stream_topics(_topics, _items), do: :ok
-      defp do_close_streams_by_oauth_token(_oauth_token), do: :ok
-
-    true ->
-      defp do_add_socket(topic, oauth_token) do
-        if streamer_registry_started?(), do: register_socket(topic, oauth_token)
-        {:ok, topic}
-      end
-
-      defp do_remove_socket(topic) do
-        if streamer_registry_started?(), do: Registry.unregister(@registry, topic)
-      end
-
-      defp do_stream_topics(topics, items) do
-        if streamer_registry_started?(), do: stream_topics(topics, items)
-      end
-
-      defp do_close_streams_by_oauth_token(oauth_token) do
-        if streamer_registry_started?(), do: close_streams(oauth_token)
-      end
+    defp do_close_streams_by_oauth_token(oauth_token) do
+      if streamer_registry_started?(), do: close_streams(oauth_token)
+    end
   end
 
   # Streaming depends on whether the registry has been started.
@@ -750,11 +879,20 @@ defmodule Pleroma.Web.Streamer do
   # disable the registry in Pleroma.Application config while still allowing
   # individual tests to start the registry and exercise streaming behavior.
   def should_env_send? do
-    if Application.get_env(:pleroma, Pleroma.Application, [])
-       |> Keyword.get(:streamer_registry, false) do
+    application_config = Application.get_env(:pleroma, Pleroma.Application, [])
+
+    if Keyword.get(application_config, :streamer_registry, false) do
       true
     else
       streamer_registry_started?()
     end
   end
+
+  defp anonymous_status(list, item, topic) do
+    if Enum.any?(list, fn {_pid, auth?} -> !auth? end) do
+      StreamerView.render("update.json", item, topic)
+    end
+  end
 end
+
+# End of streamer.ex

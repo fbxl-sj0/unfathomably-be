@@ -1,6 +1,9 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: list.ex
+# Purpose: Own list metadata and serialized membership changes.
+# Membership transactions do not publish activities or manage HTTP authorization.
 
 defmodule Pleroma.List do
   use Ecto.Schema
@@ -170,17 +173,56 @@ defmodule Pleroma.List do
     end)
   end
 
-  def follow(%Pleroma.List{id: id}, %User{} = followed) do
-    list = Repo.get(Pleroma.List, id)
-    %{following: following} = list
-    update_follows(list, %{following: Enum.uniq([followed.follower_address | following])})
+  def follow(%Pleroma.List{} = list, %User{} = followed) do
+    follow_many(list, [followed])
   end
 
-  def unfollow(%Pleroma.List{id: id}, %User{} = unfollowed) do
-    list = Repo.get(Pleroma.List, id)
-    %{following: following} = list
-    update_follows(list, %{following: List.delete(following, unfollowed.follower_address)})
+  def unfollow(%Pleroma.List{} = list, %User{} = unfollowed) do
+    unfollow_many(list, [unfollowed])
   end
+
+  def follow_many(%Pleroma.List{} = list, users) when is_list(users) do
+    change_memberships(list, users, :add)
+  end
+
+  def unfollow_many(%Pleroma.List{} = list, users) when is_list(users) do
+    change_memberships(list, users, :remove)
+  end
+
+  defp change_memberships(list, users, operation) do
+    if Enum.all?(users, &valid_member?/1) do
+      addresses = Enum.map(users, & &1.follower_address)
+
+      # Reload under the row lock, not before acquiring it. Otherwise concurrent
+      # requests can each replace the array with a snapshot missing the other's
+      # changes. One batch commits once; callers never observe a partial batch.
+      Repo.transaction(fn ->
+        current =
+          __MODULE__
+          |> where([l], l.id == ^list.id and l.user_id == ^list.user_id)
+          |> lock("FOR UPDATE")
+          |> Repo.one()
+
+        if is_nil(current), do: Repo.rollback(:not_found)
+
+        following =
+          case operation do
+            :add -> Enum.uniq(Enum.reverse(addresses) ++ current.following)
+            :remove -> Enum.reject(current.following, &(&1 in addresses))
+          end
+
+        case update_follows(current, %{following: following}) do
+          {:ok, updated} -> updated
+          {:error, changeset} -> Repo.rollback(changeset)
+        end
+      end)
+    else
+      {:error, "Invalid list member"}
+    end
+  end
+
+  defp valid_member?(%User{follower_address: address}), do: is_binary(address) and address != ""
+  defp valid_member?(_), do: false
 
   def delete(%Pleroma.List{} = list) do
     Repo.delete(list)
@@ -217,3 +259,5 @@ defmodule Pleroma.List do
     |> Enum.uniq()
   end
 end
+
+# end of list.ex

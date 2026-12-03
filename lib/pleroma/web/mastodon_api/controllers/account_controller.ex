@@ -1,3 +1,9 @@
+# Project: Unfathomably Mastodon API
+# File: account_controller.ex
+# Purpose: Serve authorized account operations and profile queries.
+# Responsibilities: Account routing, scoped actions, and client responses.
+# This file does not implement federation transport or proof cryptography.
+#
 # Pleroma: A lightweight social networking server
 # Copyright Ã‚Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -14,6 +20,7 @@ defmodule Pleroma.Web.MastodonAPI.AccountController do
   alias Pleroma.Web.ActivityPub.ActivityPub
   alias Pleroma.Web.ActivityPub.ActorExtensions
   alias Pleroma.Web.ActivityPub.Builder
+  alias Pleroma.Web.ActivityPub.IdentityProof
   alias Pleroma.Web.ActivityPub.Pipeline
   alias Pleroma.Web.CommonAPI
   alias Pleroma.Web.ControllerHelper
@@ -22,6 +29,7 @@ defmodule Pleroma.Web.MastodonAPI.AccountController do
   alias Pleroma.Web.MastodonAPI.MastodonAPI
   alias Pleroma.Web.MastodonAPI.StatusView
   alias Pleroma.Web.OAuth.OAuthController
+  alias Pleroma.Web.OAuth.Token
   alias Pleroma.Web.Plugs.OAuthScopesPlug
   alias Pleroma.Web.Plugs.RateLimiter
   alias Pleroma.Web.TwitterAPI.TwitterAPI
@@ -48,7 +56,12 @@ defmodule Pleroma.Web.MastodonAPI.AccountController do
   plug(
     OAuthScopesPlug,
     %{scopes: ["read:accounts"]}
-    when action in [:verify_credentials, :own_endorsements, :identity_proofs]
+    when action in [:own_endorsements, :identity_proofs]
+  )
+
+  plug(
+    OAuthScopesPlug,
+    %{scopes: ["read:accounts", "profile"]} when action == :verify_credentials
   )
 
   plug(
@@ -163,7 +176,21 @@ defmodule Pleroma.Web.MastodonAPI.AccountController do
   end
 
   @doc "GET /api/v1/accounts/verify_credentials"
-  def verify_credentials(%{assigns: %{user: user}} = conn, _) do
+  def verify_credentials(
+        %{assigns: %{user: user, token: %Token{scopes: scopes}}} = conn,
+        _
+      ) do
+    if OAuthScopesPlug.filter_descendants(["read:accounts"], scopes) == [] do
+      # A profile-only token identifies its owner without exposing owner-only fields.
+      render(conn, "show.json", user: user, skip_visibility_check: true)
+    else
+      render_own_account(conn, user)
+    end
+  end
+
+  def verify_credentials(%{assigns: %{user: user}} = conn, _), do: render_own_account(conn, user)
+
+  defp render_own_account(conn, user) do
     render(conn, "show.json",
       user: user,
       for: user,
@@ -247,50 +274,70 @@ defmodule Pleroma.Web.MastodonAPI.AccountController do
     # data for our update activity. We feed this and the changeset as meta
     # inforation into the pipeline, where they will be properly updated and
     # federated.
-    with changeset <- User.update_changeset(user, user_params),
-         {:ok, unpersisted_user} <- Ecto.Changeset.apply_action(changeset, :update),
-         updated_object <-
-           Pleroma.Web.ActivityPub.UserView.render("user.json", user: unpersisted_user)
-           |> Map.delete("@context"),
-         {:ok, update_data, []} <- Builder.update(user, updated_object),
-         {:ok, _update, _} <-
-           Pipeline.common_pipeline(update_data,
-             local: true,
-             user_update_changeset: changeset,
-             do_not_federate: true
-           ) do
-      Pleroma.Workers.ProfileUpdateWorker.enqueue(user.id)
+    Pleroma.User.PostingDefaults.run(user, params, user_params, fn user, user_params ->
+      response =
+        with changeset <- User.update_changeset(user, user_params),
+             {:ok, unpersisted_user} <- Ecto.Changeset.apply_action(changeset, :update),
+             updated_object <-
+               Pleroma.Web.ActivityPub.UserView.render("user.json", user: unpersisted_user)
+               |> Map.delete("@context"),
+             {:ok, update_data, []} <- Builder.update(user, updated_object),
+             {:ok, _update, _} <-
+               Pipeline.common_pipeline(update_data,
+                 local: true,
+                 user_update_changeset: changeset,
+                 do_not_federate: true
+               ) do
+          # Posting defaults and application settings are private. Publishing
+          # an identical actor merely to save them creates needless fanout.
+          if Enum.any?(
+               Map.keys(changeset.changes),
+               &(&1 not in [:default_scope, :pleroma_settings_store])
+             ) do
+            Pleroma.Workers.ProfileUpdateWorker.enqueue(user.id)
+          end
 
-      render(conn, "show.json",
-        user: unpersisted_user,
-        for: unpersisted_user,
-        with_pleroma_settings: true
-      )
-    else
-      {:error, %Ecto.Changeset{errors: [avatar: {"file is too large", _}]}} ->
-        render_error(conn, :request_entity_too_large, "File is too large")
+          render(conn, "show.json",
+            user: unpersisted_user,
+            for: unpersisted_user,
+            with_pleroma_settings: true
+          )
+        else
+          {:error, %Ecto.Changeset{errors: [{field, {"file is not an image", _}} | _]}}
+          when field in [:avatar, :banner, :background] ->
+            render_error(conn, :bad_request, "Profile artwork must be an image")
 
-      {:error, %Ecto.Changeset{errors: [banner: {"file is too large", _}]}} ->
-        render_error(conn, :request_entity_too_large, "File is too large")
+          {:error, %Ecto.Changeset{errors: [avatar: {"file is too large", _}]}} ->
+            render_error(conn, :request_entity_too_large, "File is too large")
 
-      {:error, %Ecto.Changeset{errors: [background: {"file is too large", _}]}} ->
-        render_error(conn, :request_entity_too_large, "File is too large")
+          {:error, %Ecto.Changeset{errors: [banner: {"file is too large", _}]}} ->
+            render_error(conn, :request_entity_too_large, "File is too large")
 
-      {:error, %Ecto.Changeset{errors: [{:bio, {_, _}} | _]}} ->
-        render_error(conn, :request_entity_too_large, "Bio is too long")
+          {:error, %Ecto.Changeset{errors: [background: {"file is too large", _}]}} ->
+            render_error(conn, :request_entity_too_large, "File is too large")
 
-      {:error, %Ecto.Changeset{errors: [{:name, {_, _}} | _]}} ->
-        render_error(conn, :request_entity_too_large, "Name is too long")
+          {:error, %Ecto.Changeset{errors: [{:bio, {_, _}} | _]}} ->
+            render_error(conn, :request_entity_too_large, "Bio is too long")
 
-      {:error, %Ecto.Changeset{errors: [{:fields, {"invalid", _}} | _]}} ->
-        render_error(conn, :request_entity_too_large, "One or more field entries are too long")
+          {:error, %Ecto.Changeset{errors: [{:name, {_, _}} | _]}} ->
+            render_error(conn, :request_entity_too_large, "Name is too long")
 
-      {:error, %Ecto.Changeset{errors: [{:fields, {_, _}} | _]}} ->
-        render_error(conn, :request_entity_too_large, "Too many field entries")
+          {:error, %Ecto.Changeset{errors: [{:fields, {"invalid", _}} | _]}} ->
+            render_error(
+              conn,
+              :request_entity_too_large,
+              "One or more field entries are too long"
+            )
 
-      _e ->
-        render_error(conn, :forbidden, "Invalid request")
-    end
+          {:error, %Ecto.Changeset{errors: [{:fields, {_, _}} | _]}} ->
+            render_error(conn, :request_entity_too_large, "Too many field entries")
+
+          _e ->
+            render_error(conn, :forbidden, "Invalid request")
+        end
+
+      if response.status < 400, do: {:ok, response}, else: {:error, response}
+    end)
   end
 
   defp normalize_fields_attributes(fields) do
@@ -338,6 +385,7 @@ defmodule Pleroma.Web.MastodonAPI.AccountController do
         params
         |> Map.delete(:tagged)
         |> Map.put(:tag, params[:tagged])
+        |> maybe_exclude_direct_visibility()
         |> Map.put(:restrict_unauthenticated, true)
         |> maybe_put_native_family()
         |> maybe_put_unauthenticated_web_visibility(user, reading_user)
@@ -361,6 +409,19 @@ defmodule Pleroma.Web.MastodonAPI.AccountController do
       error -> user_visibility_error(conn, error)
     end
   end
+
+  defp maybe_exclude_direct_visibility(%{exclude_direct: true} = params) do
+    excluded_visibilities =
+      params
+      |> Map.get(:exclude_visibilities, [])
+      |> List.wrap()
+
+    params
+    |> Map.put(:exclude_visibilities, Enum.uniq(["direct" | excluded_visibilities]))
+    |> Map.delete(:exclude_direct)
+  end
+
+  defp maybe_exclude_direct_visibility(params), do: Map.delete(params, :exclude_direct)
 
   @native_families ~w[
     audio video longform photo books bookmarks groups events development
@@ -759,8 +820,10 @@ defmodule Pleroma.Web.MastodonAPI.AccountController do
     User.get_familiar_followers(user, current_user)
   end
 
-  @doc "GET /api/v1/identity_proofs"
+  @doc "GET /api/v1/accounts/:id/identity_proofs"
   def identity_proofs(%{assigns: %{account: account}} = conn, _params) do
-    json(conn, account.identity_proofs || [])
+    json(conn, IdentityProof.current(account.identity_proofs))
   end
 end
+
+# end of account_controller.ex

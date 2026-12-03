@@ -93,4 +93,20 @@ defmodule Pleroma.Web.Plugs.EnsurePrivilegedPlugTest do
 
     assert conn.status == 403
   end
+
+  test "denies inactive staff despite configured privileges" do
+    clear_config([:instance, :admin_privileges], [:cofe])
+    clear_config([:instance, :moderator_privileges], [:cofe])
+
+    for role <- [:is_admin, :is_moderator] do
+      user = insert(:user, [{role, true}, {:is_active, false}])
+
+      conn =
+        build_conn()
+        |> assign(:user, user)
+        |> EnsurePrivilegedPlug.call(:cofe)
+
+      assert conn.status == 403
+    end
+  end
 end

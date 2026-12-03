@@ -26,6 +26,7 @@ defmodule Pleroma.Web.ActivityPub.AudioObjectDiscovery do
   alias Pleroma.Config
   alias Pleroma.Object
   alias Pleroma.Repo
+  alias Pleroma.Web.ActivityPub.AudioSources
 
   @public "https://www.w3.org/ns/activitystreams#Public"
   @default_limit 12
@@ -90,10 +91,11 @@ defmodule Pleroma.Web.ActivityPub.AudioObjectDiscovery do
             object.data,
             activity.data
           ),
-        where: fragment("unfathomably_native_discoverable(?)", object.data),
-        where: fragment("unfathomably_native_feed_eligible(?)", object.data),
-        where: fragment("unfathomably_native_family(?) = 'audio'", object.data),
+        where: fragment("unfathomably_native_discoverable_v2(?)", object.data),
+        where: fragment("unfathomably_native_feed_eligible_v2(?)", object.data),
+        where: fragment("unfathomably_native_family_v2(?) = 'audio'", object.data),
         where: activity.local == false,
+        where: ^public_recipient in activity.recipients,
         where: fragment("?->>'type' = 'Create'", activity.data),
         where: fragment("?->>'type' = 'Audio'", object.data),
         where:
@@ -138,27 +140,21 @@ defmodule Pleroma.Web.ActivityPub.AudioObjectDiscovery do
   end
 
   defp normalize_result({activity, object}) do
-    data = object.data || %{}
-    track = if is_map(data["track"]), do: data["track"], else: %{}
-
-    album =
-      if is_map(data["album"]) do
-        data["album"]
-      else
-        if is_map(track["album"]), do: track["album"], else: %{}
-      end
-
-    artist_credit =
-      data["artist_credit"] || track["artist_credit"] || data["artist"] || track["artist"]
+    {data, track, album, artist_credit} = audio_result_metadata(object.data)
 
     title = first_present(data, ["name", "title"]) || title_from_content(data["content"])
     activitypub_url = reference_url(data["id"])
     source_url = reference_url(data["url"]) || activitypub_url
     actor_url = reference_url(data["attributedTo"]) || reference_url(activity.data["actor"])
 
-    audio_reference =
-      first_audio_reference(data["attachment"]) ||
-        first_audio_reference(data["url"])
+    audio_reference = audio_duration_reference(data)
+
+    media_sources =
+      (List.wrap(data["attachment"]) ++ List.wrap(data["url"]))
+      |> AudioSources.from_references()
+      |> AudioSources.for_browser()
+
+    primary_source = List.first(media_sources) || %{}
 
     if title && activitypub_url && source_url do
       %{
@@ -184,8 +180,9 @@ defmodule Pleroma.Web.ActivityPub.AudioObjectDiscovery do
           data
           |> image_url(track, album, artist_credit)
           |> Pleroma.Web.MediaProxy.browser_url(),
-        "media_url" => reference_url(audio_reference),
-        "media_type" => attachment_media_type(audio_reference),
+        "media_url" => primary_source["url"],
+        "media_type" => primary_source["media_type"],
+        "media_sources" => media_sources,
         "duration" => duration_value(data, audio_reference),
         "licence" => licence_label(data["license"] || data["licence"]),
         "tags" => audio_tags(data, track, album),
@@ -199,6 +196,27 @@ defmodule Pleroma.Web.ActivityPub.AudioObjectDiscovery do
   end
 
   defp normalize_result(_), do: nil
+
+  defp audio_result_metadata(data) do
+    data = data || %{}
+    track = if is_map(data["track"]), do: data["track"], else: %{}
+
+    album =
+      if is_map(data["album"]) do
+        data["album"]
+      else
+        if is_map(track["album"]), do: track["album"], else: %{}
+      end
+
+    artist_credit =
+      data["artist_credit"] || track["artist_credit"] || data["artist"] || track["artist"]
+
+    {data, track, album, artist_credit}
+  end
+
+  defp audio_duration_reference(data) do
+    first_audio_reference(data["attachment"]) || first_audio_reference(data["url"])
+  end
 
   defp first_audio_reference(references) do
     references
@@ -214,11 +232,6 @@ defmodule Pleroma.Web.ActivityPub.AudioObjectDiscovery do
         false
     end)
   end
-
-  defp attachment_media_type(%{"mediaType" => media_type}) when is_binary(media_type),
-    do: media_type
-
-  defp attachment_media_type(_), do: nil
 
   defp duration_value(data, attachment) do
     value =

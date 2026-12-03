@@ -53,26 +53,59 @@ defmodule Pleroma.Web.Plugs.Cache do
 
   @impl true
   def call(%{method: "GET"} = conn, opts) do
-    key = cache_key(conn, opts)
+    if private_request?(conn) or conn.assigns[:skip_cache] do
+      no_store(conn, opts)
+    else
+      key = cache_key(conn, opts)
 
-    case @cachex.get(:web_resp_cache, key) do
-      {:ok, nil} ->
-        cache_resp(conn, opts)
+      case @cachex.get(:web_resp_cache, key) do
+        {:ok, nil} ->
+          cache_resp(conn, opts)
 
-      {:ok, {content_type, body, tracking_fun_data}} ->
-        conn = opts.tracking_fun.(conn, tracking_fun_data)
+        {:ok, {content_type, body, tracking_fun_data}} ->
+          conn = opts.tracking_fun.(conn, tracking_fun_data)
 
-        send_cached(conn, {content_type, body})
+          send_cached(conn, {content_type, body})
 
-      {:ok, record} ->
-        send_cached(conn, record)
+        {:ok, record} ->
+          send_cached(conn, record)
 
-      {atom, message} when atom in [:ignore, :error] ->
-        render_error(conn, message)
+        {atom, message} when atom in [:ignore, :error] ->
+          render_error(conn, message)
+      end
     end
   end
 
   def call(conn, _), do: conn
+
+  # A URL alone cannot distinguish anonymous, signed, and OAuth-authorized
+  # ActivityPub fetches. Never share a response across those readers.
+  defp private_request?(conn) do
+    not is_nil(conn.assigns[:user]) or
+      Enum.any?(["authorization", "cookie", "signature", "signature-input"], fn header ->
+        get_req_header(conn, header) != []
+      end)
+  end
+
+  defp no_store(conn, opts) do
+    conn
+    |> no_store()
+    |> Plug.Conn.register_before_send(fn conn ->
+      case opts[:tracking_fun] do
+        fun when is_function(fun, 2) and conn.status == 200 ->
+          fun.(conn, Map.get(conn.assigns, :tracking_fun_data))
+
+        _ ->
+          conn
+      end
+    end)
+  end
+
+  defp no_store(conn) do
+    register_before_send(conn, fn conn ->
+      put_resp_header(conn, "cache-control", "private, no-store")
+    end)
+  end
 
   # full path including query params
   defp cache_key(conn, %{query_params: true}), do: current_path(conn)
@@ -97,7 +130,8 @@ defmodule Pleroma.Web.Plugs.Cache do
         key = cache_key(conn, opts)
         content_type = content_type(conn)
 
-        should_cache = not Map.get(conn.assigns, :skip_cache, false)
+        should_cache =
+          not Map.get(conn.assigns, :skip_cache, false) and not private_request?(conn)
 
         conn =
           unless opts[:tracking_fun] do
@@ -119,6 +153,13 @@ defmodule Pleroma.Web.Plugs.Cache do
             end
 
             opts.tracking_fun.(conn, tracking_fun_data)
+          end
+
+        conn =
+          if should_cache do
+            conn
+          else
+            put_resp_header(conn, "cache-control", "private, no-store")
           end
 
         put_resp_header(conn, "x-cache", "MISS from Pleroma")

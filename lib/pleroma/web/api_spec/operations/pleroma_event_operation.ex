@@ -1,6 +1,7 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: pleroma_event_operation.ex. Describe native event operations and venue errors. Does not own event authorization or persistence.
 
 defmodule Pleroma.Web.ApiSpec.PleromaEventOperation do
   alias OpenApiSpex.Operation
@@ -30,7 +31,8 @@ defmodule Pleroma.Web.ApiSpec.PleromaEventOperation do
       requestBody: request_body("Parameters", create_request(), required: true),
       responses: %{
         200 => event_response(),
-        422 => Operation.response("Bad Request", "application/json", ApiError)
+        422 => Operation.response("Bad Request", "application/json", ApiError),
+        503 => Operation.response("Location provider unavailable", "application/json", ApiError)
       }
     }
   end
@@ -39,15 +41,19 @@ defmodule Pleroma.Web.ApiSpec.PleromaEventOperation do
     %Operation{
       tags: ["Event actions"],
       summary: "Update event",
-      description: "Change the content of an event",
+      description: "Change only the supplied event fields. Omitted fields are preserved.",
       operationId: "PleromaAPI.EventController.update",
       security: [%{"oAuth" => ["write"]}],
       parameters: [id_param()],
       requestBody: request_body("Parameters", update_request(), required: true),
       responses: %{
         200 => event_response(),
+        400 => Operation.response("Invalid request shape or value", "application/json", ApiError),
         403 => Operation.response("Forbidden", "application/json", ApiError),
-        404 => Operation.response("Not Found", "application/json", ApiError)
+        404 => Operation.response("Not Found", "application/json", ApiError),
+        422 =>
+          Operation.response("Invalid event changes or location", "application/json", ApiError),
+        503 => Operation.response("Location provider unavailable", "application/json", ApiError)
       }
     }
   end
@@ -241,6 +247,11 @@ defmodule Pleroma.Web.ApiSpec.PleromaEventOperation do
           format: :"date-time",
           description: "Start time."
         },
+        timezone: %Schema{
+          type: :string,
+          maxLength: 100,
+          description: "IANA timezone used for the event schedule."
+        },
         end_time: %Schema{
           type: :string,
           format: :"date-time",
@@ -278,6 +289,7 @@ defmodule Pleroma.Web.ApiSpec.PleromaEventOperation do
   defp update_request do
     %Schema{
       title: "EventUpdateRequest",
+      description: "Partial update. Null clears status, banner, end time or location.",
       type: :object,
       properties: %{
         name: %Schema{
@@ -299,10 +311,30 @@ defmodule Pleroma.Web.ApiSpec.PleromaEventOperation do
           format: :"date-time",
           description: "Start time."
         },
+        timezone: %Schema{
+          type: :string,
+          maxLength: 100,
+          description: "IANA timezone used for the event schedule."
+        },
         end_time: %Schema{
+          nullable: true,
           type: :string,
           format: :"date-time",
           description: "End time."
+        },
+        join_mode: %Schema{
+          type: :string,
+          enum: ["free", "restricted"],
+          description: "Whether attendance requires approval."
+        },
+        language: %Schema{
+          type: :string,
+          nullable: true,
+          description: "Language of the event description."
+        },
+        content_type: %Schema{
+          type: :string,
+          description: "Format of a supplied description."
         },
         location_id: %Schema{
           type: :string,
@@ -350,3 +382,5 @@ defmodule Pleroma.Web.ApiSpec.PleromaEventOperation do
     }
   end
 end
+
+# end of pleroma_event_operation.ex

@@ -106,6 +106,27 @@ defmodule Pleroma.Web.ActivityPub.VisibilityTest do
     assert Visibility.get_visibility(object) == "direct"
   end
 
+  test "a public envelope does not expose its restricted loaded object", %{
+    public: public,
+    private: private,
+    user: author,
+    following: follower,
+    unrelated: unrelated
+  } do
+    activity = %Activity{
+      actor: unrelated.ap_id,
+      data: %{"actor" => unrelated.ap_id, "to" => public.data["to"]},
+      object: Object.normalize(private)
+    }
+
+    refute Visibility.visible_for_user?(activity, unrelated)
+    refute Visibility.visible_for_user?(activity, unrelated, [])
+    assert Visibility.visible_for_user?(activity, follower)
+    assert Visibility.visible_for_user?(activity, follower, [author.ap_id])
+
+    assert Visibility.visible_for_user?(%{activity | object: Object.normalize(public)}, unrelated)
+  end
+
   test "is_list?", %{
     public: public,
     private: private,

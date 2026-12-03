@@ -2,6 +2,10 @@
 # Copyright (c) 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: pack.ex
+# Purpose: Manage emoji pack files, metadata and validated remote downloads.
+# Owns the pack API and archives, not federation admission or HA replication.
+
 defmodule Pleroma.Emoji.Pack do
   @derive {Jason.Encoder, only: [:files, :pack, :files_count]}
   defstruct files: %{},
@@ -24,11 +28,12 @@ defmodule Pleroma.Emoji.Pack do
 
   alias Pleroma.Emoji
   alias Pleroma.Emoji.Pack
+  alias Pleroma.Emoji.Pack.Transaction
   alias Pleroma.SafeZip
   alias Pleroma.Utils
 
   @spec create(String.t()) :: {:ok, t()} | {:error, File.posix()} | {:error, :empty_values}
-  def create(name) do
+  defp do_create(name) do
     with :ok <- validate_not_empty([name]),
          dir <- path_join_name_safe(emoji_path(), name),
          :ok <- File.mkdir(dir) do
@@ -45,11 +50,15 @@ defmodule Pleroma.Emoji.Pack do
   end
 
   @spec show(keyword()) :: {:ok, t()} | {:error, atom()}
-  def show(opts) do
+  defp do_show(opts) do
     name = opts[:name]
 
     with :ok <- validate_not_empty([name]),
          {:ok, pack} <- load_pack(name) do
+      # Download metadata belongs to the complete inventory. Computing it from
+      # a paginated projection would cache a truncated shared archive.
+      pack = validate_pack(pack)
+
       shortcodes =
         pack.files
         |> Map.keys()
@@ -58,13 +67,13 @@ defmodule Pleroma.Emoji.Pack do
 
       pack = Map.put(pack, :files, Map.take(pack.files, shortcodes))
 
-      {:ok, validate_pack(pack)}
+      {:ok, pack}
     end
   end
 
   @spec delete(String.t()) ::
           {:ok, [binary()]} | {:error, File.posix(), binary()} | {:error, :empty_values}
-  def delete(name) do
+  defp do_delete(name) do
     with :ok <- validate_not_empty([name]),
          pack_path <- path_join_name_safe(emoji_path(), name) do
       File.rm_rf(pack_path)
@@ -74,7 +83,12 @@ defmodule Pleroma.Emoji.Pack do
   @spec add_file(t(), String.t(), Path.t(), Plug.Upload.t()) ::
           {:ok, t()}
           | {:error, File.posix() | atom()}
-  def add_file(%Pack{} = pack, _, _, %Plug.Upload{content_type: "application/zip"} = file) do
+  defp do_locked_add_file(
+         %Pack{} = pack,
+         _,
+         _,
+         %Plug.Upload{content_type: "application/zip"} = file
+       ) do
     with {:ok, zip_files} <- SafeZip.list_dir_file(file.path),
          [_ | _] = emojies <- map_zip_emojies(zip_files),
          {:ok, tmp_dir} <- Utils.tmp_dir("emoji") do
@@ -100,8 +114,6 @@ defmodule Pleroma.Emoji.Pack do
             {item, updated_pack}
           end)
 
-        Emoji.reload()
-
         {:ok, updated_pack}
       after
         File.rm_rf(tmp_dir)
@@ -115,11 +127,10 @@ defmodule Pleroma.Emoji.Pack do
     end
   end
 
-  def add_file(%Pack{} = pack, shortcode, filename, %Plug.Upload{} = file) do
+  defp do_locked_add_file(%Pack{} = pack, shortcode, filename, %Plug.Upload{} = file) do
     with :ok <- validate_not_empty([shortcode, filename]),
          :ok <- validate_emoji_not_exists(shortcode),
          {:ok, updated_pack} <- do_add_file(pack, shortcode, filename, file) do
-      Emoji.reload()
       {:ok, updated_pack}
     end
   end
@@ -134,18 +145,17 @@ defmodule Pleroma.Emoji.Pack do
 
   @spec delete_file(t(), String.t()) ::
           {:ok, t()} | {:error, File.posix() | atom()}
-  def delete_file(%Pack{} = pack, shortcode) do
+  defp do_locked_delete_file(%Pack{} = pack, shortcode) do
     with :ok <- validate_not_empty([shortcode]),
          :ok <- remove_file(pack, shortcode),
          {:ok, updated_pack} <- pack |> delete_emoji(shortcode) |> save_pack() do
-      Emoji.reload()
       {:ok, updated_pack}
     end
   end
 
   @spec update_file(t(), String.t(), String.t(), String.t(), boolean()) ::
           {:ok, t()} | {:error, File.posix() | atom()}
-  def update_file(%Pack{} = pack, shortcode, new_shortcode, new_filename, force) do
+  defp do_locked_update_file(%Pack{} = pack, shortcode, new_shortcode, new_filename, force) do
     with :ok <- validate_not_empty([shortcode, new_shortcode, new_filename]),
          {:ok, filename} <- get_filename(pack, shortcode),
          :ok <- validate_emoji_not_exists(new_shortcode, force),
@@ -155,19 +165,19 @@ defmodule Pleroma.Emoji.Pack do
            |> delete_emoji(shortcode)
            |> put_emoji(new_shortcode, new_filename)
            |> save_pack() do
-      Emoji.reload()
       {:ok, updated_pack}
     end
   end
 
   @spec import_from_filesystem() :: {:ok, [String.t()]} | {:error, File.posix() | atom()}
-  def import_from_filesystem do
+  defp do_import_from_filesystem do
     emoji_path = emoji_path()
 
     with {:ok, %{access: :read_write}} <- File.stat(emoji_path),
          {:ok, results} <- File.ls(emoji_path) do
       names =
         results
+        |> Enum.reject(&Transaction.reserved?/1)
         |> Enum.map(&Path.join(emoji_path, &1))
         |> Enum.reject(fn path ->
           File.dir?(path) and File.exists?(Path.join(path, "pack.json"))
@@ -184,19 +194,24 @@ defmodule Pleroma.Emoji.Pack do
 
   @spec list_remote(keyword()) :: {:ok, map()} | {:error, atom()}
   def list_remote(opts) do
-    uri = opts[:url] |> String.trim() |> URI.parse()
-
-    with :ok <- validate_shareable_packs_available(uri) do
-      uri
-      |> URI.merge(
-        "/api/v1/pleroma/emoji/packs?page=#{opts[:page]}&page_size=#{opts[:page_size]}"
-      )
-      |> http_get()
+    with {:ok, uri} <- remote_uri(opts[:url]),
+         :ok <- validate_shareable_packs_available(uri),
+         {:ok, packs} when is_map(packs) <-
+           uri
+           |> remote_endpoint("/api/v1/pleroma/emoji/packs",
+             page: opts[:page],
+             page_size: opts[:page_size]
+           )
+           |> http_get() do
+      {:ok, packs}
+    else
+      {:error, _reason} = error -> error
+      _other -> {:error, :invalid_remote_response}
     end
   end
 
   @spec list_local(keyword()) :: {:ok, map(), non_neg_integer()}
-  def list_local(opts) do
+  defp do_list_local(opts) do
     with {:ok, results} <- list_packs_dir() do
       all_packs =
         results
@@ -218,7 +233,7 @@ defmodule Pleroma.Emoji.Pack do
   end
 
   @spec get_archive(String.t()) :: {:ok, binary()} | {:error, atom()}
-  def get_archive(name) do
+  defp do_get_archive(name) do
     with {:ok, pack} <- load_pack(name),
          :ok <- validate_downloadable(pack) do
       {:ok, fetch_archive(pack)}
@@ -226,23 +241,28 @@ defmodule Pleroma.Emoji.Pack do
   end
 
   def download_zip(name, opts \\ %{}) do
-    with :ok <- validate_not_empty([name]),
+    with :ok <- validate_pack_name(name),
          :ok <- validate_new_pack(name),
-         {:ok, archive_data} <- fetch_archive_data(opts),
-         pack_path <- path_join_name_safe(emoji_path(), name),
-         :ok <- create_pack_dir(pack_path),
-         :ok <- safe_unzip(archive_data, pack_path) do
-      ensure_pack_json(pack_path, archive_data, opts)
+         {:ok, archive} <- fetch_archive_data(opts),
+         :ok <-
+           Transaction.install(emoji_path(), name, :create, fn stage ->
+             with :ok <- safe_unzip(archive, stage),
+                  :ok <- ensure_pack_json(stage, archive, opts),
+                  {:ok, bytes} <- File.read(Path.join(stage, "pack.json")),
+                  {:ok, manifest} <- Jason.decode(bytes) do
+               {:ok, manifest}
+             else
+               {:error, {:file_error, _}} = error -> error
+               _ -> {:error, :invalid_archive}
+             end
+           end) do
+      :ok
     else
-      {:error, :empty_values} -> {:error, "Pack name cannot be empty"}
-      {:error, reason} when is_binary(reason) -> {:error, reason}
-    end
-  end
-
-  defp create_pack_dir(pack_path) do
-    case File.mkdir_p(pack_path) do
-      :ok -> :ok
-      {:error, _} -> {:error, "Could not create the pack directory"}
+      {:error, :invalid_pack_name} when name in [nil, ""] -> {:error, "Pack name cannot be empty"}
+      {:error, :invalid_pack_name} -> {:error, "Pack name must be a single directory name"}
+      {:error, :pack_exists} -> {:error, "Could not create the pack directory"}
+      {:error, :invalid_archive} -> {:error, "Could not unzip pack"}
+      {:error, _} = error -> error
     end
   end
 
@@ -265,13 +285,16 @@ defmodule Pleroma.Emoji.Pack do
   end
 
   defp fetch_archive_data(%{url: url}) do
-    case Pleroma.HTTP.get(url) do
-      {:ok, %{status: 200, body: data}} -> {:ok, data}
+    with {:ok, uri} <- remote_uri(url),
+         {:ok, %{status: 200, body: data}} when is_binary(data) <-
+           Pleroma.HTTP.get(to_string(uri)) do
+      {:ok, data}
+    else
       _ -> {:error, "Could not download pack"}
     end
   end
 
-  defp fetch_archive_data(%{file: %Plug.Upload{path: path}}) do
+  defp fetch_archive_data(%{file: %Plug.Upload{path: path}}) when is_binary(path) do
     case File.read(path) do
       {:ok, data} -> {:ok, data}
       _ -> {:error, "Could not read the uploaded pack file"}
@@ -285,11 +308,9 @@ defmodule Pleroma.Emoji.Pack do
   defp ensure_pack_json(pack_path, archive_data, opts) do
     pack_json_path = Path.join(pack_path, "pack.json")
 
-    if not File.exists?(pack_json_path) do
-      create_pack_json(pack_path, pack_json_path, archive_data, opts)
-    end
-
-    :ok
+    if File.exists?(pack_json_path),
+      do: :ok,
+      else: create_pack_json(pack_path, pack_json_path, archive_data, opts)
   end
 
   defp create_pack_json(pack_path, pack_json_path, archive_data, opts) do
@@ -312,44 +333,62 @@ defmodule Pleroma.Emoji.Pack do
       files: emoji_map
     }
 
-    File.write!(pack_json_path, Jason.encode!(pack_json, pretty: true))
+    with {:ok, json} <- Jason.encode(pack_json, pretty: true),
+         do: Transaction.atomic_write(pack_json_path, json)
   end
 
-  @spec download(String.t(), String.t(), String.t()) :: {:ok, t()} | {:error, atom()}
+  @spec download(String.t(), String.t(), String.t() | nil) ::
+          {:ok, t()} | {:error, atom() | binary() | {:file_error, File.posix()}}
   def download(name, url, as) do
-    uri = url |> String.trim() |> URI.parse()
+    local_name = if is_nil(as), do: name, else: as
 
-    with :ok <- validate_shareable_packs_available(uri),
-         {:ok, %{"files_count" => files_count}} <-
-           uri |> URI.merge("/api/v1/pleroma/emoji/pack?name=#{name}&page_size=0") |> http_get(),
+    with :ok <- validate_pack_name(name),
+         :ok <- validate_pack_name(local_name),
+         {:ok, uri} <- remote_uri(url),
+         :ok <- validate_shareable_packs_available(uri),
+         {:ok, %{"files_count" => files_count}} when is_integer(files_count) and files_count >= 0 <-
+           uri
+           |> remote_endpoint("/api/v1/pleroma/emoji/pack", name: name, page_size: 0)
+           |> http_get(),
          {:ok, remote_pack} <-
            uri
-           |> URI.merge("/api/v1/pleroma/emoji/pack?name=#{name}&page_size=#{files_count}")
+           |> remote_endpoint("/api/v1/pleroma/emoji/pack", name: name, page_size: files_count)
            |> http_get(),
+         :ok <- validate_remote_pack(remote_pack),
          {:ok, %{sha: sha, url: url} = pack_info} <- fetch_pack_info(remote_pack, uri, name),
          {:ok, archive} <- download_archive(url, sha),
-         pack <- copy_as(remote_pack, as || name),
-         {:ok, _} = unzip(archive, pack_info, remote_pack, pack) do
-      # Fallback can't contain a pack.json file, since that would cause the fallback-src-sha256
-      # in it to depend on itself
-      if pack_info[:fallback] do
-        save_pack(pack)
-      else
-        {:ok, pack}
-      end
+         :ok <- validate_archive_entries(archive, pack_info, remote_pack),
+         pack <- copy_as(remote_pack, local_name),
+         :ok <-
+           Transaction.install(emoji_path(), local_name, :replace, fn stage ->
+             staged = %{pack | path: stage, pack_file: Path.join(stage, "pack.json")}
+
+             with {:ok, _} <- unzip(archive, pack_info, remote_pack, staged),
+                  :ok <- validate_archived_manifest(stage, remote_pack, pack_info[:fallback]) do
+               {:ok, %{"files" => pack.files, "pack" => pack.pack}}
+             end
+           end) do
+      Emoji.reload()
+      {:ok, pack}
+    else
+      {:error, _reason} = error -> error
+      _other -> {:error, :invalid_remote_pack}
     end
   end
 
   @spec save_metadata(map(), t()) :: {:ok, t()} | {:error, File.posix()}
-  def save_metadata(metadata, %__MODULE__{} = pack) do
-    pack
-    |> Map.put(:pack, metadata)
-    |> save_pack()
+  defp do_locked_save_metadata(metadata, %__MODULE__{} = pack) do
+    with {:ok, metadata} <- normalize_metadata(metadata) do
+      pack
+      |> Map.put(:pack, metadata)
+      |> save_pack()
+    end
   end
 
   @spec update_metadata(String.t(), map()) :: {:ok, t()} | {:error, File.posix()}
   def update_metadata(name, data) do
-    with {:ok, pack} <- load_pack(name) do
+    with {:ok, data} <- normalize_metadata(data),
+         {:ok, pack} <- load_pack(name) do
       if fallback_sha_changed?(pack, data) do
         update_sha_and_save_metadata(pack, data)
       else
@@ -359,30 +398,27 @@ defmodule Pleroma.Emoji.Pack do
   end
 
   @spec load_pack(String.t()) :: {:ok, t()} | {:error, :file.posix()}
-  def load_pack(name) do
-    name = Path.basename(name)
-    pack_file = path_join_name_safe(emoji_path(), name) |> Path.join("pack.json")
-
-    with {:ok, _} <- File.stat(pack_file),
-         {:ok, pack_data} <- File.read(pack_file) do
-      pack =
-        from_json(
-          pack_data,
-          %{
-            pack_file: pack_file,
-            path: Path.dirname(pack_file),
-            name: name
-          }
-        )
-
-      files_count =
-        pack.files
-        |> Map.keys()
-        |> length()
-
-      {:ok, Map.put(pack, :files_count, files_count)}
+  defp do_load_pack(name) when is_binary(name) do
+    with true <- String.valid?(name),
+         name <- Path.basename(name),
+         :ok <- validate_pack_name(name),
+         pack_file <- path_join_name_safe(emoji_path(), name) |> Path.join("pack.json"),
+         {:ok, _} <- File.stat(pack_file),
+         {:ok, pack_data} <- File.read(pack_file),
+         {:ok, pack} <-
+           from_json(pack_data, %{
+             pack_file: pack_file,
+             path: Path.dirname(pack_file),
+             name: name
+           }) do
+      {:ok, %{pack | files_count: map_size(pack.files)}}
+    else
+      false -> {:error, :invalid_pack_name}
+      {:error, _} = error -> error
     end
   end
+
+  defp do_load_pack(_), do: {:error, :invalid_pack_name}
 
   @spec emoji_path() :: Path.t()
   defp emoji_path do
@@ -485,7 +521,7 @@ defmodule Pleroma.Emoji.Pack do
       # if pack.json MD5 changes, the cache is not valid anymore
       %{hash: hash, pack_data: result},
       # Add a minute to cache time for every file in the pack
-      ttl: overall_ttl
+      expire: overall_ttl
     )
 
     result
@@ -493,35 +529,114 @@ defmodule Pleroma.Emoji.Pack do
 
   defp save_pack(pack) do
     with {:ok, json} <- Jason.encode(pack, pretty: true),
-         :ok <- File.write(pack.pack_file, json) do
+         :ok <- Transaction.atomic_write(pack.pack_file, json) do
       {:ok, pack}
     end
   end
 
   defp from_json(json, attrs) do
-    map = Jason.decode!(json)
-
-    pack_attrs =
-      attrs
-      |> Map.merge(%{
-        files: map["files"],
-        pack: map["pack"]
-      })
-
-    struct(__MODULE__, pack_attrs)
+    # A damaged or hand-edited manifest must not crash every catalogue request.
+    # Keep the file untouched so an operator can inspect and repair it.
+    with {:ok, map} <- Jason.decode(json),
+         :ok <- validate_remote_pack(map) do
+      pack_attrs = Map.merge(attrs, %{files: map["files"], pack: map["pack"]})
+      {:ok, struct(__MODULE__, pack_attrs)}
+    else
+      _ -> {:error, :invalid_pack}
+    end
   end
 
   defp validate_shareable_packs_available(uri) do
-    with {:ok, %{"links" => links}} <- uri |> URI.merge("/.well-known/nodeinfo") |> http_get(),
-         # Get the actual nodeinfo address and fetch it
-         {:ok, %{"metadata" => %{"features" => features}}} <-
-           links |> List.last() |> Map.get("href") |> http_get() do
+    with {:ok, %{"links" => links}} when is_list(links) <-
+           uri |> URI.merge("/.well-known/nodeinfo") |> http_get(),
+         {:ok, href} <- nodeinfo_href(links),
+         {:ok, %{"metadata" => %{"features" => features}}} when is_list(features) <-
+           http_get(href) do
       if Enum.member?(features, "shareable_emoji_packs") do
         :ok
       else
         {:error, :not_shareable}
       end
+    else
+      {:error, _reason} = error -> error
+      _other -> {:error, :invalid_remote_response}
     end
+  end
+
+  defp nodeinfo_href(links) do
+    links
+    |> Enum.reverse()
+    |> Enum.find_value({:error, :not_shareable}, fn
+      %{"href" => href} when is_binary(href) and href != "" -> {:ok, href}
+      _link -> false
+    end)
+  end
+
+  defp remote_uri(url) when is_binary(url) do
+    with true <- String.valid?(url),
+         {:ok, %URI{scheme: scheme, host: host, userinfo: userinfo} = uri} <-
+           URI.new(String.trim(url)),
+         true <- is_binary(scheme) and String.downcase(scheme) in ["http", "https"],
+         true <- is_binary(host) and host != "",
+         true <- userinfo in [nil, ""] do
+      {:ok, %{uri | scheme: String.downcase(scheme)}}
+    else
+      _other -> {:error, :invalid_url}
+    end
+  end
+
+  defp remote_uri(_url), do: {:error, :invalid_url}
+
+  defp remote_endpoint(uri, path, query) do
+    # Pack names are query values, not URI syntax. In particular, an ampersand
+    # in a valid shortcode pack name must not inject another request parameter.
+    URI.merge(uri, path <> "?" <> URI.encode_query(query))
+  end
+
+  defp validate_pack_name(name) when is_binary(name) do
+    if String.valid?(name) and String.trim(name) != "" and
+         name == Path.basename(name) and not Transaction.reserved?(name) and
+         name not in [".", ".."] and
+         not String.contains?(name, ["\\", <<0>>]) do
+      :ok
+    else
+      {:error, :invalid_pack_name}
+    end
+  end
+
+  defp validate_pack_name(_name), do: {:error, :invalid_pack_name}
+
+  defp validate_remote_pack(%{"files" => files, "pack" => metadata})
+       when is_map(files) and is_map(metadata) do
+    if Enum.all?(files, fn {shortcode, path} ->
+         is_binary(shortcode) and shortcode != "" and String.valid?(shortcode) and
+           safe_inventory_path?(path)
+       end) do
+      :ok
+    else
+      {:error, :invalid_remote_pack}
+    end
+  end
+
+  defp validate_remote_pack(_pack), do: {:error, :invalid_remote_pack}
+
+  defp safe_inventory_path?(path) when is_binary(path) do
+    String.valid?(path) and path != "" and not String.contains?(path, ["\\", <<0>>]) and
+      match?({:ok, relative} when relative != ".", Path.safe_relative(path))
+  end
+
+  defp safe_inventory_path?(_path), do: false
+
+  defp validate_archive_entries(archive, pack_info, remote_pack) do
+    paths = Map.values(remote_pack["files"])
+    paths = if pack_info[:fallback], do: paths, else: ["pack.json" | paths]
+    required = paths |> Enum.map(&to_charlist/1) |> MapSet.new()
+
+    # Verify the complete inventory before extraction; an existing local file
+    # must not disguise a missing member of the downloaded archive.
+    if SafeZip.contains_all_data?(archive, required),
+      do: :ok,
+      else: {:error, :invalid_archive}
   end
 
   defp validate_not_empty(list) do
@@ -604,8 +719,15 @@ defmodule Pleroma.Emoji.Pack do
   defp http_get(%URI{} = url), do: url |> to_string() |> http_get()
 
   defp http_get(url) do
-    with {:ok, %{body: body}} <- Pleroma.HTTP.get(url, [], pool: :default) do
-      Jason.decode(body)
+    with {:ok, uri} <- remote_uri(url),
+         {:ok, %{status: 200, body: body}} when is_binary(body) <-
+           Pleroma.HTTP.get(to_string(uri), [], pool: :default),
+         {:ok, data} <- Jason.decode(body) do
+      {:ok, data}
+    else
+      {:error, %Jason.DecodeError{}} -> {:error, :invalid_remote_response}
+      {:error, :invalid_url} -> {:error, :invalid_remote_response}
+      _other -> {:error, :download_failed}
     end
   end
 
@@ -615,7 +737,7 @@ defmodule Pleroma.Emoji.Pack do
     # with the API so it should be sufficient
     with {:create_dir, :ok} <- {:create_dir, File.mkdir_p(emoji_path)},
          {:ls, {:ok, results}} <- {:ls, File.ls(emoji_path)} do
-      {:ok, Enum.sort(results)}
+      {:ok, results |> Enum.reject(&Transaction.reserved?/1) |> Enum.sort()}
     else
       {:create_dir, {:error, e}} -> {:error, :create_dir, e}
       {:ls, {:error, e}} -> {:error, :ls, e}
@@ -627,22 +749,34 @@ defmodule Pleroma.Emoji.Pack do
   end
 
   defp copy_as(remote_pack, local_name) do
-    path = Path.join(emoji_path(), local_name)
+    path = path_join_name_safe(emoji_path(), local_name)
 
     %__MODULE__{
       name: local_name,
       path: path,
       files: remote_pack["files"],
+      files_count: map_size(remote_pack["files"]),
+      pack: remote_pack["pack"],
       pack_file: Path.join(path, "pack.json")
     }
   end
 
   defp unzip(archive, pack_info, remote_pack, local_pack) do
-    with :ok <- File.mkdir_p!(local_pack.path) do
+    with :ok <- File.mkdir_p(local_pack.path) do
       files = Enum.map(remote_pack["files"], fn {_, path} -> path end)
       # Fallback cannot contain a pack.json file
       files = if pack_info[:fallback], do: files, else: ["pack.json" | files]
-      SafeZip.unzip_data(archive, local_pack.path, files)
+
+      case SafeZip.unzip_data(archive, local_pack.path, files) do
+        {:ok, _files} = result ->
+          result
+
+        {:error, reason} when reason in [:eacces, :enospc, :erofs, :enoent, :enotdir, :eio] ->
+          {:error, {:file_error, reason}}
+
+        _other ->
+          {:error, :invalid_archive}
+      end
     end
   end
 
@@ -652,7 +786,10 @@ defmodule Pleroma.Emoji.Pack do
         {:ok,
          %{
            sha: sha,
-           url: URI.merge(uri, "/api/v1/pleroma/emoji/packs/archive?name=#{name}") |> to_string()
+           url:
+             uri
+             |> remote_endpoint("/api/v1/pleroma/emoji/packs/archive", name: name)
+             |> to_string()
          }}
 
       %{"fallback-src" => src, "fallback-src-sha256" => sha} when is_binary(src) ->
@@ -669,14 +806,29 @@ defmodule Pleroma.Emoji.Pack do
   end
 
   defp download_archive(url, sha) do
-    with {:ok, %{body: archive}} <- Pleroma.HTTP.get(url) do
-      if Base.decode16!(sha) == :crypto.hash(:sha256, archive) do
+    with {:ok, checksum} <- decode_checksum(sha),
+         {:ok, uri} <- remote_uri(url),
+         {:ok, %{status: 200, body: archive}} when is_binary(archive) <-
+           Pleroma.HTTP.get(to_string(uri)) do
+      if checksum == :crypto.hash(:sha256, archive) do
         {:ok, archive}
       else
         {:error, :invalid_checksum}
       end
+    else
+      {:error, :invalid_checksum} = error -> error
+      _other -> {:error, :download_failed}
     end
   end
+
+  defp decode_checksum(sha) when is_binary(sha) and byte_size(sha) == 64 do
+    case Base.decode16(sha, case: :mixed) do
+      {:ok, checksum} when byte_size(checksum) == 32 -> {:ok, checksum}
+      _other -> {:error, :invalid_checksum}
+    end
+  end
+
+  defp decode_checksum(_sha), do: {:error, :invalid_checksum}
 
   defp fetch_archive(pack) do
     hash = :crypto.hash(:md5, File.read!(pack.pack_file))
@@ -688,19 +840,59 @@ defmodule Pleroma.Emoji.Pack do
   end
 
   defp fallback_sha_changed?(pack, data) do
-    is_binary(data[:"fallback-src"]) and data[:"fallback-src"] != pack.pack["fallback-src"]
+    source = data["fallback-src"]
+    is_binary(source) and source != "" and source != pack.pack["fallback-src"]
   end
 
   defp update_sha_and_save_metadata(pack, data) do
-    with {:ok, %{body: zip}} <- Pleroma.HTTP.get(data[:"fallback-src"]),
-         :ok <- validate_has_all_files(pack, zip) do
-      fallback_sha = :sha256 |> :crypto.hash(zip) |> Base.encode16()
-
-      data
-      |> Map.put("fallback-src-sha256", fallback_sha)
-      |> save_metadata(pack)
+    with {:ok, uri} <- remote_uri(data["fallback-src"]),
+         {:ok, %{status: 200, body: zip}} when is_binary(zip) <-
+           Pleroma.HTTP.get(to_string(uri)) do
+      with_current_pack(pack, fn current ->
+        with :ok <- validate_has_all_files(current, zip) do
+          data
+          |> Map.put("fallback-src-sha256", :sha256 |> :crypto.hash(zip) |> Base.encode16())
+          |> do_locked_save_metadata(current)
+        end
+      end)
+    else
+      {:error, :invalid_url} = error -> error
+      _ -> {:error, :download_failed}
     end
   end
+
+  defp normalize_metadata(metadata) when is_map(metadata) do
+    # OpenAPI-cast bodies use atoms; stored manifests and direct callers use
+    # strings. Normalize without creating atoms or accepting ambiguous aliases.
+    result =
+      Enum.reduce_while(metadata, {:ok, %{}}, fn {key, value}, {:ok, normalized} ->
+        key = if is_atom(key), do: Atom.to_string(key), else: key
+
+        if is_binary(key) and String.valid?(key) and
+             (not Map.has_key?(normalized, key) or normalized[key] == value) do
+          {:cont, {:ok, Map.put(normalized, key, value)}}
+        else
+          {:halt, {:error, :invalid_metadata}}
+        end
+      end)
+
+    with {:ok, normalized} <- result do
+      case normalized["fallback-src"] do
+        source when source in [nil, ""] ->
+          {:ok, Map.delete(normalized, "fallback-src-sha256")}
+
+        source when is_binary(source) ->
+          with {:ok, uri} <- remote_uri(source) do
+            {:ok, Map.put(normalized, "fallback-src", to_string(uri))}
+          end
+
+        _ ->
+          {:error, :invalid_metadata}
+      end
+    end
+  end
+
+  defp normalize_metadata(_), do: {:error, :invalid_metadata}
 
   defp validate_has_all_files(pack, zip) do
     # Check if all files from the pack.json are in the archive
@@ -742,4 +934,84 @@ defmodule Pleroma.Emoji.Pack do
       end
     end)
   end
+
+  # Fetch outside the coordinator and reload after releasing it. A synchronous
+  # GenServer reload must not wait for a lock held by its own caller.
+  def create(name), do: with_name(name, fn -> do_create(name) end)
+  def delete(name), do: with_name(name, fn -> do_delete(name) end)
+  def show(opts), do: Transaction.with_lock(emoji_path(), fn -> do_show(opts) end)
+  def list_local(opts), do: Transaction.with_lock(emoji_path(), fn -> do_list_local(opts) end)
+  def get_archive(name), do: with_name(name, fn -> do_get_archive(name) end)
+
+  def import_from_filesystem do
+    Transaction.with_lock(emoji_path(), fn ->
+      with {:ok, _} <- Transaction.recover_pending(emoji_path()), do: do_import_from_filesystem()
+    end)
+  end
+
+  def add_file(%Pack{} = pack, shortcode, filename, %Plug.Upload{} = file) do
+    with_current_pack(pack, fn current ->
+      do_locked_add_file(current, shortcode, filename, file)
+    end)
+    |> reload_result()
+  end
+
+  def delete_file(%Pack{} = pack, shortcode) do
+    with_current_pack(pack, fn current -> do_locked_delete_file(current, shortcode) end)
+    |> reload_result()
+  end
+
+  def update_file(%Pack{} = pack, shortcode, new_shortcode, new_filename, force) do
+    with_current_pack(pack, fn current ->
+      do_locked_update_file(current, shortcode, new_shortcode, new_filename, force)
+    end)
+    |> reload_result()
+  end
+
+  def save_metadata(metadata, %Pack{} = pack) do
+    with_current_pack(pack, fn current -> do_locked_save_metadata(metadata, current) end)
+  end
+
+  def load_pack(name) when is_binary(name) do
+    if String.valid?(name) and name != "" do
+      Transaction.with_pack(emoji_path(), Path.basename(name), fn -> do_load_pack(name) end)
+    else
+      do_load_pack(name)
+    end
+  end
+
+  def load_pack(name), do: do_load_pack(name)
+
+  defp with_name(name, fun) when name in [nil, ""], do: fun.()
+  defp with_name(name, fun), do: Transaction.with_pack(emoji_path(), name, fun)
+
+  defp with_current_pack(pack, fun) do
+    name = pack.name || (is_binary(pack.pack_file) && Path.basename(Path.dirname(pack.pack_file)))
+
+    Transaction.with_pack(emoji_path(), name, fn ->
+      with {:ok, current} <- do_load_pack(name), do: fun.(current)
+    end)
+  end
+
+  defp reload_result({:ok, _} = result) do
+    Emoji.reload()
+    result
+  end
+
+  defp reload_result(error), do: error
+
+  defp validate_archived_manifest(_stage, _remote, true), do: :ok
+
+  defp validate_archived_manifest(stage, remote, _) do
+    with {:ok, bytes} <- File.read(Path.join(stage, "pack.json")),
+         {:ok, archived} <- Jason.decode(bytes),
+         :ok <- validate_remote_pack(archived),
+         true <- archived["files"] == remote["files"] do
+      :ok
+    else
+      _ -> {:error, :invalid_archive}
+    end
+  end
 end
+
+# end of pack.ex

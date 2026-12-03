@@ -1,3 +1,9 @@
+# Unfathomably BE
+# File: scheduled_activity_controller_test.exs
+# Purpose: Qualify current API authority and workflow contracts.
+# Responsibilities: Private fixtures and explicit security regressions.
+# Does not bypass privacy checks or operate on production test data.
+
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -71,7 +77,14 @@ defmodule Pleroma.Web.MastodonAPI.ScheduledActivityControllerTest do
 
     job = Repo.one(from(j in Oban.Job, where: j.queue == "scheduled_activities"))
 
-    assert job.args == %{"activity_id" => scheduled_activity.id}
+    assert job.args == %{
+             "activity_id" => scheduled_activity.id,
+             "scheduled_at" =>
+               scheduled_activity.scheduled_at
+               |> NaiveDateTime.truncate(:second)
+               |> NaiveDateTime.to_iso8601()
+           }
+
     assert DateTime.truncate(job.scheduled_at, :second) == to_datetime(scheduled_at)
 
     new_scheduled_at =
@@ -90,9 +103,20 @@ defmodule Pleroma.Web.MastodonAPI.ScheduledActivityControllerTest do
              json_response_and_validate_schema(res_conn, 200)
 
     assert expected_scheduled_at == Pleroma.Web.CommonAPI.Utils.to_masto_date(new_scheduled_at)
-    job = refresh_record(job)
+    # Rescheduling replaces the old epoch instead of mutating its job.
+    previous_job_id = job.id
+    refute Repo.get(Oban.Job, previous_job_id)
+    job = Repo.one(from(j in Oban.Job, where: j.queue == "scheduled_activities"))
+    refute job.id == previous_job_id
 
     assert DateTime.truncate(job.scheduled_at, :second) == to_datetime(new_scheduled_at)
+
+    assert job.args["scheduled_at"] ==
+             scheduled_activity
+             |> refresh_record()
+             |> Map.fetch!(:scheduled_at)
+             |> NaiveDateTime.truncate(:second)
+             |> NaiveDateTime.to_iso8601()
 
     res_conn =
       conn
@@ -118,7 +142,13 @@ defmodule Pleroma.Web.MastodonAPI.ScheduledActivityControllerTest do
 
     job = Repo.one(from(j in Oban.Job, where: j.queue == "scheduled_activities"))
 
-    assert job.args == %{"activity_id" => scheduled_activity.id}
+    assert job.args == %{
+             "activity_id" => scheduled_activity.id,
+             "scheduled_at" =>
+               scheduled_activity.scheduled_at
+               |> NaiveDateTime.truncate(:second)
+               |> NaiveDateTime.to_iso8601()
+           }
 
     res_conn =
       conn
@@ -137,3 +167,7 @@ defmodule Pleroma.Web.MastodonAPI.ScheduledActivityControllerTest do
     assert %{"error" => "Record not found"} = json_response_and_validate_schema(res_conn, 404)
   end
 end
+
+# End of scheduled_activity_controller_test.exs
+
+# end of scheduled_activity_controller_test.exs

@@ -54,6 +54,35 @@ defmodule Pleroma.HTTP.AdapterHelper.GunTest do
       assert Keyword.has_key?(defaults, :b)
     end
 
+    test "shared HTTP defaults preserve the selected pool receive timeout" do
+      clear_config([:pools, :federation, :recv_timeout], 12_345)
+
+      missing = make_ref()
+      original_adapter = Application.get_env(:tesla, :adapter, missing)
+
+      on_exit(fn ->
+        case original_adapter do
+          ^missing -> Application.delete_env(:tesla, :adapter)
+          adapter -> Application.put_env(:tesla, :adapter, adapter)
+        end
+      end)
+
+      Application.put_env(:tesla, :adapter, Tesla.Adapter.Gun)
+
+      opts = Pleroma.HTTP.AdapterHelper.options(URI.parse("https://example.com"))
+
+      assert opts[:timeout] == 12_345
+    end
+
+    test "uses Hackney's ssl_options from the config as Gun's tls_opts" do
+      clear_config([:http, :adapter], ssl_options: [versions: [:"tlsv1.3"]])
+
+      opts = Gun.options([], URI.parse("https://example.com"))
+
+      assert opts[:tls_opts] == [versions: [:"tlsv1.3"]]
+      refute Keyword.has_key?(opts, :ssl_options)
+    end
+
     test "parses string proxy host & port" do
       clear_config([:http, :proxy_url], "localhost:8123")
 

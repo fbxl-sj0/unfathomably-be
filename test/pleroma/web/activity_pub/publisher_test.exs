@@ -1,3 +1,8 @@
+# Project: Unfathomably BE federation delivery
+# File: publisher_test.exs
+# Purpose: Exercise delivery policy and peer-specific wire contracts.
+# HTTP fixtures stand in for peers, so these tests send no live federation traffic.
+#
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -48,6 +53,66 @@ defmodule Pleroma.Web.ActivityPub.PublisherTest do
       refute Publisher.should_federate?("https://blocked.example/inbox", true)
       refute Publisher.should_federate?("https://blocked.example/inbox", false)
       assert Publisher.should_federate?("https://allowed.example/inbox", true)
+    end
+
+    test "honors the active accept list for public and private delivery" do
+      clear_config([:mrf, :policies], [Pleroma.Web.ActivityPub.MRF.SimplePolicy])
+      clear_config([:mrf_simple, :accept], [{"friends.example", "trusted peer"}])
+
+      assert Publisher.should_federate?("https://friends.example/inbox", true)
+      assert Publisher.should_federate?("https://friends.example/inbox", false)
+      refute Publisher.should_federate?("https://unknown.example/inbox", true)
+      refute Publisher.should_federate?("https://unknown.example/inbox", false)
+    end
+
+    test "ignores the accept list when SimplePolicy is inactive" do
+      clear_config([:mrf, :policies], [])
+      clear_config([:mrf_simple, :accept], [{"friends.example", "trusted peer"}])
+
+      assert Publisher.should_federate?("https://unknown.example/inbox", true)
+      assert Publisher.should_federate?("https://unknown.example/inbox", false)
+    end
+  end
+
+  describe "publish_one/1 signed delivery redirects" do
+    test "does not follow a redirect from a signed inbox delivery" do
+      actor = insert(:user)
+      inbox = "https://inbox.example/users/recipient/inbox"
+      redirected_inbox = "https://redirect.example/forwarded-inbox"
+      test_process = self()
+
+      mock(fn env ->
+        send(test_process, {:signed_delivery_request, env.method, env.url})
+
+        {:ok,
+         %Tesla.Env{
+           status: 307,
+           headers: [{"location", redirected_inbox}],
+           body: ""
+         }}
+      end)
+
+      activity_id = "https://social.example/activities/redirect-check"
+
+      json =
+        Jason.encode!(%{
+          "actor" => actor.ap_id,
+          "id" => activity_id,
+          "object" => %{
+            "actor" => actor.ap_id,
+            "attributedTo" => actor.ap_id,
+            "content" => "redirect boundary regression",
+            "id" => "https://social.example/objects/redirect-check",
+            "type" => "Note"
+          },
+          "to" => ["https://inbox.example/users/recipient"],
+          "type" => "Create"
+        })
+
+      Publisher.publish_one(%{inbox: inbox, json: json, actor: actor, id: activity_id})
+
+      assert_receive {:signed_delivery_request, :post, ^inbox}
+      refute_receive {:signed_delivery_request, :post, ^redirected_inbox}
     end
   end
 
@@ -180,6 +245,292 @@ defmodule Pleroma.Web.ActivityPub.PublisherTest do
   end
 
   describe "publish_one/1" do
+    test_with_mock "recovers one closed connection without recording a host failure",
+                   Instances,
+                   [:passthrough],
+                   [] do
+      actor = insert(:user)
+      inbox = "https://transport.example/inbox"
+
+      json =
+        Jason.encode!(%{"id" => "https://local.example/activities/closed", "type" => "Create"})
+
+      parent = self()
+      # HTTP middleware can execute the adapter outside the test process.
+      request_count = :atomics.new(1, [])
+
+      mock(fn env ->
+        if env.method == :post and env.url == inbox do
+          send(parent, {:closed_transport_body, env.body})
+          attempt = :atomics.add_get(request_count, 1, 1)
+
+          if attempt == 1,
+            do: {:error, :closed},
+            else: {:ok, %Tesla.Env{status: 202, body: ""}}
+        else
+          HttpRequestMock.request(env)
+        end
+      end)
+
+      assert {:ok, %{status: 202}} =
+               Publisher.publish_one(%{inbox: inbox, json: json, actor: actor, id: "closed"})
+
+      assert_receive {:closed_transport_body, ^json}
+      assert_receive {:closed_transport_body, ^json}
+      refute_receive {:closed_transport_body, _}
+      refute called(Instances.record_delivery_failure(:_, :_, :_))
+    end
+
+    test_with_mock "limits closed-connection recovery to one retry",
+                   Instances,
+                   [:passthrough],
+                   [] do
+      actor = insert(:user)
+      inbox = "https://transport.example/inbox"
+      parent = self()
+
+      mock(fn env ->
+        if env.method == :post and env.url == inbox do
+          send(parent, :closed_transport_request)
+          {:error, :closed}
+        else
+          HttpRequestMock.request(env)
+        end
+      end)
+
+      assert {:error, {:error, :closed}} =
+               Publisher.publish_one(%{
+                 inbox: inbox,
+                 json: "{}",
+                 actor: actor,
+                 id: "still-closed"
+               })
+
+      assert_receive :closed_transport_request
+      assert_receive :closed_transport_request
+      refute_receive :closed_transport_request
+
+      assert called(
+               Instances.record_delivery_failure(inbox, {:error, :closed}, source: "publisher")
+             )
+    end
+
+    test "signs the query string of a query-bearing inbox" do
+      actor = insert(:user)
+      inbox = "https://remote.example/inbox?token=abc"
+      json = Jason.encode!(%{"type" => "Create"})
+      parent = self()
+
+      mock(fn %{method: :post, url: ^inbox, headers: headers} ->
+        send(parent, {:query_inbox_headers, headers})
+        {:ok, %Tesla.Env{status: 202, body: "accepted"}}
+      end)
+
+      assert {:ok, %{status: 202}} =
+               Publisher.publish_one(%{inbox: inbox, json: json, actor: actor, id: 1})
+
+      assert_receive {:query_inbox_headers, headers}
+      headers = Map.new(headers)
+
+      expected_headers = %{
+        "(request-target)": "post /inbox?token=abc",
+        host: "remote.example",
+        "content-length": byte_size(json),
+        digest: "SHA-256=" <> (:crypto.hash(:sha256, json) |> Base.encode64()),
+        date: headers["Date"]
+      }
+
+      expected_headers =
+        case headers["collection-synchronization"] do
+          nil -> expected_headers
+          value -> Map.put(expected_headers, "collection-synchronization", value)
+        end
+
+      assert headers["signature"] == Pleroma.Signature.sign(actor, expected_headers),
+             inspect(headers)
+    end
+
+    test "preserves an explicitly empty query in the signed inbox target" do
+      actor = insert(:user)
+      inbox = "https://remote.example/inbox?"
+      json = Jason.encode!(%{"type" => "Create"})
+      parent = self()
+
+      mock(fn %{method: :post, url: ^inbox, headers: headers} ->
+        send(parent, {:empty_query_inbox_headers, headers})
+        {:ok, %Tesla.Env{status: 202, body: "accepted"}}
+      end)
+
+      assert {:ok, %{status: 202}} =
+               Publisher.publish_one(%{inbox: inbox, json: json, actor: actor, id: 1})
+
+      assert_receive {:empty_query_inbox_headers, headers}
+      headers = Map.new(headers)
+
+      expected_headers = %{
+        "(request-target)": "post /inbox?",
+        host: "remote.example",
+        "content-length": byte_size(json),
+        digest: "SHA-256=" <> (:crypto.hash(:sha256, json) |> Base.encode64()),
+        date: headers["Date"]
+      }
+
+      expected_headers =
+        Enum.reduce(["collection-synchronization", "block-synchronization"], expected_headers, fn
+          name, expected ->
+            case headers[name] do
+              nil -> expected
+              value -> Map.put(expected, name, value)
+            end
+        end)
+
+      assert headers["signature"] == Pleroma.Signature.sign(actor, expected_headers)
+    end
+
+    test "refuses to sign deliveries as remote actors" do
+      actor = insert(:user, local: false)
+
+      assert {:cancel, :remote_actor_cannot_publish} =
+               Publisher.publish_one(%{
+                 inbox: "https://remote.example/inbox",
+                 json: Jason.encode!(%{"type" => "Delete"}),
+                 actor: actor,
+                 id: "https://remote.example/activities/delete/1"
+               })
+    end
+
+    test "cancels delivery when a local actor has no valid signing key" do
+      actor = insert(:user, keys: nil)
+
+      assert {:cancel, :invalid_signing_key} =
+               Publisher.publish_one(%{
+                 inbox: "https://remote.example/inbox",
+                 json: Jason.encode!(%{"type" => "Create"}),
+                 actor: actor,
+                 id: "https://local.example/activities/create/1"
+               })
+    end
+
+    test "retries a missing direct inbox at its advertised same-origin shared inbox" do
+      actor = insert(:user)
+      direct_inbox = "https://smithereen.example/users/1/inbox"
+      shared_inbox = "https://smithereen.example/activitypub/sharedInbox"
+      parent = self()
+
+      insert(:user,
+        local: false,
+        ap_id: "https://smithereen.example/users/1",
+        inbox: direct_inbox,
+        shared_inbox: shared_inbox
+      )
+
+      mock(fn
+        %{method: :post, url: ^direct_inbox} ->
+          send(parent, :direct_inbox_attempted)
+          {:ok, %Tesla.Env{status: 404, body: "not found"}}
+
+        %{method: :post, url: ^shared_inbox} ->
+          send(parent, :shared_inbox_attempted)
+          {:ok, %Tesla.Env{status: 202, body: "accepted"}}
+      end)
+
+      assert {:ok, %{status: 202}} =
+               Publisher.publish_one(%{
+                 inbox: direct_inbox,
+                 json: Jason.encode!(%{"type" => "Create"}),
+                 actor: actor,
+                 id: 1
+               })
+
+      assert_receive :direct_inbox_attempted
+      assert_receive :shared_inbox_attempted
+    end
+
+    test "retries a method-rejecting direct inbox at its advertised same-origin shared inbox" do
+      actor = insert(:user)
+      direct_inbox = "https://smithereen.example/groups/1/inbox"
+      shared_inbox = "https://smithereen.example/activitypub/sharedInbox"
+      parent = self()
+
+      insert(:user,
+        local: false,
+        ap_id: "https://smithereen.example/groups/1",
+        inbox: direct_inbox,
+        shared_inbox: shared_inbox
+      )
+
+      mock(fn
+        %{method: :post, url: ^direct_inbox} ->
+          send(parent, :direct_inbox_attempted)
+          {:ok, %Tesla.Env{status: 405, body: "method not allowed"}}
+
+        %{method: :post, url: ^shared_inbox} ->
+          send(parent, :shared_inbox_attempted)
+          {:ok, %Tesla.Env{status: 202, body: "accepted"}}
+      end)
+
+      assert {:ok, %{status: 202}} =
+               Publisher.publish_one(%{
+                 inbox: direct_inbox,
+                 json: Jason.encode!(%{"type" => "Create"}),
+                 actor: actor,
+                 id: 1
+               })
+
+      assert_receive :direct_inbox_attempted
+      assert_receive :shared_inbox_attempted
+    end
+
+    test "does not fall back to the shared inbox for a personal-only delivery" do
+      actor = insert(:user)
+      direct_inbox = "https://smithereen.example/users/1/inbox"
+      shared_inbox = "https://smithereen.example/activitypub/sharedInbox"
+
+      insert(:user,
+        local: false,
+        inbox: direct_inbox,
+        shared_inbox: shared_inbox
+      )
+
+      mock(fn %{method: :post, url: ^direct_inbox} ->
+        {:ok, %Tesla.Env{status: 404, body: "not found"}}
+      end)
+
+      assert {:cancel, :not_found} =
+               Publisher.publish_one(%{
+                 inbox: direct_inbox,
+                 json: Jason.encode!(%{"type" => "Create"}),
+                 actor: actor,
+                 id: 1,
+                 shared_inbox_fallback: true
+               })
+    end
+
+    test "does not retry a missing direct inbox at a shared inbox on another port" do
+      actor = insert(:user)
+      direct_inbox = "https://smithereen.example/users/1/inbox"
+      shared_inbox = "https://smithereen.example:8443/activitypub/sharedInbox"
+
+      insert(:user,
+        local: false,
+        ap_id: "https://smithereen.example/users/1",
+        inbox: direct_inbox,
+        shared_inbox: shared_inbox
+      )
+
+      mock(fn %{method: :post, url: ^direct_inbox} ->
+        {:ok, %Tesla.Env{status: 404, body: "not found"}}
+      end)
+
+      assert {:cancel, :not_found} =
+               Publisher.publish_one(%{
+                 inbox: direct_inbox,
+                 json: Jason.encode!(%{"type" => "Create"}),
+                 actor: actor,
+                 id: 1
+               })
+    end
+
     test "uses Flohmarkt's audience-free instance Accept shape" do
       inbox = "https://flohmarkt.example/inbox"
       remote_actor = "https://flohmarkt.example/users/instance"
@@ -257,6 +608,69 @@ defmodule Pleroma.Web.ActivityPub.PublisherTest do
                         "object" => %{"id" => ^object_id, "type" => "Tombstone"},
                         "type" => "Delete"
                       }}
+    end
+
+    test "omits null optional Place fields from Event deliveries to Gancio" do
+      inbox = "https://gancio.example/federation/u/relay/inbox"
+      parent = self()
+
+      insert(:instance,
+        host: "gancio.example",
+        metadata: %Instance.Pleroma.Instances.Metadata{
+          software_name: "gancio",
+          software_version: "1.0.0"
+        },
+        metadata_updated_at: NaiveDateTime.utc_now()
+      )
+
+      mock(fn %{method: :post, url: ^inbox, body: body} ->
+        send(parent, {:gancio_event_body, Jason.decode!(body)})
+        {:ok, %Tesla.Env{status: 202, body: "accepted"}}
+      end)
+
+      actor = insert(:user)
+
+      location = %{
+        "type" => "Place",
+        "id" => nil,
+        "url" => nil,
+        "name" => "Ottawa",
+        "latitude" => 45.4208777,
+        "longitude" => -75.6901106,
+        "address" => %{
+          "type" => "PostalAddress",
+          "streetAddress" => " ",
+          "addressLocality" => "Eastern Ontario",
+          "addressRegion" => "Ontario",
+          "postalCode" => nil,
+          "addressCountry" => "Canada"
+        }
+      }
+
+      json =
+        Jason.encode!(%{
+          "@context" => "https://www.w3.org/ns/activitystreams",
+          "actor" => actor.ap_id,
+          "id" => "#{actor.ap_id}/activities/create-gancio-event",
+          "object" => %{
+            "id" => "#{actor.ap_id}/events/ottawa",
+            "location" => location,
+            "name" => "Ottawa event",
+            "type" => "Event"
+          },
+          "to" => ["https://www.w3.org/ns/activitystreams#Public"],
+          "type" => "Create"
+        })
+
+      assert {:ok, %{status: 202}} =
+               Publisher.publish_one(%{inbox: inbox, json: json, actor: actor, id: 1})
+
+      expected_location = location |> Map.delete("id") |> Map.delete("url")
+
+      assert_receive {:gancio_event_body,
+                      %{"object" => %{"location" => ^expected_location, "type" => "Event"}}}
+
+      assert Jason.decode!(json)["object"]["location"] == location
     end
 
     test "uses BookWyrm's scalar recipient shape for federated reports" do
@@ -442,7 +856,7 @@ defmodule Pleroma.Web.ActivityPub.PublisherTest do
                       }}
     end
 
-    test "skips terminal ValueFlows updates that corrupt stock Bonfire graphs" do
+    test "cancels terminal ValueFlows updates that corrupt stock Bonfire graphs" do
       inbox = "https://bonfire.example/pub/shared_inbox"
       parent = self()
 
@@ -476,7 +890,8 @@ defmodule Pleroma.Web.ActivityPub.PublisherTest do
           "type" => "Update"
         })
 
-      assert :ok = Publisher.publish_one(%{inbox: inbox, json: json, actor: actor, id: 3})
+      assert {:cancel, :bonfire_valueflows_terminal_update} =
+               Publisher.publish_one(%{inbox: inbox, json: json, actor: actor, id: 3})
 
       refute_receive {:unexpected_bonfire_valueflows_body, _}
     end
@@ -524,7 +939,68 @@ defmodule Pleroma.Web.ActivityPub.PublisherTest do
                       }}
     end
 
-    test "delivers native Audio edits as Funkwhale Track, Artist, and Album updates" do
+    test "keeps Audio post URLs for microblogs and playable URLs for Funkwhale" do
+      actor = insert(:user)
+      parent = self()
+
+      browser_url = %{
+        "type" => "Link",
+        "href" => actor.ap_id <> "/audio",
+        "mediaType" => "text/html"
+      }
+
+      audio_url = %{
+        "type" => "Link",
+        "href" => actor.ap_id <> "/audio.mp3",
+        "mediaType" => "audio/mpeg"
+      }
+
+      json =
+        Jason.encode!(%{
+          "id" => actor.ap_id <> "/create-audio",
+          "type" => "Create",
+          "object" => %{
+            "id" => actor.ap_id <> "/audio",
+            "type" => "Audio",
+            "library" => actor.ap_id <> "/library",
+            "track" => %{},
+            "url" => [browser_url, audio_url]
+          }
+        })
+
+      mock(fn %{method: :post, url: inbox, body: body} ->
+        send(parent, {:audio_delivery, inbox, Jason.decode!(body)})
+        {:ok, %Tesla.Env{status: 202, body: "accepted"}}
+      end)
+
+      for software <- ~w[funkwhale mastodon] do
+        host = software <> ".example"
+        inbox = "https://" <> host <> "/shared/inbox"
+
+        insert(:instance,
+          host: host,
+          metadata: %Instance.Pleroma.Instances.Metadata{software_name: software},
+          metadata_updated_at: NaiveDateTime.utc_now()
+        )
+
+        assert {:ok, _response} =
+                 Publisher.publish_one(%{
+                   inbox: inbox,
+                   json: json,
+                   actor: actor,
+                   id: actor.ap_id <> "/create-audio"
+                 })
+
+        assert_received {:audio_delivery, ^inbox, %{"object" => delivered}}
+
+        expected =
+          if software == "funkwhale", do: [audio_url, browser_url], else: [browser_url, audio_url]
+
+        assert delivered["url"] == expected
+      end
+    end
+
+    test "converts unsigned Funkwhale updates and preserves proof-covered documents" do
       inbox = "https://funkwhale.example/federation/shared/inbox"
       parent = self()
 
@@ -622,6 +1098,28 @@ defmodule Pleroma.Web.ActivityPub.PublisherTest do
       assert album_update_id == update_id <> "/funkwhale/album"
       assert album_id == album["id"]
       refute_receive {:funkwhale_update_body, %{"object" => %{"type" => "Audio"}}}
+
+      mock(fn %{method: :post, url: ^inbox, body: body} ->
+        send(parent, {:proof_delivery, body})
+        {:ok, %Tesla.Env{status: 202, body: "accepted"}}
+      end)
+
+      document = Jason.decode!(json)
+      proof = %{"proofValue" => "fixture"}
+
+      for protected <- [
+            Map.put(document, "proof", proof),
+            put_in(document, ["object", "proof"], [proof]),
+            Map.put(document, "signature", %{"signatureValue" => "fixture"})
+          ] do
+        body = Jason.encode!(protected, pretty: true)
+
+        assert {:ok, %{status: 202}} =
+                 Publisher.publish_one(%{inbox: inbox, json: body, actor: actor, id: update_id})
+
+        assert_receive {:proof_delivery, ^body}
+        refute_receive {:proof_delivery, _}
+      end
     end
 
     test "retries rejected legacy delivery with an RFC 9421 signature" do
@@ -629,7 +1127,9 @@ defmodule Pleroma.Web.ActivityPub.PublisherTest do
       inbox = "http://rfc9421.site/users/alice/inbox"
       parent = self()
 
-      mock(fn %{method: :post, url: ^inbox, headers: headers} ->
+      mock(fn %{method: :post, url: ^inbox, headers: headers} = request ->
+        send(parent, {:delivery_budget, request.opts[:document_budget]})
+
         if Enum.any?(headers, fn {name, _value} ->
              String.downcase(to_string(name)) == "signature-input"
            end) do
@@ -642,6 +1142,11 @@ defmodule Pleroma.Web.ActivityPub.PublisherTest do
 
       assert {:ok, %{status: 200}} =
                Publisher.publish_one(%{inbox: inbox, json: "{}", actor: actor, id: 1})
+
+      assert_receive {:delivery_budget, first_budget}
+      assert_receive {:delivery_budget, fallback_budget}
+      assert %Pleroma.HTTP.DocumentBudget{} = first_budget
+      assert first_budget == fallback_budget
 
       assert_receive {:rfc9421_headers, headers}
 
@@ -929,14 +1434,15 @@ defmodule Pleroma.Web.ActivityPub.PublisherTest do
   end
 
   describe "publish/2" do
-    test_with_mock "queues delivery to a remote actor addressed only through bcc",
+    test_with_mock "uses the personal inbox for a remote actor addressed only through bcc",
                    Pleroma.Web.Federator.Publisher,
                    [:passthrough],
                    [] do
       remote_actor =
         insert(:user,
           local: false,
-          inbox: "https://marketplace.example/users/instance/inbox"
+          inbox: "https://marketplace.example/users/instance/inbox",
+          shared_inbox: "https://marketplace.example/inbox"
         )
 
       actor = insert(:user)
@@ -961,6 +1467,47 @@ defmodule Pleroma.Web.ActivityPub.PublisherTest do
                  :_
                )
              )
+    end
+
+    test "queues blind-to delivery to the personal inbox without exposing the recipient" do
+      actor = insert(:user)
+
+      recipient =
+        insert(:user,
+          local: false,
+          inbox: "https://marketplace.example/users/blind/inbox",
+          shared_inbox: "https://marketplace.example/inbox"
+        )
+
+      note = insert(:note, user: actor, data: %{"bto" => [recipient.ap_id]})
+
+      activity =
+        insert(:note_activity,
+          user: actor,
+          note: note,
+          data_attrs: %{"bto" => [recipient.ap_id], "cc" => [], "to" => [@as_public]}
+        )
+
+      {recipients, _, _} = Pleroma.Web.ActivityPub.ActivityPub.get_recipients(activity.data)
+      assert recipient.ap_id in recipients
+      assert :ok = Publisher.publish(actor, activity)
+
+      activity_id = activity.data["id"]
+
+      deliveries =
+        for %{args: %{"params" => %{"id" => ^activity_id} = params}} <-
+              Pleroma.Repo.all(Oban.Job),
+            do: params
+
+      assert [%{"inbox" => inbox, "json" => json, "shared_inbox_fallback" => true}] =
+               deliveries
+
+      assert inbox == recipient.inbox
+
+      payload = Jason.decode!(json)
+      refute Map.has_key?(payload, "bto")
+      refute Map.has_key?(payload["object"], "bto")
+      refute recipient.ap_id in payload["cc"]
     end
 
     test_with_mock "queues direct deliveries before creating the relay Announce",
@@ -1026,6 +1573,68 @@ defmodule Pleroma.Web.ActivityPub.PublisherTest do
       }
 
       assert :ok = Publisher.publish(actor, like)
+      refute called(Pleroma.Web.ActivityPub.Relay.publish(:_))
+    end
+
+    test_with_mock "forwards public Update and Delete activities to followed relays",
+                   Pleroma.Web.ActivityPub.Relay,
+                   [:passthrough],
+                   following: fn -> ["https://relay.example/actor"] end do
+      clear_config([:instance, :allow_relay], true)
+
+      relay =
+        insert(:user,
+          local: false,
+          ap_id: "https://relay.example/actor",
+          inbox: "https://relay.example/inbox",
+          actor_type: "Application"
+        )
+
+      actor = insert(:user)
+      object_id = Pleroma.Web.ActivityPub.Utils.generate_object_id()
+
+      object_data = %{
+        "id" => object_id,
+        "type" => "Note",
+        "actor" => actor.ap_id,
+        "attributedTo" => actor.ap_id,
+        "content" => "Relay lifecycle update",
+        "tag" => [],
+        "to" => [@as_public],
+        "cc" => []
+      }
+
+      Enum.each(["Update", "Delete"], fn type ->
+        activity = %Activity{
+          actor: actor.ap_id,
+          recipients: [@as_public],
+          data: %{
+            "id" => Pleroma.Web.ActivityPub.Utils.generate_activity_id(),
+            "type" => type,
+            "actor" => actor.ap_id,
+            "object" => if(type == "Update", do: object_data, else: object_id),
+            "to" => [@as_public],
+            "cc" => []
+          }
+        }
+
+        assert :ok = Publisher.publish(actor, activity)
+
+        assert Enum.any?(Pleroma.Repo.all(Oban.Job), fn job ->
+                 params = get_in(job.args, ["params"])
+
+                 if params["id"] == activity.data["id"] and params["inbox"] == relay.inbox do
+                   relay_activity = Jason.decode!(params["json"])
+
+                   not Map.has_key?(relay_activity, "audience") and
+                     (type != "Update" or
+                        not Map.has_key?(relay_activity["object"], "tag"))
+                 else
+                   false
+                 end
+               end)
+      end)
+
       refute called(Pleroma.Web.ActivityPub.Relay.publish(:_))
     end
 
@@ -1472,3 +2081,5 @@ defmodule Pleroma.Web.ActivityPub.PublisherTest do
     end
   end
 end
+
+# end of publisher_test.exs

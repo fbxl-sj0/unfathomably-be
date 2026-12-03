@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably Mastodon API
+# File: domain_block_controller.ex
+# Purpose: Expose the authenticated user's domain block list and mutations.
+# Domain admission and persistence belong to Pleroma.User.
+
 defmodule Pleroma.Web.MastodonAPI.DomainBlockController do
   use Pleroma.Web, :controller
 
@@ -28,13 +33,24 @@ defmodule Pleroma.Web.MastodonAPI.DomainBlockController do
 
   @doc "POST /api/v1/domain_blocks"
   def create(%{assigns: %{user: blocker}, body_params: %{domain: domain}} = conn, _params) do
-    User.block_domain(blocker, domain)
-    json(conn, %{})
+    create_block(conn, blocker, domain)
   end
 
   def create(%{assigns: %{user: blocker}} = conn, %{domain: domain}) do
-    User.block_domain(blocker, domain)
-    json(conn, %{})
+    create_block(conn, blocker, domain)
+  end
+
+  defp create_block(conn, blocker, domain) do
+    case User.block_domain(blocker, domain) do
+      {:ok, _user} ->
+        json(conn, %{})
+
+      {:error, :local_domain} ->
+        render_error(conn, :unprocessable_entity, "Cannot block the local domain")
+
+      {:error, _reason} ->
+        render_error(conn, :unprocessable_entity, "Could not block the domain")
+    end
   end
 
   @doc "DELETE /api/v1/domain_blocks"
@@ -48,3 +64,5 @@ defmodule Pleroma.Web.MastodonAPI.DomainBlockController do
     json(conn, %{})
   end
 end
+
+# end of domain_block_controller.ex

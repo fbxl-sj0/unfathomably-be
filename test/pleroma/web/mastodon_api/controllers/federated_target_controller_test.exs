@@ -14,6 +14,115 @@ defmodule Pleroma.Web.MastodonAPI.FederatedTargetControllerTest do
     :ok
   end
 
+  describe "GET /api/v1/groups/lookup with isolated test origins" do
+    setup do: oauth_access(["read:accounts", "read:follows"])
+
+    setup do
+      keys = [
+        "UNFATHOMABLY_TEST_PRIVATE_FEDERATION_PEERS",
+        "UNFATHOMABLY_TEST_PRIVATE_FEDERATION_PEER_ORIGINS"
+      ]
+
+      previous = Map.new(keys, &{&1, System.get_env(&1)})
+      Enum.each(keys, &System.delete_env/1)
+
+      on_exit(fn ->
+        for {key, value} <- previous do
+          if value, do: System.put_env(key, value), else: System.delete_env(key)
+        end
+      end)
+
+      group =
+        insert(:user,
+          actor_type: "Group",
+          local: false,
+          nickname: "category@discourse-smoke",
+          ap_id: "https://discourse-smoke/ap/actor/category"
+        )
+
+      {:ok, group: group}
+    end
+
+    test "resolves a cached group at an explicitly allowed HTTPS origin", %{
+      conn: conn,
+      group: group
+    } do
+      System.put_env(
+        "UNFATHOMABLY_TEST_PRIVATE_FEDERATION_PEER_ORIGINS",
+        "https://discourse-smoke"
+      )
+
+      response = conn |> get("/api/v1/groups/lookup", %{uri: group.ap_id}) |> json_response(200)
+      assert response["id"] == to_string(group.id)
+    end
+
+    test "fetches an uncached group only at an explicitly allowed HTTPS origin", %{
+      conn: conn,
+      group: group
+    } do
+      actor_id = group.ap_id <> "/fresh"
+
+      System.put_env(
+        "UNFATHOMABLY_TEST_PRIVATE_FEDERATION_PEER_ORIGINS",
+        "https://discourse-smoke"
+      )
+
+      test_process = self()
+
+      actor = %{
+        "id" => actor_id,
+        "type" => "Group",
+        "preferredUsername" => "freshcategory",
+        "name" => "Fresh category",
+        "inbox" => actor_id <> "/inbox",
+        "outbox" => actor_id <> "/outbox",
+        "followers" => actor_id <> "/followers"
+      }
+
+      Tesla.Mock.mock(fn
+        %{method: :get, url: ^actor_id} ->
+          send(test_process, :fetched_test_actor)
+
+          %Tesla.Env{
+            status: 200,
+            body: Jason.encode!(actor),
+            headers: [{"content-type", "application/activity+json"}]
+          }
+
+        %{method: :get} ->
+          %Tesla.Env{status: 404, body: ""}
+      end)
+
+      response = conn |> get("/api/v1/groups/lookup", %{uri: actor_id}) |> json_response(200)
+      assert response["ap_id"] == actor_id
+      assert_receive :fetched_test_actor
+    end
+
+    test "rejects an uncached group at an unconfigured private origin", %{
+      conn: conn,
+      group: group
+    } do
+      Tesla.Mock.mock(fn _ -> flunk("unlisted private origins must not trigger HTTP") end)
+
+      conn
+      |> get("/api/v1/groups/lookup", %{uri: group.ap_id <> "/uncached"})
+      |> json_response(404)
+    end
+
+    test "does not extend an origin exception to a different port", %{conn: conn, group: group} do
+      System.put_env(
+        "UNFATHOMABLY_TEST_PRIVATE_FEDERATION_PEER_ORIGINS",
+        "https://discourse-smoke:8443"
+      )
+
+      Tesla.Mock.mock(fn _ -> flunk("an origin exception must not cover another port") end)
+
+      conn
+      |> get("/api/v1/groups/lookup", %{uri: group.ap_id <> "/uncached"})
+      |> json_response(404)
+    end
+  end
+
   describe "GET /api/v1/discovery/targets" do
     setup do: oauth_access(["read:accounts", "read:follows"])
 

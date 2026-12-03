@@ -1,6 +1,9 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: stats.ex
+# Purpose: Cache instance counters and coalesce compatibility projections.
+# Owns refresh lifecycle and fallbacks, not protocol publication or paged SQL.
 
 defmodule Pleroma.Stats do
   use GenServer
@@ -10,6 +13,7 @@ defmodule Pleroma.Stats do
 
   alias Pleroma.CounterCache
   alias Pleroma.Repo
+  alias Pleroma.Stats.NativeProjection
   alias Pleroma.User
 
   @default_interval :timer.hours(1)
@@ -47,108 +51,12 @@ defmodule Pleroma.Stats do
   FROM peer_hosts
   ORDER BY host
   """
-  @weekly_activity_query """
-  WITH bounds(first_week, last_week) AS (
-    SELECT
-      date_trunc('week', timezone('UTC', now())) - interval '11 weeks',
-      date_trunc('week', timezone('UTC', now()))
-  ),
-  weeks(week) AS (
-    SELECT generate_series(first_week, last_week, interval '1 week')
-    FROM bounds
-  ),
-  status_totals AS (
-    SELECT date_trunc('week', activity.inserted_at) AS week, count(*) AS statuses
-    FROM activities AS activity
-    JOIN users AS actor ON actor.ap_id = activity.data->>'actor'
-    LEFT JOIN nostr_entities AS nostr_origin
-      ON nostr_origin.user_id = actor.id
-      AND nostr_origin.kind IN ('mirror_profile', 'mirror_group')
-    CROSS JOIN bounds
-    WHERE activity.local = true
-      AND activity.data->>'type' = 'Create'
-      AND activity.inserted_at >= bounds.first_week
-      AND actor.local = true
-      AND nostr_origin.id IS NULL
-    GROUP BY 1
-  ),
-  registration_totals AS (
-    SELECT date_trunc('week', account.inserted_at) AS week, count(*) AS registrations
-    FROM users AS account
-    LEFT JOIN nostr_entities AS nostr_origin
-      ON nostr_origin.user_id = account.id
-      AND nostr_origin.kind IN ('mirror_profile', 'mirror_group')
-    CROSS JOIN bounds
-    WHERE account.local = true
-      AND account.actor_type = 'Person'
-      AND account.nickname IS NOT NULL
-      AND account.invisible = false
-      AND account.inserted_at >= bounds.first_week
-      AND nostr_origin.id IS NULL
-    GROUP BY 1
-  )
-  SELECT
-    extract(epoch FROM weeks.week AT TIME ZONE 'UTC')::bigint,
-    coalesce(status_totals.statuses, 0)::bigint,
-    coalesce(registration_totals.registrations, 0)::bigint
-  FROM weeks
-  LEFT JOIN status_totals USING (week)
-  LEFT JOIN registration_totals USING (week)
-  ORDER BY weeks.week DESC
-  """
-  @compatibility_site_stats_query """
-  WITH local_creates AS (
-    SELECT
-      activity.inserted_at,
-      activity.data->>'actor' AS actor,
-      coalesce(
-        nullif(object.data->>'inReplyTo', ''),
-        nullif(activity.data #>> '{object,inReplyTo}', '')
-      ) AS in_reply_to
-    FROM activities AS activity
-    JOIN users AS account ON account.ap_id = activity.data->>'actor'
-    LEFT JOIN objects AS object
-      ON object.data->>'id' = associated_object_id(activity.data)
-    LEFT JOIN nostr_entities AS nostr_origin
-      ON nostr_origin.user_id = account.id
-      AND nostr_origin.kind IN ('mirror_profile', 'mirror_group')
-    WHERE activity.local = true
-      AND activity.data->>'type' = 'Create'
-      AND account.local = true
-      AND nostr_origin.id IS NULL
-  ),
-  local_accounts AS (
-    SELECT account.inserted_at, account.actor_type, account.is_active, account.is_discoverable
-    FROM users AS account
-    LEFT JOIN nostr_entities AS nostr_origin
-      ON nostr_origin.user_id = account.id
-      AND nostr_origin.kind IN ('mirror_profile', 'mirror_group')
-    WHERE account.local = true
-      AND account.nickname IS NOT NULL
-      AND account.invisible = false
-      AND nostr_origin.id IS NULL
-  )
-  SELECT
-    count(*) FILTER (WHERE in_reply_to IS NULL)::bigint,
-    count(*) FILTER (WHERE in_reply_to IS NOT NULL)::bigint,
-    (
-      SELECT count(*)
-      FROM local_accounts
-      WHERE actor_type = 'Group'
-        AND is_active = true
-        AND is_discoverable = true
-    )::bigint,
-    count(DISTINCT actor) FILTER (WHERE inserted_at >= now() - interval '1 day')::bigint,
-    count(DISTINCT actor) FILTER (WHERE inserted_at >= now() - interval '7 days')::bigint,
-    count(DISTINCT actor) FILTER (WHERE inserted_at >= now() - interval '1 month')::bigint,
-    count(DISTINCT actor) FILTER (WHERE inserted_at >= now() - interval '6 months')::bigint,
-    (SELECT min(inserted_at) FROM local_accounts)
-  FROM local_creates
-  """
   @weekly_activity_cache_key {__MODULE__, :weekly_activity}
-  @weekly_activity_cache_ttl :timer.minutes(15)
   @compatibility_site_stats_cache_key {__MODULE__, :compatibility_site_stats}
   @compatibility_site_stats_cache_ttl :timer.hours(1)
+  @compatibility_site_stats_failure_ttl :timer.minutes(1)
+  @compatibility_site_stats_refresh_lock {__MODULE__, :compatibility_site_stats_refresh}
+  @compatibility_site_stats_owner {__MODULE__, :compatibility_site_stats_owner}
   @state_key {__MODULE__, :state}
   @empty_state %{
     peers: [],
@@ -209,36 +117,16 @@ defmodule Pleroma.Stats do
     now = System.monotonic_time(:millisecond)
 
     case :persistent_term.get(@weekly_activity_cache_key, nil) do
-      {expires_at, activity} when expires_at > now -> activity
-      _expired_or_missing -> refresh_weekly_activity(now)
-    end
-  end
-
-  defp refresh_weekly_activity(now) do
-    case Repo.query(@weekly_activity_query) do
-      {:ok, %{rows: rows}} ->
-        activity =
-          Enum.map(rows, fn [week, statuses, registrations] ->
-            %{
-              week: Integer.to_string(week),
-              statuses: Integer.to_string(statuses),
-              # Pleroma does not retain a weekly login history. Reporting zero is
-              # preferable to presenting token creation or posting as a login.
-              logins: "0",
-              registrations: Integer.to_string(registrations)
-            }
-          end)
-
-        :persistent_term.put(
-          @weekly_activity_cache_key,
-          {now + @weekly_activity_cache_ttl, activity}
-        )
-
+      {expires_at, activity} when expires_at > now ->
         activity
 
-      {:error, error} ->
-        Logger.warning("Could not calculate weekly instance activity: #{inspect(error)}")
-        []
+      previous ->
+        request_compatibility_site_stats_refresh()
+
+        case previous do
+          {_expires_at, activity} when is_list(activity) -> activity
+          _missing -> []
+        end
     end
   end
 
@@ -248,40 +136,84 @@ defmodule Pleroma.Stats do
     now = System.monotonic_time(:millisecond)
 
     case :persistent_term.get(@compatibility_site_stats_cache_key, nil) do
-      {expires_at, site_stats} when expires_at > now -> site_stats
-      _expired_or_missing -> refresh_compatibility_site_stats(now)
+      {expires_at, site_stats} when expires_at > now ->
+        site_stats
+
+      _expired_or_missing ->
+        request_compatibility_site_stats_refresh()
+        compatibility_site_stats_fallback()
     end
   end
 
-  defp refresh_compatibility_site_stats(now) do
-    case Repo.query(@compatibility_site_stats_query) do
-      {:ok,
-       %{
-         rows: [
-           [posts, comments, communities, day, week, month, half_year, published_at]
-         ]
-       }} ->
-        site_stats = %{
-          posts: posts,
-          comments: comments,
-          communities: communities,
-          users_active_day: day,
-          users_active_week: week,
-          users_active_month: month,
-          users_active_half_year: half_year,
-          published_at: published_at
-        }
+  @doc false
+  def refresh_compatibility_site_stats, do: refresh_compatibility_site_stats_once()
+
+  defp request_compatibility_site_stats_refresh do
+    owner = :persistent_term.get(@compatibility_site_stats_owner, nil)
+
+    unless is_pid(owner) and Process.alive?(owner) do
+      # The task owns the lock and publishes its PID only after acquiring it.
+      # Concurrent cold requests can start short-lived contenders, but cannot
+      # start another SQL scan. A dead owner never strands future refreshes.
+      Task.start(fn -> refresh_compatibility_site_stats() end)
+    end
+
+    :ok
+  end
+
+  defp refresh_compatibility_site_stats_once do
+    # A detached warm-up may already own the aggregate. Do not make API callers
+    # wait behind that query or acquire another database connection for it.
+    lock = {@compatibility_site_stats_refresh_lock, self()}
+
+    if :global.set_lock(lock, [node()], 0) do
+      :persistent_term.put(@compatibility_site_stats_owner, self())
+
+      try do
+        now = System.monotonic_time(:millisecond)
+
+        case :persistent_term.get(@compatibility_site_stats_cache_key, nil) do
+          {expires_at, site_stats} when expires_at > now -> site_stats
+          _expired_or_missing -> refresh_compatibility_site_stats(now)
+        end
+      after
+        if :persistent_term.get(@compatibility_site_stats_owner, nil) == self(),
+          do: :persistent_term.erase(@compatibility_site_stats_owner)
+
+        :global.del_lock(lock, [node()])
+      end
+    else
+      compatibility_site_stats_fallback()
+    end
+  end
+
+  defp refresh_compatibility_site_stats(_now) do
+    case NativeProjection.calculate() do
+      {:ok, projection} ->
+        {weekly, site_stats} = Map.pop(projection, :weekly_activity)
+        expires_at = System.monotonic_time(:millisecond) + @compatibility_site_stats_cache_ttl
+
+        if is_list(weekly),
+          do: :persistent_term.put(@weekly_activity_cache_key, {expires_at, weekly})
 
         :persistent_term.put(
           @compatibility_site_stats_cache_key,
-          {now + @compatibility_site_stats_cache_ttl, site_stats}
+          {expires_at, site_stats}
         )
 
         site_stats
 
       {:error, error} ->
         Logger.warning("Could not calculate compatibility site stats: #{inspect(error)}")
-        compatibility_site_stats_fallback()
+        site_stats = compatibility_site_stats_fallback()
+
+        :persistent_term.put(
+          @compatibility_site_stats_cache_key,
+          {System.monotonic_time(:millisecond) + @compatibility_site_stats_failure_ttl,
+           site_stats}
+        )
+
+        site_stats
     end
   end
 
@@ -298,7 +230,9 @@ defmodule Pleroma.Stats do
 
     domain_count = Enum.count(peers)
 
-    status_count = Repo.aggregate(User.Query.build(%{local: true}), :sum, :note_count)
+    # Protocol mirrors can be hosted locally without being local accounts.
+    # Use the same origin policy as the directory and local user counter.
+    status_count = Repo.aggregate(User.Query.build(%{account_local: true}), :sum, :note_count)
 
     users_query =
       %{account_local: true}
@@ -370,6 +304,13 @@ defmodule Pleroma.Stats do
   end
 
   defp compatibility_site_stats_fallback do
+    case :persistent_term.get(@compatibility_site_stats_cache_key, nil) do
+      {_expires_at, site_stats} when is_map(site_stats) -> site_stats
+      _expired_or_missing -> compatibility_site_stats_initial_fallback()
+    end
+  end
+
+  defp compatibility_site_stats_initial_fallback do
     %{status_count: status_count} = get_stats()
 
     %{
@@ -389,17 +330,25 @@ defmodule Pleroma.Stats do
   # serving do not wait on compatibility-only projections.
   defp warm_compatibility_caches do
     Task.start(fn ->
-      get_weekly_activity()
-      get_compatibility_site_stats()
+      refresh_compatibility_site_stats()
     end)
 
     :ok
   end
 
   defp remote_peer_hosts do
+    # The first stats refresh can run before Phoenix stores endpoint runtime state.
+    local_host =
+      (Pleroma.Config.get([Pleroma.Web.Endpoint, :url, :host]) || "localhost")
+      |> Pleroma.Instances.host()
+
     case Repo.query(@peer_hosts_query) do
       {:ok, %{rows: rows}} ->
-        List.flatten(rows)
+        # Local protocol mirrors can have remote account records on this host.
+        # Do not list this server as one of its own peers.
+        rows
+        |> List.flatten()
+        |> Enum.reject(&(&1 == local_host))
 
       {:error, error} ->
         Logger.warning("Could not refresh remote peer host stats: #{inspect(error)}")
@@ -418,3 +367,5 @@ defmodule Pleroma.Stats do
 
   defp normalize_refresh_interval(_), do: @default_interval
 end
+
+# end of stats.ex

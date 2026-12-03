@@ -1,14 +1,22 @@
 # Pleroma: A lightweight social networking server
-# Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
+# Copyright Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+
+# File: federator.ex
+# Purpose: Hand accepted protocol work to durable federation workers.
+# Responsibilities: Preserve verified request context and dispatch protocol jobs.
+# Does not select HTTP recipients or borrow actors' signing identities.
 
 defmodule Pleroma.Web.Federator do
   alias Pleroma.Activity
-  alias Pleroma.ATProto.BridgyCompat
+  alias Pleroma.Object
   alias Pleroma.Object.Containment
   alias Pleroma.User
-  alias Pleroma.Web.ActivityPub.CustomObject
-  alias Pleroma.Web.ActivityPub.Transmogrifier
+  alias Pleroma.Web.ActivityPub.InboxRecipient
+  alias Pleroma.Web.ActivityPub.InboxRequestContext
+  alias Pleroma.Web.ActivityPub.IncomingActivity
+  alias Pleroma.Web.ActivityPub.JSONSafety
+  alias Pleroma.Web.ActivityPub.LogSafe
   alias Pleroma.Web.ActivityPub.Utils
   alias Pleroma.Web.Federator.Publisher
   alias Pleroma.Workers.PublisherWorker
@@ -38,41 +46,71 @@ defmodule Pleroma.Web.Federator do
   end
 
   # Client API
-  def incoming_failed_signature_ap_doc(%{
-        method: method,
-        params: params,
-        req_headers: req_headers,
-        request_path: request_path,
-        query_string: query_string
-      }) do
-    SignatureRetryWorker.new(
-      %{
+  def incoming_failed_signature_ap_doc(%{params: params} = request) do
+    if JSONSafety.storable?(params) do
+      enqueue_failed_signature_ap_doc(request)
+    else
+      {:error, :invalid_json_value}
+    end
+  end
+
+  defp enqueue_failed_signature_ap_doc(
+         %{
+           method: method,
+           params: params,
+           req_headers: req_headers,
+           request_path: request_path,
+           query_string: query_string
+         } = request
+       ) do
+    args =
+      request
+      |> InboxRecipient.job_context()
+      |> Map.merge(InboxRequestContext.job_context(request))
+      |> Map.merge(%{
         "op" => "incoming_failed_signature_ap_doc",
         "method" => method,
-        "req_headers" => req_headers,
+        "req_headers" => retry_headers(req_headers),
         "params" => params,
         "request_path" => request_path,
         "query_string" => query_string,
         "timeout" => :timer.seconds(20)
-      },
-      priority: 2
-    )
+      })
+
+    args
+    |> SignatureRetryWorker.new(priority: 2)
     |> Oban.insert()
   end
 
-  def incoming_ap_doc(%{params: params, req_headers: req_headers}) do
+  def incoming_ap_doc(%{params: params} = request) do
+    if JSONSafety.storable?(params) do
+      do_incoming_ap_doc(request)
+    else
+      {:error, :invalid_json_value}
+    end
+  end
+
+  def incoming_ap_doc(params) do
+    if JSONSafety.storable?(params) do
+      do_incoming_ap_doc(params)
+    else
+      {:error, :invalid_json_value}
+    end
+  end
+
+  defp do_incoming_ap_doc(%{params: params, req_headers: _req_headers} = request) do
     if legacy_nostr_bridge_envelope?(params) do
       {:ok, :native_nostr_required}
     else
       ReceiverWorker.enqueue(
         "incoming_ap_doc",
-        incoming_job_args(params, %{"req_headers" => req_headers}),
+        incoming_job_args(params, InboxRecipient.job_context(request)),
         priority: 2
       )
     end
   end
 
-  def incoming_ap_doc(%{"type" => "Delete"} = params) do
+  defp do_incoming_ap_doc(%{"type" => "Delete"} = params) do
     if legacy_nostr_bridge_envelope?(params) do
       {:ok, :native_nostr_required}
     else
@@ -80,11 +118,42 @@ defmodule Pleroma.Web.Federator do
     end
   end
 
-  def incoming_ap_doc(params) do
+  defp do_incoming_ap_doc(params) do
     if legacy_nostr_bridge_envelope?(params) do
       {:ok, :native_nostr_required}
     else
       ReceiverWorker.enqueue("incoming_ap_doc", incoming_job_args(params))
+    end
+  end
+
+  @credential_headers ~w(cookie proxy-authorization set-cookie x-access-token x-api-key x-auth-token)
+
+  # A verified inbox request has already passed transport authentication. The
+  # retry worker still needs signed headers, but must not persist credentials
+  # that an unrelated client sent along with its failed signature.
+  defp retry_headers(headers) when is_list(headers) do
+    Enum.filter(headers, fn
+      {name, value} when is_binary(name) and is_binary(value) ->
+        retry_header?(name, value)
+
+      [name, value] when is_binary(name) and is_binary(value) ->
+        retry_header?(name, value)
+
+      _ ->
+        false
+    end)
+  end
+
+  defp retry_header?(name, value) do
+    case String.downcase(name) do
+      "authorization" ->
+        value
+        |> String.trim_leading()
+        |> String.downcase()
+        |> String.starts_with?("signature ")
+
+      name ->
+        name not in @credential_headers
     end
   end
 
@@ -215,6 +284,31 @@ defmodule Pleroma.Web.Federator do
     %{"activity_id" => activity_id, "activity_data" => activity.data}
   end
 
+  defp publish_args(%Activity{data: %{"type" => "Create", "object" => object}} = activity) do
+    # The object's database row can be edited before the fanout job starts.
+    # Preserve this event's source data; workers still require its live row
+    # and current publication grant before scheduling any delivery.
+    case Object.normalize(activity, fetch: false) do
+      %Object{data: %{"id" => id} = object_data} ->
+        if id == Utils.get_ap_id(object) do
+          %{
+            "activity_id" => activity.id,
+            "activity_data" => Map.put(activity.data, "object", object_data)
+          }
+        else
+          %{"activity_id" => activity.id}
+        end
+
+      _ ->
+        %{"activity_id" => activity.id}
+    end
+  end
+
+  defp publish_args(%Activity{data: %{"type" => "Update", "object" => object}} = activity)
+       when is_map(object) do
+    %{"activity_id" => activity.id, "activity_data" => activity.data}
+  end
+
   defp publish_args(%Activity{id: activity_id}), do: %{"activity_id" => activity_id}
 
   # Job Worker Callbacks
@@ -227,55 +321,13 @@ defmodule Pleroma.Web.Federator do
     if legacy_nostr_bridge_envelope?(params) do
       {:error, {:reject, :native_nostr_required}}
     else
-      actor =
-        params
-        |> Map.get("actor")
-        |> Utils.get_ap_id()
-
-      # NOTE: we use the actor ID to do the containment, this is fine because an
-      # actor shouldn't be acting on objects outside their own AP server.
-      with {_, :ok} <-
-             {:correct_origin?, Containment.contain_origin_from_id(actor, params)},
-           {_, {:ok, _user}} <- {:actor, User.get_or_fetch_by_ap_id(actor)},
-           {:ok, activity} <- handle_incoming_or_duplicate(params),
-           {:forward, :ok} <-
-             {:forward, Pleroma.Web.ActivityPub.Forwarder.maybe_forward(params, activity)} do
-        {:ok, activity}
-      else
-        {:correct_origin?, _} ->
-          Logger.debug("Origin containment failure for #{params["id"]}")
-          {:error, :origin_containment_failed}
-
-        {:error, :already_present} ->
-          Logger.debug("Already had #{params["id"]}")
-          {:error, :already_present}
-
-        {:actor, e} ->
-          Logger.debug("Unhandled actor #{actor}, #{inspect(e)}")
-          {:error, e}
-
-        {:error, {:validate_object, _}} = e ->
-          Logger.error("Incoming AP doc validation error: #{inspect(e)}")
-          Logger.debug(Jason.encode!(params, pretty: true))
-          e
-
-        {:forward, {:error, reason}} ->
-          {:error, {:forward_enqueue_failed, reason}}
-
-        e ->
-          # Just drop those for now
-          Logger.debug(fn ->
-            "Unhandled activity: #{inspect(e)}\n" <> Jason.encode!(params, pretty: true)
-          end)
-
-          {:error, e}
-      end
+      perform_incoming_activity(params)
     end
   end
 
   @spec perform(atom(), module(), any()) :: {:ok, any()} | {:error, any()}
   def perform(:publish_one, module, params) do
-    apply(module, :publish_one, [params])
+    module.publish_one(params)
   end
 
   def perform(:publish, activity, options) when is_list(options) do
@@ -285,72 +337,61 @@ defmodule Pleroma.Web.Federator do
     Publisher.publish(actor, activity, options)
   end
 
-  defp handle_incoming_or_duplicate(params) do
-    BridgyCompat.handle_incoming(params, fn reconciled ->
-      Pleroma.Nostr.MostrCompat.handle_incoming(reconciled, &handle_reconciled_incoming/1)
-    end)
-  end
-
-  defp handle_reconciled_incoming(params) do
-    case Activity.normalize(params["id"]) do
-      nil ->
-        Transmogrifier.handle_incoming(params)
-
-      %Activity{} = activity ->
-        maybe_reprocess_colliding_activity(activity, params)
-    end
-  end
-
-  # Some worker-driven peers reuse an exact Follow URI after the old Follow
-  # has been undone. Let an identity-matched Follow reach Pipeline, where the
-  # persisted matching Undo and current relationship state are checked before
-  # any side effects can run. Other activity ID collisions remain terminal.
-  defp maybe_reprocess_colliding_activity(
-         %Activity{data: stored},
-         %{"type" => "Follow"} = params
-       ) do
-    if same_follow_identity?(stored, params) do
-      Transmogrifier.handle_incoming(params)
-    else
-      {:error, :already_present}
-    end
-  end
-
-  defp maybe_reprocess_colliding_activity(
-         %Activity{} = _activity,
-         %{"type" => "Create", "object" => object} = params
-       ) do
-    if CustomObject.custom_object?(object) do
-      Transmogrifier.handle_incoming(params)
-    else
-      {:error, :already_present}
-    end
-  end
-
-  #
-  # BookWyrm uses the original Create activity ID again when it deletes a
-  # status. The duplicate guard must not confuse that lifecycle transition
-  # with a retransmitted Create. Give the inbound Delete a stable local ID so
-  # normal Delete validation still decides whether the actor has authority.
-  #
-  defp maybe_reprocess_colliding_activity(
-         %Activity{data: %{"type" => "Create", "object" => existing_object}},
-         %{"id" => id, "type" => "Delete", "object" => deleted_object} = params
-       ) do
-    if Utils.get_ap_id(existing_object) == Utils.get_ap_id(deleted_object) do
+  defp perform_incoming_activity(params) do
+    actor =
       params
-      |> Map.put("id", id <> "#unfathomably-delete")
-      |> Transmogrifier.handle_incoming()
+      |> Map.get("actor")
+      |> Utils.get_ap_id()
+
+    # NOTE: we use the actor ID to do the containment, this is fine because an
+    # actor shouldn't be acting on objects outside their own AP server.
+    with {_, :ok} <-
+           {:correct_origin?, Containment.contain_origin_from_id(actor, params)},
+         {_, {:ok, %User{local: false}}} <- {:actor, User.get_or_fetch_by_ap_id(actor)},
+         {:ok, activity} <- IncomingActivity.handle(params),
+         {:forward, :ok} <-
+           {:forward, Pleroma.Web.ActivityPub.Forwarder.maybe_forward(params, activity)} do
+      {:ok, activity}
     else
-      {:error, :already_present}
+      {:correct_origin?, _} ->
+        Logger.debug("Origin containment failure for #{params["id"]}")
+        {:error, :origin_containment_failed}
+
+      {:error, :already_present} ->
+        Logger.debug("Already had #{params["id"]}")
+        {:error, :already_present}
+
+      {:actor, {:ok, %User{local: true}}} ->
+        # Direct and recovered inbox jobs share this path. Local authorship
+        # belongs to the local publication path even if the actor is cached.
+        {:error, :origin_containment_failed}
+
+      {:actor, e} ->
+        Logger.debug(
+          "Unhandled actor for #{LogSafe.activity(params)} reason=#{inspect(LogSafe.reason(e))}"
+        )
+
+        {:error, e}
+
+      {:error, {:validate_object, reason}} = e ->
+        Logger.error(
+          "Incoming AP doc validation error for #{LogSafe.activity(params)} reason=#{inspect(LogSafe.reason(reason))}"
+        )
+
+        e
+
+      {:forward, {:error, reason}} ->
+        {:error, {:forward_enqueue_failed, reason}}
+
+      e ->
+        # Just drop those for now
+        Logger.debug(fn ->
+          "Unhandled activity #{LogSafe.activity(params)} reason=#{inspect(LogSafe.reason(e))}"
+        end)
+
+        {:error, e}
     end
-  end
-
-  defp maybe_reprocess_colliding_activity(%Activity{}, _params),
-    do: {:error, :already_present}
-
-  defp same_follow_identity?(stored, incoming) do
-    Enum.all?(["id", "type", "actor"], fn key -> stored[key] == incoming[key] end) and
-      Utils.get_ap_id(stored["object"]) == Utils.get_ap_id(incoming["object"])
   end
 end
+
+# end of federator.ex

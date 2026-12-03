@@ -1,0 +1,13 @@
+# Unfathomably HA proxy alarms
+# File: unfathomably-ha-alert-retry.service
+# Purpose: Retry a pending Keepalived alert after backend recovery.
+# Responsibility: Run the bounded, locked proxy alert reporter once.
+# This file intentionally does not change VIP ownership.
+[Unit]
+Description=Retry pending Unfathomably proxy alert
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/unfathomably-keepalived-alert RETRY
+
+# end of unfathomably-ha-alert-retry.service

@@ -69,13 +69,20 @@ defmodule Pleroma.Web.AdminAPI.MediaProxyCacheController do
   end
 
   def purge(%{assigns: %{user: _}, body_params: %{urls: urls, ban: ban}} = conn, _) do
-    MediaProxy.Invalidation.purge(urls)
+    case MediaProxy.Invalidation.purge(urls) do
+      {:ok, _purged_urls} ->
+        if ban do
+          MediaProxy.put_in_banned_urls(urls)
+        end
 
-    if ban do
-      MediaProxy.put_in_banned_urls(urls)
+        json(conn, %{})
+
+      {:error, _reason} ->
+        {:error, :media_proxy_cache_invalidation_failed}
+
+      _unexpected_result ->
+        {:error, :media_proxy_cache_invalidation_failed}
     end
-
-    json(conn, %{})
   end
 
   def purge(

@@ -15,11 +15,23 @@
 defmodule Pleroma.Web.AdminAPI.FederatedTargetCurationController do
   use Pleroma.Web, :controller
 
+  alias FlakeId.Ecto.CompatType
   alias Pleroma.FederatedTargetCuration
   alias Pleroma.Web.AdminAPI.FederatedTargetCurationView
   alias Pleroma.Web.FederatedTarget
+  alias Pleroma.Web.Plugs.OAuthScopesPlug
 
   @maximum_identifier_bytes 2048
+  # A 128-bit Flake needs at most 22 base-62 characters. Legacy decimal IDs
+  # remain supported through the schema's compatibility type.
+  @maximum_id_bytes 22
+
+  plug(OAuthScopesPlug, %{scopes: ["admin:read"]} when action == :index)
+
+  plug(
+    OAuthScopesPlug,
+    %{scopes: ["admin:write"]} when action in [:create, :update, :delete]
+  )
 
   def index(%{assigns: %{user: user}} = conn, _params) do
     conn
@@ -63,7 +75,7 @@ defmodule Pleroma.Web.AdminAPI.FederatedTargetCurationController do
     attrs = Map.take(params, ["enabled", "position"])
 
     with false <- map_size(attrs) == 0,
-         {:ok, curation_id} <- Ecto.UUID.cast(id),
+         {:ok, curation_id} <- curation_id(id),
          %FederatedTargetCuration{} = curation <- FederatedTargetCuration.get(curation_id),
          {:ok, curation} <- FederatedTargetCuration.update(curation, attrs) do
       conn
@@ -76,7 +88,7 @@ defmodule Pleroma.Web.AdminAPI.FederatedTargetCurationController do
       nil ->
         error(conn, :not_found, "Featured Group not found.")
 
-      :error ->
+      {:error, :not_found} ->
         error(conn, :not_found, "Featured Group not found.")
 
       {:error, _reason} ->
@@ -85,7 +97,7 @@ defmodule Pleroma.Web.AdminAPI.FederatedTargetCurationController do
   end
 
   def delete(conn, %{"id" => id}) do
-    with {:ok, curation_id} <- Ecto.UUID.cast(id),
+    with {:ok, curation_id} <- curation_id(id),
          %FederatedTargetCuration{} = curation <- FederatedTargetCuration.get(curation_id),
          {:ok, _curation} <- FederatedTargetCuration.delete(curation) do
       send_resp(conn, :no_content, "")
@@ -93,13 +105,29 @@ defmodule Pleroma.Web.AdminAPI.FederatedTargetCurationController do
       nil ->
         error(conn, :not_found, "Featured Group not found.")
 
-      :error ->
+      {:error, :not_found} ->
         error(conn, :not_found, "Featured Group not found.")
 
       {:error, _reason} ->
         error(conn, :unprocessable_entity, "The featured Group could not be removed.")
     end
   end
+
+  # API IDs use the compatibility type, not its UUID storage encoding. A
+  # bounded round trip rejects overflow and aliases before querying Ecto.
+  defp curation_id(id) when is_binary(id) and byte_size(id) in 1..@maximum_id_bytes do
+    with true <- FlakeId.flake_id?(id),
+         {:ok, <<_::128>> = stored} <- CompatType.dump(id),
+         {:ok, ^id} <- CompatType.load(stored) do
+      {:ok, id}
+    else
+      _ -> {:error, :not_found}
+    end
+  rescue
+    ArgumentError -> {:error, :not_found}
+  end
+
+  defp curation_id(_id), do: {:error, :not_found}
 
   defp error(conn, status, message) do
     conn

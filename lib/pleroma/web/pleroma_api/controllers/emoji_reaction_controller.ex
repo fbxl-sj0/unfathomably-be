@@ -1,3 +1,9 @@
+# Project: Unfathomably Pleroma API
+# File: emoji_reaction_controller.ex
+# Purpose: Serve and mutate Pleroma emoji reactions.
+# Responsibilities: Validate scope, limit mutations, and render reaction state.
+# This file intentionally does not own reaction persistence or federation jobs.
+
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -16,6 +22,7 @@ defmodule Pleroma.Web.PleromaAPI.EmojiReactionController do
   alias Pleroma.Web.MastodonAPI.AccountView
   alias Pleroma.Web.MastodonAPI.StatusView
   alias Pleroma.Web.Plugs.OAuthScopesPlug
+  alias Pleroma.Web.Plugs.RateLimiter
 
   plug(Pleroma.Web.ApiSpec.CastAndValidate)
 
@@ -29,6 +36,15 @@ defmodule Pleroma.Web.PleromaAPI.EmojiReactionController do
     %{scopes: ["read:statuses"], fallback: :proceed_unauthenticated}
     when action in [:index, :disliked_by]
   )
+
+  # Bound repeated changes to one status before using the shared action budget.
+  plug(
+    RateLimiter,
+    [name: :status_id_action, bucket_name: "status_id_action:emoji_react", params: [:id]]
+    when action in [:create, :delete]
+  )
+
+  plug(RateLimiter, [name: :statuses_actions] when action in [:create, :delete])
 
   defdelegate open_api_operation(action), to: Pleroma.Web.ApiSpec.EmojiReactionOperation
 
@@ -207,3 +223,5 @@ defmodule Pleroma.Web.PleromaAPI.EmojiReactionController do
     |> render("show.json", activity: activity, for: user, as: :activity)
   end
 end
+
+# end of emoji_reaction_controller.ex

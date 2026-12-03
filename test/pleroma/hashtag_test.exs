@@ -7,6 +7,16 @@ defmodule Pleroma.HashtagTest do
 
   alias Pleroma.Hashtag
 
+  describe "get_or_create_by_name/1" do
+    test "returns the canonical row when a hashtag is inserted repeatedly" do
+      assert {:ok, %Hashtag{id: id, name: "photography"}} =
+               Hashtag.get_or_create_by_name(" Photography ")
+
+      assert {:ok, %Hashtag{id: ^id, name: "photography"}} =
+               Hashtag.get_or_create_by_name("PHOTOGRAPHY")
+    end
+  end
+
   describe "changeset validations" do
     test "ensure non-blank :name" do
       changeset = Hashtag.changeset(%Hashtag{}, %{name: ""})

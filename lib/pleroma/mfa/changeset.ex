@@ -25,7 +25,7 @@ defmodule Pleroma.MFA.Changeset do
     %Settings{} = settings = MFA.fetch_settings(user)
 
     user
-    |> put_change(%Settings{settings | totp: %Settings.TOTP{}})
+    |> put_change(%Settings{settings | totp: %Settings.TOTP{}, backup_codes: []})
   end
 
   def confirm_totp(%User{} = user, backup_codes \\ nil) do

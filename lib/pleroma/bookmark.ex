@@ -1,6 +1,8 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: bookmark.ex
+# Own bookmark relationships and folder placement, not status lifecycle or counters.
 
 defmodule Pleroma.Bookmark do
   use Ecto.Schema
@@ -71,13 +73,20 @@ defmodule Pleroma.Bookmark do
   end
 
   @spec destroy(Ecto.UUID.t(), Ecto.UUID.t()) ::
-          {:ok, Bookmark.t()} | {:error, Ecto.Changeset.t()}
+          {:ok, Bookmark.t() | nil}
   def destroy(user_id, activity_id) do
-    from(b in Bookmark,
-      where: b.user_id == ^user_id,
-      where: b.activity_id == ^activity_id
-    )
-    |> Repo.one()
-    |> Repo.delete()
+    # Returning the deleted row makes concurrent and repeated removals
+    # idempotent without a lookup/delete race or an exception on a missing row.
+    {_count, bookmarks} =
+      from(b in Bookmark,
+        where: b.user_id == ^user_id,
+        where: b.activity_id == ^activity_id,
+        select: b
+      )
+      |> Repo.delete_all()
+
+    {:ok, List.first(bookmarks)}
   end
 end
+
+# end of bookmark.ex

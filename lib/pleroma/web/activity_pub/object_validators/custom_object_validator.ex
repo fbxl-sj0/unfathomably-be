@@ -34,7 +34,10 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CustomObjectValidator do
   def validate(object, meta \\ [])
 
   def validate(%{} = object, meta) do
-    object = normalize_object_addressing(object)
+    object =
+      object
+      |> normalize_smithereen_photo()
+      |> normalize_object_addressing()
 
     with :ok <- validate_type(object),
          :ok <- validate_safety(object),
@@ -45,22 +48,53 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CustomObjectValidator do
 
   def validate(_object, _meta), do: error(:not_an_object)
 
+  # Smithereen uses AS2 image for a Photo's media. Preserve that native field
+  # while supplying the attachment alias expected by Mastodon-family clients.
+  # The safety validator still enforces the complete encoded object bound.
+  defp normalize_smithereen_photo(%{"attachment" => attachments} = object)
+       when is_list(attachments) and attachments != [],
+       do: object
+
+  defp normalize_smithereen_photo(%{"image" => images} = object) when is_list(images) do
+    if CustomObject.smithereen_object?(object) do
+      attachments =
+        images
+        |> Enum.filter(&is_map/1)
+        |> Enum.take(32)
+        |> Enum.map(&Map.put_new(&1, "type", "Image"))
+
+      if attachments == [], do: object, else: Map.put(object, "attachment", attachments)
+    else
+      object
+    end
+  end
+
+  defp normalize_smithereen_photo(object), do: object
+
   @doc """
   Applies the identifier and bounded-JSON checks shared by unknown vocabularies.
 
   This function does not establish actor authority or vocabulary semantics.
   Callers must apply those checks for their own object or activity type.
   """
-  @spec validate_safety(map()) :: :ok | {:error, term()}
-  def validate_safety(%{} = value) do
-    with :ok <- validate_identifier(value),
+  @spec validate_safety(map(), keyword()) :: :ok | {:error, term()}
+  def validate_safety(value, options \\ [])
+
+  def validate_safety(%{} = value, options) do
+    with :ok <- validate_safety_identifier(value, options),
          :ok <- validate_encoded_size(value),
          :ok <- validate_structure(value) do
       :ok
     end
   end
 
-  def validate_safety(_value), do: error(:not_an_object)
+  def validate_safety(_value, _options), do: error(:not_an_object)
+
+  defp validate_safety_identifier(value, allow_missing_id: true) do
+    if is_nil(value["id"]), do: :ok, else: validate_identifier(value)
+  end
+
+  defp validate_safety_identifier(value, _options), do: validate_identifier(value)
 
   @spec validate_create(map(), keyword()) :: {:ok, map(), keyword()} | {:error, term()}
   def validate_create(
@@ -84,7 +118,10 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CustomObjectValidator do
 
   def validate_create(_activity, _meta), do: error(:invalid_create)
 
-  defp inherit_missing_create_addressing(object, activity) do
+  # Personal inbox delivery must inherit the authored envelope audience before
+  # adding its own recipient hint. Keep that step identical to Create validation.
+  @doc false
+  def inherit_missing_create_addressing(object, activity) do
     if not Map.has_key?(object, "to") and not Map.has_key?(object, "cc") do
       object
       |> Map.put("to", recipient_list(activity["to"]))

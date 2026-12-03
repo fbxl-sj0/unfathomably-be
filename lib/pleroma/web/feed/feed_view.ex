@@ -1,12 +1,17 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: feed_view.ex
+# Purpose: Render cached objects as RSS and Atom fields.
+# Responsibilities: Format feed text/media and typed-event fallbacks.
+# Does not authorize feed requests or create activities.
 
 defmodule Pleroma.Web.Feed.FeedView do
   import Phoenix.HTML
   use PhoenixHTMLHelpers
   use Pleroma.Web, :view
 
+  alias Pleroma.EctoType.ActivityPub.ObjectValidators.LanguageCode
   alias Pleroma.Object
   alias Pleroma.User
   alias Pleroma.Web.Gettext
@@ -91,6 +96,7 @@ defmodule Pleroma.Web.Feed.FeedView do
 
     title =
       cond do
+        data["type"] == "Event" and name != "" -> name
         summary != "" -> summary
         content != "" -> activity_content(data)
         name != "" -> name
@@ -112,6 +118,26 @@ defmodule Pleroma.Web.Feed.FeedView do
       summary != "" -> escape(summary)
       true -> escape(type)
     end
+  end
+
+  def rss_language(data) when is_map(data) do
+    case data["language"] do
+      language when is_binary(language) ->
+        if LanguageCode.good_locale_code?(language), do: language, else: nil
+
+      _ ->
+        nil
+    end
+  end
+
+  def rss_language(_data), do: nil
+
+  def rss_cdata(value) do
+    value
+    |> Phoenix.HTML.raw()
+    |> Phoenix.HTML.safe_to_string()
+    |> String.replace("]]>", "]]]]><![CDATA[>")
+    |> Phoenix.HTML.raw()
   end
 
   def rss_content_encoded(data) do
@@ -172,6 +198,10 @@ defmodule Pleroma.Web.Feed.FeedView do
     else
       ""
     end
+  end
+
+  def activity_content(%{"type" => "Event"} = data) do
+    Pleroma.EventText.html(data, data["content"])
   end
 
   def activity_content(%{"content" => content}) when is_binary(content) do
@@ -356,3 +386,5 @@ defmodule Pleroma.Web.Feed.FeedView do
     |> String.pad_leading(2, "0")
   end
 end
+
+# end of lib/pleroma/web/feed/feed_view.ex

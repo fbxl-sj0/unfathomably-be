@@ -1,3 +1,9 @@
+# Project: Unfathomably ActivityPub
+# File: user_view.ex
+# Purpose: Render actor documents and their public collections.
+# Responsibilities: Actor metadata, keys, attachments, and collection output.
+# This file does not fetch actors or verify incoming activities.
+#
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -15,16 +21,27 @@ defmodule Pleroma.Web.ActivityPub.UserView do
   alias Pleroma.Repo
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.ActorExtensions
+  alias Pleroma.Web.ActivityPub.BlindRecipients
+  alias Pleroma.Web.ActivityPub.IdentityProof
   alias Pleroma.Web.ActivityPub.Marketplace
   alias Pleroma.Web.ActivityPub.ObjectView
   alias Pleroma.Web.ActivityPub.Transmogrifier
   alias Pleroma.Web.ActivityPub.Utils
+  alias Pleroma.Web.ActivityPub.Visibility
   alias Pleroma.Web.Endpoint
   alias Pleroma.Web.Router.Helpers
 
   import Ecto.Query
 
-  @fep_844e_context "https://w3id.org/fep/844e"
+  # Keep the published FEP-844e term local: its negotiated context is served
+  # as text/plain, which some strict JSON-LD loaders cannot process.
+  @fep_844e_context %{
+    "implements" => %{
+      "@id" => "https://w3id.org/fep/844e/implements",
+      "@type" => "@id",
+      "@container" => "@set"
+    }
+  }
   @rfc_9421_capability %{
     "href" => "https://datatracker.ietf.org/doc/html/rfc9421",
     "name" => "RFC-9421: HTTP Message Signatures"
@@ -178,7 +195,7 @@ defmodule Pleroma.Web.ActivityPub.UserView do
         "publicKeyPem" => public_key
       },
       "endpoints" => endpoints,
-      "attachment" => fields ++ (user.identity_proofs || []),
+      "attachment" => fields ++ IdentityProof.current(user.identity_proofs),
       "tag" => emoji_tags,
       # Note: key name is indeed "discoverable" (not an error)
       "discoverable" => user.is_discoverable,
@@ -221,42 +238,28 @@ defmodule Pleroma.Web.ActivityPub.UserView do
   end
 
   def render("following.json", %{user: user, page: page} = opts) do
-    showing_items = (opts[:for] && opts[:for] == user) || !user.hide_follows
+    showing_items = collection_owner?(user, opts[:for]) || !user.hide_follows
     showing_count = showing_items || !user.hide_follows_count
 
     query = User.get_friends_query(user)
-    query = from(user in query, select: [:ap_id])
-    following = Repo.all(query)
+    total = relationship_count(query, showing_count)
+    following = relationship_page(query, page, showing_items)
 
-    total =
-      if showing_count do
-        length(following)
-      else
-        0
-      end
-
-    collection(following, "#{user.ap_id}/following", page, showing_items, total)
+    collection(following, "#{user.ap_id}/following", page, showing_items, total, true)
     |> Map.merge(Utils.make_json_ld_header())
   end
 
   def render("following.json", %{user: user} = opts) do
-    showing_items = (opts[:for] && opts[:for] == user) || !user.hide_follows
+    showing_items = collection_owner?(user, opts[:for]) || !user.hide_follows
     showing_count = showing_items || !user.hide_follows_count
 
     query = User.get_friends_query(user)
-    query = from(user in query, select: [:ap_id])
-    following = Repo.all(query)
-
-    total =
-      if showing_count do
-        length(following)
-      else
-        0
-      end
+    total = relationship_count(query, showing_count)
 
     first =
       if showing_items do
-        collection(following, "#{user.ap_id}/following", 1, !user.hide_follows)
+        following = relationship_page(query, 1, true)
+        collection(following, "#{user.ap_id}/following", 1, showing_items, total, true)
       else
         "#{user.ap_id}/following?page=1"
       end
@@ -264,52 +267,38 @@ defmodule Pleroma.Web.ActivityPub.UserView do
     %{
       "id" => "#{user.ap_id}/following",
       "type" => "OrderedCollection",
-      "totalItems" => total,
       "count" => total,
       "results" => collection_results(first),
       "first" => first,
       "last" => "#{user.ap_id}/following?page=#{max(div(total + 9, 10), 1)}"
     }
+    |> maybe_put_total_items(showing_count, total)
     |> Map.merge(Utils.make_json_ld_header())
   end
 
   def render("followers.json", %{user: user, page: page} = opts) do
-    showing_items = (opts[:for] && opts[:for] == user) || !user.hide_followers
+    showing_items = collection_owner?(user, opts[:for]) || !user.hide_followers
     showing_count = showing_items || !user.hide_followers_count
 
     query = User.get_followers_query(user)
-    query = from(user in query, select: [:ap_id])
-    followers = Repo.all(query)
+    total = relationship_count(query, showing_count)
+    followers = relationship_page(query, page, showing_items)
 
-    total =
-      if showing_count do
-        length(followers)
-      else
-        0
-      end
-
-    collection(followers, "#{user.ap_id}/followers", page, showing_items, total)
+    collection(followers, "#{user.ap_id}/followers", page, showing_items, total, true)
     |> Map.merge(Utils.make_json_ld_header())
   end
 
   def render("followers.json", %{user: user} = opts) do
-    showing_items = (opts[:for] && opts[:for] == user) || !user.hide_followers
+    showing_items = collection_owner?(user, opts[:for]) || !user.hide_followers
     showing_count = showing_items || !user.hide_followers_count
 
     query = User.get_followers_query(user)
-    query = from(user in query, select: [:ap_id])
-    followers = Repo.all(query)
-
-    total =
-      if showing_count do
-        length(followers)
-      else
-        0
-      end
+    total = relationship_count(query, showing_count)
 
     first =
       if showing_items do
-        collection(followers, "#{user.ap_id}/followers", 1, showing_items, total)
+        followers = relationship_page(query, 1, true)
+        collection(followers, "#{user.ap_id}/followers", 1, showing_items, total, true)
       else
         "#{user.ap_id}/followers?page=1"
       end
@@ -392,8 +381,25 @@ defmodule Pleroma.Web.ActivityPub.UserView do
     objects =
       pinned_objects
       |> Enum.sort_by(fn {_, pinned_at} -> pinned_at end, &>=/2)
-      |> Enum.map(fn {id, _} ->
-        ObjectView.render("object.json", %{object: Object.get_cached_by_ap_id(id)})
+      |> Enum.flat_map(fn {id, _} ->
+        # Featured is a public collection. Pins may outlive an edited or deleted
+        # object, so check the cached object again before publishing it.
+        case Object.get_cached_by_ap_id(id) do
+          %Object{data: %{"type" => "Tombstone"}} ->
+            []
+
+          %Object{} = object ->
+            # A legacy directMessage flag takes precedence over contradictory
+            # public recipients, just as it does for ordinary object fetches.
+            if Visibility.is_public?(object) and not Visibility.is_local_public?(object) do
+              [ObjectView.render("object.json", %{object: object})]
+            else
+              []
+            end
+
+          _ ->
+            []
+        end
       end)
 
     %{
@@ -428,7 +434,7 @@ defmodule Pleroma.Web.ActivityPub.UserView do
   defp prepare_collection_item(activity) do
     case Transmogrifier.prepare_outgoing(activity.data) do
       {:ok, data} when is_map(data) ->
-        [data]
+        [data |> BlindRecipients.omit() |> maybe_put_published(activity.inserted_at)]
 
       result ->
         log_skipped_collection_item(activity, result)
@@ -446,10 +452,26 @@ defmodule Pleroma.Web.ActivityPub.UserView do
 
   defp prepare_audio_library_item(activity) do
     case prepare_collection_item(activity) do
-      [%{"type" => "Create", "object" => object}] when is_map(object) -> [object]
-      _ -> []
+      [%{"type" => "Create", "object" => object}] when is_map(object) ->
+        [Transmogrifier.prefer_playable_audio_url(object)]
+
+      _ ->
+        []
     end
   end
+
+  defp maybe_put_published(%{"published" => value} = data, _inserted_at)
+       when is_binary(value) and value != "",
+       do: data
+
+  defp maybe_put_published(data, %NaiveDateTime{} = inserted_at) do
+    # Ecto's naive timestamps are stored in UTC. A missing wire date should
+    # describe when we recorded the activity, not an invented object edit.
+    published = inserted_at |> DateTime.from_naive!("Etc/UTC") |> DateTime.to_iso8601()
+    Map.put(data, "published", published)
+  end
+
+  defp maybe_put_published(data, _inserted_at), do: data
 
   defp log_skipped_collection_item(activity, reason) do
     Logger.warning("Skipping an unrenderable ActivityPub collection item",
@@ -459,15 +481,36 @@ defmodule Pleroma.Web.ActivityPub.UserView do
     )
   end
 
-  defp maybe_put_total_items(map, false, _total), do: map
-
-  defp maybe_put_total_items(map, true, total) do
+  # Zero is a known empty collection, not a missing counter. Hidden, unknown
+  # or malformed totals must not masquerade as emptiness or invalid AS counts.
+  defp maybe_put_total_items(map, true, total) when is_integer(total) and total >= 0 do
     Map.put(map, "totalItems", total)
   end
 
-  def collection(collection, iri, page, show_items \\ true, total \\ nil) do
+  defp maybe_put_total_items(map, _showing_count, _total), do: map
+
+  defp relationship_count(query, true), do: Repo.aggregate(query, :count, :id)
+  defp relationship_count(_query, false), do: 0
+
+  defp relationship_page(_query, _page, false), do: []
+
+  defp relationship_page(query, page, true) do
+    # A stable order matters when each page is fetched by a separate SQL query.
+    query
+    |> then(fn query ->
+      from(user in query,
+        order_by: [asc: user.id],
+        limit: 10,
+        offset: ^((page - 1) * 10),
+        select: [:ap_id]
+      )
+    end)
+    |> Repo.all()
+  end
+
+  def collection(collection, iri, page, show_items \\ true, total \\ nil, paged \\ false) do
     offset = (page - 1) * 10
-    items = Enum.slice(collection, offset, 10)
+    items = if paged, do: collection, else: Enum.slice(collection, offset, 10)
     items = Enum.map(items, fn user -> user.ap_id end)
     total = total || length(collection)
 
@@ -482,13 +525,13 @@ defmodule Pleroma.Web.ActivityPub.UserView do
     }
 
     map =
-      if page > 1 do
+      if show_items and page > 1 do
         Map.put(map, "prev", "#{iri}?page=#{page - 1}")
       else
         map
       end
 
-    if offset + 10 < total,
+    if show_items and offset + length(items) < total,
       do: Map.put(map, "next", "#{iri}?page=#{page + 1}"),
       else: map
   end
@@ -549,10 +592,17 @@ defmodule Pleroma.Web.ActivityPub.UserView do
   end
 
   defp group_actor_fields(%User{actor_type: "Group"} = user) do
+    vote_settings = Pleroma.GroupVoteSettings.get(user)
+
     %{
       "attributedTo" => group_attributed_to(user),
       "indexable" => user.is_indexable,
-      "postingRestrictedToMods" => user.posting_restricted_to_mods
+      "postingRestrictedToMods" => user.posting_restricted_to_mods,
+      "postUpvotes" => group_vote_setting_to_activitypub(vote_settings.post_upvotes),
+      "postDownvotes" => group_vote_setting_to_activitypub(vote_settings.post_downvotes),
+      "commentUpvotes" => group_vote_setting_to_activitypub(vote_settings.comment_upvotes),
+      "commentDownvotes" => group_vote_setting_to_activitypub(vote_settings.comment_downvotes),
+      "capabilities" => %{"acceptsJoins" => true}
     }
     |> Enum.reject(fn {_key, value} -> is_nil(value) end)
     |> Map.new()
@@ -571,6 +621,12 @@ defmodule Pleroma.Web.ActivityPub.UserView do
   end
 
   defp group_actor_fields(_), do: %{}
+
+  defp group_vote_setting_to_activitypub("all"), do: "All"
+  defp group_vote_setting_to_activitypub("local"), do: "Local"
+  defp group_vote_setting_to_activitypub("subscribed"), do: "Subscribed"
+  defp group_vote_setting_to_activitypub("disabled"), do: "Disable"
+  defp group_vote_setting_to_activitypub(_unknown), do: "Disable"
 
   # Threadiverse software treats attributedTo as the moderators collection,
   # while PeerTube requires a same-host Person owner before it will store a
@@ -704,6 +760,13 @@ defmodule Pleroma.Web.ActivityPub.UserView do
       existing -> [existing, context]
     end)
   end
+
+  # Authentication supplies the account identity, not a promise that cached
+  # counters and profile fields equal the token's earlier user snapshot.
+  defp collection_owner?(%User{id: id}, %User{id: id}) when not is_nil(id), do: true
+  defp collection_owner?(_owner, _viewer), do: false
 end
+
+# end of user_view.ex
 
 # end of user_view.ex

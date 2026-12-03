@@ -100,7 +100,7 @@ EOF
         return
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$PREFIX-lemmy-proxy" \
         "$PREFIX-lemmy" \
         "$PREFIX-pictrs" \
@@ -594,7 +594,7 @@ EOF
 start_lemmy() {
     write_lemmy_config
 
-    docker rm -f \
+    docker rm -f -v \
         "$PREFIX-lemmy-proxy" \
         "$PREFIX-lemmy" \
         "$PREFIX-pictrs" \
@@ -685,7 +685,7 @@ poll_be_object_unliked() {
     fail "$message: backend object still shows like state $result"
 }
 
-docker rm -f \
+docker rm -f -v \
     "$PREFIX-lemmy-proxy" \
     "$PREFIX-lemmy" \
     "$PREFIX-pictrs" \
@@ -701,7 +701,7 @@ SMOKE_A_PORT="$A_PORT" \
 SMOKE_B_PORT="$B_PORT" \
 SMOKE_IMAGE="$IMAGE" \
 SMOKE_USER_PASSWORD="$PASSWORD" \
-bash build_scripts/two-instance-federation-smoke.sh >/tmp/unfathomably-lemmy-bootstrap.log 2>&1 || {
+bash "$SCRIPT_DIR/two-instance-federation-smoke.sh" >/tmp/unfathomably-lemmy-bootstrap.log 2>&1 || {
     cat /tmp/unfathomably-lemmy-bootstrap.log >&2 || true
     fail "Unfathomably bootstrap smoke failed"
 }

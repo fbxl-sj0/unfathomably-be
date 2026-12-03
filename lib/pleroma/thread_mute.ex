@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: thread_mute.ex
+# Purpose: Persist owner-bound conversation mute instances.
+# Responsibilities: Context queries and generation-specific removal.
+# Does not schedule timers, resolve activities or send notifications.
 
 defmodule Pleroma.ThreadMute do
   use Ecto.Schema
@@ -68,8 +72,18 @@ defmodule Pleroma.ThreadMute do
     |> Repo.delete_all()
   end
 
+  def remove_mute_instance(user_id, mute_id) do
+    # Removing and recreating a mute allocates another primary key. A delayed
+    # timer may remove its own row, never the replacement for the same context.
+    ThreadMute
+    |> where(user_id: ^user_id, id: ^mute_id)
+    |> Repo.delete_all()
+  end
+
   def exists?(user_id, context) do
     query(user_id, context)
     |> Repo.exists?()
   end
 end
+
+# end of thread_mute.ex

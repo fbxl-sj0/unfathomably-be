@@ -40,7 +40,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.PlaceValidator do
     |> validate_number(:longitude, greater_than_or_equal_to: -180, less_than_or_equal_to: 180)
     |> validate_number(:accuracy, greater_than_or_equal_to: 0, less_than_or_equal_to: 100)
     |> validate_number(:radius, greater_than_or_equal_to: 0)
-    |> validate_required([:type, :name])
+    |> validate_required([:type])
   end
 
   defp fix_address(%{"address" => address} = data) when is_binary(address) do

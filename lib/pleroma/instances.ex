@@ -34,11 +34,22 @@ defmodule Pleroma.Instances do
 
   def record_delivery_success(url, opts \\ []), do: Instance.record_delivery_success(url, opts)
 
+  def record_delivery_response(url, status, opts \\ []),
+    do: Instance.record_delivery_response(url, status, opts)
+
+  def record_delivery_inbound(url, opts \\ []), do: Instance.record_delivery_inbound(url, opts)
+
+  def reset_delivery_circuit(url_or_host, opts \\ []),
+    do: Instance.reset_delivery_circuit(url_or_host, opts)
+
   def record_delivery_failure(url, reason \\ :failure, opts \\ []),
     do: Instance.record_delivery_failure(url, reason, opts)
 
   def delivery_backoff_seconds(url_or_host),
     do: Instance.delivery_backoff_seconds(url_or_host)
+
+  def delivery_circuit_status(url_or_host),
+    do: Instance.delivery_circuit_status(url_or_host)
 
   def get_consistently_unreachable, do: Instance.get_consistently_unreachable()
 

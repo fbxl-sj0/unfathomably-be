@@ -2,9 +2,16 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: o_auth_controller_test.exs
+# Purpose: Cover Unfathomably OAuth grants, redirects, and callback failure handling.
+# Responsibilities: Assert credential isolation and HTTP contracts in the test database.
+# Does not contact real OAuth providers or create production data.
+
 defmodule Pleroma.Web.OAuth.OAuthControllerTest do
   use Pleroma.Web.ConnCase
 
+  import Ecto.Query, only: [from: 2]
+  import ExUnit.CaptureLog, only: [capture_log: 2]
   import Pleroma.Factory
 
   alias Pleroma.Helpers.AuthHelper
@@ -30,7 +37,7 @@ defmodule Pleroma.Web.OAuth.OAuthControllerTest do
   describe "in OAuth consumer mode, " do
     setup do
       [
-        app: insert(:oauth_app),
+        app: insert(:oauth_app, scopes: ~w[read write follow push]),
         conn:
           build_conn()
           |> Plug.Session.call(Plug.Session.init(@session_opts))
@@ -187,7 +194,7 @@ defmodule Pleroma.Web.OAuth.OAuthControllerTest do
 
       assert html_response(conn, 302)
       assert redirected_to(conn) == app.redirect_uris
-      assert conn.assigns.flash["error"] == "Failed to authenticate: (error description)."
+      assert conn.assigns.flash["error"] == "Failed to authenticate with the external provider."
     end
 
     test "on authentication error, GET /oauth/<provider>/callback rejects an unlisted redirect URI",
@@ -215,7 +222,49 @@ defmodule Pleroma.Web.OAuth.OAuthControllerTest do
 
       assert html_response(conn, 302)
       assert redirected_to(conn) == "/"
-      assert conn.assigns.flash["error"] == "Failed to authenticate: (error description)."
+      assert conn.assigns.flash["error"] == "Failed to authenticate with the external provider."
+    end
+
+    test "registration callback failures never log provider or connection credentials", %{
+      app: app,
+      conn: conn
+    } do
+      secrets = [
+        "provider-access-token-sentinel",
+        "provider-refresh-token-sentinel",
+        "provider-secret-sentinel",
+        "basic-password-sentinel"
+      ]
+
+      conn =
+        conn
+        |> Map.put(:secret_key_base, Pleroma.Web.Endpoint.config(:secret_key_base))
+        |> Phoenix.Controller.fetch_flash()
+        |> assign(:ueberauth_auth, %{
+          provider: "twitter",
+          uid: nil,
+          credentials: %{
+            token: Enum.at(secrets, 0),
+            refresh_token: Enum.at(secrets, 1),
+            secret: Enum.at(secrets, 2)
+          }
+        })
+        |> assign(:auth_credentials, %{password: Enum.at(secrets, 3)})
+
+      log =
+        capture_log([level: :debug], fn ->
+          result =
+            OAuthController.callback(conn, %{
+              "client_id" => app.client_id,
+              "redirect_uri" => OAuthController.default_redirect_uri(app)
+            })
+
+          assert redirected_to(result) == app.redirect_uris
+          assert result.assigns.flash["error"] == "Failed to set up user account."
+        end)
+
+      assert log =~ "OAuth provider account setup failed: missing_uid"
+      Enum.each(secrets, fn secret -> refute log =~ secret end)
     end
 
     test "GET /oauth/registration_details renders registration details form", %{
@@ -271,6 +320,104 @@ defmodule Pleroma.Web.OAuth.OAuthControllerTest do
 
       assert html_response(conn, 302)
       assert redirected_to(conn) =~ ~r/#{redirect_uri}\?code=.+/
+    end
+
+    test "external registration awaiting approval explains its state without issuing a grant",
+         %{app: app, conn: conn} do
+      clear_config([:instance, :account_activation_required], false)
+      clear_config([:instance, :account_approval_required], true)
+      registration = insert(:registration, user: nil, info: %{"nickname" => nil, "email" => nil})
+      nickname = "external_approval_pending"
+
+      conn =
+        conn
+        |> put_session(:registration_id, registration.id)
+        |> post("/oauth/register", %{
+          "op" => "register",
+          "authorization" => %{
+            "scopes" => app.scopes,
+            "client_id" => app.client_id,
+            "redirect_uri" => OAuthController.default_redirect_uri(app),
+            "nickname" => nickname,
+            "email" => "external_approval_pending@example.org"
+          }
+        })
+
+      response = html_response(conn, 403)
+      assert response =~ "Your account is awaiting approval"
+      refute response =~ "Invalid Username/Password"
+      assert get_resp_header(conn, "location") == []
+      user = Repo.get_by!(User, nickname: nickname)
+      refute user.is_approved
+      assert Repo.get!(Pleroma.Registration, registration.id).user_id == user.id
+      refute Repo.get_by(Authorization, user_id: user.id)
+      refute Repo.get_by(Token, user_id: user.id)
+    end
+
+    test "linked provider callback preserves approval pending without redirecting or issuing a grant",
+         %{app: app, conn: conn} do
+      user = insert(:user, is_approved: false, is_confirmed: true)
+      registration = insert(:registration, user: user)
+
+      state = %{
+        "scope" => Enum.join(app.scopes, " "),
+        "client_id" => app.client_id,
+        "redirect_uri" => OAuthController.default_redirect_uri(app),
+        "state" => "pending-provider-state"
+      }
+
+      conn =
+        conn
+        |> assign(:ueberauth_auth, %{provider: registration.provider, uid: registration.uid})
+        |> get("/oauth/twitter/callback", %{
+          "provider" => "twitter",
+          "state" => Jason.encode!(state)
+        })
+
+      response = html_response(conn, 403)
+      assert response =~ "Your account is awaiting approval"
+      refute response =~ "Invalid Username/Password"
+      assert get_resp_header(conn, "location") == []
+      assert Repo.get!(Pleroma.Registration, registration.id).user_id == user.id
+      refute Repo.get_by(Authorization, user_id: user.id)
+      refute Repo.get_by(Token, user_id: user.id)
+    end
+
+    test "external registration requiring activation sends confirmation without issuing an OAuth grant",
+         %{app: app, conn: conn} do
+      clear_config([:instance, :account_activation_required], true)
+      registration = insert(:registration, user: nil, info: %{"nickname" => nil, "email" => nil})
+      nickname = "external_confirmation"
+      email = "external_confirmation@example.org"
+
+      conn =
+        conn
+        |> put_session(:registration_id, registration.id)
+        |> post("/oauth/register", %{
+          "op" => "register",
+          "authorization" => %{
+            "scopes" => app.scopes,
+            "client_id" => app.client_id,
+            "redirect_uri" => OAuthController.default_redirect_uri(app),
+            "nickname" => nickname,
+            "email" => email
+          }
+        })
+
+      assert html_response(conn, 403) =~ "confirmed e-mail address"
+      user = Repo.get_by!(User, nickname: nickname)
+      refute user.is_confirmed
+      assert Repo.get!(Pleroma.Registration, registration.id).user_id == user.id
+      refute Repo.get_by(Authorization, user_id: user.id)
+      refute Repo.get_by(Token, user_id: user.id)
+
+      assert [%Oban.Job{args: %{"encoded_email" => encoded}}] =
+               Repo.all(
+                 from(job in Oban.Job, where: job.worker == "Pleroma.Workers.MailerWorker")
+               )
+
+      message = encoded |> Base.decode64!() |> :erlang.binary_to_term([:safe])
+      assert Enum.any?(message.to, fn {_name, recipient} -> recipient == email end)
     end
 
     test "with unlisted `redirect_uri`, POST /oauth/register?op=register results in HTTP 401",
@@ -338,6 +485,63 @@ defmodule Pleroma.Web.OAuth.OAuthControllerTest do
         assert html_response(conn, 403) =~ ~r/name="op" type="submit" value="register"/
         assert conn.assigns.flash["error"] == "Error: #{bad_param} has already been taken."
       end
+    end
+
+    test "external identity linking requires MFA before binding or exposing a grant",
+         %{app: app, conn: conn} do
+      secret = TOTP.generate_secret()
+
+      user =
+        insert(:user,
+          password_hash: Pleroma.Password.Pbkdf2.hash_pwd_salt("testpassword"),
+          multi_factor_authentication_settings: %MFA.Settings{
+            enabled: true,
+            totp: %MFA.Settings.TOTP{secret: secret, confirmed: true}
+          }
+        )
+
+      registration = insert(:registration, user: nil)
+      redirect_uri = OAuthController.default_redirect_uri(app)
+
+      conn =
+        conn
+        |> put_session(:registration_id, registration.id)
+        |> post("/oauth/register", %{
+          "op" => "connect",
+          "authorization" => %{
+            "scopes" => app.scopes,
+            "client_id" => app.client_id,
+            "redirect_uri" => redirect_uri,
+            "state" => "link-state",
+            "name" => user.nickname,
+            "password" => "testpassword"
+          }
+        })
+
+      assert html_response(conn, 200) =~ "Two-factor authentication"
+      assert Repo.get!(Pleroma.Registration, registration.id).user_id == nil
+      challenge = Repo.get_by!(MFA.Token, user_id: user.id)
+
+      conn =
+        conn
+        |> recycle()
+        |> Map.put(:secret_key_base, conn.secret_key_base)
+        |> Plug.Session.call(Plug.Session.init(@session_opts))
+        |> fetch_session()
+
+      conn =
+        post(conn, "/oauth/mfa/verify", %{
+          "mfa" => %{
+            "mfa_token" => challenge.token,
+            "challenge_type" => "totp",
+            "code" => TOTP.generate_token(secret),
+            "redirect_uri" => redirect_uri,
+            "state" => "link-state"
+          }
+        })
+
+      assert redirected_to(conn) =~ "code="
+      assert Repo.get!(Pleroma.Registration, registration.id).user_id == user.id
     end
 
     test "with valid params, POST /oauth/register?op=connect redirects to `redirect_uri` with `code`",
@@ -551,7 +755,7 @@ defmodule Pleroma.Web.OAuth.OAuthControllerTest do
         |> get(
           "/oauth/authorize",
           %{
-            "response_type" => "code",
+            "response_type" => "token",
             "client_id" => app.client_id,
             "redirect_uri" => OAuthController.default_redirect_uri(app),
             "state" => "specific_client_state",
@@ -561,6 +765,27 @@ defmodule Pleroma.Web.OAuth.OAuthControllerTest do
 
       assert URI.decode(redirected_to(conn)) ==
                "https://redirect.url?access_token=#{token.token}&state=specific_client_state"
+    end
+
+    test "with existing authentication, does not send a token to a different loopback port", %{
+      conn: conn
+    } do
+      app = insert(:oauth_app, redirect_uris: "http://127.0.0.1/callback")
+      token = insert(:oauth_token, app: app)
+
+      conn =
+        conn
+        |> AuthHelper.put_session_token(token.token)
+        |> get("/oauth/authorize", %{
+          "response_type" => "token",
+          "client_id" => app.client_id,
+          "redirect_uri" => "http://127.0.0.1:54321/callback",
+          "state" => "native_client_state",
+          "scope" => "read"
+        })
+
+      assert redirected_to(conn) == "http://127.0.0.1/callback"
+      refute redirected_to(conn) =~ "access_token"
     end
 
     test "with existing authentication and unlisted non-OOB `redirect_uri`, redirects to the registered URI without credentials",
@@ -577,7 +802,7 @@ defmodule Pleroma.Web.OAuth.OAuthControllerTest do
         |> get(
           "/oauth/authorize",
           %{
-            "response_type" => "code",
+            "response_type" => "token",
             "client_id" => app.client_id,
             "redirect_uri" => unlisted_redirect_uri,
             "state" => "specific_client_state",
@@ -601,7 +826,7 @@ defmodule Pleroma.Web.OAuth.OAuthControllerTest do
         |> get(
           "/oauth/authorize",
           %{
-            "response_type" => "code",
+            "response_type" => "token",
             "client_id" => app.client_id,
             "redirect_uri" => "urn:ietf:wg:oauth:2.0:oob",
             "scope" => "read"
@@ -615,13 +840,13 @@ defmodule Pleroma.Web.OAuth.OAuthControllerTest do
   describe "POST /oauth/authorize" do
     test "redirects with oauth authorization, " <>
            "granting requested app-supported scopes to both admin- and non-admin users" do
-      app_scopes = ["read", "write", "admin", "secret_scope"]
+      app_scopes = ["read", "write", "secret_scope"]
       app = insert(:oauth_app, scopes: app_scopes)
       redirect_uri = OAuthController.default_redirect_uri(app)
 
       non_admin = insert(:user, is_admin: false)
       admin = insert(:user, is_admin: true)
-      scopes_subset = ["read:subscope", "write", "admin"]
+      scopes_subset = ["read:subscope", "write"]
 
       # In case scope param is missing, expecting _all_ app-supported scopes to be granted
       for user <- [non_admin, admin],
@@ -657,8 +882,8 @@ defmodule Pleroma.Web.OAuth.OAuthControllerTest do
 
     test "authorize from cookie" do
       user = insert(:user)
-      app = insert(:oauth_app)
-      oauth_token = insert(:oauth_token, user: user, app: app)
+      app = insert(:oauth_app, scopes: ~w[read write])
+      oauth_token = insert(:oauth_token, user: user, app: app, scopes: app.scopes)
       redirect_uri = OAuthController.default_redirect_uri(app)
 
       conn =
@@ -690,7 +915,8 @@ defmodule Pleroma.Web.OAuth.OAuthControllerTest do
       assert auth.scopes == app.scopes
     end
 
-    test "redirect to on two-factor auth page" do
+    test "redirects to two-factor auth page when instance is private" do
+      clear_config([:instance, :public], false)
       otp_secret = TOTP.generate_secret()
 
       user =
@@ -910,7 +1136,8 @@ defmodule Pleroma.Web.OAuth.OAuthControllerTest do
       assert token.scopes == app.scopes
     end
 
-    test "issues a mfa token for `password` grant_type, when MFA enabled" do
+    test "issues an MFA token for password grant on a private instance" do
+      clear_config([:instance, :public], false)
       password = "testpassword"
       otp_secret = TOTP.generate_secret()
 
@@ -944,6 +1171,8 @@ defmodule Pleroma.Web.OAuth.OAuthControllerTest do
                },
                response
              )
+
+      refute Map.has_key?(response, "access_token")
 
       token = Repo.get_by(MFA.Token, token: response["mfa_token"])
       assert token.user_id == user.id
@@ -998,6 +1227,21 @@ defmodule Pleroma.Web.OAuth.OAuthControllerTest do
       assert token_from_db
       assert refresh
       assert scope == "read write"
+    end
+
+    test "rejects administrative scopes for client_credentials grant type" do
+      app = insert(:oauth_app, scopes: ["admin:read"])
+
+      conn =
+        build_conn()
+        |> post("/oauth/token", %{
+          "grant_type" => "client_credentials",
+          "client_id" => app.client_id,
+          "client_secret" => app.client_secret
+        })
+
+      assert %{"error" => _error} = json_response(conn, 400)
+      assert Repo.get_by(Token, app_id: app.id) == nil
     end
 
     test "rejects token exchange with invalid client credentials" do
@@ -1401,3 +1645,5 @@ defmodule Pleroma.Web.OAuth.OAuthControllerTest do
     end
   end
 end
+
+# end of o_auth_controller_test.exs

@@ -40,7 +40,10 @@ defmodule Pleroma.Nostr.Semantics do
         kind when kind in [8, 10_008, 30_008, 30_009, 30_315] ->
           Pleroma.Nostr.ProfileExtensions.validate(event)
 
-        kind when kind in [1_059, 10_050] ->
+        22_242 ->
+          {:error, "restricted", "authentication proofs belong only in AUTH frames"}
+
+        kind when kind in [1_059, 10_050, 21_059] ->
           Pleroma.Nostr.PrivateMessages.validate(event)
 
         30_311 ->

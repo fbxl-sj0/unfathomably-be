@@ -1,6 +1,8 @@
 # Pleroma: A lightweight social networking server
 # Copyright (C) 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: lib/pleroma/group_membership.ex
+# Owns local membership policy and moderation, not HTTP or federation transport.
 
 defmodule Pleroma.GroupMembership do
   @moduledoc """
@@ -31,6 +33,8 @@ defmodule Pleroma.GroupMembership do
   @roles ~w(owner moderator user)
   @states ~w(active pending banned)
   @manager_roles ~w(owner moderator)
+  # Bound SQL IN lists without truncating a caller's target collection.
+  @relationship_batch_size 200
 
   schema "group_memberships" do
     field(:role, :string, default: "user")
@@ -62,6 +66,94 @@ defmodule Pleroma.GroupMembership do
     |> Repo.one()
   end
 
+  @doc "Build a viewer-bound, request-local group relationship context."
+  def relationship_context(account, groups) when is_list(groups) do
+    groups = Enum.uniq_by(groups, & &1.id)
+
+    entries =
+      groups
+      |> Enum.chunk_every(@relationship_batch_size)
+      |> Enum.flat_map(&relationship_batch(account, &1))
+      |> Map.new()
+
+    %{account_id: if(account, do: account.id), entries: entries}
+  end
+
+  defp relationship_batch(nil, groups) do
+    Enum.map(groups, &{&1.id, %{relationship: relationship(nil, &1), manager: false}})
+  end
+
+  defp relationship_batch(%User{} = account, groups) do
+    ids = Enum.map(groups, & &1.id)
+
+    memberships =
+      __MODULE__
+      |> where([membership], membership.account_id == ^account.id and membership.group_id in ^ids)
+      |> Repo.all()
+      |> Map.new(&{&1.group_id, &1})
+
+    follows =
+      FollowingRelationship
+      |> where([follow], follow.follower_id == ^account.id and follow.following_id in ^ids)
+      |> select([follow], {follow.following_id, follow.state})
+      |> Repo.all()
+      |> Map.new()
+
+    privileged = User.privileged?(account, :users_manage_activation_state)
+
+    managed_ids =
+      Enum.filter(ids, fn id ->
+        privileged or role_from_membership(Map.get(memberships, id)) in @manager_roles
+      end)
+
+    pending_ids = pending_request_group_ids(managed_ids)
+
+    Enum.map(groups, fn group ->
+      # A missing row is a loaded nil, not permission to fetch it again.
+      membership = Map.get(memberships, group.id)
+      role = role_from_membership(membership)
+      manager = privileged or role in @manager_roles
+      banned = match?(%__MODULE__{state: "banned"}, membership)
+      follow = Map.get(follows, group.id)
+      member = not banned and (active_member?(membership) or follow == :follow_accept)
+
+      relationship = %{
+        id: to_string(group.id),
+        blocked_by: banned,
+        member: member,
+        muting: false,
+        notifying: false,
+        pending_requests: manager and MapSet.member?(pending_ids, group.id),
+        requested:
+          not banned and not member and (pending_member?(membership) or follow == :follow_pending),
+        role: role
+      }
+
+      {group.id, %{relationship: relationship, manager: manager}}
+    end)
+  end
+
+  defp pending_request_group_ids([]), do: MapSet.new()
+
+  defp pending_request_group_ids(ids) do
+    explicit =
+      __MODULE__
+      |> where([membership], membership.group_id in ^ids and membership.state == "pending")
+      |> join(:inner, [membership], account in assoc(membership, :account))
+      |> select([membership, _account], membership.group_id)
+      |> distinct(true)
+      |> Repo.all()
+
+    follows =
+      ids
+      |> FollowingRelationship.follow_requests_query()
+      |> select([follow, _account], follow.following_id)
+      |> distinct(true)
+      |> Repo.all()
+
+    MapSet.new(explicit ++ follows)
+  end
+
   def ensure_owner(%User{} = group, %User{} = account) do
     upsert(group, account, %{role: "owner", state: "active"})
   end
@@ -91,16 +183,22 @@ defmodule Pleroma.GroupMembership do
   def sync_federated_follow(%User{} = group, %User{} = account, state)
       when state in ["active", "pending"] do
     if local_group?(group) do
-      case get(group, account) do
-        %__MODULE__{state: "banned"} ->
-          {:error, :banned}
+      with_locked_membership(group, account, %{role: "user", state: state}, fn membership ->
+        case membership do
+          %__MODULE__{state: "banned"} ->
+            {:error, :banned}
 
-        %__MODULE__{role: role} when role in @manager_roles ->
-          upsert(group, account, %{role: role, state: "active"})
+          %__MODULE__{role: role} when role in @manager_roles ->
+            update_locked_membership(membership, %{role: role, state: "active"})
 
-        _membership ->
-          upsert(group, account, %{role: "user", state: state})
-      end
+          %__MODULE__{state: "active"} ->
+            # A delayed pending Follow cannot undo an already accepted join.
+            {:ok, membership}
+
+          _ ->
+            update_locked_membership(membership, %{role: "user", state: state})
+        end
+      end)
     else
       {:ok, nil}
     end
@@ -117,13 +215,12 @@ defmodule Pleroma.GroupMembership do
   """
   def sync_directory_member(%User{} = group, %User{} = account, role)
       when role in @roles do
-    case get(group, account) do
-      %__MODULE__{state: "banned"} = membership ->
-        {:ok, membership}
-
-      _membership ->
-        upsert(group, account, %{role: role, state: "active"})
-    end
+    with_locked_membership(group, account, %{role: role, state: "active"}, fn membership ->
+      case membership do
+        %__MODULE__{state: "banned"} -> {:ok, membership}
+        _ -> update_locked_membership(membership, %{role: role, state: "active"})
+      end
+    end)
   end
 
   def sync_directory_member(%User{}, %User{}, _role), do: {:error, :unsupported_role}
@@ -136,15 +233,17 @@ defmodule Pleroma.GroupMembership do
   """
   def sync_federated_unfollow(%User{} = group, %User{} = account) do
     if local_group?(group) do
-      case get(group, account) do
-        %__MODULE__{role: "user", state: state} when state in ["active", "pending"] ->
-          delete_membership(group, account)
+      # PostgreSQL rechecks this predicate after waiting for a concurrent row
+      # update. Deletion by ID after a prior read could remove a new policy.
+      query =
+        __MODULE__
+        |> where(group_id: ^group.id, account_id: ^account.id, role: "user")
+        |> where([membership], membership.state in ["active", "pending"])
+        |> select([membership], membership)
 
-        %__MODULE__{} = membership ->
-          {:ok, membership}
-
-        nil ->
-          {:ok, nil}
+      case Repo.delete_all(query) do
+        {1, [membership]} -> {:ok, membership}
+        {0, []} -> {:ok, get(group, account)}
       end
     else
       {:ok, nil}
@@ -160,29 +259,52 @@ defmodule Pleroma.GroupMembership do
         {:error, :banned}
 
       true ->
-        with {:ok, _follower, followed, activity} <- CommonAPI.follow(account, group) do
-          state = if activity.data["state"] == "accept", do: "active", else: "pending"
-          {:ok, _membership} = upsert(group, account, %{role: "user", state: state})
+        with {:ok, _follower, followed, activity} <- CommonAPI.follow(account, group),
+             state <- if(activity.data["state"] == "accept", do: "active", else: "pending"),
+             {:ok, _membership} <- sync_federated_follow(group, account, state) do
           {:ok, account, followed, activity}
         end
     end
   end
 
   def leave(%User{} = account, %User{} = group) do
-    case role(group, account) do
-      "owner" ->
-        {:error, :owner}
+    # Self-leave may relinquish moderation, but it is not an unban action or
+    # an ownership transfer. Keep these constraints in the DELETE predicate
+    # so a concurrent moderation update cannot be erased by a stale check.
+    query =
+      __MODULE__
+      |> where(group_id: ^group.id, account_id: ^account.id)
+      |> where([membership], membership.role in ["user", "moderator"])
+      |> where([membership], membership.state in ["active", "pending"])
+
+    case Repo.delete_all(query) do
+      {1, _} ->
+        leave_follow(account, group)
+
+      {0, _} ->
+        case get(group, account) do
+          %__MODULE__{role: "owner"} -> {:error, :owner}
+          _ -> leave_follow(account, group)
+        end
+    end
+  end
+
+  defp leave_follow(account, group) do
+    # Explicit memberships need not have an ActivityPub follow. Already-left
+    # accounts are successful no-ops; real follow cleanup errors remain errors.
+    case FollowingRelationship.get(account, group) do
+      %FollowingRelationship{state: state} when state in [:follow_pending, :follow_accept] ->
+        CommonAPI.unfollow(account, group)
 
       _ ->
-        delete_membership(group, account)
-        CommonAPI.unfollow(account, group)
+        {:ok, account}
     end
   end
 
   def approve(%User{} = actor, %User{} = group, %User{} = account) do
     with :ok <- require_manager(actor, group),
          {:ok, follower} <- CommonAPI.accept_follow_request(account, group),
-         {:ok, membership} <- upsert(group, account, %{role: "user", state: "active"}) do
+         {:ok, membership} <- sync_federated_follow(group, account, "active") do
       mark_join_request(group, account, "accept")
       {:ok, follower, membership}
     end
@@ -190,8 +312,8 @@ defmodule Pleroma.GroupMembership do
 
   def reject(%User{} = actor, %User{} = group, %User{} = account) do
     with :ok <- require_manager_or_self(actor, group, account),
-         {:ok, follower} <- CommonAPI.reject_follow_request(account, group) do
-      delete_membership(group, account)
+         {:ok, follower} <- CommonAPI.reject_follow_request(account, group),
+         {:ok, _membership} <- sync_federated_unfollow(group, account) do
       mark_join_request(group, account, "reject")
       {:ok, follower}
     end
@@ -318,15 +440,22 @@ defmodule Pleroma.GroupMembership do
 
   def relationship(%User{} = account, %User{} = group) do
     membership = get(group, account)
+    banned = match?(%__MODULE__{state: "banned"}, membership)
+
+    member =
+      not banned and
+        (active_member?(membership) || FollowingRelationship.following?(account, group))
 
     %{
       id: to_string(group.id),
-      blocked_by: membership && membership.state == "banned",
-      member: active_member?(membership) || FollowingRelationship.following?(account, group),
+      blocked_by: banned,
+      member: member,
       muting: false,
       notifying: false,
       pending_requests: manager?(account, group) && membership_requests?(group),
-      requested: pending_member?(membership) || pending_follow?(account, group),
+      requested:
+        not banned and not member and
+          (pending_member?(membership) || pending_follow?(account, group)),
       role: role_from_membership(membership)
     }
   end
@@ -368,6 +497,43 @@ defmodule Pleroma.GroupMembership do
       %__MODULE__{state: "active", role: role} -> role
       _ -> "user"
     end
+  end
+
+  defp with_locked_membership(group, account, attrs, operation) do
+    # There may be no row to lock yet. A conflict-safe seed first waits for
+    # concurrent insertion without replacing its policy. FOR UPDATE then
+    # protects the winning row through the policy check and mutation, including
+    # when this helper participates in an outer ActivityPub transaction.
+    Repo.transaction(fn ->
+      seed =
+        %__MODULE__{}
+        |> changeset(Map.merge(attrs, %{group_id: group.id, account_id: account.id}))
+
+      case Repo.insert(seed, on_conflict: :nothing) do
+        {:ok, _} ->
+          membership =
+            __MODULE__
+            |> where(group_id: ^group.id, account_id: ^account.id)
+            |> lock("FOR UPDATE")
+            |> Repo.one()
+
+          case membership && operation.(membership) do
+            {:ok, membership} -> membership
+            {:error, error} -> Repo.rollback(error)
+            nil -> Repo.rollback(:not_found)
+          end
+
+        {:error, error} ->
+          Repo.rollback(error)
+      end
+    end)
+  end
+
+  defp update_locked_membership(membership, attrs) do
+    membership
+    |> changeset(attrs)
+    |> Repo.update()
+    |> preload_membership()
   end
 
   defp upsert(%User{} = group, %User{} = account, attrs) do

@@ -5,7 +5,9 @@ After=network.target postgresql.service nginx.service
 [Service]
 # Federation and media bursts can exceed systemd's 1,024 descriptor default.
 LimitNOFILE=65536
-KillMode=process
+# Let BEAM close supervised ports before systemd removes any remaining helper
+# processes. This avoids racing FastHtml, Majic, and media helper shutdown.
+KillMode=mixed
 Restart=on-failure
 
 ; Name of the user that runs the Pleroma service.

@@ -2,6 +2,12 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably account relationship persistence
+# File: user_relationship.ex
+# Purpose: Persist typed relationships and invalidate their committed projections.
+# Responsibilities: Validation, expiration-aware queries and mutation cache effects.
+# This file does not deliver protocol activities or stream account notifications.
+
 defmodule Pleroma.UserRelationship do
   use Ecto.Schema
 
@@ -13,6 +19,7 @@ defmodule Pleroma.UserRelationship do
   alias Pleroma.Repo
   alias Pleroma.User
   alias Pleroma.UserRelationship
+  alias Pleroma.Web.ActivityPub.BlockSynchronization.State, as: BlockSynchronizationState
 
   schema "user_relationships" do
     belongs_to(:source, User, type: FlakeId.Ecto.CompatType)
@@ -63,6 +70,12 @@ defmodule Pleroma.UserRelationship do
     |> validate_not_self_relationship()
   end
 
+  # Hydrating actors can have a valid protocol URI before they have a row ID.
+  # Such placeholders cannot own a persisted relationship. Ecto rejects nil
+  # equality filters, so stop before SQL rather than making rendering fail.
+  def exists?(_relationship_type, %User{id: nil}, _target), do: false
+  def exists?(_relationship_type, _source, %User{id: nil}), do: false
+
   def exists?(relationship_type, %User{} = source, %User{} = target) do
     now = DateTime.utc_now()
 
@@ -107,28 +120,155 @@ defmodule Pleroma.UserRelationship do
   end
 
   def create(relationship_type, %User{} = source, %User{} = target, expires_at \\ nil) do
-    %UserRelationship{}
-    |> changeset(%{
-      relationship_type: relationship_type,
-      source_id: source.id,
-      target_id: target.id,
-      expires_at: expires_at
-    })
-    |> Repo.insert(
-      on_conflict: {:replace_all_except, [:id, :inserted_at]},
-      conflict_target: [:source_id, :relationship_type, :target_id],
-      returning: true
-    )
+    relationship_mutation(relationship_type, source, target, fn ->
+      %UserRelationship{}
+      |> changeset(%{
+        relationship_type: relationship_type,
+        source_id: source.id,
+        target_id: target.id,
+        expires_at: expires_at
+      })
+      |> Repo.insert(
+        on_conflict: {:replace_all_except, [:id, :inserted_at]},
+        conflict_target: [:source_id, :relationship_type, :target_id],
+        returning: true
+      )
+      |> after_relationship_mutation(source, relationship_type)
+    end)
   end
 
   def delete(relationship_type, %User{} = source, %User{} = target) do
-    attrs = %{relationship_type: relationship_type, source_id: source.id, target_id: target.id}
+    relationship_mutation(relationship_type, source, target, fn ->
+      attrs = %{relationship_type: relationship_type, source_id: source.id, target_id: target.id}
 
-    case Repo.get_by(UserRelationship, attrs) do
-      %UserRelationship{} = existing_record -> Repo.delete(existing_record)
-      nil -> {:ok, nil}
+      result =
+        case Repo.get_by(UserRelationship, attrs) do
+          %UserRelationship{} = existing_record -> Repo.delete(existing_record)
+          nil -> {:ok, nil}
+        end
+
+      after_relationship_mutation(result, source, relationship_type)
+    end)
+  end
+
+  @doc "Serializes block repair and ordinary mutations for one directional actor pair."
+  def block_transaction(%User{} = source, %User{} = target, callback) do
+    Repo.transaction(fn ->
+      Repo.query!("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))", [
+        "pleroma:account-block",
+        "#{source.id}:#{target.id}"
+      ])
+
+      callback.()
+    end)
+  end
+
+  defp relationship_mutation(type, source, target, callback) do
+    case Pleroma.UserRelationship.Type.cast(type) do
+      {:ok, :block} ->
+        result =
+          block_transaction(source, target, fn ->
+            case callback.() do
+              {:ok, _relationship} = result ->
+                :ok = BlockSynchronizationState.record(source, target)
+                result
+
+              error ->
+                error
+            end
+          end)
+
+        case result do
+          {:ok, mutation_result} -> mutation_result
+          error -> error
+        end
+
+      _ ->
+        callback.()
     end
   end
+
+  @doc "Serializes account mute changes and expiry without locking unrelated policy."
+  def mute_transaction(%User{} = source, %User{} = target, callback) do
+    Repo.transaction(fn ->
+      # Both keys are PostgreSQL-defined hashes, stable across application VMs.
+      # A hash collision only serializes another pair; it cannot broaden a delete.
+      Repo.query!("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))", [
+        "pleroma:account-mute",
+        "#{source.id}:#{target.id}"
+      ])
+
+      callback.()
+    end)
+  end
+
+  @doc "Deletes only currently due mute policies, including legacy account timers."
+  def expire_mutes(source_id, target_id) do
+    with {:ok, source_id} <- cast_mute_user_id(source_id),
+         {:ok, target_id} <- cast_mute_user_id(target_id) do
+      case Repo.get(User, source_id) do
+        nil ->
+          :ok
+
+        source ->
+          target = %User{id: target_id}
+
+          case mute_transaction(source, target, fn ->
+                 now = DateTime.utc_now()
+
+                 {deleted, _} =
+                   UserRelationship
+                   |> where(source_id: ^source_id, target_id: ^target_id)
+                   |> where(
+                     [relationship],
+                     relationship.relationship_type in [:mute, :notification_mute]
+                   )
+                   |> where([relationship], not is_nil(relationship.expires_at))
+                   |> where([relationship], relationship.expires_at <= ^now)
+                   |> Repo.delete_all()
+
+                 if deleted > 0, do: User.invalidate_relationship_cache(source, :mute)
+                 :ok
+               end) do
+            {:ok, :ok} -> :ok
+            {:error, _reason} = error -> error
+          end
+      end
+    else
+      _ -> :discard
+    end
+  end
+
+  @doc false
+  def cast_mute_user_id(id)
+      when (is_binary(id) and byte_size(id) > 0 and byte_size(id) <= 64) or
+             (is_integer(id) and id > 0 and id <= 9_223_372_036_854_775_807) do
+    # CompatType.cast/1 normalizes but does not validate its input. Validate the
+    # actual UUID representation before a malformed timer can reach a query.
+    # Integer inputs are bounded by the legacy signed bigint primary-key range.
+    case Ecto.Type.dump(FlakeId.Ecto.CompatType, id) do
+      {:ok, <<_::128>> = binary} when binary != <<0::128>> ->
+        Ecto.Type.load(FlakeId.Ecto.CompatType, binary)
+
+      _ ->
+        :error
+    end
+  rescue
+    # This boundary contains only the pure identifier codec, never SQL errors.
+    _error -> :error
+  end
+
+  def cast_mute_user_id(_id), do: :error
+
+  defp after_relationship_mutation({:ok, _relationship} = result, source, type) do
+    # Imports and bridge reconciliation also call these SQL owners directly.
+    # Invalidate on successful no-op deletion as well: it can repair a stale
+    # warm projection without inventing a relationship or a protocol activity.
+    User.invalidate_relationship_cache(source, type)
+    result
+  end
+
+  defp after_relationship_mutation(error, _source, _type), do: error
 
   def dictionary(
         source_users,
@@ -189,6 +329,9 @@ defmodule Pleroma.UserRelationship do
   def exists?(dictionary, rel_type, source, target, func) do
     cond do
       is_nil(source) or is_nil(target) ->
+        false
+
+      is_nil(source.id) or is_nil(target.id) ->
         false
 
       dictionary ->
@@ -269,3 +412,5 @@ defmodule Pleroma.UserRelationship do
     end)
   end
 end
+
+# end of user_relationship.ex

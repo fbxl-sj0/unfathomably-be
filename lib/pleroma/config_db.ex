@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: config_db.ex
+# Purpose: Manage persistent administrator-owned configuration.
+# Responsibilities: Validation, merges, serialization and bounded encryption rewrites.
+# Does not persist master keys or mutate source configuration.
 
 defmodule Pleroma.ConfigDB do
   use Ecto.Schema
@@ -26,10 +30,48 @@ defmodule Pleroma.ConfigDB do
   schema "config" do
     field(:key, Pleroma.EctoType.Config.Atom)
     field(:group, Pleroma.EctoType.Config.Atom)
-    field(:value, Pleroma.EctoType.Config.BinaryValue)
+    field(:value, Pleroma.EctoType.Config.BinaryValue, redact: true)
     field(:db, {:array, :string}, virtual: true, default: [])
 
     timestamps()
+  end
+
+  @doc "Rewrites stored values with the externally configured active encryption key."
+  def reencrypt_values do
+    if Pleroma.ConfigDB.Encryption.enabled?() do
+      Repo.transaction(fn ->
+        # Retain locked identities, not every decoded value. Unexpected table
+        # growth is a failed repair, never a silently partial encryption run.
+        ids =
+          from(c in ConfigDB,
+            select: c.id,
+            order_by: [asc: c.id],
+            limit: 10_001,
+            lock: "FOR UPDATE"
+          )
+          |> Repo.all()
+
+        if length(ids) > 10_000, do: Repo.rollback(:unexpected_config_row_count)
+
+        Enum.each(ids, fn id ->
+          config = Repo.get!(ConfigDB, id)
+
+          case Pleroma.EctoType.Config.BinaryValue.dump(config.value) do
+            {:ok, ciphertext} ->
+              Repo.query!("UPDATE config SET value = $1 WHERE id = $2", [ciphertext, id],
+                log: false
+              )
+
+            :error ->
+              Repo.rollback(:config_encryption_failed)
+          end
+        end)
+
+        length(ids)
+      end)
+    else
+      {:error, :config_encryption_not_enabled}
+    end
   end
 
   @spec get_all_as_keyword() :: keyword()
@@ -117,13 +159,13 @@ defmodule Pleroma.ConfigDB do
   defp create(params) do
     %ConfigDB{}
     |> changeset(params)
-    |> Repo.insert()
+    |> Repo.insert(log: false)
   end
 
   defp update(%ConfigDB{} = config, %{value: value}) do
     config
     |> changeset(%{value: value})
-    |> Repo.update()
+    |> Repo.update(log: false)
   end
 
   @spec get_db_keys(keyword(), any()) :: [String.t()]
@@ -382,31 +424,9 @@ defmodule Pleroma.ConfigDB do
 
   def to_elixir_types(entity), do: entity
 
-  @spec string_to_elixir_types(String.t()) ::
-          atom() | Regex.t() | module() | String.t() | no_return()
-  def string_to_elixir_types("~r" <> _pattern = regex) do
-    pattern =
-      ~r/^~r(?'delimiter'[\/|"'([{<]{1})(?'pattern'.+)[\/|"')\]}>]{1}(?'modifier'[uismxfU]*)/u
-
-    delimiters = ["/", "|", "\"", "'", {"(", ")"}, {"[", "]"}, {"{", "}"}, {"<", ">"}]
-
-    with %{"modifier" => modifier, "pattern" => pattern, "delimiter" => regex_delimiter} <-
-           Regex.named_captures(pattern, regex),
-         {:ok, {leading, closing}} <- find_valid_delimiter(delimiters, pattern, regex_delimiter),
-         {result, _} <- Code.eval_string("~r#{leading}#{pattern}#{closing}#{modifier}") do
-      result
-    end
-  end
-
-  def string_to_elixir_types(":" <> atom), do: String.to_atom(atom)
-
-  def string_to_elixir_types(value) do
-    if module_name?(value) do
-      String.to_atom("Elixir." <> value)
-    else
-      value
-    end
-  end
+  defdelegate string_to_elixir_types(value),
+    to: Pleroma.ConfigDB.StringConverter,
+    as: :convert
 
   defp parse_host("localhost"), do: :localhost
 
@@ -422,30 +442,7 @@ defmodule Pleroma.ConfigDB do
     end
   end
 
-  defp find_valid_delimiter([], _string, _) do
-    raise(ArgumentError, message: "valid delimiter for Regex expression not found")
-  end
-
-  defp find_valid_delimiter([{leading, closing} = delimiter | others], pattern, regex_delimiter)
-       when is_tuple(delimiter) do
-    if String.contains?(pattern, closing) do
-      find_valid_delimiter(others, pattern, regex_delimiter)
-    else
-      {:ok, {leading, closing}}
-    end
-  end
-
-  defp find_valid_delimiter([delimiter | others], pattern, regex_delimiter) do
-    if String.contains?(pattern, delimiter) do
-      find_valid_delimiter(others, pattern, regex_delimiter)
-    else
-      {:ok, {delimiter, delimiter}}
-    end
-  end
-
-  @spec module_name?(String.t()) :: boolean()
-  def module_name?(string) do
-    Regex.match?(~r/^(Pleroma|Phoenix|Plug|Tesla|Ueberauth|Swoosh)\./, string) or
-      string in ["Oban", "Ueberauth", "ExSyslogger", "ConcurrentLimiter"]
-  end
+  defdelegate module_name?(string), to: Pleroma.ConfigDB.StringConverter
 end
+
+# end of config_db.ex

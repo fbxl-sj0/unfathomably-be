@@ -2,6 +2,10 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Unfathomably report_view.ex
+# Renders staff report payloads and an additive plaintext comment representation.
+# This view does not authorize reports or change the legacy comment field.
+
 defmodule Pleroma.Web.MastodonAPI.Admin.ReportView do
   use Pleroma.Web, :view
 
@@ -29,10 +33,9 @@ defmodule Pleroma.Web.MastodonAPI.Admin.ReportView do
     created_at = Utils.to_masto_date(report.data["published"])
 
     content =
-      unless is_nil(report.data["content"]) do
-        HTML.filter_tags(report.data["content"])
-      else
-        nil
+      case report.data["content"] do
+        value when is_binary(value) -> HTML.filter_tags(value)
+        _ -> nil
       end
 
     assigned_account =
@@ -47,6 +50,7 @@ defmodule Pleroma.Web.MastodonAPI.Admin.ReportView do
       action_taken: report.data["state"] != "open",
       category: "other",
       comment: content,
+      pleroma: %{comment_plaintext: render("comment.text", %{content: content})},
       created_at: created_at,
       updated_at: created_at,
       account: AccountView.render("show.json", %{user: account}),
@@ -62,6 +66,19 @@ defmodule Pleroma.Web.MastodonAPI.Admin.ReportView do
     }
   end
 
+  def render("comment.text", %{content: content}) when is_binary(content) do
+    # Sanitize before adding paragraph boundaries so tag-shaped attribute
+    # values cannot be mistaken for structure. Decode only the text result.
+    content
+    |> HTML.filter_tags()
+    |> String.replace(~r/<br\b[^>]*>|<\/(?:p|div|li|blockquote)>/i, "\n")
+    |> HTML.strip_tags()
+    |> HtmlEntities.decode()
+    |> String.trim()
+  end
+
+  def render("comment.text", _), do: ""
+
   defp rules(nil) do
     []
   end
@@ -72,3 +89,5 @@ defmodule Pleroma.Web.MastodonAPI.Admin.ReportView do
     |> render_many(InstanceView, "rule.json", as: :rule)
   end
 end
+
+# End of report_view.ex

@@ -64,6 +64,16 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CommonValidationsTest do
 
       assert CommonValidations.same_domain?(changeset)
     end
+
+    test "compares Unicode and punycode spellings of the same host" do
+      changeset =
+        changeset(%{
+          actor: "https://bücher.example/users/alice",
+          object: %{"id" => "https://xn--bcher-kva.example/objects/1"}
+        })
+
+      assert CommonValidations.validate_host_match(changeset, [:actor, :object]).valid?
+    end
   end
 
   describe "fetch_actor_and_object/1" do
@@ -98,6 +108,28 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CommonValidationsTest do
                  "type" => "EmojiReact",
                  "actor" => actor.ap_id,
                  "object" => object_id
+               })
+    end
+
+    test "retries an embedded Video Update when its missing origin object times out" do
+      actor =
+        insert(:user,
+          local: false,
+          ap_id: "https://video.example/accounts/alice",
+          follower_address: "https://video.example/accounts/alice/followers"
+        )
+
+      object_id = "https://video.example/videos/watch/temporarily-unavailable"
+
+      Tesla.Mock.mock(fn
+        %{method: :get, url: ^object_id} -> {:error, :recv_response_timeout}
+      end)
+
+      assert {:error, :recv_response_timeout} =
+               ObjectValidator.fetch_actor_and_object(%{
+                 "type" => "Update",
+                 "actor" => actor.ap_id,
+                 "object" => %{"id" => object_id, "type" => "Video"}
                })
     end
   end

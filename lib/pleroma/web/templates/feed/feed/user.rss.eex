@@ -2,6 +2,7 @@
 <rss version="2.0"
      xmlns:atom="http://www.w3.org/2005/Atom"
      xmlns:content="http://purl.org/rss/1.0/modules/content/"
+     xmlns:dc="http://purl.org/dc/elements/1.1/"
      xmlns:webfeeds="http://webfeeds.org/rss/1.0"
      xmlns:media="http://search.yahoo.com/mrss/"
      xmlns:thr="http://purl.org/syndication/thread/1.0"
@@ -12,12 +13,12 @@
     <title><%= @user.nickname <> "'s timeline" %></title>
     <atom:link href="<%= feed_self_url(@conn) %>"
                rel="self" type="application/rss+xml" />
-    <link><%= "#{Routes.user_feed_url(@conn, :feed, @user.nickname)}.rss" %></link>
+    <link><%= @user.ap_id %></link>
     <description><%= escape(@user.bio) %></description>
     <image>
       <url><%= logo(@user) %></url>
       <title><%= @user.nickname <> "'s timeline" %></title>
-      <link><%= "#{Routes.user_feed_url(@conn, :feed, @user.nickname)}.rss" %></link>
+      <link><%= @user.ap_id %></link>
     </image>
     <lastBuildDate><%= most_recent_update(@activities, @user, :rss) %></lastBuildDate>
     <webfeeds:icon><%= logo(@user) %></webfeeds:icon>

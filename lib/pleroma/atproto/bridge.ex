@@ -72,6 +72,55 @@ defmodule Pleroma.ATProto.Bridge do
 
   def resolve_uri(_uri), do: {:error, :not_found}
 
+  @doc "Resolves the native target of an ActivityPub reference."
+  def resolve_reference(uri) do
+    with {:ok, _did, @post_collection, _rkey} <- Store.split_uri(uri),
+         {:ok, %{"thread" => %{"post" => %{"uri" => ^uri}} = thread}} <-
+           Client.get_post_thread(uri, 0, @maximum_reply_ancestors),
+         ancestors = ancestor_thread(thread, @maximum_reply_ancestors + 1, []),
+         {:ok, activity} <- ingest_thread_response(%{"thread" => ancestors}, uri, "explicit") do
+      # Federation needs the post and its parents to apply a reference. Full
+      # context and interaction discovery can proceed in the remote fetch queue.
+      ATProtoThreadFetchWorker.enqueue_reference_context(uri)
+      {:ok, activity}
+    else
+      {:error, reason} = error ->
+        if terminal_lookup_error?(reason), do: {:error, :not_found}, else: error
+
+      _response ->
+        {:error, :not_found}
+    end
+  end
+
+  def resolve_reply_uri(reply_uri, parent_uri)
+      when is_binary(reply_uri) and is_binary(parent_uri) do
+    with {:ok, _reply_did, @post_collection, _reply_rkey} <- Store.split_uri(reply_uri),
+         {:ok, _parent_did, @post_collection, _parent_rkey} <- Store.split_uri(parent_uri),
+         {:ok, response} <- Client.get_post_thread(reply_uri),
+         true <-
+           Pleroma.ATProto.Backlinks.valid_reply_thread?(
+             response,
+             reply_uri,
+             parent_uri
+           ),
+         {:ok, activity} <- ingest_thread_response(response, reply_uri, "explicit") do
+      hydrate_quotes(reply_uri)
+      hydrate_interactors(reply_uri)
+      {:ok, activity}
+    else
+      false ->
+        {:error, :reply_parent_mismatch}
+
+      {:error, reason} = error ->
+        if terminal_lookup_error?(reason), do: {:error, :not_found}, else: error
+
+      _reason ->
+        {:error, :not_found}
+    end
+  end
+
+  def resolve_reply_uri(_reply_uri, _parent_uri), do: {:error, :not_found}
+
   def ingest_author_feed(%Identity{did: did} = identity) do
     with {:ok, %{"feed" => feed}} when is_list(feed) <-
            Client.get_author_feed(did, nil, 100) do
@@ -455,6 +504,10 @@ defmodule Pleroma.ATProto.Bridge do
     object =
       changes.object
       |> RichText.put_inbound_mentions(post["record"] || %{})
+      |> RichText.put_inbound_bluemojis(
+        post["record"] || %{},
+        get_in(post, ["author", "did"])
+      )
       |> restore_native_source(display_text(post))
       |> Map.put("published", DateTime.to_iso8601(published))
       |> Map.put("unfathomably:atproto", %{
@@ -505,11 +558,15 @@ defmodule Pleroma.ATProto.Bridge do
          generated <-
            object.data
            |> RichText.put_inbound_mentions(post["record"] || %{})
+           |> RichText.put_inbound_bluemojis(
+             post["record"] || %{},
+             get_in(post, ["author", "did"])
+           )
            |> restore_native_source(display_text(post)),
          {:ok, _object} <-
            Object.update_data(
              object,
-             Map.take(generated, ["content", "source", "tag", "to", "cc"])
+             Map.take(generated, ["content", "source", "tag", "to", "cc", "emoji"])
            ) do
       :updated
     else

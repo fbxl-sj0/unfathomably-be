@@ -33,14 +33,17 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 IMAGE="${UNFATHOMABLY_SMOKE_IMAGE:-${SMOKE_IMAGE:-unfathomably-elixir-smoke:otp29}}"
 POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres:16-alpine}"
 REDIS_IMAGE="${REDIS_IMAGE:-redis:7-alpine}"
 NGINX_IMAGE="${NGINX_IMAGE:-nginx:1.27-alpine}"
-PIEFED_IMAGE="${PIEFED_IMAGE:-unfathomably-piefed-smoke:http-ap-v1}"
-PIEFED_REPO="${PIEFED_REPO:-https://codeberg.org/rimu/pyfedi.git}"
-PIEFED_REF="${PIEFED_REF:-main}"
+PIEFED_IMAGE="${PIEFED_IMAGE:-unfathomably-piefed-smoke:stock-https-v1}"
 PIEFED_REBUILD="${PIEFED_REBUILD:-0}"
+PIEFED_SOURCE_ARCHIVE="${PIEFED_SOURCE_ARCHIVE:-}"
+PIEFED_ARCHIVE_SHA256="${PIEFED_ARCHIVE_SHA256:-}"
+PIEFED_SOURCE_REVISION="${PIEFED_SOURCE_REVISION:-}"
 
 PREFIX="${SMOKE_PREFIX:-unfathomably-piefed-smoke}"
 NETWORK="${SMOKE_NETWORK:-$PREFIX-net}"
@@ -50,8 +53,49 @@ A_HOST="${SMOKE_A_HOST:-smoke-a.test}"
 B_HOST="${SMOKE_B_HOST:-smoke-b.test}"
 A_PORT="${SMOKE_A_PORT:-4631}"
 B_PORT="${SMOKE_B_PORT:-4632}"
-PIEFED_HOST="${PIEFED_HOST:-piefed-smoke.test}"
 PIEFED_PORT="${PIEFED_PORT:-4634}"
+PIEFED_PROXY_ALIAS="${PIEFED_PROXY_ALIAS:-$PREFIX-piefed-internal}"
+
+# Validate before installing cleanup traps or invoking Docker. A malformed
+# public-origin setting must not remove an existing fixture with this prefix.
+if [ -z "${SMOKE_A_ORIGIN:-}" ] || [ -z "${SMOKE_B_ORIGIN:-}" ] || [ -z "${PIEFED_ORIGIN:-}" ]; then
+    printf '%s\n' "Stock PieFed requires explicit SMOKE_A_ORIGIN, SMOKE_B_ORIGIN and PIEFED_ORIGIN HTTPS origins" >&2
+    exit 2
+fi
+IFS=$'\t' read -r A_PUBLIC_SCHEME A_PUBLIC_HOST A_PUBLIC_PORT A_ORIGIN < <(
+    python3 "$SCRIPT_DIR/unfathomably-smoke-origin.py" --public-https "$SMOKE_A_ORIGIN"
+)
+IFS=$'\t' read -r B_PUBLIC_SCHEME B_PUBLIC_HOST B_PUBLIC_PORT B_ORIGIN < <(
+    python3 "$SCRIPT_DIR/unfathomably-smoke-origin.py" --public-https "$SMOKE_B_ORIGIN"
+)
+IFS=$'\t' read -r PIEFED_SCHEME PIEFED_HOST PIEFED_PUBLIC_PORT PIEFED_ORIGIN < <(
+    python3 "$SCRIPT_DIR/unfathomably-smoke-origin.py" --public-https "$PIEFED_ORIGIN"
+)
+if [ "$A_ORIGIN" = "$B_ORIGIN" ] || [ "$A_ORIGIN" = "$PIEFED_ORIGIN" ] || [ "$B_ORIGIN" = "$PIEFED_ORIGIN" ]; then
+    printf '%s\n' "Stock PieFed requires three distinct public HTTPS origins" >&2
+    exit 2
+fi
+if [[ ! "$PIEFED_PROXY_ALIAS" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] ||
+    [ "${PIEFED_PROXY_ALIAS,,}" = "$PIEFED_HOST" ] ||
+    [ "${PIEFED_PROXY_ALIAS,,}" = "$A_PUBLIC_HOST" ] ||
+    [ "${PIEFED_PROXY_ALIAS,,}" = "$B_PUBLIC_HOST" ]; then
+    printf '%s\n' "PieFed Docker proxy alias must be private and separate from advertised hosts" >&2
+    exit 2
+fi
+SMOKE_BIND_ADDRESS="$(python3 "$SCRIPT_DIR/unfathomably-smoke-origin.py" --bind "${SMOKE_BIND_ADDRESS:-127.0.0.1}")"
+if [ "${PIEFED_SMOKE_VALIDATE_ORIGINS:-0}" = "1" ]; then
+    printf '%s\n' "Stock PieFed HTTPS origins valid: $A_ORIGIN $B_ORIGIN $PIEFED_ORIGIN; proxy=$PIEFED_PROXY_ALIAS; bind=$SMOKE_BIND_ADDRESS"
+    exit 0
+fi
+if [ -z "$PIEFED_SOURCE_ARCHIVE" ] || [ -z "$PIEFED_SOURCE_REVISION" ] || [ -z "$PIEFED_ARCHIVE_SHA256" ]; then
+    printf '%s\n' "Stock PieFed requires a pinned PIEFED_SOURCE_ARCHIVE, PIEFED_SOURCE_REVISION and PIEFED_ARCHIVE_SHA256" >&2
+    exit 2
+fi
+python3 "$SCRIPT_DIR/unfathomably-stock-source-archive.py" \
+    "$PIEFED_SOURCE_ARCHIVE" "$PIEFED_ARCHIVE_SHA256" \
+    "$PIEFED_SOURCE_REVISION" pyfedi \
+    Dockerfile requirements.txt pyfedi.py app/__init__.py \
+    entrypoint.sh entrypoint_celery.sh
 
 PASSWORD="${SMOKE_USER_PASSWORD:-SmokeTest_01}"
 DB_PASSWORD="${SMOKE_DB_PASSWORD:-postgres}"
@@ -103,7 +147,7 @@ EOF
         return
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$PREFIX-piefed-proxy" \
         "$PREFIX-piefed-web" \
         "$PREFIX-piefed-celery" \
@@ -312,9 +356,14 @@ poll_json_assert() {
 wait_http() {
     local url="$1"
     local name="$2"
+    local container="${3:-}"
 
     for _ in $(seq 1 150); do
-        if curl -fsS "$url" >/dev/null 2>&1; then
+        if [ -n "$container" ] &&
+            [ "$(docker inspect --format '{{.State.Running}}' "$container")" != true ]; then
+            fail "$name exited during startup"
+        fi
+        if curl --connect-timeout 3 --max-time 10 -fsS "$url" >/dev/null 2>&1; then
             return 0
         fi
         sleep 2
@@ -527,107 +576,59 @@ poll_be_object_unliked() {
     fail "$message: backend object still shows like state $result"
 }
 
-patch_piefed_source_for_smoke() {
-    python3 - "$WORK_DIR/pyfedi-src" <<'PY'
-import sys
-from pathlib import Path
-
-root = Path(sys.argv[1])
-replacements = (
-    (
-        "'https://' + current_app.config['SERVER_NAME']",
-        "current_app.config['HTTP_PROTOCOL'] + '://' + current_app.config['SERVER_NAME']",
-    ),
-    (
-        'https://{current_app.config["SERVER_NAME"]}',
-        '{current_app.config["HTTP_PROTOCOL"]}://{current_app.config["SERVER_NAME"]}',
-    ),
-    (
-        "https://{current_app.config['SERVER_NAME']}",
-        "{current_app.config['HTTP_PROTOCOL']}://{current_app.config['SERVER_NAME']}",
-    ),
-    (
-        'f"https://{server}',
-        'f"{current_app.config[\'HTTP_PROTOCOL\']}://{server}',
-    ),
-    (
-        "f'https://{server}",
-        "f'{current_app.config[\"HTTP_PROTOCOL\"]}://{server}",
-    ),
-    (
-        "    if current_app.debug:\n        return False",
-        "    if current_app.debug or os.environ.get('PIEFED_SMOKE_ALLOW_PRIVATE_HTTP') == '1':\n"
-        "        return False",
-    ),
-)
-
-changed = []
-for path in root.rglob("*.py"):
-    text = path.read_text(encoding="utf-8")
-    new_text = text
-    for old, new in replacements:
-        new_text = new_text.replace(old, new)
-    if new_text != text:
-        path.write_text(new_text, encoding="utf-8")
-        changed.append(path.relative_to(root).as_posix())
-
-if not changed:
-    raise SystemExit("PieFed HTTP ActivityPub source patch did not touch any files")
-
-print("patched PieFed source files:")
-for name in changed:
-    print(f"  {name}")
-PY
-}
-
 ensure_piefed_image() {
+    local labels
+
+    if [ -n "$PIEFED_SOURCE_ARCHIVE" ]; then
+        python3 "$SCRIPT_DIR/unfathomably-stock-source-archive.py" \
+            "$PIEFED_SOURCE_ARCHIVE" "$PIEFED_ARCHIVE_SHA256" \
+            "$PIEFED_SOURCE_REVISION" pyfedi \
+            Dockerfile requirements.txt pyfedi.py app/__init__.py \
+            entrypoint.sh entrypoint_celery.sh
+    fi
+
     if docker image inspect "$PIEFED_IMAGE" >/dev/null 2>&1; then
         if [ "$PIEFED_REBUILD" != "1" ]; then
+            if [ -n "$PIEFED_SOURCE_ARCHIVE" ]; then
+                labels="$(docker image inspect --format '{{json .Config.Labels}}' "$PIEFED_IMAGE")"
+                if ! LABELS="$labels" python3 - "$PIEFED_SOURCE_REVISION" "$PIEFED_ARCHIVE_SHA256" <<'PY'
+import json
+import os
+import sys
+
+labels = json.loads(os.environ["LABELS"]) or {}
+expected = {
+    "org.opencontainers.image.revision": sys.argv[1],
+    "org.unfathomably.stock.archive-sha256": sys.argv[2],
+    "org.unfathomably.stock.profile": "stock-https-v1",
+}
+raise SystemExit(0 if all(labels.get(key) == value for key, value in expected.items()) else 1)
+PY
+                then
+                    fail "Cached PieFed image provenance differs; use a new tag or PIEFED_REBUILD=1"
+                fi
+            fi
             return
         fi
 
         docker image rm -f "$PIEFED_IMAGE" >/dev/null
     fi
 
-    log "Building PieFed image $PIEFED_IMAGE"
+    log "Building PieFed image $PIEFED_IMAGE from its upstream Dockerfile"
+    [ ! -e "$WORK_DIR/pyfedi-src" ] || fail "PieFed source directory already exists"
 
-    git clone --depth 1 --branch "$PIEFED_REF" "$PIEFED_REPO" "$WORK_DIR/pyfedi-src"
-    patch_piefed_source_for_smoke
+    mkdir -m 0700 "$WORK_DIR/pyfedi-src"
+    tar --extract --gzip --file "$PIEFED_SOURCE_ARCHIVE" \
+        --directory "$WORK_DIR/pyfedi-src" --strip-components=1 \
+        --no-same-owner --no-same-permissions
 
-    #
-    # PieFed's Dockerfile uses BuildKit cache mounts for pip, so generate an
-    # equivalent smoke Dockerfile that performs normal COPY/RUN steps instead.
-    # This keeps the smoke portable without carrying a fork of PieFed here.
-    #
-    cat >"$WORK_DIR/pyfedi-src/Dockerfile.smoke-legacy" <<'EOF'
-FROM python:3.13-alpine AS builder
-
-RUN adduser -D python
-
-# PieFed installs psycopg2 from source.  Alpine's postgresql-client package
-# stopped carrying pg_config, so the matching development package is required
-# for the extension build as well as the runtime client package.
-RUN apk add --no-cache pkgconfig gcc python3-dev musl-dev tesseract-ocr tesseract-ocr-data-eng postgresql-client postgresql-dev bash
-
-COPY requirements.txt /tmp/requirements.txt
-RUN pip3 install --no-cache-dir -r /tmp/requirements.txt
-RUN pip3 install --no-cache-dir gunicorn
-
-COPY --chown=python:python . /app
-
-WORKDIR /app
-
-RUN pybabel compile -d app/translations || true
-
-RUN chmod u+x ./entrypoint.sh
-RUN chmod u+x ./entrypoint_celery.sh
-RUN chmod u+x ./entrypoint_async.sh
-
-USER python
-ENTRYPOINT ["./entrypoint.sh"]
-EOF
-
-    docker build -f "$WORK_DIR/pyfedi-src/Dockerfile.smoke-legacy" -t "$PIEFED_IMAGE" "$WORK_DIR/pyfedi-src"
+    # Compile the verified upstream tree without changing peer source or its
+    # fetch protections. The real gateway provides HTTPS, not a source shim.
+    docker build -f "$WORK_DIR/pyfedi-src/Dockerfile" \
+        --label "org.opencontainers.image.revision=$PIEFED_SOURCE_REVISION" \
+        --label "org.unfathomably.stock.archive-sha256=$PIEFED_ARCHIVE_SHA256" \
+        --label "org.unfathomably.stock.profile=stock-https-v1" \
+        -t "$PIEFED_IMAGE" "$WORK_DIR/pyfedi-src"
 }
 
 write_piefed_proxy_config() {
@@ -641,10 +642,10 @@ http {
     location / {
       proxy_pass http://$PREFIX-piefed-web:5000;
       proxy_http_version 1.1;
-      proxy_set_header Host \$host;
+      proxy_set_header Host $PIEFED_HOST;
       proxy_set_header X-Real-IP \$remote_addr;
       proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-      proxy_set_header X-Forwarded-Proto http;
+      proxy_set_header X-Forwarded-Proto https;
       proxy_set_header Upgrade \$http_upgrade;
       proxy_set_header Connection "upgrade";
     }
@@ -653,10 +654,24 @@ http {
 EOF
 }
 
+start_piefed_proxy() {
+    local publish=(-p "127.0.0.1:$PIEFED_PORT:80")
+    if [ "$SMOKE_BIND_ADDRESS" != "127.0.0.1" ]; then
+        publish+=(-p "$SMOKE_BIND_ADDRESS:$PIEFED_PORT:80")
+    fi
+    docker run -d \
+        --name "$PREFIX-piefed-proxy" \
+        --network "$NETWORK" \
+        --network-alias "$PIEFED_PROXY_ALIAS" \
+        "${publish[@]}" \
+        -v "$WORK_DIR/piefed-nginx.conf:/etc/nginx/nginx.conf:ro" \
+        "$NGINX_IMAGE" >/dev/null
+}
+
 piefed_env_args() {
     printf '%s\n' \
         -e "SERVER_NAME=$PIEFED_HOST" \
-        -e "HTTP_PROTOCOL=http" \
+        -e "HTTP_PROTOCOL=https" \
         -e "SECRET_KEY=piefed-smoke-secret-key" \
         -e "DATABASE_URL=postgresql+psycopg2://piefed:$DB_PASSWORD@$PREFIX-piefed-db:5432/piefed" \
         -e "CACHE_TYPE=RedisCache" \
@@ -664,9 +679,7 @@ piefed_env_args() {
         -e "CELERY_BROKER_URL=redis://$PREFIX-piefed-redis:6379/0" \
         -e "RESULT_BACKEND=redis://$PREFIX-piefed-redis:6379/0" \
         -e "ENABLE_ALPHA_API=true" \
-        -e "PIEFED_SMOKE_ALLOW_PRIVATE_HTTP=1" \
         -e "SKIP_RATE_LIMIT_IPS=127.0.0.1" \
-        -e "SESSION_COOKIE_SECURE=0" \
         -e "FULL_AP_CONTEXT=0" \
         -e "LOG_ACTIVITYPUB_TO_DB=1" \
         -e "LOG_ACTIVITYPUB_TO_FILE=0" \
@@ -676,7 +689,7 @@ piefed_env_args() {
 start_piefed() {
     write_piefed_proxy_config
 
-    docker rm -f \
+    docker rm -f -v \
         "$PREFIX-piefed-proxy" \
         "$PREFIX-piefed-web" \
         "$PREFIX-piefed-celery" \
@@ -707,27 +720,27 @@ start_piefed() {
         --name "$PREFIX-piefed-web" \
         --network "$NETWORK" \
         --entrypoint sh \
+        -e "PIEFED_SMOKE_INIT_PASSWORD=$PASSWORD" \
+        -v "$SCRIPT_DIR/unfathomably-piefed-init.py:/tmp/piefed-smoke-init.py:ro" \
         $(piefed_env_args) \
         "$PIEFED_IMAGE" \
-        -c "export FLASK_APP=pyfedi.py; flask db upgrade && printf 'piefedadmin\nadmin@$PIEFED_HOST\n$PASSWORD\n' | flask init-db && flask populate_community_search && gunicorn -w 2 -b 0.0.0.0:5000 'pyfedi:app'" >/dev/null
+        -c "export FLASK_APP=pyfedi.py; flask db upgrade && python3 /tmp/piefed-smoke-init.py piefedadmin admin@$PIEFED_HOST && flask populate_community_search && gunicorn -w 2 -b 0.0.0.0:5000 'pyfedi:app'" >/dev/null
 
     docker run -d \
         --name "$PREFIX-piefed-celery" \
         --network "$NETWORK" \
         --entrypoint sh \
+        --health-cmd 'celery -A celery_worker_docker.celery inspect ping --destination "celery@$HOSTNAME" --timeout 5' \
+        --health-interval 60s \
+        --health-timeout 20s \
+        --health-start-period 60s \
         $(piefed_env_args) \
         "$PIEFED_IMAGE" \
         -c "sleep 20; celery -A celery_worker_docker.celery worker --loglevel=INFO --concurrency=2 --queues=celery,background,send" >/dev/null
 
-    docker run -d \
-        --name "$PREFIX-piefed-proxy" \
-        --network "$NETWORK" \
-        --network-alias "$PIEFED_HOST" \
-        -p "127.0.0.1:$PIEFED_PORT:80" \
-        -v "$WORK_DIR/piefed-nginx.conf:/etc/nginx/nginx.conf:ro" \
-        "$NGINX_IMAGE" >/dev/null
+    start_piefed_proxy
 
-    wait_http "$PIEFED_URL/api/alpha/site/version" "PieFed"
+    wait_http "$PIEFED_URL/api/alpha/site/version" "PieFed" "$PREFIX-piefed-web"
 }
 
 drain_piefed_queue() {
@@ -745,12 +758,15 @@ run_piefed_queue_until() {
     done
 }
 
-docker rm -f \
+docker rm -f -v \
     "$PREFIX-piefed-proxy" \
     "$PREFIX-piefed-web" \
     "$PREFIX-piefed-celery" \
     "$PREFIX-piefed-redis" \
     "$PREFIX-piefed-db" >/dev/null 2>&1 || true
+
+log "Checking unmodified stock PieFed image provenance"
+ensure_piefed_image
 
 log "Bootstrapping Unfathomably smoke pair"
 KEEP_SMOKE=1 \
@@ -758,17 +774,18 @@ SMOKE_PREFIX="$BE_PREFIX" \
 SMOKE_NETWORK="$NETWORK" \
 SMOKE_A_HOST="$A_HOST" \
 SMOKE_B_HOST="$B_HOST" \
+SMOKE_A_ORIGIN="$A_ORIGIN" \
+SMOKE_B_ORIGIN="$B_ORIGIN" \
 SMOKE_A_PORT="$A_PORT" \
 SMOKE_B_PORT="$B_PORT" \
 SMOKE_IMAGE="$IMAGE" \
 SMOKE_USER_PASSWORD="$PASSWORD" \
-build_scripts/two-instance-federation-smoke.sh >/tmp/unfathomably-piefed-bootstrap.log 2>&1 || {
+bash "$SCRIPT_DIR/two-instance-federation-smoke.sh" >/tmp/unfathomably-piefed-bootstrap.log 2>&1 || {
     cat /tmp/unfathomably-piefed-bootstrap.log >&2 || true
     fail "Unfathomably bootstrap smoke failed"
 }
 
 log "Starting PieFed"
-ensure_piefed_image
 start_piefed
 
 log "Creating API credentials"
@@ -1011,7 +1028,7 @@ json_assert "$PIEFED_UNLIKE_BE" 'int(data.get("post_view", {}).get("counts", {})
 run_piefed_queue_until
 poll_be_object_unliked \
     "$BE_TO_PIEFED_POST_AP_ID" \
-    "http://$PIEFED_HOST/u/piefedadmin" \
+    "$PIEFED_ORIGIN/u/piefedadmin" \
     "Unfathomably sees PieFed unlike on Unfathomably post"
 
 PIEFED_DISLIKE_BE="$(

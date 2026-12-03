@@ -312,6 +312,54 @@ defmodule Pleroma.Workers.Cron.RemotePostCleanupWorkerTest do
     refute Object.get_by_ap_id(prunable.object.data["id"])
   end
 
+  test "resumes after a protected window and resets the cursor after the sweep" do
+    clear_config([RemotePostCleanupWorker, :batch_size], 1)
+    clear_config([RemotePostCleanupWorker, :candidate_scan_limit], 1)
+    clear_config([RemotePostCleanupWorker, :max_scan_pages], 1)
+    clear_config([RemotePostCleanupWorker, :remote_actor_cleanup_enabled], false)
+
+    protected = remote_public_post(old_days: 401)
+    prunable = remote_public_post(old_days: 400)
+    user = insert(:user)
+    insert(:notification, user: user, activity: protected.activity)
+
+    assert {:ok, 0} = RemotePostCleanupWorker.perform(%Oban.Job{})
+
+    assert [[cursor]] =
+             Repo.query!("SELECT cursor FROM janitor_states WHERE name = $1", [
+               "remote_post_candidates"
+             ]).rows
+
+    assert is_binary(cursor)
+    assert {:ok, 1} = RemotePostCleanupWorker.perform(%Oban.Job{})
+    refute Object.get_by_ap_id(prunable.object.data["id"])
+    assert Object.get_by_ap_id(protected.object.data["id"])
+
+    assert {:ok, 0} = RemotePostCleanupWorker.perform(%Oban.Job{})
+
+    assert [[nil]] =
+             Repo.query!("SELECT cursor FROM janitor_states WHERE name = $1", [
+               "remote_post_candidates"
+             ]).rows
+  end
+
+  test "does not skip the rest of a candidate page when the batch fills" do
+    clear_config([RemotePostCleanupWorker, :batch_size], 1)
+    clear_config([RemotePostCleanupWorker, :candidate_scan_limit], 2)
+    clear_config([RemotePostCleanupWorker, :max_scan_pages], 1)
+    clear_config([RemotePostCleanupWorker, :remote_actor_cleanup_enabled], false)
+
+    first = remote_public_post(old_days: 401)
+    second = remote_public_post(old_days: 400)
+
+    assert {:ok, 1} = RemotePostCleanupWorker.perform(%Oban.Job{})
+    refute Object.get_by_ap_id(first.object.data["id"])
+    assert Object.get_by_ap_id(second.object.data["id"])
+
+    assert {:ok, 1} = RemotePostCleanupWorker.perform(%Oban.Job{})
+    refute Object.get_by_ap_id(second.object.data["id"])
+  end
+
   test "hides stale unused remote actors and clears cached presentation data" do
     actor = old_remote_actor()
 

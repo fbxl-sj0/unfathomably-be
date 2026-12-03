@@ -12,6 +12,7 @@
 #   - use PAR, PKCE, and a per-session DPoP key
 #   - consume one-use callback state and exchange authorization codes
 #   - refresh DPoP-bound OAuth sessions
+#   - validate token response shapes and retain secret-free failure stages
 #
 # This file intentionally does NOT implement a firehose, retain account
 # passwords, expose tokens to browsers, or grant account-management/DM access.
@@ -22,6 +23,8 @@ defmodule Pleroma.ATProto.OAuth do
   alias Pleroma.ATProto.Client
   alias Pleroma.ATProto.Crypto
   alias Pleroma.ATProto.DPoP
+  alias Pleroma.ATProto.OAuth.Diagnostics
+  alias Pleroma.ATProto.OAuth.Token
   alias Pleroma.ATProto.OAuthRequest
   alias Pleroma.ATProto.URL
   alias Pleroma.Config
@@ -65,7 +68,8 @@ defmodule Pleroma.ATProto.OAuth do
   def start(%User{local: true} = user, identifier) when is_binary(identifier) do
     identifier = identifier |> String.trim() |> String.trim_leading("@") |> String.downcase()
 
-    with {:ok, %{did: did, handle: handle}} <- resolve_identity(identifier),
+    with :ok <- active_owner(user.id, false),
+         {:ok, %{did: did, handle: handle}} <- resolve_identity(identifier),
          {:ok, pds_url} <- Client.pds_url(did),
          {:ok, metadata} <- discover(pds_url),
          {:ok, key_json} <- DPoP.generate_key(),
@@ -113,31 +117,25 @@ defmodule Pleroma.ATProto.OAuth do
       when is_binary(state) and is_binary(code) and is_binary(issuer) and
              byte_size(state) <= 128 and byte_size(code) <= 4_096 and
              byte_size(issuer) <= 2_048 do
-    with %OAuthRequest{} = request <- Repo.get(OAuthRequest, state),
-         true <- DateTime.compare(request.expires_at, DateTime.utc_now()) == :gt,
-         true <- secure_equal?(request.issuer, issuer),
-         {:ok, request} <- Repo.delete(request),
+    with {:ok, request} <- consume_request(state, issuer),
          {:ok, verifier} <- Crypto.decrypt(request.pkce_verifier_ciphertext),
          {:ok, key_json} <- Crypto.decrypt(request.dpop_key_ciphertext),
          {:ok, token} <- exchange_code(request, code, verifier, key_json),
-         true <- String.downcase(to_string(token["token_type"])) == "dpop",
-         true <- token["sub"] == request.did,
-         true <- granted_scope?(token["scope"], request.scope),
+         :ok <- validate_token(token, :token_exchange, request.scope, request.did),
          expected_pds_url = request.pds_url,
          {:ok, ^expected_pds_url} <- Client.pds_url(request.did),
          {:ok, metadata} <- discover(request.pds_url),
          true <- secure_equal?(metadata.issuer, request.issuer),
-         {:ok, handle} <- Client.verified_handle(request.did, request.handle),
-         access_token when is_binary(access_token) <- token["access_token"],
-         refresh_token when is_binary(refresh_token) <- token["refresh_token"] do
+         {:ok, handle} <- Client.verified_handle(request.did, request.handle) do
       {:ok,
        %{
          user_id: request.user_id,
+         request_state: request.state,
          did: request.did,
          handle: handle,
          pds_url: request.pds_url,
-         access_token: access_token,
-         refresh_token: refresh_token,
+         access_token: token["access_token"],
+         refresh_token: token["refresh_token"],
          scope: token["scope"],
          issuer: request.issuer,
          token_endpoint: request.token_endpoint,
@@ -145,9 +143,12 @@ defmodule Pleroma.ATProto.OAuth do
          authorization_dpop_nonce: token["authorization_dpop_nonce"]
        }}
     else
-      nil -> {:error, :oauth_request_not_found}
-      false -> {:error, :oauth_identity_mismatch}
-      error -> normalize_error(error)
+      false ->
+        Diagnostics.record(:callback, :issuer_mismatch)
+        {:error, :oauth_identity_mismatch}
+
+      error ->
+        normalize_error(error)
     end
   end
 
@@ -169,45 +170,65 @@ defmodule Pleroma.ATProto.OAuth do
         "client_id" => client_id()
       })
 
-    with true <- byte_size(refresh_token) <= @maximum_token_bytes,
+    with true <- byte_size(refresh_token) in 1..@maximum_token_bytes,
          {:ok, response, response_nonce} <-
-           DPoP.request(
-             :post,
-             token_endpoint,
-             form,
-             form_headers(),
-             nil,
-             key_json,
-             nonce,
-             nonce_callback,
-             request_options()
+           http_response(
+             DPoP.request(
+               :post,
+               token_endpoint,
+               form,
+               form_headers(),
+               nil,
+               key_json,
+               nonce,
+               nonce_callback,
+               request_options()
+             ),
+             :token_refresh
            ),
-         true <- response.status in 200..299,
-         {:ok, token} <- decode_json(response.body),
-         true <- String.downcase(to_string(token["token_type"])) == "dpop",
-         access when is_binary(access) <- token["access_token"],
-         refresh when is_binary(refresh) <- token["refresh_token"],
-         true <- granted_scope?(token["scope"], scope()) do
+         {:ok, token} <- decode_response(response.body, :token_refresh),
+         :ok <- validate_token(token, :token_refresh, scope()) do
       {:ok,
        token
-       |> Map.put("access_token", access)
-       |> Map.put("refresh_token", refresh)
        |> Map.put("authorization_dpop_nonce", response_nonce)}
     else
-      false -> {:error, :oauth_refresh_rejected}
-      error -> normalize_error(error)
+      false ->
+        Diagnostics.record(:token_refresh, :invalid_token_fields)
+        {:error, :oauth_refresh_rejected}
+
+      error ->
+        normalize_error(error)
     end
   end
 
   @doc "Discovers and validates the authorization authority for a PDS."
-  def discover(pds_url) do
-    protected_resource_url = pds_url <> "/.well-known/oauth-protected-resource"
-
-    with {:ok, resource} <- fetch_metadata(protected_resource_url),
-         [issuer] <- resource["authorization_servers"],
-         {:ok, issuer} <- URL.normalize_origin(issuer),
+  def discover(pds_url) when is_binary(pds_url) do
+    with {:ok, issuer} <- resource_issuer(pds_url),
          {:ok, authorization_server} <-
-           fetch_metadata(issuer <> "/.well-known/oauth-authorization-server"),
+           fetch_metadata(issuer <> "/.well-known/oauth-authorization-server", :server_metadata),
+         {:ok, metadata} <- authorization_metadata(authorization_server, issuer) do
+      {:ok, metadata}
+    else
+      _error -> {:error, :invalid_oauth_server}
+    end
+  end
+
+  def discover(_pds_url), do: {:error, :invalid_oauth_server}
+
+  defp resource_issuer(pds_url) do
+    with {:ok, resource} <-
+           fetch_metadata(pds_url <> "/.well-known/oauth-protected-resource", :resource_metadata),
+         [issuer] <- resource["authorization_servers"],
+         {:ok, issuer} <- URL.normalize_origin(issuer) do
+      {:ok, issuer}
+    else
+      {:error, :invalid_oauth_metadata} = error -> error
+      _error -> metadata_failure(:resource_metadata, :invalid_metadata)
+    end
+  end
+
+  defp authorization_metadata(authorization_server, issuer) do
+    with true <- authorization_server["issuer"] == issuer,
          true <- authorization_server["issuer"] == issuer,
          true <- "code" in List.wrap(authorization_server["response_types_supported"]),
          true <-
@@ -235,7 +256,8 @@ defmodule Pleroma.ATProto.OAuth do
          par_endpoint: par_endpoint
        }}
     else
-      _error -> {:error, :invalid_oauth_server}
+      {:error, :unsafe_oauth_endpoint} -> metadata_failure(:server_metadata, :unsafe_endpoint)
+      _error -> metadata_failure(:server_metadata, :invalid_metadata)
     end
   end
 
@@ -253,31 +275,28 @@ defmodule Pleroma.ATProto.OAuth do
       })
 
     with {:ok, response, nonce} <-
-           DPoP.request(
-             :post,
-             metadata.par_endpoint,
-             form,
-             form_headers(),
-             nil,
-             key_json,
-             nil,
-             fn _nonce -> :ok end,
-             request_options()
+           http_response(
+             DPoP.request(
+               :post,
+               metadata.par_endpoint,
+               form,
+               form_headers(),
+               nil,
+               key_json,
+               nil,
+               fn _nonce -> :ok end,
+               request_options()
+             ),
+             :authorization
            ),
-         true <- response.status in 200..299,
-         {:ok, data} <- decode_json(response.body),
+         {:ok, data} <- decode_response(response.body, :authorization),
          request_uri when is_binary(request_uri) <- data["request_uri"],
-         true <- byte_size(request_uri) <= 2_048 do
-      expires_in =
-        case data["expires_in"] do
-          value when is_integer(value) -> value |> max(60) |> min(@request_lifetime_seconds)
-          _value -> @request_lifetime_seconds
-        end
-
+         true <- byte_size(request_uri) in 1..2_048,
+         {:ok, expires_in} <- authorization_lifetime(data["expires_in"]) do
       {:ok, request_uri, expires_in, nonce}
     else
-      false -> {:error, :oauth_authorization_rejected}
-      error -> normalize_error(error)
+      {:error, _reason} = error -> normalize_error(error)
+      _error -> authorization_failure()
     end
   end
 
@@ -292,22 +311,23 @@ defmodule Pleroma.ATProto.OAuth do
       })
 
     with {:ok, response, nonce} <-
-           DPoP.request(
-             :post,
-             request.token_endpoint,
-             form,
-             form_headers(),
-             nil,
-             key_json,
-             request.authorization_dpop_nonce,
-             fn _nonce -> :ok end,
-             request_options()
+           http_response(
+             DPoP.request(
+               :post,
+               request.token_endpoint,
+               form,
+               form_headers(),
+               nil,
+               key_json,
+               request.authorization_dpop_nonce,
+               fn _nonce -> :ok end,
+               request_options()
+             ),
+             :token_exchange
            ),
-         true <- response.status in 200..299,
-         {:ok, token} <- decode_json(response.body) do
+         {:ok, token} <- decode_response(response.body, :token_exchange) do
       {:ok, Map.put(token, "authorization_dpop_nonce", nonce)}
     else
-      false -> {:error, :oauth_token_rejected}
       error -> normalize_error(error)
     end
   end
@@ -339,24 +359,172 @@ defmodule Pleroma.ATProto.OAuth do
   end
 
   defp persist_request(attrs) do
-    now = DateTime.utc_now()
+    Repo.transaction(fn ->
+      case active_owner(attrs.user_id, true) do
+        :ok -> :ok
+        {:error, reason} -> Repo.rollback(reason)
+      end
 
-    OAuthRequest
-    |> where([request], request.expires_at <= ^now or request.user_id == ^attrs.user_id)
-    |> Repo.delete_all()
+      now = DateTime.utc_now()
 
-    %OAuthRequest{} |> OAuthRequest.changeset(attrs) |> Repo.insert()
+      OAuthRequest
+      |> where([request], request.expires_at <= ^now or request.user_id == ^attrs.user_id)
+      |> Repo.delete_all()
+
+      case %OAuthRequest{} |> OAuthRequest.changeset(attrs) |> Repo.insert() do
+        {:ok, request} -> request
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
   end
 
-  defp fetch_metadata(url) do
-    with true <- URL.public_https_url?(url),
-         {:ok, %{status: 200, body: body, headers: headers}} <-
-           HTTP.get(url, [{"accept", "application/json"}], request_options()),
+  defp fetch_metadata(url, stage) do
+    with :ok <- metadata_url(url, stage),
+         {:ok, %{body: body, headers: headers}, _nonce} <-
+           http_response(
+             HTTP.get(url, [{"accept", "application/json"}], request_options()),
+             stage
+           ),
          true <- json_content_type?(headers),
-         {:ok, data} <- decode_json(body) do
+         {:ok, data} <- decode_response(body, stage) do
       {:ok, data}
     else
-      _error -> {:error, :invalid_oauth_metadata}
+      false -> metadata_failure(stage, :invalid_content_type)
+      {:error, _reason} -> {:error, :invalid_oauth_metadata}
+      _error -> metadata_failure(stage, :invalid_metadata)
+    end
+  end
+
+  defp metadata_url(url, stage) do
+    if URL.public_https_url?(url), do: :ok, else: metadata_failure(stage, :unsafe_endpoint)
+  end
+
+  defp metadata_failure(stage, reason) do
+    Diagnostics.record(stage, reason)
+    {:error, :invalid_oauth_metadata}
+  end
+
+  defp authorization_lifetime(nil), do: {:ok, @request_lifetime_seconds}
+
+  defp authorization_lifetime(seconds) when is_integer(seconds) and seconds > 0,
+    do: {:ok, min(seconds, @request_lifetime_seconds)}
+
+  defp authorization_lifetime(_seconds), do: authorization_failure()
+
+  defp authorization_failure do
+    Diagnostics.record(:authorization, :invalid_metadata)
+    {:error, :oauth_authorization_rejected}
+  end
+
+  defp consume_request(state, issuer) do
+    with %OAuthRequest{} = request <- Repo.get(OAuthRequest, state),
+         :ok <- validate_callback(request, issuer) do
+      Repo.transaction(fn ->
+        case active_owner(request.user_id, true) do
+          :ok -> :ok
+          {:error, reason} -> Repo.rollback(reason)
+        end
+
+        # Rotate the public callback state into an unguessable server-only
+        # completion ticket. A replay of the original state sees no row, but
+        # sign-out can still revoke an exchange already in flight by user_id.
+        # The bounded request lifetime also expires abandoned private tickets.
+        completion_state = random_token(32)
+        now = DateTime.utc_now()
+
+        query =
+          OAuthRequest
+          |> where([request], request.state == ^state and request.issuer == ^issuer)
+          |> where([request], request.expires_at > ^now)
+          |> select([request], request)
+
+        case Repo.update_all(query, set: [state: completion_state]) do
+          {1, [claimed]} -> claimed
+          {0, _rows} -> Repo.rollback(:oauth_request_not_found)
+        end
+      end)
+    else
+      nil -> {:error, :oauth_request_not_found}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp active_owner(nil, _lock_user), do: {:error, :user_not_found}
+
+  defp active_owner(user_id, lock_user) do
+    query = from(user in User, where: user.id == ^user_id)
+    query = if lock_user, do: lock(query, "FOR UPDATE"), else: query
+
+    case Repo.one(query) do
+      %User{local: true, is_active: true} -> :ok
+      %User{local: false} -> {:error, :not_local}
+      %User{} -> {:error, :inactive_user}
+      nil -> {:error, :user_not_found}
+    end
+  end
+
+  defp validate_callback(request, issuer) do
+    cond do
+      DateTime.compare(request.expires_at, DateTime.utc_now()) != :gt ->
+        Diagnostics.record(:callback, :request_expired)
+        {:error, :oauth_identity_mismatch}
+
+      not secure_equal?(request.issuer, issuer) ->
+        Diagnostics.record(:callback, :issuer_mismatch)
+        {:error, :oauth_identity_mismatch}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp validate_token(token, stage, requested_scope, expected_subject \\ nil) do
+    case Token.validate(token, requested_scope, expected_subject) do
+      :ok -> :ok
+      {:error, reason} -> token_failure(stage, reason)
+    end
+  end
+
+  defp token_failure(stage, reason) do
+    Diagnostics.record(stage, reason)
+    code = if stage == :token_refresh, do: :oauth_refresh_rejected, else: :oauth_identity_mismatch
+    {:error, code}
+  end
+
+  defp http_response({:ok, response}, stage), do: http_response({:ok, response, nil}, stage)
+
+  defp http_response({:ok, %{status: status} = response, nonce}, stage) do
+    metadata? = stage in [:resource_metadata, :server_metadata]
+
+    if status == 200 or (not metadata? and status in 200..299) do
+      {:ok, response, nonce}
+    else
+      Diagnostics.record(stage, {:http_status, status})
+      {:error, http_rejection(stage)}
+    end
+  end
+
+  defp http_response(error, stage) do
+    Diagnostics.record(stage, error)
+    Diagnostics.safe_error(error)
+  end
+
+  defp http_rejection(:authorization), do: :oauth_authorization_rejected
+  defp http_rejection(:token_exchange), do: :oauth_token_rejected
+  defp http_rejection(:token_refresh), do: :oauth_refresh_rejected
+  defp http_rejection(_stage), do: :invalid_oauth_metadata
+
+  defp decode_response(body, stage) do
+    case decode_json(body) do
+      {:ok, _data} = result ->
+        result
+
+      {:error, reason} = error ->
+        kind =
+          if reason == :oauth_response_too_large, do: :oversized_response, else: :invalid_json
+
+        Diagnostics.record(stage, kind)
+        error
     end
   end
 
@@ -385,22 +553,15 @@ defmodule Pleroma.ATProto.OAuth do
   defp json_content_type?(headers) do
     Enum.any?(List.wrap(headers), fn
       {key, value} when is_binary(key) and is_binary(value) ->
-        String.downcase(key) == "content-type" and
-          String.starts_with?(String.downcase(value), "application/json")
+        String.valid?(key) and String.valid?(value) and
+          String.downcase(key) == "content-type" and
+          value |> String.downcase() |> String.split(";", parts: 2) |> hd() |> String.trim() ==
+            "application/json"
 
       _header ->
         false
     end)
   end
-
-  defp granted_scope?(granted, requested) when is_binary(granted) and is_binary(requested) do
-    requested
-    |> String.split()
-    |> MapSet.new()
-    |> MapSet.subset?(granted |> String.split() |> MapSet.new())
-  end
-
-  defp granted_scope?(_granted, _requested), do: false
 
   defp secure_equal?(left, right)
        when is_binary(left) and is_binary(right) and byte_size(left) == byte_size(right),

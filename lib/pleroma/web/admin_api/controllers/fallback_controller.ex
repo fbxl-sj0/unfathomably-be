@@ -17,6 +17,12 @@ defmodule Pleroma.Web.AdminAPI.FallbackController do
     |> json(%{error: dgettext("errors", "Forbidden")})
   end
 
+  def call(conn, {:error, :media_proxy_cache_invalidation_failed}) do
+    conn
+    |> put_status(:service_unavailable)
+    |> json(%{error: dgettext("errors", "Media proxy cache invalidation failed")})
+  end
+
   def call(conn, {:error, reason}) do
     conn
     |> put_status(:bad_request)

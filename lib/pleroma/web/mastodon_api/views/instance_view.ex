@@ -1,3 +1,8 @@
+# Unfathomably web API
+# File: instance_view.ex
+# Render instance configuration and advertised client capabilities.
+# Does not persist user data or execute maintenance jobs.
+
 # Pleroma: A lightweight social networking server
 # Copyright (c) 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -220,6 +225,13 @@ defmodule Pleroma.Web.MastodonAPI.InstanceView do
       "groups_search",
       "sources",
       "native_federation",
+      "native_feed_filters",
+      "search_relationship_filters",
+      "book_library_quality",
+      "book_library_corrections",
+      "book_catalogue_multiple_authors",
+      "book_catalogue_work_editions",
+      "book_catalogue_streaming",
       if not Config.restrict_unauthenticated_access?(:timelines, :federated) do
         "anonymous_public_timeline"
       end,
@@ -405,7 +417,7 @@ defmodule Pleroma.Web.MastodonAPI.InstanceView do
     %{
       metadata: %{
         account_activation_required: Keyword.get(instance, :account_activation_required),
-        features: features(),
+        features: Enum.uniq(features() ++ ["trending_statuses"]),
         federation: federation(),
         fields_limits: fields_limits(),
         post_formats: Config.get([:instance, :allowed_post_formats]),
@@ -466,7 +478,7 @@ defmodule Pleroma.Web.MastodonAPI.InstanceView do
 
     source_languages =
       with true <- enabled,
-           {:ok, languages} <- Pleroma.Language.Translation.supported_languages(:source) do
+           {:ok, languages} <- Pleroma.Language.Translation.instance_source_languages() do
         languages
       else
         _ -> nil
@@ -519,3 +531,5 @@ defmodule Pleroma.Web.MastodonAPI.InstanceView do
     }
   end
 end
+
+# end of instance_view.ex

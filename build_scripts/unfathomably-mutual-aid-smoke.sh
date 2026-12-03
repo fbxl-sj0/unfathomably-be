@@ -117,7 +117,7 @@ cleanup_mutual_aid_smoke() {
         cleanup "$status"
     fi
 
-    docker rm -f "$MUTUAL_AID_FE_CONTAINER" "$MUTUAL_AID_CONTAINER" >/dev/null 2>&1 || true
+    docker rm -f -v "$MUTUAL_AID_FE_CONTAINER" "$MUTUAL_AID_CONTAINER" >/dev/null 2>&1 || true
     cleanup_activitypods_smoke "$status"
 }
 
@@ -152,7 +152,7 @@ prepare_mutual_aid_image() {
 }
 
 start_mutual_aid() {
-    docker rm -f "$MUTUAL_AID_CONTAINER" >/dev/null 2>&1 || true
+    docker rm -f -v "$MUTUAL_AID_CONTAINER" >/dev/null 2>&1 || true
 
     docker run -d \
         --name "$MUTUAL_AID_CONTAINER" \
@@ -444,14 +444,15 @@ run_mutual_aid_native_smoke() {
     alice_ap_id="$(json_get "$alice_account" url)"
 
     log "Subscribing the stock Mutual Aid Pod to browser-authored offers"
-    person_follow_payload="$(python3 - "$alice_ap_id" <<'PY'
+    person_follow_payload="$(python3 - "$ACTIVITYPODS_ACTOR" "$alice_ap_id" <<'PY'
 import json
 import sys
 
-target = sys.argv[1]
+actor, target = sys.argv[1:3]
 print(json.dumps({
     "@context": "https://www.w3.org/ns/activitystreams",
     "type": "Follow",
+    "actor": actor,
     "object": target,
     "to": target,
 }))

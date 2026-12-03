@@ -51,6 +51,20 @@ defmodule Pleroma.Web.ApiSpec.Schemas.Attachment do
         type: :object,
         properties: %{
           mime_type: %Schema{type: :string, description: "mime type of the attachment"},
+          image_sizes: %Schema{
+            type: :array,
+            description: "Responsive image previews with approximate dimensions",
+            items: %Schema{
+              type: :object,
+              required: [:size, :url, :width, :height],
+              properties: %{
+                size: %Schema{type: :integer},
+                url: %Schema{type: :string, format: :uri},
+                width: %Schema{type: :integer},
+                height: %Schema{type: :integer}
+              }
+            }
+          },
           license: %Schema{
             type: :string,
             nullable: true,

@@ -32,8 +32,10 @@ defmodule Pleroma.Diaspora.Publisher do
   alias Pleroma.User
 
   def publish(%Activity{} = activity) do
-    with %User{} = actor <- User.get_cached_by_ap_id(activity.data["actor"]),
+    with %User{id: id} when not is_nil(id) <- User.get_cached_by_ap_id(activity.data["actor"]),
+         %User{} = actor <- User.get_by_id(id),
          true <- actor.local,
+         true <- actor.is_active or activity.data["type"] in ["Delete", "Undo"],
          false <- Identities.mirror?(actor),
          false <- Pleroma.Nostr.Identity.mirror?(actor),
          false <- Pleroma.ATProto.Identities.mirror?(actor),
@@ -53,8 +55,17 @@ defmodule Pleroma.Diaspora.Publisher do
 
   def publish(_activity), do: :ok
 
-  def publish_unfollow(%Activity{}, %User{} = actor, %User{} = target) do
-    publish_contact_target(actor, target, false)
+  def publish_unfollow(%Activity{}, %User{id: id}, %User{} = target) when not is_nil(id) do
+    # An inactive local owner may still withdraw an exported contact. Use the
+    # current persisted key/identity, not the worker's stale cached struct.
+    with %User{local: true} = actor <- User.get_by_id(id),
+         false <- Identities.mirror?(actor),
+         false <- Pleroma.Nostr.Identity.mirror?(actor),
+         false <- Pleroma.ATProto.Identities.mirror?(actor) do
+      publish_contact_target(actor, target, false)
+    else
+      _ -> :ok
+    end
   end
 
   def publish_unfollow(_activity, _actor, _target), do: :ok
@@ -137,6 +148,10 @@ defmodule Pleroma.Diaspora.Publisher do
            "https://www.w3.org/ns/activitystreams#Public" in List.wrap(activity.data["to"]) or
              "https://www.w3.org/ns/activitystreams#Public" in List.wrap(activity.data["cc"]),
          %Object{} = object <- Object.normalize(activity, fetch: false),
+         true <- Pleroma.Web.ActivityPub.Visibility.is_public?(activity),
+         true <- Pleroma.Web.ActivityPub.Visibility.is_public?(object),
+         false <- Pleroma.Web.ActivityPub.Visibility.is_local_public?(object),
+         false <- object.data["localOnly"] == true,
          false <- object.data["type"] == "ChatMessage" do
       guid = guid(activity.data["id"])
       parent = Store.get_by_ap_object_id(object.data["inReplyTo"])
@@ -242,6 +257,7 @@ defmodule Pleroma.Diaspora.Publisher do
 
   defp object_text(object) do
     text = object.data["content"] |> to_string() |> HTML.strip_tags() |> String.trim()
+    text = Pleroma.EventText.markdown(object.data, text)
 
     case object.data["quoteUrl"] do
       quote_url when is_binary(quote_url) -> String.slice(text <> "\n\n" <> quote_url, 0, 300_000)

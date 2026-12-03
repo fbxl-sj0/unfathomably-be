@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: test/pleroma/instances/instance_test.exs
+# Purpose: Exercise bounded instance probes and persistent federation health.
+# Responsibilities: Cover recovery, metadata races and concurrent health writers.
+# This file does not contact production peers or change federation policy.
+
 defmodule Pleroma.Instances.InstanceTest do
   alias Pleroma.Instances
   alias Pleroma.Instances.Instance
@@ -33,16 +38,24 @@ defmodule Pleroma.Instances.InstanceTest do
     end
 
     test "creates a reachable Instance record in case of no existing matching record" do
-      host = "domain.org"
+      host = "reachable-#{System.unique_integer([:positive])}.example"
+
+      unrelated =
+        insert(:instance,
+          unreachable_since: NaiveDateTime.utc_now() |> NaiveDateTime.truncate(:second)
+        )
+
+      refute Repo.get_by(Instance, host: host)
       assert {:ok, instance} = Instance.set_reachable(host)
 
       assert instance.host == host
       refute instance.unreachable_since
 
       assert [%Instance{host: ^host, unreachable_since: nil}] =
-               Repo.all(Ecto.Query.from(i in Instance))
+               Repo.all(Ecto.Query.from(i in Instance, where: i.host == ^host))
 
       assert Instance.reachable?(host)
+      assert Repo.get!(Instance, unrelated.id).unreachable_since == unrelated.unreachable_since
     end
   end
 
@@ -175,11 +188,75 @@ defmodule Pleroma.Instances.InstanceTest do
       assert [%{"failure_count" => 0, "last_status" => "success", "url" => ^inbox}] =
                recovered.metadata.delivery_endpoints
     end
+
+    test "an HTTP delivery failure does not mark the responding host unreachable" do
+      inbox = "https://responding-error.example/users/alice/inbox"
+
+      assert {:ok, instance} =
+               Instance.record_delivery_failure(inbox, {:http, 500},
+                 source: "test",
+                 status: 500
+               )
+
+      refute instance.unreachable_since
+      assert [%{"failure_count" => 1, "url" => ^inbox}] = instance.metadata.delivery_endpoints
+    end
+
+    test "success clears database failures despite a stale healthy cache entry" do
+      inbox = "https://stale-healthy-cache.example/users/alice/inbox"
+      assert {:ok, healthy} = Instance.record_delivery_success(inbox, source: "test")
+      assert {:ok, _failed} = Instance.record_delivery_failure(inbox, :timeout, source: "test")
+
+      Pleroma.Instances.Cache.sync(healthy)
+
+      assert {:ok, recovered} = Instance.record_delivery_success(inbox, source: "test")
+      stored = Repo.get!(Instance, recovered.id)
+      refute stored.unreachable_since
+      assert stored.metadata.failure_count == 0
+      assert [%{"failure_count" => 0, "url" => ^inbox}] = stored.metadata.delivery_endpoints
+    end
+
+    test "concurrent database connections preserve every delivery failure" do
+      host = "concurrent-health-#{System.unique_integer([:positive])}.example"
+
+      # Separate sandbox connections are essential: sharing the ordinary
+      # test transaction would serialize the calls before our host lock.
+      on_exit(fn ->
+        Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+          Repo.delete_all(Ecto.Query.from(instance in Instance, where: instance.host == ^host))
+        end)
+
+        Pleroma.Instances.Cache.sync(host, nil)
+      end)
+
+      1..12
+      |> Task.async_stream(
+        fn index ->
+          Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+            inbox = "https://#{host}/inbox/#{rem(index, 2)}"
+            Instance.record_delivery_failure(inbox, :timeout, source: "test")
+          end)
+        end,
+        max_concurrency: 4,
+        timeout: 10_000
+      )
+      |> Enum.each(fn result -> assert {:ok, {:ok, %Instance{}}} = result end)
+
+      instance = Repo.get_by!(Instance, host: host)
+      assert instance.metadata.failure_count == 12
+      assert length(instance.metadata.delivery_endpoints) == 2
+
+      Enum.each(instance.metadata.delivery_endpoints, fn endpoint ->
+        assert endpoint["failure_count"] == 6
+      end)
+    end
   end
 
   describe "get_or_update_favicon/1" do
     test "Scrapes favicon URLs" do
-      Tesla.Mock.mock(fn %{url: "https://favicon.example.org/"} ->
+      Tesla.Mock.mock(fn %{url: "https://favicon.example.org/"} = request ->
+        assert request.opts[:public_only] == true
+
         %Tesla.Env{
           status: 200,
           body: ~s[<html><head><link rel="icon" href="/favicon.png"></head></html>]
@@ -236,7 +313,171 @@ defmodule Pleroma.Instances.InstanceTest do
     end
   end
 
+  test "ignores oversized favicon HTML" do
+    Tesla.Mock.mock(fn %{url: "https://oversized-favicon.example.org/"} ->
+      %Tesla.Env{
+        status: 200,
+        body:
+          ~s[<html><head><link rel="icon" href="/favicon.png"></head></html>] <>
+            String.duplicate("a", 1_048_576)
+      }
+    end)
+
+    assert is_nil(
+             Instance.get_or_update_favicon(URI.parse("https://oversized-favicon.example.org/"))
+           )
+  end
+
   describe "get_or_update_metadata/1" do
+    test "a successful probe preserves delivery failures recorded during the request" do
+      host = "metadata-delivery-race.example.org"
+      inbox = "https://#{host}/inbox"
+      assert {:ok, _healthy} = Instance.record_delivery_success(inbox, source: "test")
+
+      discovery_url = "https://#{host}/.well-known/nodeinfo"
+      nodeinfo_url = "https://#{host}/nodeinfo/2.0"
+
+      Tesla.Mock.mock(fn
+        %{url: ^discovery_url} ->
+          assert {:ok, _failed} =
+                   Instance.record_delivery_failure(inbox, :timeout, source: "test")
+
+          %Tesla.Env{
+            status: 200,
+            body:
+              Jason.encode!(%{
+                "links" => [
+                  %{
+                    "rel" => "http://nodeinfo.diaspora.software/ns/schema/2.0",
+                    "href" => "https://#{host}/nodeinfo/2.0"
+                  }
+                ]
+              })
+          }
+
+        %{url: ^nodeinfo_url} ->
+          %Tesla.Env{status: 200, body: ~s({"software":{"name":"mastodon","version":"4.1.0"}})}
+      end)
+
+      assert %{software_name: "mastodon"} =
+               Instance.get_or_update_metadata(URI.parse("https://#{host}/"))
+
+      instance = Repo.get_by!(Instance, host: host)
+      assert instance.unreachable_since
+      assert instance.metadata.failure_count == 1
+      assert instance.metadata.backoff_until
+      assert [%{"failure_count" => 1, "url" => ^inbox}] = instance.metadata.delivery_endpoints
+      assert instance.metadata.software_name == "mastodon"
+    end
+
+    test "a failed probe does not restore health from before a successful delivery" do
+      host = "metadata-recovery-race.example.org"
+      inbox = "https://#{host}/inbox"
+      assert {:ok, _failed} = Instance.record_delivery_failure(inbox, :timeout, source: "test")
+
+      discovery_url = "https://#{host}/.well-known/nodeinfo"
+
+      Tesla.Mock.mock(fn %{url: ^discovery_url} ->
+        assert {:ok, _recovered} = Instance.record_delivery_success(inbox, source: "test")
+        {:error, :timeout}
+      end)
+
+      Instance.get_or_update_metadata(URI.parse("https://#{host}/"))
+
+      instance = Repo.get_by!(Instance, host: host)
+      refute instance.unreachable_since
+      assert instance.metadata.failure_count == 0
+      refute instance.metadata.backoff_until
+      assert [%{"failure_count" => 0, "url" => ^inbox}] = instance.metadata.delivery_endpoints
+      assert instance.metadata_updated_at
+    end
+
+    test "does not fetch a private NodeInfo URL advertised by a remote server" do
+      Tesla.Mock.mock(fn
+        %{url: "https://unsafe-nodeinfo.example.org/.well-known/nodeinfo"} ->
+          %Tesla.Env{
+            status: 200,
+            body:
+              Jason.encode!(%{
+                "links" => [
+                  %{
+                    "rel" => "http://nodeinfo.diaspora.software/ns/schema/2.1",
+                    "href" => "http://127.0.0.1/nodeinfo/2.1"
+                  }
+                ]
+              })
+          }
+
+        %{url: "http://127.0.0.1/nodeinfo/2.1"} ->
+          send(self(), :private_nodeinfo_requested)
+          %Tesla.Env{status: 200, body: ~s({"software":{"name":"unsafe"}})}
+      end)
+
+      assert nil ==
+               Instance.get_or_update_metadata(URI.parse("https://unsafe-nodeinfo.example.org/"))
+
+      refute_received :private_nodeinfo_requested
+    end
+
+    test "does not follow a NodeInfo discovery redirect to a private address" do
+      Tesla.Mock.mock(fn
+        %{url: "https://redirect-nodeinfo.example.org/.well-known/nodeinfo"} ->
+          %Tesla.Env{
+            status: 302,
+            headers: [{"location", "http://127.0.0.1/nodeinfo"}],
+            body: ""
+          }
+
+        %{url: "http://127.0.0.1/nodeinfo"} ->
+          send(self(), :private_nodeinfo_redirect_requested)
+          %Tesla.Env{status: 200, body: ~s({"links":[]})}
+      end)
+
+      assert nil ==
+               Instance.get_or_update_metadata(
+                 URI.parse("https://redirect-nodeinfo.example.org/")
+               )
+
+      refute_received :private_nodeinfo_redirect_requested
+    end
+
+    test "rejects a NodeInfo redirect loop that differs only by fragment" do
+      host = "loop-nodeinfo.example.org"
+      discovery_url = "https://#{host}/.well-known/nodeinfo"
+      nodeinfo_url = "https://#{host}/nodeinfo/2.0"
+      requests = :counters.new(1, [])
+
+      Tesla.Mock.mock(fn
+        %{url: ^discovery_url} ->
+          :counters.add(requests, 1, 1)
+
+          %Tesla.Env{
+            status: 200,
+            body:
+              Jason.encode!(%{
+                "links" => [
+                  %{
+                    "rel" => "http://nodeinfo.diaspora.software/ns/schema/2.0",
+                    "href" => nodeinfo_url
+                  }
+                ]
+              })
+          }
+
+        %{url: ^nodeinfo_url} ->
+          :counters.add(requests, 1, 1)
+
+          %Tesla.Env{
+            status: 302,
+            headers: [{"location", discovery_url <> "#again"}],
+            body: ""
+          }
+      end)
+
+      assert nil == Instance.get_or_update_metadata(URI.parse("https://#{host}/"))
+      assert 2 == :counters.get(requests, 1)
+    end
+
     test "Scrapes Wildebeest NodeInfo" do
       Tesla.Mock.mock(fn
         %{url: "https://wildebeest.example.org/.well-known/nodeinfo"} ->
@@ -370,3 +611,5 @@ defmodule Pleroma.Instances.InstanceTest do
     assert %{state: "cancelled"} = Repo.get(Oban.Job, reachability_job.id)
   end
 end
+
+# end of test/pleroma/instances/instance_test.exs

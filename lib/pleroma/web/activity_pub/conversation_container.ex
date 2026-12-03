@@ -17,10 +17,11 @@ defmodule Pleroma.Web.ActivityPub.ConversationContainer do
           "actor" => actor_id,
           "context" => context,
           "target" => %{"id" => target_id, "type" => type, "attributedTo" => owner},
-          "object" => %{"type" => "Create"}
+          "object" => %{"type" => activity_type}
         } = activity
       )
-      when type in ["Collection", "OrderedCollection"] and is_binary(actor_id) and
+      when type in ["Collection", "OrderedCollection"] and
+             activity_type in ["Create", "Update"] and is_binary(actor_id) and
              is_binary(target_id) do
     with true <- owner == actor_id and context == target_id,
          true <- same_origin?(id, actor_id) and same_origin?(target_id, actor_id),

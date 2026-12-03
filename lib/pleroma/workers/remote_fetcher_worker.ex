@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: remote_fetcher_worker.ex
+# Purpose: Hydrate queued remote objects and quotes through validated fetchers.
+# Responsibilities: Protocol dispatch, bounded retries and result classification.
+# Does not render statuses or replace the shared enqueue scheduler.
 
 defmodule Pleroma.Workers.RemoteFetcherWorker do
   require Logger
@@ -8,12 +12,14 @@ defmodule Pleroma.Workers.RemoteFetcherWorker do
   alias Pleroma.ATProto.BridgyCompat
   alias Pleroma.AutomatedSourcePacer
   alias Pleroma.Config
+  alias Pleroma.Helpers.UriHelper
   alias Pleroma.Nostr.MostrCompat
   alias Pleroma.Object
   alias Pleroma.Object.Fetcher
   alias Pleroma.QuoteHydration
   alias Pleroma.Web.ActivityPub.RemoteReplies
   alias Pleroma.Web.Federation.Churn
+  alias Pleroma.Workers.RemoteFetchScheduler
 
   use Pleroma.Workers.WorkerHelper,
     queue: "remote_fetcher",
@@ -25,16 +31,14 @@ defmodule Pleroma.Workers.RemoteFetcherWorker do
         :scheduled,
         :executing,
         :retryable,
-        :suspended,
-        :completed,
-        :cancelled,
-        :discarded
+        :suspended
       ],
       keys: [:op, :id, :thread]
     ]
 
   @default_timeout_ms 30_000
   @terminal_http_statuses [400, 401, 403, 404, 405, 406, 410, 421, 501]
+  # DNS resolution can recover; keep its existing bounded Oban retry window.
   @retry_limited_transport_errors [
     :closed,
     :connect_timeout,
@@ -43,8 +47,17 @@ defmodule Pleroma.Workers.RemoteFetcherWorker do
     :enetunreach,
     :nxdomain,
     :recv_response_timeout,
+    :unresolvable_address,
     :timeout
   ]
+
+  @doc "Reuse pending fetches and recent outcomes without permanent suppression."
+  def enqueue(operation, parameters, options \\ []) do
+    RemoteFetchScheduler.enqueue(__MODULE__, operation, parameters, options)
+  end
+
+  @doc "Schedule a complete set of related fetches in one lock-ordered transaction."
+  def enqueue_many(requests), do: RemoteFetchScheduler.enqueue_many(__MODULE__, requests)
 
   @impl Oban.Worker
   def perform(%Job{} = job) do
@@ -128,6 +141,10 @@ defmodule Pleroma.Workers.RemoteFetcherWorker do
       {:error, reason}
       when reason in [
              :allowed_depth,
+             :document_resolution_limit,
+             :document_resolution_loop,
+             :document_request_limit,
+             :document_body_limit,
              :collection_origin_mismatch,
              :final_response_origin_mismatch,
              :forbidden,
@@ -142,8 +159,8 @@ defmodule Pleroma.Workers.RemoteFetcherWorker do
              :object_identifier_mismatch,
              :object_origin_mismatch,
              :invalid_address,
+             :invalid_json_value,
              :private_network_address,
-             :unresolvable_address,
              "Object has been deleted"
            ] ->
         {:cancel, reason}
@@ -153,26 +170,45 @@ defmodule Pleroma.Workers.RemoteFetcherWorker do
         {:cancel, reason}
 
       {:error, {:transmogrifier, {:error, {:validate, {:error, %Ecto.Changeset{} = changeset}}}}} ->
-        id = get_in(job.args, ["id"])
-        duplicate? = duplicate_object_validation?(changeset)
+        process_validation_changeset(changeset, job)
 
-        if duplicate? and match?(%Object{}, Object.get_cached_by_ap_id(id)) do
-          Logger.debug("Remote ActivityPub fetch found concurrently stored object #{id}")
-          :ok
-        else
-          Logger.warning(
-            "Remote ActivityPub object validation failed for #{id}: " <>
-              inspect(changeset.errors)
-          )
+      # Direct resource ingestion and Object.create/1 can report persistence
+      # validation without the ordinary Create validator wrapper. The same
+      # immutable invalid payload will not become storable by retrying it.
+      {:error, {:transmogrifier, {:error, {:persist, {:error, %Ecto.Changeset{} = changeset}}}}} ->
+        process_validation_changeset(changeset, job)
 
-          {:cancel, :remote_object_validation_failed}
-        end
+      {:error, {:transmogrifier, {:error, %Ecto.Changeset{} = changeset}}} ->
+        process_validation_changeset(changeset, job)
+
+      {:error, %Ecto.Changeset{} = changeset} ->
+        process_validation_changeset(changeset, job)
 
       {:error, reason} ->
         {:error, reason}
 
       result ->
         {:error, result}
+    end
+  end
+
+  defp process_validation_changeset(changeset, job) do
+    id = get_in(job.args, ["id"])
+
+    if duplicate_object_validation?(changeset) and
+         match?(%Object{}, Object.get_cached_by_ap_id(id)) do
+      Logger.debug(
+        "Remote ActivityPub fetch found concurrently stored object #{UriHelper.log_safe_url(id)}"
+      )
+
+      :ok
+    else
+      Logger.warning(
+        "Remote ActivityPub object validation failed for #{UriHelper.log_safe_url(id)}: " <>
+          inspect(changeset.errors, limit: 8, printable_limit: 300)
+      )
+
+      {:cancel, :remote_object_validation_failed}
     end
   end
 
@@ -267,3 +303,5 @@ defmodule Pleroma.Workers.RemoteFetcherWorker do
   defp http_cancel_reason(421), do: :misdirected_request
   defp http_cancel_reason(501), do: :not_implemented
 end
+
+# end of remote_fetcher_worker.ex

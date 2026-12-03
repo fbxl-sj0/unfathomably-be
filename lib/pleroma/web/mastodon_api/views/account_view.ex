@@ -1,3 +1,9 @@
+# Project: Unfathomably Mastodon API
+# File: account_view.ex
+# Purpose: Render normalized accounts for Mastodon-compatible clients.
+# Responsibilities: Profile fields, visibility, and protocol presentation.
+# This file does not fetch actors or authenticate identity claims.
+#
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -5,7 +11,6 @@
 defmodule Pleroma.Web.MastodonAPI.AccountView do
   use Pleroma.Web, :view
 
-  @cachex Pleroma.Config.get([:cachex, :provider], Cachex)
   @favicon_cache_ttl :timer.hours(24)
   @stale_favicon_cache_ttl :timer.minutes(5)
   @maximum_remote_profile_note_chars 5_000
@@ -22,6 +27,7 @@ defmodule Pleroma.Web.MastodonAPI.AccountView do
   alias Pleroma.Utils.URIEncoding
   alias Pleroma.Web.ActivityPub.ActivityPub
   alias Pleroma.Web.ActivityPub.ActorExtensions
+  alias Pleroma.Web.ActivityPub.IdentityProof
   alias Pleroma.Web.CommonAPI.Utils
   alias Pleroma.Web.MastodonAPI.AccountView
   alias Pleroma.Web.MediaProxy
@@ -129,6 +135,16 @@ defmodule Pleroma.Web.MastodonAPI.AccountView do
     followed_by = FollowingRelationship.following?(target, reading_user)
     following = FollowingRelationship.following?(reading_user, target)
 
+    incoming_follow_state =
+      if following_relationships do
+        incoming_following_relation =
+          FollowingRelationship.find(following_relationships, target, reading_user)
+
+        User.get_follow_state(target, reading_user, incoming_following_relation)
+      else
+        User.get_follow_state(target, reading_user)
+      end
+
     requested =
       cond do
         following -> false
@@ -192,6 +208,7 @@ defmodule Pleroma.Web.MastodonAPI.AccountView do
       subscribing: subscribing,
       notifying: subscribing,
       requested: requested,
+      requested_by: not followed_by and match?(:follow_pending, incoming_follow_state),
       domain_blocking: User.blocks_domain?(reading_user, target),
       federation: federation,
       federation_blocked: FederationStatus.defederated?(federation),
@@ -342,6 +359,7 @@ defmodule Pleroma.Web.MastodonAPI.AccountView do
       fqn: User.full_nickname(user),
       pleroma: %{
         ap_id: user.ap_id,
+        reposter: ActorExtensions.reposter?(user.actor_extensions),
         actor_types: user.actor_types,
         also_known_as: user.also_known_as,
         is_confirmed: user.is_confirmed,
@@ -362,7 +380,7 @@ defmodule Pleroma.Web.MastodonAPI.AccountView do
         location: user.location,
         avatar_description: avatar_description,
         header_description: header_description,
-        identity_proofs: user.identity_proofs
+        identity_proofs: IdentityProof.current(user.identity_proofs)
       }
     }
     |> maybe_put_native(native)
@@ -492,7 +510,7 @@ defmodule Pleroma.Web.MastodonAPI.AccountView do
   defp cached_favicon(%URI{host: host} = uri) when is_binary(host) do
     cache_key = Instance.favicon_cache_key(host)
 
-    case @cachex.fetch!(:host_meta_cache, cache_key, fn _ ->
+    case cache_provider().fetch!(:host_meta_cache, cache_key, fn _ ->
            {favicon, ttl} = favicon_for_render(uri)
            {:commit, {:favicon, favicon}, expire: ttl}
          end) do
@@ -547,6 +565,9 @@ defmodule Pleroma.Web.MastodonAPI.AccountView do
        ) do
     data
     |> Kernel.put_in([:source, :privacy], user.default_scope)
+    |> Kernel.put_in([:source, :sensitive], Pleroma.User.PostingDefaults.sensitive(user))
+    |> Kernel.put_in([:source, :language], Pleroma.User.PostingDefaults.language(user))
+    |> Kernel.put_in([:source, :pleroma, :language], user.language)
     |> Kernel.put_in([:source, :pleroma, :show_role], user.show_role)
     |> Kernel.put_in([:source, :pleroma, :no_rich_text], user.no_rich_text)
     |> Kernel.put_in([:source, :pleroma, :show_birthday], user.show_birthday)
@@ -554,11 +575,11 @@ defmodule Pleroma.Web.MastodonAPI.AccountView do
 
   defp maybe_put_settings(data, _, _, _), do: data
 
-  defp maybe_put_settings_store(data, %User{} = user, %User{}, %{
+  defp maybe_put_settings_store(data, %User{id: user_id} = user, %User{id: user_id}, %{
          with_pleroma_settings: true
        }) do
     data
-    |> Kernel.put_in([:pleroma, :settings_store], user.pleroma_settings_store)
+    |> Kernel.put_in([:pleroma, :settings_store], user.pleroma_settings_store || %{})
   end
 
   defp maybe_put_settings_store(data, _, _, _), do: data
@@ -593,7 +614,7 @@ defmodule Pleroma.Web.MastodonAPI.AccountView do
     Kernel.put_in(
       data,
       [:pleroma, :notification_settings],
-      Map.from_struct(user.notification_settings)
+      Map.from_struct(user.notification_settings || %User.NotificationSetting{})
     )
   end
 
@@ -725,9 +746,13 @@ defmodule Pleroma.Web.MastodonAPI.AccountView do
 
   defp visible_follower_count(%User{} = user), do: user.follower_count || 0
 
+  # The loaded runtime selects the adapter. A compile-time test mock cannot
+  # be inherited by independent QA nodes that deliberately use real SQL/cache.
+  defp cache_provider, do: Pleroma.Config.get([:cachex, :provider], Cachex)
+
   defp cached_visible_count(%User{id: id}, type, fun)
        when not is_nil(id) and type in [:follower, :following] do
-    @cachex.fetch!(:user_cache, "visible_#{type}_count:#{id}", fn _ ->
+    cache_provider().fetch!(:user_cache, "visible_#{type}_count:#{id}", fn _ ->
       fun.()
     end)
   rescue
@@ -750,3 +775,5 @@ defmodule Pleroma.Web.MastodonAPI.AccountView do
     URIEncoding.encode_url(path, bypass_parse: true, bypass_decode: true)
   end
 end
+
+# end of account_view.ex

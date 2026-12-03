@@ -1,3 +1,7 @@
+# Unfathomably BE - group_discussion_cleanup_worker.ex
+# Selects and prunes expired remote group discussions with local-retention guards.
+# Retained-row bookkeeping must yield to federation; it does not change posting policy.
+
 # Pleroma: A lightweight social networking server
 # Copyright (C) 2017-2026 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -29,6 +33,8 @@ defmodule Pleroma.Workers.Cron.GroupDiscussionCleanupWorker do
   alias Pleroma.Object
   alias Pleroma.Repo
   alias Pleroma.Workers.Cron.DatabaseCleanupLock
+  alias Pleroma.Workers.Cron.RetainedObjectMarker
+  alias Pleroma.Workers.Cron.WorkflowRetention
 
   @default_max_age_days 183
   @default_followed_group_max_age_days 730
@@ -247,6 +253,15 @@ defmodule Pleroma.Workers.Cron.GroupDiscussionCleanupWorker do
   end
 
   defp delete_object(%Object{} = object, count) do
+    if WorkflowRetention.object_referenced?(object, timeout: query_timeout_ms()) do
+      RetainedObjectMarker.touch([object.id])
+      count
+    else
+      do_delete_object(object, count)
+    end
+  end
+
+  defp do_delete_object(%Object{} = object, count) do
     case Object.delete(object) do
       {:ok, _object, _activity} -> count + 1
       _ -> count
@@ -283,18 +298,13 @@ defmodule Pleroma.Workers.Cron.GroupDiscussionCleanupWorker do
   end
 
   defp mark_retained_candidates(scanned_ids, prunable_ids) do
-    retained_ids = scanned_ids -- prunable_ids
-
-    if retained_ids != [] do
-      Object
-      |> where([object], object.id in ^retained_ids)
-      |> Repo.update_all(set: [updated_at: NaiveDateTime.utc_now()])
-    end
+    RetainedObjectMarker.touch(scanned_ids -- prunable_ids)
   end
 
   defp candidates_query(object_ids, cutoff, batch_size) do
     from(activity in Activity,
       join: object in Object,
+      as: :retained_object,
       on:
         fragment(
           "(?->>'id') = associated_object_id(?)",
@@ -318,6 +328,7 @@ defmodule Pleroma.Workers.Cron.GroupDiscussionCleanupWorker do
       limit: ^batch_size,
       select: object
     )
+    |> WorkflowRetention.protect_objects(timeout: query_timeout_ms())
   end
 
   defp addressed_to_remote_group? do
@@ -682,3 +693,5 @@ defmodule Pleroma.Workers.Cron.GroupDiscussionCleanupWorker do
     end
   end
 end
+
+# end of group_discussion_cleanup_worker.ex

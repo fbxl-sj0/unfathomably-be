@@ -8,6 +8,7 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.NoteHandlingTest do
 
   alias Pleroma.Activity
   alias Pleroma.Object
+  alias Pleroma.Tests.ObanHelpers
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.Transmogrifier
   alias Pleroma.Web.ActivityPub.Utils
@@ -856,6 +857,11 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.NoteHandlingTest do
       assert object.data["replies"] == items
       assert object.data["replies_collection"] == data["object"]["replies"]["id"]
 
+      # SQL transactions persist fetch intentions first. Exercise their durable
+      # handoff without fetching the remote replies in this scheduling test.
+      assert [:ok] =
+               ObanHelpers.perform(all_enqueued(worker: Pleroma.Workers.RemoteFetchPlanWorker))
+
       for id <- items do
         job_args = %{"op" => "fetch_remote", "id" => id, "depth" => 1, "thread" => true}
         assert_enqueued(worker: Pleroma.Workers.RemoteFetcherWorker, args: job_args)
@@ -897,6 +903,9 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.NoteHandlingTest do
 
       assert {:ok, %Activity{data: data, local: false}} = Transmogrifier.handle_incoming(activity)
       object = Object.normalize(data["object"])
+
+      assert [:ok] =
+               ObanHelpers.perform(all_enqueued(worker: Pleroma.Workers.RemoteFetchPlanWorker))
 
       for id <- object.data["replies"] do
         job_args = %{"op" => "fetch_remote", "id" => id, "depth" => 1, "thread" => true}

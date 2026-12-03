@@ -44,6 +44,36 @@ defmodule Pleroma.Workers.ScheduledActivityWorkerTest do
     assert object.data["content"] == "hi"
   end
 
+  test "keeps the scheduled draft when publication validation fails" do
+    user = insert(:user)
+
+    naive_datetime =
+      NaiveDateTime.add(
+        NaiveDateTime.utc_now(),
+        -:timer.minutes(2),
+        :millisecond
+      )
+
+    scheduled_activity =
+      insert(
+        :scheduled_activity,
+        scheduled_at: naive_datetime,
+        user: user,
+        params: %{status: ""}
+      )
+
+    activity_count = Repo.aggregate(Pleroma.Activity, :count, :id)
+
+    assert {:error, _reason} =
+             ScheduledActivityWorker.perform(%Oban.Job{
+               args: %{"activity_id" => scheduled_activity.id}
+             })
+
+    assert %ScheduledActivity{id: id} = Repo.get(ScheduledActivity, scheduled_activity.id)
+    assert id == scheduled_activity.id
+    assert Repo.aggregate(Pleroma.Activity, :count, :id) == activity_count
+  end
+
   test "error message for non-existent scheduled activity" do
     assert capture_log([level: :error], fn ->
              ScheduledActivityWorker.perform(%Oban.Job{args: %{"activity_id" => 42}})

@@ -12,8 +12,8 @@ defmodule Pleroma.Web.Plugs.UserIsStaffPlug do
     options
   end
 
-  def call(%{assigns: %{user: %User{is_admin: true}}} = conn, _), do: conn
-  def call(%{assigns: %{user: %User{is_moderator: true}}} = conn, _), do: conn
+  def call(%{assigns: %{user: %User{is_admin: true, is_active: true}}} = conn, _), do: conn
+  def call(%{assigns: %{user: %User{is_moderator: true, is_active: true}}} = conn, _), do: conn
 
   def call(conn, _) do
     conn

@@ -1,6 +1,8 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: event_controller_test.exs. Covers event workflows and calendar access.
+# Does not publish production events or call external registration providers.
 
 defmodule Pleroma.Web.PleromaAPI.EventControllerTest do
   use Pleroma.Web.ConnCase
@@ -10,8 +12,11 @@ defmodule Pleroma.Web.PleromaAPI.EventControllerTest do
   alias Pleroma.Activity.Queries
   alias Pleroma.Object
   alias Pleroma.Repo
+  alias Pleroma.Web.ActivityPub.Builder
+  alias Pleroma.Web.ActivityPub.Transmogrifier
   alias Pleroma.Web.ActivityPub.Utils
   alias Pleroma.Web.CommonAPI
+  alias Pleroma.Workers.EventReminderWorker
 
   import Pleroma.Factory
 
@@ -549,20 +554,115 @@ defmodule Pleroma.Web.PleromaAPI.EventControllerTest do
 
     assert conn.status == 200
 
-    assert conn.resp_body == """
-           BEGIN:VCALENDAR
-           CALSCALE:GREGORIAN
-           VERSION:2.0
-           PRODID:-//Elixir ICalendar//Elixir ICalendar//EN
-           BEGIN:VEVENT
-           DESCRIPTION:
-           DTSTART:20230101T010000Z
-           ORGANIZER:#{Pleroma.HTML.strip_tags(user.name || user.nickname)}
-           SUMMARY:test event
-           UID:#{activity.object.id}
-           URL:#{activity.object.data["id"]}
-           END:VEVENT
-           END:VCALENDAR
-           """
+    calendar = String.replace(conn.resp_body, "\r\n ", "")
+    assert calendar =~ "BEGIN:VCALENDAR\r\n"
+    assert calendar =~ "DTSTART:20230101T010000Z\r\n"
+    assert calendar =~ "ORGANIZER:#{user.ap_id}\r\n"
+    assert calendar =~ "SUMMARY:test event\r\n"
+    assert calendar =~ "UID:#{activity.object.data["id"]}\r\n"
+    assert calendar =~ "URL:#{activity.object.data["id"]}\r\n"
+    assert calendar =~ "DTSTAMP:"
+    assert calendar =~ "CREATED:"
+    assert calendar =~ "END:VCALENDAR\r\n"
+  end
+
+  test "federated cancellation survives an edit and reaches the calendar" do
+    %{conn: conn} = oauth_access(["read"])
+    organizer = insert(:user, local: false)
+
+    event =
+      insert(:event,
+        user: organizer,
+        data: %{
+          "id" => organizer.ap_id <> "/events/1",
+          "published" => "2026-11-20T10:00:00Z",
+          "eventStatus" => "EventScheduled"
+        }
+      )
+
+    activity = insert(:event_activity, user: organizer, event: event, local: false)
+    assert {:ok, %Oban.Job{} = reminder} = EventReminderWorker.schedule_event_reminder(activity)
+
+    cancellation =
+      event.data
+      |> Map.put("eventStatus", "EventCancelled")
+      |> Map.put("updated", "2026-11-21T10:00:00Z")
+
+    {:ok, update, _} = Builder.update(organizer, cancellation)
+
+    assert {:ok, %Activity{}} =
+             Transmogrifier.handle_incoming(Map.put(update, "id", event.data["id"] <> "/cancel"))
+
+    edit =
+      event.data
+      |> Map.delete("eventStatus")
+      |> Map.put("name", "Updated event title")
+      |> Map.put("updated", "2026-11-22T10:00:00Z")
+
+    {:ok, update, _} = Builder.update(organizer, edit)
+
+    assert {:ok, %Activity{}} =
+             Transmogrifier.handle_incoming(Map.put(update, "id", event.data["id"] <> "/edit"))
+
+    response = get(conn, "/api/v1/pleroma/events/#{activity.id}/ics")
+    assert response.status == 200
+    assert response.resp_body =~ "SUMMARY:Updated event title\r\n"
+    assert response.resp_body =~ "STATUS:CANCELLED\r\n"
+
+    assert %{"pleroma" => %{"event" => %{"lifecycle" => "cancelled"}}} =
+             conn
+             |> get("/api/v1/statuses/#{activity.id}")
+             |> json_response_and_validate_schema(:ok)
+
+    assert {:cancel, :event_not_scheduled} =
+             EventReminderWorker.perform(Repo.get!(Oban.Job, reminder.id))
+
+    assert {:error, ^activity} = EventReminderWorker.schedule_event_reminder(activity)
+  end
+
+  test "private calendar links return not found instead of raising" do
+    owner = insert(:user)
+    %{conn: conn} = oauth_access(["read"])
+    {:ok, activity} = CommonAPI.post(owner, %{status: "private event", visibility: "private"})
+
+    activity.object
+    |> Ecto.Changeset.change(data: Map.put(activity.object.data, "type", "Event"))
+    |> Repo.update!()
+
+    conn
+    |> get("/api/v1/pleroma/events/#{activity.id}/ics")
+    |> json_response(:not_found)
+  end
+
+  test "ordinary statuses and invalid IDs are not calendar events" do
+    %{user: user, conn: conn} = oauth_access(["read"])
+    {:ok, activity} = CommonAPI.post(user, %{status: "ordinary post"})
+
+    for id <- [activity.id, "undefined"] do
+      conn |> get("/api/v1/pleroma/events/#{id}/ics") |> json_response(:not_found)
+    end
+  end
+
+  test "legacy cached events with malformed start dates return a client error" do
+    %{user: user, conn: conn} = oauth_access(["read"])
+
+    {:ok, activity} =
+      CommonAPI.event(user, %{
+        name: "legacy cached event",
+        status: "",
+        start_time: ~U[2026-10-04 12:00:00Z]
+      })
+
+    activity.object
+    |> Ecto.Changeset.change(data: Map.put(activity.object.data, "startTime", "tomorrow"))
+    |> Repo.update!()
+
+    assert conn
+           |> get("/api/v1/pleroma/events/#{activity.id}/ics")
+           |> json_response(:unprocessable_entity) == %{
+             "error" => "Event has no valid start time"
+           }
   end
 end
+
+# end of event_controller_test.exs

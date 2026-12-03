@@ -4,6 +4,10 @@
 
 # credo:disable-for-this-file Credo.Check.Readability.PredicateFunctionNames
 
+# File: visibility.ex
+# Purpose: Apply native publication and audience visibility to stored messages.
+# This file does not fetch actors or infer signature authority from visibility.
+
 defmodule Pleroma.Web.ActivityPub.Visibility do
   alias Pleroma.Activity
   alias Pleroma.Object
@@ -61,24 +65,122 @@ defmodule Pleroma.Web.ActivityPub.Visibility do
   def is_list?(_), do: false
 
   @spec visible_for_user?(Object.t() | Activity.t() | false | nil, User.t() | nil) :: boolean()
-  def visible_for_user?(%Object{data: %{"type" => "Tombstone"}}, _), do: false
-  def visible_for_user?(%Activity{actor: ap_id}, %User{ap_id: ap_id}), do: true
-  def visible_for_user?(%Object{data: %{"actor" => ap_id}}, %User{ap_id: ap_id}), do: true
-  def visible_for_user?(false, _), do: false
-  def visible_for_user?(nil, _), do: false
-  def visible_for_user?(%Activity{data: %{"listMessage" => _}}, nil), do: false
+  # Callers do not all preload the object. Resolve only the local cache before
+  # checking a status envelope, so a public or self-authored wrapper cannot
+  # grant access to somebody else's private object. Authorization never
+  # schedules network hydration, and an incomplete status is not visible.
+  def visible_for_user?(message, user) do
+    message = with_cached_visibility_object(message)
 
-  def visible_for_user?(
-        %Activity{data: %{"listMessage" => list_ap_id}} = activity,
-        %User{} = user
-      ) do
-    user.ap_id in field_list(activity.data, "to") ||
+    publication_authors_visible?(message, user, %{}) and
+      visible_for_user_with_cached_object?(message, user)
+  end
+
+  def visible_for_user?(message, user, following, authors \\ %{}) do
+    message = with_cached_visibility_object(message)
+
+    publication_authors_visible?(message, user, authors) and
+      visible_for_user_with_cached_object?(message, user, following)
+  end
+
+  @doc "Load the stored envelope and object authors used by status visibility."
+  def load_publication_authors(activities, authors \\ %{}) do
+    ids =
+      activities
+      |> Enum.flat_map(fn
+        %Activity{object: %Object{} = object} = activity ->
+          [activity.data["actor"] || activity.actor, object.data["actor"] || activity.actor]
+
+        _ ->
+          []
+      end)
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.uniq()
+      |> Enum.reject(&Map.has_key?(authors, &1))
+
+    case ids do
+      [] ->
+        authors
+
+      _ ->
+        # Store absence as well as positive matches for this page. Missing
+        # actors still follow the normal visibility policy.
+        missing = Map.new(ids, &{&1, nil})
+        found = ids |> User.get_all_by_ap_id() |> Map.new(&{&1.ap_id, &1})
+        authors |> Map.merge(missing) |> Map.merge(found)
+    end
+  end
+
+  defp with_cached_visibility_object(%Activity{data: %{"type" => type}} = activity)
+       when type in ["Create", "Announce"] do
+    case Object.normalize(activity, fetch: false) do
+      %Object{} = object -> %{activity | object: object}
+      _ -> nil
+    end
+  end
+
+  defp with_cached_visibility_object(message), do: message
+
+  # Account suspension affects human-visible publications, not signature
+  # authority or cleanup activities. Do not prevent Delete/Undo delivery after
+  # an account is disabled, or turn retained catalogue metadata into a post.
+  defp publication_authors_visible?(
+         %Activity{data: %{"type" => type}, object: %Object{} = object} = activity,
+         user,
+         authors
+       )
+       when type in ["Create", "Announce"] do
+    envelope_actor = activity.data["actor"] || activity.actor
+    object_actor = object.data["actor"] || activity.actor
+
+    User.publication_author_visible?(envelope_actor, user, authors) and
+      (envelope_actor == object_actor or
+         User.publication_author_visible?(object_actor, user, authors))
+  end
+
+  defp publication_authors_visible?(_message, _user, _authors), do: true
+
+  defp visible_for_user_with_cached_object?(%Object{data: %{"type" => "Tombstone"}}, _), do: false
+  defp visible_for_user_with_cached_object?(false, _), do: false
+  defp visible_for_user_with_cached_object?(nil, _), do: false
+
+  defp visible_for_user_with_cached_object?(%Activity{data: %{"listMessage" => _}}, nil),
+    do: false
+
+  defp visible_for_user_with_cached_object?(
+         %Activity{data: %{"listMessage" => list_ap_id}} = activity,
+         %User{} = user
+       ) do
+    activity.actor == user.ap_id ||
+      user.ap_id in field_list(activity.data, "to") ||
       list_ap_id
       |> Pleroma.List.get_by_ap_id()
       |> Pleroma.List.member?(user)
   end
 
-  def visible_for_user?(%Activity{data: _, object: %Object{data: _} = object} = activity, nil) do
+  defp visible_for_user_with_cached_object?(
+         %Activity{object: %Object{data: _} = object} = activity,
+         %User{} = user
+       ) do
+    following = User.following(user)
+
+    # A public envelope cannot grant access to a restricted object it wraps.
+    visible_for_user_with_following?(activity, user, following) and
+      visible_for_user_with_following?(object, user, following)
+  end
+
+  defp visible_for_user_with_cached_object?(%Activity{actor: ap_id}, %User{ap_id: ap_id}),
+    do: true
+
+  defp visible_for_user_with_cached_object?(%Object{data: %{"actor" => ap_id}}, %User{
+         ap_id: ap_id
+       }),
+       do: true
+
+  defp visible_for_user_with_cached_object?(
+         %Activity{data: _, object: %Object{data: _} = object} = activity,
+         nil
+       ) do
     restricted? =
       restrict_unauthenticated_access?(activity) or restrict_unauthenticated_access?(object)
 
@@ -88,15 +190,15 @@ defmodule Pleroma.Web.ActivityPub.Visibility do
     not restricted? and activity_public? and object_public?
   end
 
-  def visible_for_user?(%{__struct__: module} = message, nil)
-      when module in [Activity, Object] do
+  defp visible_for_user_with_cached_object?(%{__struct__: module} = message, nil)
+       when module in [Activity, Object] do
     if restrict_unauthenticated_access?(message),
       do: false,
       else: is_public?(message) and not is_local_public?(message)
   end
 
-  def visible_for_user?(%{__struct__: module} = message, user)
-      when module in [Activity, Object] do
+  defp visible_for_user_with_cached_object?(%{__struct__: module} = message, user)
+       when module in [Activity, Object] do
     visible_for_user_with_following?(message, user, User.following(user))
   end
 
@@ -105,32 +207,48 @@ defmodule Pleroma.Web.ActivityPub.Visibility do
           User.t() | nil,
           [String.t()] | nil
         ) :: boolean()
-  def visible_for_user?(%Activity{actor: ap_id}, %User{ap_id: ap_id}, _following), do: true
+  defp visible_for_user_with_cached_object?(
+         %Activity{data: %{"listMessage" => _}} = activity,
+         %User{} = user,
+         _following
+       ),
+       do: visible_for_user?(activity, user)
 
-  def visible_for_user?(
-        %Object{data: %{"actor" => ap_id}},
-        %User{ap_id: ap_id},
-        _following
-      ),
-      do: true
+  defp visible_for_user_with_cached_object?(
+         %Activity{object: %Object{data: _} = object} = activity,
+         %User{} = user,
+         following
+       )
+       when is_list(following) do
+    visible_for_user_with_following?(activity, user, following) and
+      visible_for_user_with_following?(object, user, following)
+  end
 
-  def visible_for_user?(
-        %Activity{data: %{"listMessage" => _}} = activity,
-        %User{} = user,
-        _following
-      ),
-      do: visible_for_user?(activity, user)
+  defp visible_for_user_with_cached_object?(
+         %Activity{actor: ap_id},
+         %User{ap_id: ap_id},
+         _following
+       ),
+       do: true
 
-  def visible_for_user?(
-        %{__struct__: module} = message,
-        %User{} = user,
-        following
-      )
-      when module in [Activity, Object] and is_list(following) do
+  defp visible_for_user_with_cached_object?(
+         %Object{data: %{"actor" => ap_id}},
+         %User{ap_id: ap_id},
+         _following
+       ),
+       do: true
+
+  defp visible_for_user_with_cached_object?(
+         %{__struct__: module} = message,
+         %User{} = user,
+         following
+       )
+       when module in [Activity, Object] and is_list(following) do
     visible_for_user_with_following?(message, user, following)
   end
 
-  def visible_for_user?(message, user, _following), do: visible_for_user?(message, user)
+  defp visible_for_user_with_cached_object?(message, user, _following),
+    do: visible_for_user_with_cached_object?(message, user)
 
   defp visible_for_user_with_following?(message, user, following) do
     x = [user.ap_id | following]
@@ -214,3 +332,5 @@ defmodule Pleroma.Web.ActivityPub.Visibility do
 
   defp field_list(_, _), do: []
 end
+
+# End of visibility.ex.

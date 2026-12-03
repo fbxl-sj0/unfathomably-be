@@ -2,11 +2,16 @@
 # Copyright Ã‚Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Unfathomably moderation: report_controller.ex
+# Handles staff report actions and validates assignees against report access.
+# Report storage and global staff policy are owned by their respective modules.
+
 defmodule Pleroma.Web.AdminAPI.ReportController do
   use Pleroma.Web, :controller
 
   alias Pleroma.Activity
   alias Pleroma.ModerationLog
+  alias Pleroma.Repo
   alias Pleroma.ReportNote
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.Utils
@@ -14,6 +19,7 @@ defmodule Pleroma.Web.AdminAPI.ReportController do
   alias Pleroma.Web.AdminAPI.Report
   alias Pleroma.Web.CommonAPI
   alias Pleroma.Web.ControllerHelper
+  alias Pleroma.Web.Plugs.EnsurePrivilegedPlug
   alias Pleroma.Web.Plugs.OAuthScopesPlug
 
   require Logger
@@ -32,17 +38,17 @@ defmodule Pleroma.Web.AdminAPI.ReportController do
   defdelegate open_api_operation(action), to: Pleroma.Web.ApiSpec.Admin.ReportOperation
   defp json_response(conn, status, json), do: ControllerHelper.json_response(conn, status, json)
 
-  def index(conn, params) do
+  def index(%{assigns: %{user: reviewer}} = conn, params) do
     reports = Utils.get_reports(params, params.page, params.page_size)
 
-    render(conn, "index.json", reports: reports)
+    render(conn, "index.json", reports: reports, for: reviewer)
   end
 
-  def show(conn, params) do
+  def show(%{assigns: %{user: reviewer}} = conn, params) do
     id = get_param(params, "id")
 
     with %Activity{} = report <- Activity.get_report(id) do
-      render(conn, "show.json", Report.extract_report_info(report))
+      render(conn, "show.json", Map.put(Report.extract_report_info(report), :for, reviewer))
     else
       _ -> {:error, :not_found}
     end
@@ -93,8 +99,8 @@ defmodule Pleroma.Web.AdminAPI.ReportController do
     content = conn |> request_body() |> get_param("content")
     report_id = get_param(params, "id")
 
-    with {:ok, _} <- ReportNote.create(user.id, report_id, content),
-         report <- Activity.get_by_id_with_user_actor(report_id) do
+    with {:ok, report} <- note_report(report_id),
+         {:ok, _note} <- ReportNote.create(user.id, report.id, content) do
       ModerationLog.insert_log(%{
         action: "report_note",
         actor: user,
@@ -113,8 +119,8 @@ defmodule Pleroma.Web.AdminAPI.ReportController do
     note_id = get_param(params, "id")
     report_id = get_param(params, "report_id")
 
-    with {:ok, note} <- ReportNote.destroy(note_id),
-         report <- Activity.get_by_id_with_user_actor(report_id) do
+    with {:ok, report} <- note_report(report_id),
+         {:ok, note} <- ReportNote.destroy(note_id, report.id) do
       ModerationLog.insert_log(%{
         action: "report_note_delete",
         actor: user,
@@ -128,6 +134,17 @@ defmodule Pleroma.Web.AdminAPI.ReportController do
       _ -> json_response(conn, :bad_request, "")
     end
   end
+
+  # Resolve the report before mutating a note. A status ID is not a report,
+  # and a note from another report must never be deleted or logged here.
+  defp note_report(id) when is_binary(id) and id != "" do
+    case Activity.get_report(id) do
+      %Activity{} = report -> {:ok, Repo.preload(report, :user_actor)}
+      _ -> {:error, :not_found}
+    end
+  end
+
+  defp note_report(_id), do: {:error, :not_found}
 
   defp do_assign_account(%{assigned_account: nil, id: id}, admin) do
     with {:ok, activity} <- CommonAPI.assign_report_to_account(id, nil),
@@ -148,6 +165,7 @@ defmodule Pleroma.Web.AdminAPI.ReportController do
 
   defp do_assign_account(%{assigned_account: assigned_account, id: id}, admin) do
     with %User{id: account} = user <- User.get_cached_by_nickname(assigned_account),
+         true <- assignable_report_account?(user),
          {:ok, activity} <- CommonAPI.assign_report_to_account(id, account),
          report <- Activity.get_by_id_with_user_actor(activity.id) do
       ModerationLog.insert_log(%{
@@ -160,10 +178,23 @@ defmodule Pleroma.Web.AdminAPI.ReportController do
 
       activity
     else
+      nil ->
+        %{id: id, error: "not_found"}
+
+      false ->
+        %{id: id, error: "Account is not permitted to manage reports"}
+
       {:error, message} ->
         %{id: id, error: message}
     end
   end
+
+  defp assignable_report_account?(%User{local: true} = user) do
+    # An assignee must be able to open the same report management endpoints.
+    EnsurePrivilegedPlug.privileged?(user, :reports_manage_reports)
+  end
+
+  defp assignable_report_account?(_user), do: false
 
   defp request_body(%{
          body_params: body,
@@ -195,3 +226,5 @@ defmodule Pleroma.Web.AdminAPI.ReportController do
 
   defp get_param(_map, _key, default), do: default
 end
+
+# End of report_controller.ex

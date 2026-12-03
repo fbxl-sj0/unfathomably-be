@@ -21,7 +21,15 @@ defmodule Pleroma.Web.ActivityPub.UserViewTest do
     assert result["preferredUsername"] == user.nickname
     assert result["_misskey_summary"] == "plain profile source"
     assert result["attributionDomains"] == [Pleroma.Web.WebFinger.domain()]
-    assert "https://w3id.org/fep/844e" in result["@context"]
+    refute "https://w3id.org/fep/844e" in result["@context"]
+
+    assert %{
+             "implements" => %{
+               "@id" => "https://w3id.org/fep/844e/implements",
+               "@type" => "@id",
+               "@container" => "@set"
+             }
+           } in result["@context"]
 
     assert result["generator"] == %{
              "type" => "Application",
@@ -99,7 +107,15 @@ defmodule Pleroma.Web.ActivityPub.UserViewTest do
 
     result = UserView.render("service.json", %{user: user})
 
-    assert "https://w3id.org/fep/844e" in result["@context"]
+    refute "https://w3id.org/fep/844e" in result["@context"]
+
+    assert %{
+             "implements" => %{
+               "@id" => "https://w3id.org/fep/844e/implements",
+               "@type" => "@id",
+               "@container" => "@set"
+             }
+           } in result["@context"]
 
     assert result["implements"] == [
              %{
@@ -281,13 +297,14 @@ defmodule Pleroma.Web.ActivityPub.UserViewTest do
       } = result["endpoints"]
     end
 
-    test "remote users have an empty endpoints structure" do
+    test "remote users do not advertise local endpoints" do
       user = insert(:user, local: false)
 
       result = UserView.render("user.json", %{user: user})
 
       assert result["id"] == user.ap_id
-      assert result["endpoints"] == %{}
+      assert UserView.render("endpoints.json", %{user: user}) == %{}
+      refute Map.has_key?(result, "endpoints")
       refute Map.has_key?(result, "attributionDomains")
       refute Map.has_key?(result, "generator")
     end
@@ -324,13 +341,13 @@ defmodule Pleroma.Web.ActivityPub.UserViewTest do
   end
 
   describe "following" do
-    test "sets totalItems to zero when follows are hidden" do
+    test "omits totalItems when the following count is hidden" do
       user = insert(:user)
       other_user = insert(:user)
       {:ok, user, _other_user, _activity} = CommonAPI.follow(user, other_user)
       assert %{"totalItems" => 1} = UserView.render("following.json", %{user: user})
       user = Map.merge(user, %{hide_follows_count: true, hide_follows: true})
-      assert %{"totalItems" => 0} = UserView.render("following.json", %{user: user})
+      refute Map.has_key?(UserView.render("following.json", %{user: user}), "totalItems")
     end
 
     test "sets correct totalItems when follows are hidden but the follow counter is not" do
@@ -364,13 +381,14 @@ defmodule Pleroma.Web.ActivityPub.UserViewTest do
 
     test "does not advertise an empty page after the final partial page" do
       iri = "https://example.test/users/alice/followers"
-      followers = Enum.map(1..11, &%{ap_id: "https://remote.test/users/#{&1}"})
+      followers = Enum.map(1..15, &%{ap_id: "https://remote.test/users/#{&1}"})
 
       assert %{"next" => next} = UserView.collection(followers, iri, 1)
       assert next == iri <> "?page=2"
 
       final_page = UserView.collection(followers, iri, 2)
 
+      assert length(final_page["orderedItems"]) == 5
       assert final_page["prev"] == iri <> "?page=1"
       refute Map.has_key?(final_page, "next")
     end
@@ -388,10 +406,18 @@ defmodule Pleroma.Web.ActivityPub.UserViewTest do
       assert %{"capabilities" => %{"acceptsChatMessages" => false}} =
                UserView.render("user.json", user: false_user)
 
-      refute Map.has_key?(
-               UserView.render("user.json", user: nil_user)["capabilities"],
-               "acceptsChatMessages"
-             )
+      # Empty extension maps are omitted from the wire actor, not emitted as
+      # unsupported capabilities that a peer might mistake for declarations.
+      refute Map.has_key?(UserView.render("user.json", user: nil_user), "capabilities")
+    end
+  end
+
+  describe "acceptsJoins" do
+    test "local groups advertise their supported Join workflow" do
+      group = insert(:user, actor_type: "Group", local: true)
+
+      assert %{"capabilities" => %{"acceptsJoins" => true}} =
+               UserView.render("user.json", user: group)
     end
   end
 end

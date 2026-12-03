@@ -1,9 +1,12 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: subscription_controller_test.exs. Exercises token-scoped push registration and management.
+# Delivery and retry are covered by the push worker tests.
 
 defmodule Pleroma.Web.MastodonAPI.SubscriptionControllerTest do
-  use Pleroma.Web.ConnCase, async: true
+  # Disabled-push tests temporarily change the application-wide VAPID configuration.
+  use Pleroma.Web.ConnCase
 
   import Pleroma.Factory
 
@@ -83,6 +86,35 @@ defmodule Pleroma.Web.MastodonAPI.SubscriptionControllerTest do
   end
 
   describe "creates push subscription" do
+    test "an account at capacity can refresh an existing subscription but cannot add one",
+         %{conn: conn, user: user, token: token} do
+      existing_token = insert(:oauth_token, user: user, scopes: ["push"])
+      existing = insert(:push_subscription, user: user, token: existing_token)
+      insert_list(Subscription.account_limit() - 1, :push_subscription, user: user)
+      params = %{"subscription" => @sub}
+
+      assert %{"error" => _} =
+               conn
+               |> post("/api/v1/push/subscription", params)
+               |> json_response_and_validate_schema(409)
+
+      assert {:error, :not_found} = Subscription.get(user, token)
+
+      assert %{"id" => _, "endpoint" => endpoint} =
+               conn
+               |> assign(:token, existing_token)
+               |> post("/api/v1/push/subscription", params)
+               |> json_response_and_validate_schema(200)
+
+      assert endpoint == @sub["endpoint"]
+      assert {:ok, _} = Subscription.delete(user, existing.token)
+
+      assert %{"endpoint" => ^endpoint} =
+               conn
+               |> post("/api/v1/push/subscription", params)
+               |> json_response_and_validate_schema(200)
+    end
+
     test "accepts a subscription without an optional alert policy", %{conn: conn} do
       result =
         conn
@@ -316,3 +348,5 @@ defmodule Pleroma.Web.MastodonAPI.SubscriptionControllerTest do
     end
   end
 end
+
+# end of subscription_controller_test.exs

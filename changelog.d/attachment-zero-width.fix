@@ -1,0 +1,1 @@
+Skip aspect ratio generation when attachment width is zero.

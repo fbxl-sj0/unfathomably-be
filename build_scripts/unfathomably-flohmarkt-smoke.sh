@@ -92,6 +92,46 @@ FLOHMARKT_FE_CONFIG="$WORK_DIR/unfathomably-fe-nginx.conf"
 FLOHMARKT_BROWSER_DRIVER="$WORK_DIR/flohmarkt-browser.cjs"
 FLOHMARKT_PLAYWRIGHT_VERSION="${FLOHMARKT_PLAYWRIGHT_VERSION:-1.62.1}"
 
+print_sanitized_failure_diagnostics() {
+    local container="$1"
+
+    docker logs --tail 300 "$container" 2>&1 | awk '
+        /-----BEGIN [A-Z ]*PRIVATE KEY-----/ {
+            if (printed < 80) print "[redacted private-key diagnostic]"
+            matched++
+            printed++
+            if ($0 !~ /-----END [A-Z ]*PRIVATE KEY-----/) in_private_key = 1
+            next
+        }
+        in_private_key {
+            if ($0 ~ /-----END [A-Z ]*PRIVATE KEY-----/) in_private_key = 0
+            next
+        }
+        {
+            lower = tolower($0)
+            diagnostic = lower ~ /(^|[^a-z])(warn(ing)?|error|exception|failed)([^a-z]|$)|http[^0-9]*5[0-9][0-9]|sent 5[0-9][0-9]/
+            sensitive = lower ~ /(password_hash|client_secret|access_token|refresh_token|authorization|bearer[[:space:]]|private.?key)/
+
+            if (!diagnostic || lower ~ /select .*from|update .*set|insert into/) next
+
+            matched++
+            if (printed >= 80) next
+            if (sensitive) {
+                print "[redacted credential-bearing warning or error]"
+            } else if (length($0) > 1000) {
+                print substr($0, 1, 1000) " [truncated]"
+            } else {
+                print $0
+            }
+            printed++
+        }
+        END {
+            if (matched == 0) print "[no warning/error lines in the bounded log tail]"
+            if (matched > 80) printf "[%d additional warning/error lines omitted]\n", matched - 80
+        }
+    '
+}
+
 cleanup_flohmarkt_smoke() {
     local incoming_status="$?"
     local status="${1:-$incoming_status}"
@@ -127,16 +167,16 @@ ORDER BY id DESC
 LIMIT 20;
 SQL
         printf '\n%s\n' '===== Unfathomably failure diagnostics =====' >&2
-        docker logs --tail 300 "$BE_CONTAINER" 2>&1 >&2 || true
+        print_sanitized_failure_diagnostics "$BE_CONTAINER" >&2 || true
         printf '\n%s\n' '===== Flohmarkt failure diagnostics =====' >&2
-        docker logs --tail 300 "$FLOHMARKT_CONTAINER" 2>&1 >&2 || true
+        print_sanitized_failure_diagnostics "$FLOHMARKT_CONTAINER" >&2 || true
     fi
 
     if [ "$KEEP_CONTAINERS" = "1" ]; then
         cleanup "$status"
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$FLOHMARKT_FE_CONTAINER" \
         "$FLOHMARKT_INIT_CONTAINER" \
         "$FLOHMARKT_CONTAINER" \
@@ -270,9 +310,10 @@ const main = async () => {
 
     const statusesBefore = await accountStatuses();
     await page.goto(`${site}/worlds/marketplace?view=search`, { waitUntil: 'domcontentloaded', timeout: 60000 });
-    const listingCard = page.locator('article').filter({ hasText: receivedTitle }).last();
-    await listingCard.waitFor({ timeout: 60000 });
-    const listingText = await listingCard.innerText();
+    const listingStatus = page.getByTestId('status').filter({ hasText: receivedTitle }).last();
+    await listingStatus.waitFor({ state: 'visible', timeout: 60000 });
+    const listingActions = listingStatus.locator('xpath=following-sibling::*[1]');
+    const listingText = await listingStatus.innerText();
     for (const fact of ['25 CAD', 'seller', 'flohmarkt-ref.example.com']) {
       if (!listingText.includes(fact)) throw new Error(`Received listing did not expose ${fact}`);
     }
@@ -283,7 +324,7 @@ const main = async () => {
         && response.request().method() === 'PUT',
       { timeout: 30000 },
     );
-    const watchListing = listingCard.locator('button').filter({ hasText: /Watch|Save|Add/ }).first();
+    const watchListing = listingActions.getByRole('button', { name: /Watch listing|Save|Add/ }).first();
     await audit.requireNaturalInstrument('listing watch control', watchListing);
     await watchListing.click();
     const savedState = await asJson(await saveResponse);
@@ -307,13 +348,14 @@ const main = async () => {
       socket.on('socketerror', error => browserErrors.push(`WebSocket ${socket.url()}: ${error}`));
     });
     await concurrentPage.goto(`${site}/worlds/marketplace?view=search`, { waitUntil: 'domcontentloaded', timeout: 60000 });
-    const concurrentCard = concurrentPage.locator('article').filter({ hasText: receivedTitle }).last();
-    await concurrentCard.waitFor({ timeout: 60000 });
+    const concurrentStatus = concurrentPage.getByTestId('status').filter({ hasText: receivedTitle }).last();
+    await concurrentStatus.waitFor({ state: 'visible', timeout: 60000 });
+    const concurrentActions = concurrentStatus.locator('xpath=following-sibling::*[1]');
 
-    await listingCard.getByRole('button', { name: 'Update' }).click();
-    await concurrentCard.getByRole('button', { name: 'Update' }).click();
-    await listingCard.getByLabel('State').selectOption('contacted');
-    await concurrentCard.getByLabel('State').selectOption('closed');
+    await listingActions.getByRole('button', { name: 'Update' }).click();
+    await concurrentActions.getByRole('button', { name: 'Update' }).click();
+    await listingActions.getByLabel('State').selectOption('contacted');
+    await concurrentActions.getByLabel('State').selectOption('closed');
 
     const primaryStateResponse = page.waitForResponse(
       response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
@@ -327,8 +369,8 @@ const main = async () => {
     );
     audit.allowConsoleErrorOnce(expectedConflictConsole);
     await Promise.all([
-      listingCard.getByRole('button', { name: 'Save' }).click(),
-      concurrentCard.getByRole('button', { name: 'Save' }).click(),
+      listingActions.getByRole('button', { name: 'Save', exact: true }).click(),
+      concurrentActions.getByRole('button', { name: 'Save', exact: true }).click(),
     ]);
     const stateResponses = await Promise.all([primaryStateResponse, concurrentStateResponse]);
     const concurrencyStatuses = stateResponses.map(response => response.status()).sort();
@@ -336,15 +378,15 @@ const main = async () => {
       throw new Error(`Concurrent listing updates returned ${concurrencyStatuses.join(',')} instead of one success and one conflict`);
     }
 
-    const failedCard = stateResponses[0].status() === 409 ? listingCard : concurrentCard;
-    await failedCard.getByRole('alert').getByText('This item changed in another window.', { exact: false }).waitFor({ timeout: 30000 });
-    await failedCard.getByLabel('State').selectOption('contacted');
+    const failedActions = stateResponses[0].status() === 409 ? listingActions : concurrentActions;
+    await failedActions.getByRole('alert').getByText('This item changed in another window.', { exact: false }).waitFor({ timeout: 30000 });
+    await failedActions.getByLabel('State').selectOption('contacted');
     const retryStateResponse = (stateResponses[0].status() === 409 ? page : concurrentPage).waitForResponse(
       response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
         && response.request().method() === 'PUT',
       { timeout: 30000 },
     );
-    await failedCard.getByRole('button', { name: 'Save' }).click();
+    await failedActions.getByRole('button', { name: 'Save', exact: true }).click();
     if ((await retryStateResponse).status() !== 200) throw new Error('Listing state retry did not succeed');
 
     const finalStateResponse = await fetch(
@@ -359,7 +401,7 @@ const main = async () => {
     }
     audit.pass('resolve-simultaneous-listing-state');
 
-    await listingCard.getByRole('button', { name: 'Message seller' }).click();
+    await listingActions.getByRole('button', { name: 'Message seller' }).click();
     let composerText = '';
     for (let attempt = 0; attempt < 60; attempt += 1) {
       composerText = await page.locator('textarea, [contenteditable="true"]').evaluateAll(elements => elements
@@ -403,7 +445,17 @@ const main = async () => {
       mimeType: 'image/png',
       buffer: png,
     });
-    await asJson(await mediaUploadPromise);
+    const mediaUploadResponse = await mediaUploadPromise;
+    if (!mediaUploadResponse.ok()) {
+      const requestContentType = mediaUploadResponse.request().headers()['content-type'] || '';
+      const failureBody = (await mediaUploadResponse.text())
+        .replace(/(authorization|access[_-]?token|password|secret)(["'\s:=]+)[^"'\s,}]+/gi, '$1$2[redacted]')
+        .replace(/\s+/g, ' ')
+        .slice(0, 400);
+      resourceEvents.push(`media-upload-failure content-type=${requestContentType} body=${failureBody}`);
+      throw new Error(`Marketplace media upload returned ${mediaUploadResponse.status()}`);
+    }
+    await asJson(mediaUploadResponse);
     await page.getByLabel('Item or request').fill(createdTitle);
     await page.getByLabel('Listing description').fill('BROWSER-FLOHMARKT-LISTING A tested portable radio with a clear photo and minor case wear.');
     await page.getByLabel('Price', { exact: true }).fill('45');
@@ -437,7 +489,7 @@ const main = async () => {
     await audit.directPass('publish-photo-listing');
 
     await page.goto(`${site}/worlds/marketplace?view=library`, { waitUntil: 'domcontentloaded', timeout: 60000 });
-    const libraryCard = page.locator('article').filter({ hasText: receivedTitle }).first();
+    const libraryCard = page.locator('article:visible').filter({ hasText: receivedTitle }).first();
     await libraryCard.getByRole('button', { name: 'Update' }).click();
     const removeStateResponse = page.waitForResponse(
       response => new URL(response.url()).pathname === '/api/v1/discovery/native-objects/state'
@@ -741,7 +793,7 @@ run_flohmarkt_smoke() {
     write_proxy_configs
 
     log "Creating isolated Flohmarkt federation network"
-    docker rm -f \
+    docker rm -f -v \
         "$GTS_PROXY_CONTAINER" \
         "$FLOHMARKT_INIT_CONTAINER" \
         "$FLOHMARKT_CONTAINER" \
@@ -799,18 +851,38 @@ run_flohmarkt_smoke() {
     wait_postgres
     prepare_database
     migrate_and_create_be_user alice "alice@$BE_HOST"
-    docker_run_mix "${PREFIX}-make-alice-admin" \
-        "mix pleroma.user set alice --admin >/dev/null"
-    start_be
+    migrate_and_create_be_user connectoradmin "connectoradmin@$BE_HOST"
+    docker_run_mix "${PREFIX}-make-connector-admin" \
+        "mix pleroma.user set connectoradmin --admin >/dev/null"
+    SMOKE_BE_PRIVILEGED=1 start_be
     start_be_proxy
     wait_be
     ALICE_TOKEN="$(create_be_token alice)"
+    connector_admin_app_name="${PREFIX}-create-connector-admin-app"
+    docker_run_mix "$connector_admin_app_name" \
+        "mix pleroma.app create -n '${PREFIX}-connector-admin' -r 'urn:ietf:wg:oauth:2.0:oob' -s 'read,write,follow,push,admin:write'"
+    connector_admin_app_log="$WORK_DIR/$connector_admin_app_name.log"
+    connector_admin_client_id="$(sed -n 's/.*App client_id: //p' "$connector_admin_app_log" | tail -n 1)"
+    connector_admin_client_secret="$(sed -n 's/.*App client_secret: //p' "$connector_admin_app_log" | tail -n 1)"
+
+    if [ -z "$connector_admin_client_id" ] || [ -z "$connector_admin_client_secret" ]; then
+        fail "Trusted connector-admin OAuth app did not return credentials"
+    fi
+
+    connector_admin_token_response="$(http_form POST "$BE_BASE/oauth/token" "" 200 \
+        "grant_type=password" \
+        "username=connectoradmin" \
+        "password=$PASSWORD" \
+        "client_id=$connector_admin_client_id" \
+        "client_secret=$connector_admin_client_secret" \
+        "scope=read write follow push admin:write")"
+    CONNECTOR_ADMIN_TOKEN="$(json_get "$connector_admin_token_response" access_token)"
     alice_actor="https://$BE_HOST/users/alice"
 
     log "Exercising Unfathomably's consented marketplace connector"
     marketplace_connector="$(http_json POST \
         "$BE_BASE/api/v1/pleroma/admin/federation_connectors/marketplace" \
-        "$ALICE_TOKEN" 201 "{\"actor\":\"https://$GTS_HOST\"}")"
+        "$CONNECTOR_ADMIN_TOKEN" 201 "{\"actor\":\"https://$GTS_HOST\"}")"
     marketplace_connector_id="$(json_get "$marketplace_connector" id)"
     marketplace_connector_status="$(json_get "$marketplace_connector" status)"
     json_assert "$marketplace_connector" \
@@ -1132,7 +1204,7 @@ PY
     flohmarkt_request DELETE "/api/v1/report/$local_report_id" 204 >/dev/null
     http_json DELETE \
         "$BE_BASE/api/v1/pleroma/admin/federation_connectors/marketplace/$marketplace_connector_id" \
-        "$ALICE_TOKEN" 204 "" >/dev/null
+        "$CONNECTOR_ADMIN_TOKEN" 204 "" >/dev/null
 
     check_logs "$BE_CONTAINER" "Unfathomably"
     check_logs "$FLOHMARKT_CONTAINER" "Flohmarkt"

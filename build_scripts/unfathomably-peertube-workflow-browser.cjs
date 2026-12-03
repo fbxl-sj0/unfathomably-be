@@ -20,6 +20,7 @@
  *   - delete an authored video through the visible status actions menu
  *   - like, dislike, and reply through the normal status controls
  *   - report browser, request, and workflow failures to the smoke harness
+ *   - retain actual mutation replies across browser navigation
  *
  * This file intentionally does NOT contain:
  *
@@ -61,6 +62,68 @@ async function asJson(response) {
     return JSON.parse(text);
   } catch (_error) {
     throw new Error(`Expected JSON from ${response.url()}, received ${text.slice(0, 300)}`);
+  }
+}
+
+function browserTlsOptions(value = '0') {
+  if (!['0', '1'].includes(value)) throw new TypeError('PEERTUBE_VERIFY_PUBLIC_TLS must be 0 or 1');
+  const publicTls = value === '1';
+  return {
+    launch: { headless: true, args: publicTls ? [] : ['--ignore-certificate-errors'] },
+    context: { ignoreHTTPSErrors: !publicTls },
+  };
+}
+
+async function captureMutationResponse(page, method, pathname, trigger, timeoutMs = 60000) {
+  if (typeof trigger !== 'function' || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000) {
+    throw new TypeError('Mutation capture requires an action and a bounded positive timeout');
+  }
+
+  let complete;
+  const pending = new Promise((resolve) => { complete = resolve; });
+  const matcher = url => url.pathname === pathname;
+  const handler = async (route) => {
+    if (route.request().method() !== method) return route.fallback();
+
+    try {
+      // The visible UI still initiates the one real backend request. Capture
+      // its reply before fulfillment, rather than reading a CDP resource after
+      // the browser has consumed it or moved to another document.
+      const response = await route.fetch({ timeout: timeoutMs });
+      const body = await response.body();
+      // These are metadata responses, not uploaded media. Bound retained JSON
+      // to four MiB so diagnostics cannot accumulate an unbounded response.
+      if (body.byteLength > 4 * 1024 * 1024) throw new Error('Mutation response exceeds four MiB');
+      const status = response.status();
+      const url = response.url();
+      const text = body.toString('utf8');
+      await route.fulfill({ response });
+      complete({ response: {
+        ok: () => status >= 200 && status < 300,
+        status: () => status,
+        text: async () => text,
+        url: () => url,
+      } });
+    } catch (error) {
+      await route.abort().catch(() => {});
+      complete({ error });
+    }
+  };
+
+  await page.route(matcher, handler);
+  const timer = setTimeout(() => complete({
+    error: new Error(`Timed out capturing ${method} ${pathname}`),
+  }), timeoutMs);
+
+  try {
+    // A resolved outcome carries route errors until both observers are ready;
+    // it never turns an early transport failure into an unhandled rejection.
+    const [result] = await Promise.all([pending, trigger()]);
+    if ('error' in result) throw result.error;
+    return result.response;
+  } finally {
+    clearTimeout(timer);
+    await page.unroute(matcher, handler);
   }
 }
 
@@ -204,17 +267,44 @@ async function discoverAndInteract(page, audit) {
   await audit.requireVisibleControl('Search this video world', search);
   await audit.requireVisibleControl('Submit video-world search', submit);
   await search.fill(title);
+  const discoveryResponsePromise = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return response.request().method() === 'GET'
+      && url.pathname === '/api/v1/discovery/native'
+      && url.searchParams.get('family') === 'video'
+      && url.searchParams.get('q') === title;
+  }, { timeout: 30000 });
   await submit.click();
 
-  await page.getByText(title, { exact: false }).first().waitFor({ timeout: 30000 });
-  const viewHere = page.getByRole('link', { name: /^View here$/ }).first();
-  await audit.requireVisibleControl('Open video locally', viewHere);
-  await viewHere.click();
-  await page.waitForURL(new RegExp(`/posts/${statusId}(?:$|[?#])`), { timeout: 30000 });
+  const discoveryResponse = await discoveryResponsePromise;
+  const discoveryPayload = await asJson(discoveryResponse);
+  const discoveryItems = Array.isArray(discoveryPayload.items) ? discoveryPayload.items : [];
+  const discoveryRows = discoveryItems.map(item => ({
+    id: item.id,
+    url: item.url,
+    current_status_id: item.current_status_id,
+    status_id: item.status_id,
+    revision_status_id: item.revision_status_id,
+    local_action: item.local_action,
+    canonical_object_url: item.canonical_object_url,
+  }));
+  const localStatus = discoveryItems.find(item => (
+    item.current_status_id === statusId || item.status_id === statusId
+  ));
+  if (!localStatus) {
+    throw new Error(
+      `Video discovery did not associate the expected local status ${statusId}; `
+      + `HTTP ${discoveryResponse.status()}, items=${discoveryItems.length}, `
+      + `records=${JSON.stringify(discoveryRows)}`,
+    );
+  }
+
+  const statusLike = page.getByRole('button', { name: /^Like$/ }).first();
+  await audit.requireVisibleControl('Interact with the discovered local video status', statusLike);
 
   const video = page.locator('video').first();
   await video.waitFor({ state: 'visible', timeout: 30000 });
-  const videoPlayer = video.locator('xpath=ancestor::div[.//button[@aria-label="Play"]][1]');
+  const videoPlayer = video.locator('xpath=ancestor::div[.//button[@aria-label="Play video"]][1]');
   await audit.requireNaturalInstrument('video player', videoPlayer);
   await audit.confirmNaturalInstrumentSurface('video player', video);
 
@@ -234,7 +324,7 @@ async function discoverAndInteract(page, audit) {
     throw new Error('Local PeerTube player treated its playable video as an image poster');
   }
 
-  const play = page.getByRole('button', { name: /^Play$/ }).first();
+  const play = page.getByRole('button', { name: /^Play video$/ }).first();
   await audit.requireVisibleControl('Play local PeerTube video', play);
   await play.click();
   await page.waitForFunction((element) => (
@@ -279,6 +369,10 @@ async function discoverAndInteract(page, audit) {
   if (!replyResponse.ok()) throw new Error(`Publishing the PeerTube reply returned HTTP ${replyResponse.status()}`);
 
   const replyStatus = await asJson(replyResponse);
+  if (!replyStatus.id || String(replyStatus.in_reply_to_id) !== statusId) {
+    throw new Error('Published PeerTube reply was not associated with the discovered video status');
+  }
+  await openLocalStatus(page);
   await page.getByText(replyText, { exact: false }).first().waitFor({ timeout: 30000 });
 
   await audit.directPass('reply-through-visible-status');
@@ -415,31 +509,73 @@ async function editLocalVideo(context, page, audit, statusCountBefore) {
     editPages.push({ audit: concurrentAudit, editor: concurrentEditor, page: concurrentPage });
   }
 
-  const responsePromises = editPages.map(({ page: editPage }) => editPage.waitForResponse((response) => (
-    response.request().method() === 'PUT'
-    && new URL(response.url()).pathname === `/api/v1/discovery/native-objects/${statusId}`
-  ), { timeout: 60000 }));
-  const streamCheckpoints = editPages.map(({ audit: editAudit }) => editAudit.streamCheckpoint());
-  await Promise.all(editPages.map(({ editor }) => editor.save.click()));
-  const responses = await Promise.all(responsePromises);
+  const responses = [];
   const statuses = [];
 
-  for (const response of responses) {
-    if (!response.ok()) throw new Error(`Editing the local video returned HTTP ${response.status()}`);
-    const status = await asJson(response);
-    const serialized = JSON.stringify(status);
-    if (String(status.id) !== statusId || !serialized.includes(editedTitle) || !serialized.includes(editedCategory)) {
-      throw new Error('Edited video response did not retain the revised title and category');
-    }
-    statuses.push(status);
+  const streamCheckpoint = audit.streamCheckpoint();
+  const primaryResponse = await captureMutationResponse(
+    page,
+    'PUT',
+    `/api/v1/discovery/native-objects/${statusId}`,
+    () => firstEditor.save.click(),
+  );
+  responses.push(primaryResponse);
+
+  if (!primaryResponse.ok()) {
+    throw new Error(`Editing the local video returned HTTP ${primaryResponse.status()}`);
   }
 
-  await Promise.all(editPages.map(({ audit: editAudit }, index) => (
-    editAudit.requireStreamUpdate(streamCheckpoints[index], 'edited video metadata')
-  )));
-  await Promise.all(editPages.map(({ page: editPage }) => (
-    editPage.getByText(editedCategory, { exact: false }).first().waitFor({ timeout: 30000 })
-  )));
+  const statusResponse = await fetch(`${site}/api/v1/statuses/${statusId}`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  if (!statusResponse.ok) {
+    throw new Error(`Reading back the edited local video returned HTTP ${statusResponse.status}`);
+  }
+  const status = await asJson(statusResponse);
+  const serialized = JSON.stringify(status);
+  if (String(status.id) !== statusId || !serialized.includes(editedTitle) || !serialized.includes(editedCategory)) {
+    throw new Error('Edited video response did not retain the revised title and category');
+  }
+  statuses.push(status);
+
+  await audit.requireStreamUpdate(streamCheckpoint, 'edited video metadata');
+  await page.getByRole('heading', { level: 3, name: editedTitle, exact: true }).waitFor({ timeout: 30000 });
+  await page.getByText(editedCategory, { exact: false }).first().waitFor({ timeout: 30000 });
+
+  if (proveConcurrentEdit) {
+    const stalePage = editPages[1].page;
+    const staleEditor = editPages[1].editor;
+    const staleAudit = editPages[1].audit;
+    staleAudit.allowConsoleErrorOnce('Failed to load resource: the server responded with a status of 409 (Conflict)');
+    const staleResponse = await captureMutationResponse(
+      stalePage,
+      'PUT',
+      `/api/v1/discovery/native-objects/${statusId}`,
+      () => staleEditor.save.click(),
+    );
+    responses.push(staleResponse);
+
+    if (staleResponse.status() !== 409) {
+      throw new Error(`A stale video editor should return HTTP 409, received ${staleResponse.status()}`);
+    }
+
+    const conflict = await asJson(staleResponse);
+    if (typeof conflict.error !== 'string' || !conflict.error.includes('changed in another window') || !conflict.current_updated_at) {
+      throw new Error('Stale video edit did not return the expected recoverable conflict details');
+    }
+
+    await stalePage.getByRole('alert').filter({ hasText: conflict.error }).waitFor({ timeout: 30000 });
+    if (await staleEditor.save.isDisabled()) {
+      throw new Error('Video save remained disabled after a recoverable stale-edit conflict');
+    }
+
+    if (await staleEditor.titleInput.inputValue() !== editedTitle) {
+      throw new Error('A stale-edit conflict discarded the video title draft');
+    }
+
+    await staleAudit.directPass('recover-stale-video-edit');
+    staleAudit.finish(['recover-stale-video-edit']);
+  }
 
   const credentialsAfterEdit = await asJson(await fetch(`${site}/api/v1/accounts/verify_credentials`, {
     headers: { authorization: `Bearer ${token}` },
@@ -455,6 +591,7 @@ async function editLocalVideo(context, page, audit, statusCountBefore) {
 
   return {
     concurrentStatuses: responses.map(response => response.status()),
+    staleEditStatus: proveConcurrentEdit ? responses[1].status() : null,
     editedCategory,
     editedTitle,
     expectedError,
@@ -464,7 +601,7 @@ async function editLocalVideo(context, page, audit, statusCountBefore) {
 
 async function deleteLocalVideo(page, audit) {
   await openLocalStatus(page);
-  await page.getByText(title, { exact: false }).first().waitFor({ timeout: 30000 });
+  await page.getByRole('heading', { level: 3, name: title, exact: true }).waitFor({ timeout: 30000 });
   const actions = page.getByRole('button', { name: 'More', exact: true }).first();
   await audit.requireVisibleControl('More video actions', actions);
   await audit.requireNaturalInstrument('video actions menu', actions);
@@ -564,8 +701,9 @@ async function main() {
     me: account.url,
   };
 
-  const browser = await chromium.launch({ headless: true, args: ['--ignore-certificate-errors'] });
-  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  const tlsOptions = browserTlsOptions(process.env.PEERTUBE_VERIFY_PUBLIC_TLS ?? '0');
+  const browser = await chromium.launch(tlsOptions.launch);
+  const context = await browser.newContext(tlsOptions.context);
   await context.addInitScript(({ serializedAuth, me }) => {
     localStorage.setItem('soapbox:auth', serializedAuth);
     sessionStorage.setItem('soapbox:auth:me', me);

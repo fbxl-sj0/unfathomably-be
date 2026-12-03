@@ -3,11 +3,21 @@
 # Exercises local history selection and socket delivery, without external relays.
 
 defmodule Pleroma.Nostr.LiveSubscriptionTest do
-  use Pleroma.DataCase, async: true
+  use Pleroma.DataCase, async: false
 
   alias Pleroma.Nostr.Protocol
   alias Pleroma.Nostr.RelaySocket
   alias Pleroma.Nostr.Store
+
+  setup do
+    # Socket registration is part of the real connection lifecycle. Own only
+    # this registry when the test application has external Nostr work disabled.
+    unless Process.whereis(Pleroma.Nostr.SocketRegistry) do
+      start_supervised!({Registry, keys: :duplicate, name: Pleroma.Nostr.SocketRegistry})
+    end
+
+    :ok
+  end
 
   test "limit zero sends EOSE without history and continues receiving live events" do
     event = event("history")
@@ -16,10 +26,12 @@ defmodule Pleroma.Nostr.LiveSubscriptionTest do
     assert {:ok, ^filter} = Protocol.validate_filter(filter)
     assert Store.query([filter]) == []
 
+    # Use the real connection lifecycle so authentication and rate-limit state
+    # remain mandatory when a live-only subscription skips historical events.
+    assert {:ok, state} = RelaySocket.init(%{})
+
     assert {:push, [{:text, eose}], state} =
-             RelaySocket.handle_in({Jason.encode!(["REQ", "live", filter]), opcode: :text}, %{
-               subscriptions: %{}
-             })
+             RelaySocket.handle_in({Jason.encode!(["REQ", "live", filter]), opcode: :text}, state)
 
     assert Jason.decode!(eose) == ["EOSE", "live"]
     live = event("new event")

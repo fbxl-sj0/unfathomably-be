@@ -155,7 +155,7 @@ defmodule Pleroma.Web.ActivityPub.MarketplaceObjectDiscovery do
     # the activity join. Otherwise PostgreSQL may inspect every local post
     # before finding no ads, even with the sparse marketplace index present.
     # No candidate limit belongs here: it would change validated pagination.
-    candidate_objects("public", nil)
+    marketplace_objects()
     |> where(
       [object],
       fragment(
@@ -168,9 +168,18 @@ defmodule Pleroma.Web.ActivityPub.MarketplaceObjectDiscovery do
     |> offset(0)
   end
 
-  defp candidate_objects(_scope, _owner) do
+  defp candidate_objects("public", _owner) do
+    # Apply the partial marketplace index before joining Create envelopes.
+    # Without OFFSET 0 PostgreSQL can flatten the subquery and classify
+    # objects one at a time while scanning the global activity stream.
+    marketplace_objects()
+    |> where([object], fragment("unfathomably_native_discoverable_v2(?)", object.data))
+    |> offset(0)
+  end
+
+  defp marketplace_objects do
     from(object in Object,
-      where: fragment("unfathomably_native_family(?) = 'marketplace'", object.data)
+      where: fragment("unfathomably_native_family_v2(?) = 'marketplace'", object.data)
     )
   end
 
@@ -189,9 +198,8 @@ defmodule Pleroma.Web.ActivityPub.MarketplaceObjectDiscovery do
   end
 
   defp restrict_scope(query, "public", _owner) do
-    query
-    |> where([object: object], fragment("unfathomably_native_discoverable(?)", object.data))
-    |> where(
+    where(
+      query,
       [activity: activity, object: object],
       fragment(
         """

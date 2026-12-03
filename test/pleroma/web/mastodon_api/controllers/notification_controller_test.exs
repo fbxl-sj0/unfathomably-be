@@ -152,10 +152,10 @@ defmodule Pleroma.Web.MastodonAPI.NotificationControllerTest do
     %{user: user, conn: conn} = oauth_access(["read:notifications"])
     blocker = insert(:user)
 
-    {:ok, _} = CommonAPI.block(blocker, user)
     {:ok, activity} = CommonAPI.post(blocker, %{status: "hi @#{user.nickname}"})
 
     {:ok, [_notification]} = Notification.create_notifications(activity)
+    {:ok, _} = CommonAPI.block(blocker, user)
 
     conn =
       conn
@@ -243,36 +243,37 @@ defmodule Pleroma.Web.MastodonAPI.NotificationControllerTest do
     {:ok, activity4} = CommonAPI.post(other_user, %{status: "hi @#{user.nickname}"})
     Pleroma.Tests.ObanHelpers.perform_all()
 
-    notification1_id = get_notification_id_by_activity(activity1)
-    notification2_id = get_notification_id_by_activity(activity2)
-    notification3_id = get_notification_id_by_activity(activity3)
-    notification4_id = get_notification_id_by_activity(activity4)
+    # Queued jobs can create notifications in a different order from the posts.
+    [oldest_id, older_id, newer_id, newest_id] =
+      [activity1, activity2, activity3, activity4]
+      |> Enum.map(&get_notification_id_by_activity/1)
+      |> Enum.sort_by(&String.to_integer/1)
 
     conn = assign(conn, :user, user)
 
     # min_id
     result =
       conn
-      |> get("/api/v1/notifications?limit=2&min_id=#{notification1_id}")
+      |> get("/api/v1/notifications?limit=2&min_id=#{oldest_id}")
       |> json_response_and_validate_schema(:ok)
 
-    assert [%{"id" => ^notification3_id}, %{"id" => ^notification2_id}] = result
+    assert [%{"id" => ^newer_id}, %{"id" => ^older_id}] = result
 
     # since_id
     result =
       conn
-      |> get("/api/v1/notifications?limit=2&since_id=#{notification1_id}")
+      |> get("/api/v1/notifications?limit=2&since_id=#{oldest_id}")
       |> json_response_and_validate_schema(:ok)
 
-    assert [%{"id" => ^notification4_id}, %{"id" => ^notification3_id}] = result
+    assert [%{"id" => ^newest_id}, %{"id" => ^newer_id}] = result
 
     # max_id
     result =
       conn
-      |> get("/api/v1/notifications?limit=2&max_id=#{notification4_id}")
+      |> get("/api/v1/notifications?limit=2&max_id=#{newest_id}")
       |> json_response_and_validate_schema(:ok)
 
-    assert [%{"id" => ^notification3_id}, %{"id" => ^notification2_id}] = result
+    assert [%{"id" => ^newer_id}, %{"id" => ^older_id}] = result
   end
 
   describe "exclude_visibilities" do
@@ -523,6 +524,33 @@ defmodule Pleroma.Web.MastodonAPI.NotificationControllerTest do
     assert length(result) == 4
   end
 
+  test "unsupported notification filters preserve supported types on both endpoints" do
+    %{user: user, conn: conn} = oauth_access(["read:notifications"])
+    author = insert(:user)
+
+    {:ok, activity} = CommonAPI.post(author, %{status: "hello @#{user.nickname}"})
+    Pleroma.Tests.ObanHelpers.perform_all()
+    notification_id = get_notification_id_by_activity(activity)
+
+    for {params, expected} <- [
+          {%{types: ["admin.sign_up"]}, []},
+          {%{types: ["admin.sign_up", "mention"]}, [notification_id]},
+          {%{exclude_types: ["admin.sign_up"]}, [notification_id]},
+          {%{exclude_types: ["admin.sign_up", "mention"]}, []}
+        ] do
+      query = params_to_query(params)
+
+      v1 =
+        conn |> get("/api/v1/notifications?" <> query) |> json_response_and_validate_schema(200)
+
+      v2 =
+        conn |> get("/api/v2/notifications?" <> query) |> json_response_and_validate_schema(200)
+
+      assert Enum.map(v1, & &1["id"]) == expected
+      assert Enum.map(v2["notification_groups"], & &1["most_recent_notification_id"]) == expected
+    end
+  end
+
   test "accepts group follow types in grouped notification requests" do
     %{conn: conn} = oauth_access(["read:notifications"])
 
@@ -692,8 +720,10 @@ defmodule Pleroma.Web.MastodonAPI.NotificationControllerTest do
 
       Pleroma.Tests.ObanHelpers.perform_all()
 
-      notification1 = Repo.get_by(Notification, activity_id: activity1.id)
-      notification2 = Repo.get_by(Notification, activity_id: activity2.id)
+      [oldest_id, newest_id] =
+        [activity1, activity2]
+        |> Enum.map(&get_notification_id_by_activity/1)
+        |> Enum.sort_by(&String.to_integer/1)
 
       conn =
         conn
@@ -702,8 +732,8 @@ defmodule Pleroma.Web.MastodonAPI.NotificationControllerTest do
 
       assert [link_header] = get_resp_header(conn, "link")
       assert link_header =~ ~r/limit=2/
-      assert link_header =~ ~r/min_id=#{notification2.id}/
-      assert link_header =~ ~r/max_id=#{notification1.id}/
+      assert link_header =~ ~r/min_id=#{newest_id}\b/
+      assert link_header =~ ~r/max_id=#{oldest_id}\b/
     end
   end
 

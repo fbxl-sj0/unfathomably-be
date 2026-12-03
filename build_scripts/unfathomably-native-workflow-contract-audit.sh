@@ -42,9 +42,9 @@ NATIVE_WORKFLOW_CONTRACTS=(
     'activitypods|unfathomably-activitypods-smoke.sh|passed|passed|passed|passed|passed|passed|passed|create-local-project,file-local-project-issue,recover-from-simultaneous-issue-change,resolve-local-project-issue,reopen-local-project-issue,discuss-project-in-context'
     'bookwyrm|unfathomably-bookwyrm-smoke.sh|passed|passed|passed|passed|passed|passed|passed|add-to-shelf-without-posting,track-progress-without-posting,publish-deliberate-review'
     'castling|unfathomably-castling-smoke.sh|passed|passed|passed|passed|passed|passed|passed|choose-opponent-and-send-challenge,select-legal-move-on-board,reject-stale-board-move'
-    'bonfire-valueflows|unfathomably-bonfire-valueflows-smoke.sh|passed|passed|passed|passed|passed|not_tested|not_tested|create-offer-with-plain-language-editor,save-without-posting,respond-in-context,manage-coordination-lifecycle,delete-coordination-item'
+    'bonfire-valueflows|unfathomably-bonfire-valueflows-stock.sh|passed|passed|passed|passed|passed|not_tested|not_tested|create-offer-with-plain-language-editor,save-without-posting,respond-in-context,manage-coordination-lifecycle,delete-coordination-item'
     'flohmarkt|unfathomably-flohmarkt-smoke.sh|passed|passed|passed|passed|passed|passed|passed|publish-photo-listing,save-without-posting,message-seller-with-context,manage-saved-listing'
-    'forgefed|unfathomably-forgefed-smoke.sh|failed|failed|passed|passed|passed|failed|not_tested|create-local-project,file-local-project-issue,resolve-local-project-issue,reopen-local-project-issue,delete-local-project-issue,delete-local-project'
+    'forgefed|unfathomably-forgefed-smoke.sh|unsupported|unsupported|passed|passed|passed|unsupported|not_tested|create-local-project,file-local-project-issue,resolve-local-project-issue,reopen-local-project-issue,delete-local-project-issue,delete-local-project'
     'funkwhale|unfathomably-funkwhale-smoke.sh|passed|passed|passed|passed|passed|passed|passed|create-music-library,select-owned-music-library,publish-audio-with-upload-editor,edit-audio-metadata,delete-audio,follow-publisher,unfollow-publisher,play-track-in-local-player,favourite-through-visible-status,unfavourite-through-visible-status'
     'gancio|unfathomably-gancio-smoke.sh|passed|passed|passed|passed|passed|passed|passed|create-event-from-calendar-editor,edit-event-from-calendar-editor,delete-event,add-event-to-calendar,like-event,unlike-event,discuss-event'
     'ghost|unfathomably-ghost-smoke.sh|passed|passed|passed|passed|passed|passed|passed|publish-long-form-article,edit-long-form-article,delete-long-form-article'
@@ -425,6 +425,15 @@ if ! grep -Fq 'BONFIRE_PEER_PROVENANCE="patched_reference"' "$bonfire_script"; t
     report_failure "Bonfire ValueFlows allows compatibility peer provenance to be promoted outside source review"
 fi
 
+bonfire_stock_script="$SCRIPT_DIR/unfathomably-bonfire-valueflows-stock.sh"
+if ! grep -Fq 'exec bash "$SCRIPT_DIR/unfathomably-bonfire-valueflows-stock.sh"' "$bonfire_script"; then
+    report_failure "Bonfire entry point does not select the published runner by default"
+fi
+
+if ! grep -Fq 'NATIVE_PEER_PROVENANCE platform=bonfire-valueflows peer=stock stock_evidence=passed' "$bonfire_stock_script"; then
+    report_failure "Published Bonfire runner does not emit stock provenance"
+fi
+
 if grep -Fq 'Run an unmodified current Bonfire Cooperation instance' "$bonfire_script"; then
     report_failure "Bonfire ValueFlows still describes a compatibility-rewritten peer as unmodified stock"
 fi
@@ -450,7 +459,7 @@ printf 'Native workflow contract audit passed for %s specialized lanes.\n' \
     "${#NATIVE_WORKFLOW_CONTRACTS[@]}"
 printf 'Native origination ledger: %s complete; %s incomplete or failed.\n' \
     "$origin_passed" "$origin_incomplete"
-printf 'Runtime-gated origination lanes: %s (stock evidence remains not_tested until execution).\n' \
+printf 'Origination runtime gates declared: %s (static contract checks do not substitute for adapter runtime evidence).\n' \
     "$origin_runtime_gated"
 printf 'Origination layers: local authoring %s/%s; stock state %s/%s; lifecycle %s/%s.\n' \
     "$local_authoring_passed" "${#NATIVE_WORKFLOW_CONTRACTS[@]}" \

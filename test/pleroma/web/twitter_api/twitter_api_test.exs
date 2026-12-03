@@ -1,3 +1,9 @@
+# Unfathomably BE
+# File: twitter_api_test.exs
+# Purpose: Qualify current API authority and workflow contracts.
+# Responsibilities: Private fixtures and explicit security regressions.
+# Does not bypass privacy checks or operate on production test data.
+
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -27,7 +33,7 @@ defmodule Pleroma.Web.TwitterAPI.TwitterAPITest do
 
     {:ok, user} = TwitterAPI.register_user(data)
 
-    assert user == User.get_cached_by_nickname("lain")
+    assert_cached_registration(user, "lain")
   end
 
   test "it registers a new user with empty string in bio and returns the user" do
@@ -42,7 +48,7 @@ defmodule Pleroma.Web.TwitterAPI.TwitterAPITest do
 
     {:ok, user} = TwitterAPI.register_user(data)
 
-    assert user == User.get_cached_by_nickname("lain")
+    assert_cached_registration(user, "lain")
   end
 
   test "it sends confirmation email if :account_activation_required is specified in instance config" do
@@ -162,6 +168,23 @@ defmodule Pleroma.Web.TwitterAPI.TwitterAPITest do
   describe "register with one time token" do
     setup do: clear_config([:instance, :registrations_open], false)
 
+    test "failed registration leaves a one-time token available" do
+      {:ok, invite} = UserInviteToken.create_invite()
+
+      data = %{
+        username: "vinny",
+        email: "pasta@pizza.vs",
+        fullname: "Vinny Vinesauce",
+        token: invite.token
+      }
+
+      assert {:error, _} = TwitterAPI.register_user(data)
+      refute Repo.get!(UserInviteToken, invite.id).used
+
+      assert {:ok, _user} = TwitterAPI.register_user(Map.put(data, :password, "hiptofbees"))
+      assert Repo.get!(UserInviteToken, invite.id).used
+    end
+
     test "returns user on success" do
       {:ok, invite} = UserInviteToken.create_invite()
 
@@ -177,7 +200,7 @@ defmodule Pleroma.Web.TwitterAPI.TwitterAPITest do
 
       {:ok, user} = TwitterAPI.register_user(data)
 
-      assert user == User.get_cached_by_nickname("vinny")
+      assert_cached_registration(user, "vinny")
 
       invite = Repo.get_by(UserInviteToken, token: invite.token)
       assert invite.used == true
@@ -238,7 +261,7 @@ defmodule Pleroma.Web.TwitterAPI.TwitterAPITest do
         data = Map.put(data, :token, invite.token)
         {:ok, user} = TwitterAPI.register_user(data)
 
-        assert user == User.get_cached_by_nickname("vinny")
+        assert_cached_registration(user, "vinny")
       end
 
       {:ok, data: data, check_fn: check_fn}
@@ -282,6 +305,24 @@ defmodule Pleroma.Web.TwitterAPI.TwitterAPITest do
   describe "registers with reusable token" do
     setup do: clear_config([:instance, :registrations_open], false)
 
+    test "failed registration does not count toward the use limit" do
+      {:ok, invite} = UserInviteToken.create_invite(%{max_use: 1})
+
+      data = %{
+        username: "vinny",
+        email: "pasta@pizza.vs",
+        fullname: "Vinny Vinesauce",
+        token: invite.token
+      }
+
+      assert {:error, _} = TwitterAPI.register_user(data)
+      assert Repo.get!(UserInviteToken, invite.id).uses == 0
+
+      assert {:ok, _user} = TwitterAPI.register_user(Map.put(data, :password, "hiptofbees"))
+      assert Repo.get!(UserInviteToken, invite.id).uses == 1
+      assert Repo.get!(UserInviteToken, invite.id).used
+    end
+
     test "returns user on success, after him registration fails" do
       {:ok, invite} = UserInviteToken.create_invite(%{max_use: 100})
 
@@ -298,7 +339,7 @@ defmodule Pleroma.Web.TwitterAPI.TwitterAPITest do
       }
 
       {:ok, user} = TwitterAPI.register_user(data)
-      assert user == User.get_cached_by_nickname("vinny")
+      assert_cached_registration(user, "vinny")
 
       invite = Repo.get_by(UserInviteToken, token: invite.token)
       assert invite.used == true
@@ -337,7 +378,7 @@ defmodule Pleroma.Web.TwitterAPI.TwitterAPITest do
       }
 
       {:ok, user} = TwitterAPI.register_user(data)
-      assert user == User.get_cached_by_nickname("vinny")
+      assert_cached_registration(user, "vinny")
 
       invite = Repo.get_by(UserInviteToken, token: invite.token)
       refute invite.used
@@ -359,7 +400,7 @@ defmodule Pleroma.Web.TwitterAPI.TwitterAPITest do
       }
 
       {:ok, user} = TwitterAPI.register_user(data)
-      assert user == User.get_cached_by_nickname("vinny")
+      assert_cached_registration(user, "vinny")
 
       invite = Repo.get_by(UserInviteToken, token: invite.token)
       assert invite.used == true
@@ -436,4 +477,16 @@ defmodule Pleroma.Web.TwitterAPI.TwitterAPITest do
     assert is_binary(error)
     refute User.get_cached_by_nickname("lain")
   end
+
+  # Virtual signup credentials must never become cache contents. Compare
+  # the persisted record, not the transient registration changeset fields.
+  defp assert_cached_registration(user, nickname) do
+    cached = User.get_cached_by_nickname(nickname)
+    persisted = Repo.get!(User, user.id)
+    assert cached == persisted
+    assert is_nil(cached.password)
+    assert is_nil(cached.password_confirmation)
+  end
 end
+
+# End of twitter_api_test.exs

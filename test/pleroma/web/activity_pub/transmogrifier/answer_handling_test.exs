@@ -3,12 +3,15 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 defmodule Pleroma.Web.ActivityPub.Transmogrifier.AnswerHandlingTest do
+  use Oban.Testing, repo: Pleroma.Repo
   use Pleroma.DataCase
+  require Pleroma.Constants
 
   alias Pleroma.Activity
   alias Pleroma.Object
   alias Pleroma.Web.ActivityPub.Transmogrifier
   alias Pleroma.Web.CommonAPI
+  alias Pleroma.Workers.PollUpdateWorker
 
   import Pleroma.Factory
 
@@ -52,6 +55,123 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.AnswerHandlingTest do
                _ -> false
              end
            )
+  end
+
+  test "an Answer for an unknown option does not increase poll voter counts" do
+    user = insert(:user)
+
+    {:ok, activity} =
+      CommonAPI.post(user, %{
+        status: "suya...",
+        poll: %{options: ["suya", "suya."], expires_in: 10}
+      })
+
+    poll = Object.normalize(activity, fetch: false)
+
+    assert :noop =
+             Object.increase_vote_count(
+               poll.data["id"],
+               "not an offered option",
+               "https://remote.example/users/voter"
+             )
+
+    updated_poll = Object.get_by_ap_id(poll.data["id"])
+
+    assert updated_poll.data["votersCount"] == poll.data["votersCount"]
+    assert updated_poll.data["oneOf"] == poll.data["oneOf"]
+  end
+
+  test "incoming, rewrites a contentless Note poll vote to Answer" do
+    user = insert(:user)
+    voter = insert(:user, local: false, ap_id: "https://remote.example/users/voter")
+
+    {:ok, poll_activity} =
+      CommonAPI.post(user, %{
+        status: "suya...",
+        poll: %{options: ["suya", "suya.", "suya.."], expires_in: 10}
+      })
+
+    poll = Object.normalize(poll_activity, fetch: false)
+    public = Pleroma.Constants.as_public()
+
+    data = %{
+      "id" => "https://remote.example/activities/create/poll-vote-note",
+      "type" => "Create",
+      "actor" => voter.ap_id,
+      "to" => [public],
+      "cc" => [user.follower_address],
+      "object" => %{
+        "id" => "https://remote.example/notes/poll-vote-note",
+        "type" => "Note",
+        "actor" => voter.ap_id,
+        "attributedTo" => voter.ap_id,
+        "inReplyTo" => poll.data["id"],
+        "name" => "suya..",
+        "to" => [public],
+        "cc" => [user.follower_address],
+        "published" => "2026-10-22T12:00:00Z"
+      },
+      "published" => "2026-10-22T12:00:00Z"
+    }
+
+    assert {:ok, %Activity{local: false} = activity} = Transmogrifier.handle_incoming(data)
+
+    answer = Object.normalize(activity, fetch: false)
+    assert answer.data["type"] == "Answer"
+    assert answer.data["name"] == "suya.."
+    assert answer.data["inReplyTo"] == poll.data["id"]
+
+    updated_poll = Object.get_by_ap_id(poll.data["id"])
+
+    assert Enum.any?(updated_poll.data["oneOf"], fn
+             %{"name" => "suya..", "replies" => %{"totalItems" => 1}} -> true
+             _ -> false
+           end)
+
+    assert_enqueued(worker: PollUpdateWorker, args: %{poll_id: poll.data["id"]})
+  end
+
+  test "incoming Note reply with content is not rewritten into a poll vote" do
+    user = insert(:user)
+    voter = insert(:user, local: false, ap_id: "https://remote.example/users/voter")
+
+    {:ok, poll_activity} =
+      CommonAPI.post(user, %{
+        status: "suya...",
+        poll: %{options: ["suya", "suya.", "suya.."], expires_in: 10}
+      })
+
+    poll = Object.normalize(poll_activity, fetch: false)
+    public = Pleroma.Constants.as_public()
+
+    data = %{
+      "id" => "https://remote.example/activities/create/poll-reply-note",
+      "type" => "Create",
+      "actor" => voter.ap_id,
+      "to" => [public],
+      "cc" => [user.follower_address],
+      "object" => %{
+        "id" => "https://remote.example/notes/poll-reply-note",
+        "type" => "Note",
+        "actor" => voter.ap_id,
+        "attributedTo" => voter.ap_id,
+        "inReplyTo" => poll.data["id"],
+        "name" => "suya..",
+        "content" => "This is a comment, not a vote.",
+        "to" => [public],
+        "cc" => [user.follower_address],
+        "published" => "2026-10-22T12:00:00Z"
+      },
+      "published" => "2026-10-22T12:00:00Z"
+    }
+
+    assert {:ok, %Activity{local: false} = activity} = Transmogrifier.handle_incoming(data)
+
+    note = Object.normalize(activity, fetch: false)
+    assert note.data["type"] == "Note"
+
+    updated_poll = Object.get_by_ap_id(poll.data["id"])
+    assert updated_poll.data["oneOf"] == poll.data["oneOf"]
   end
 
   test "incoming, rewrites PieFed PollVote to Answer" do

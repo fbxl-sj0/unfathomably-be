@@ -2,6 +2,10 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: uploader.ex
+# Purpose: Define storage and migration contracts, not HTTP authorization.
+# Owns adapter dispatch and callback handling; does not move or delete media.
+
 defmodule Pleroma.Uploaders.Uploader do
   import Pleroma.Web.Gettext
 
@@ -42,7 +46,22 @@ defmodule Pleroma.Uploaders.Uploader do
               {:ok, Plug.Conn.t()}
               | {:ok, Plug.Conn.t(), file_spec()}
               | {:error, Plug.Conn.t(), String.t()}
-  @optional_callbacks http_callback: 2
+  @doc """
+  Whether existing /media paths can be migrated without changing their identity.
+
+  An adapter that applies lossy key conversion must reject those paths before
+  writing anything. Otherwise two local files could overwrite one cloud key,
+  and a successful migration could then delete the only intact local copy.
+  Existing adapters without this optional callback retain their old contract.
+  """
+  @callback supports_migration_path?(String.t()) :: boolean()
+  @optional_callbacks http_callback: 2, supports_migration_path?: 1
+
+  def migration_path_supported?(uploader, path) do
+    if function_exported?(uploader, :supports_migration_path?, 1),
+      do: uploader.supports_migration_path?(path) == true,
+      else: true
+  end
 
   @spec put_file(module(), upload :: struct()) :: {:ok, file_spec()} | {:error, String.t()}
   def put_file(uploader, upload) do
@@ -78,3 +97,5 @@ defmodule Pleroma.Uploaders.Uploader do
     |> Keyword.get(:timeout, 30_000)
   end
 end
+
+# end of uploader.ex

@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: lib/pleroma/web/activity_pub/object_validators/delete_validator.ex
+# Purpose: Validate deletion targets and their actual modification authority.
+# Responsibilities: Separate account moderation from post and group moderation.
+# This file does not execute deletions or grant authority from remote role flags.
+
 defmodule Pleroma.Web.ActivityPub.ObjectValidators.DeleteValidator do
   use Ecto.Schema
 
@@ -14,6 +19,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.DeleteValidator do
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.Addressing
   alias Pleroma.Web.ActivityPub.CustomObject
+  alias Pleroma.Web.ActivityPub.GroupModerationAuthority
   alias Pleroma.Web.ActivityPub.ObjectValidators.CommonValidations
 
   import Ecto.Changeset
@@ -73,7 +79,10 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.DeleteValidator do
   end
 
   def do_not_federate?(cng) do
-    !CommonValidations.same_domain?(cng)
+    case cng |> get_field(:actor) |> User.get_cached_by_ap_id() do
+      %User{local: false} -> true
+      _ -> !CommonValidations.same_domain?(cng)
+    end
   end
 
   def cast_and_validate(data) do
@@ -223,7 +232,150 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.DeleteValidator do
     if local_group_manager_delete?(cng) do
       cng
     else
-      CommonValidations.validate_modification_rights(cng, :messages_delete)
+      privilege = delete_privilege(cng)
+
+      validated =
+        cng
+        |> CommonValidations.validate_modification_rights(privilege)
+        |> validate_known_delete_authority(privilege)
+
+      if validated.errors != cng.errors and
+           (remote_group_moderator_delete?(cng) or remote_video_channel_owner_delete?(cng)) do
+        cng
+      else
+        validated
+      end
+    end
+  end
+
+  # Account and message moderation are independently configurable. Looking
+  # only at the activity type would both reject authorized account removals
+  # and let a message moderator remove accounts they do not control.
+  defp delete_privilege(cng) do
+    case classify_target(get_field(cng, :object)) do
+      %{state: :user} -> :users_delete
+      _ -> :messages_delete
+    end
+  end
+
+  # A shared host is not proof that one account owns another account's post or
+  # actor. Preserve the legacy same-domain fallback only when no author can be
+  # recovered; group moderation and local privileges are checked separately.
+  defp validate_known_delete_authority(cng, privilege) do
+    actor = User.get_cached_by_ap_id(get_field(cng, :actor))
+
+    if match?(%User{local: true}, actor) and User.privileged?(actor, privilege) do
+      cng
+    else
+      case classify_target(get_field(cng, :object)) do
+        %{state: :user, user: %User{} = user} ->
+          require_delete_author(cng, user.ap_id)
+
+        %{state: :live_object, object: %Object{data: data}} ->
+          if CustomObject.custom_object?(data) do
+            cng
+          else
+            require_delete_author(cng, data["actor"] || data["attributedTo"])
+          end
+
+        %{state: :pruned_object_with_create, create_activity: %Activity{data: data}} ->
+          require_delete_author(cng, data["actor"])
+
+        _ ->
+          cng
+      end
+    end
+  end
+
+  defp require_delete_author(cng, author) do
+    case ObjectValidators.ObjectID.cast(author) do
+      {:ok, author_id} ->
+        if author_id == get_field(cng, :actor) do
+          cng
+        else
+          add_error(cng, :actor, "is not allowed to modify object")
+        end
+
+      _ ->
+        cng
+    end
+  end
+
+  # PeerTube gives a Video to its channel Group and lists the owning account in
+  # that Group actor's attributedTo field. Require cached, exact same-origin
+  # identities so this does not turn shared hosting into delete authority.
+  defp remote_video_channel_owner_delete?(cng) do
+    actor_id = get_field(cng, :actor)
+
+    case {classify_target(get_field(cng, :object)), User.get_cached_by_ap_id(actor_id)} do
+      {
+        %{
+          state: :live_object,
+          object: %Object{
+            data: %{
+              "id" => video_id,
+              "type" => "Video",
+              "actor" => channel_id
+            }
+          }
+        },
+        %User{local: false} = owner
+      }
+      when is_binary(video_id) and is_binary(channel_id) ->
+        case User.get_cached_by_ap_id(channel_id) do
+          %User{local: false, actor_type: "Group", actor_extensions: extensions} = channel ->
+            owner_ids =
+              video_channel_delete_owner_ids(Map.get(extensions || %{}, "attributedTo"))
+
+            owner.ap_id in owner_ids and
+              same_actor_origin?(channel.ap_id, owner.ap_id) and
+              same_actor_origin?(channel.ap_id, video_id)
+
+          _ ->
+            false
+        end
+
+      _ ->
+        false
+    end
+  end
+
+  defp video_channel_delete_owner_ids(value) when is_binary(value), do: [value]
+
+  defp video_channel_delete_owner_ids(%{"id" => id}) when is_binary(id), do: [id]
+
+  defp video_channel_delete_owner_ids(values) when is_list(values) do
+    Enum.flat_map(values, &video_channel_delete_owner_ids/1)
+  end
+
+  defp video_channel_delete_owner_ids(_value), do: []
+
+  defp same_actor_origin?(left, right) when is_binary(left) and is_binary(right) do
+    left_uri = URI.parse(left)
+    right_uri = URI.parse(right)
+
+    left_uri.scheme in ["http", "https"] and left_uri.scheme == right_uri.scheme and
+      is_binary(left_uri.host) and left_uri.host == right_uri.host and
+      left_uri.port == right_uri.port
+  end
+
+  defp same_actor_origin?(_left, _right), do: false
+
+  # A remote community can moderate a post from another instance only when the
+  # post already names that community and its own moderator collection names
+  # the actor. The incoming Delete's audience is not evidence of membership.
+  defp remote_group_moderator_delete?(cng) do
+    with actor_id when is_binary(actor_id) <- get_field(cng, :actor),
+         %User{local: false} = actor <- User.get_cached_by_ap_id(actor_id),
+         object_id when is_binary(object_id) <- get_field(cng, :object),
+         %Object{data: %{"audience" => audience}} <- Object.get_cached_by_ap_id(object_id) do
+      audience
+      |> List.wrap()
+      |> Enum.filter(&is_binary/1)
+      |> Enum.take(4)
+      |> Enum.any?(&GroupModerationAuthority.moderator?(&1, actor.ap_id))
+    else
+      _ -> false
     end
   end
 
@@ -257,3 +409,5 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.DeleteValidator do
     end)
   end
 end
+
+# end of lib/pleroma/web/activity_pub/object_validators/delete_validator.ex

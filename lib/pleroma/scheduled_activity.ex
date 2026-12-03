@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: scheduled_activity.ex
+# Purpose: Persist user-owned scheduled posts and synchronize their jobs.
+# Responsibilities: Validate timing, bound lookup IDs and maintain job lifecycle.
+# Does not dispatch arbitrary public timer operations or authorize HTTP callers.
+
 defmodule Pleroma.ScheduledActivity do
   use Ecto.Schema
 
@@ -19,6 +24,10 @@ defmodule Pleroma.ScheduledActivity do
   @type t :: %__MODULE__{}
 
   @min_offset :timer.minutes(5)
+  @pending_job_states ~w[available scheduled retryable suspended]
+  # PostgreSQL bigint identifiers are signed 64-bit values. Bound before a
+  # query is encoded; Ecto integer casting alone accepts larger integers.
+  @max_id 9_223_372_036_854_775_807
 
   schema "scheduled_activities" do
     belongs_to(:user, User, type: FlakeId.Ecto.CompatType)
@@ -58,10 +67,17 @@ defmodule Pleroma.ScheduledActivity do
 
   def update_changeset(%ScheduledActivity{} = scheduled_activity, attrs) do
     scheduled_activity
-    |> cast(attrs, [:scheduled_at])
+    |> cast(update_time_attrs(attrs), [:scheduled_at])
     |> validate_required([:scheduled_at])
     |> validate_scheduled_at()
   end
+
+  # OpenAPI casting may atomize known fields while retaining unknown string
+  # keys. Select the only public mutation before Ecto rejects mixed-key maps.
+  # Validated atom input takes precedence; never import a second wire value.
+  defp update_time_attrs(%{scheduled_at: at}), do: %{scheduled_at: at}
+  defp update_time_attrs(%{"scheduled_at" => at}), do: %{scheduled_at: at}
+  defp update_time_attrs(_attrs), do: %{}
 
   def validate_scheduled_at(changeset) do
     validate_change(changeset, :scheduled_at, fn _, scheduled_at ->
@@ -69,10 +85,10 @@ defmodule Pleroma.ScheduledActivity do
         not far_enough?(scheduled_at) ->
           [scheduled_at: "must be at least 5 minutes from now"]
 
-        exceeds_daily_user_limit?(changeset.data.user_id, scheduled_at) ->
+        exceeds_daily_user_limit?(changeset.data.user_id, scheduled_at, changeset.data.id) ->
           [scheduled_at: "daily limit exceeded"]
 
-        exceeds_total_user_limit?(changeset.data.user_id) ->
+        exceeds_total_user_limit?(changeset.data.user_id, changeset.data.id) ->
           [scheduled_at: "total limit exceeded"]
 
         true ->
@@ -81,22 +97,27 @@ defmodule Pleroma.ScheduledActivity do
     end)
   end
 
-  def exceeds_daily_user_limit?(user_id, scheduled_at) do
+  def exceeds_daily_user_limit?(user_id, scheduled_at, excluded_id \\ nil) do
     ScheduledActivity
     |> where(user_id: ^user_id)
     |> where([sa], type(sa.scheduled_at, :date) == type(^scheduled_at, :date))
+    |> exclude_current_activity(excluded_id)
     |> select([sa], count(sa.id))
     |> Repo.one()
     |> Kernel.>=(Config.get([ScheduledActivity, :daily_user_limit]))
   end
 
-  def exceeds_total_user_limit?(user_id) do
+  def exceeds_total_user_limit?(user_id, excluded_id \\ nil) do
     ScheduledActivity
     |> where(user_id: ^user_id)
+    |> exclude_current_activity(excluded_id)
     |> select([sa], count(sa.id))
     |> Repo.one()
     |> Kernel.>=(Config.get([ScheduledActivity, :total_user_limit]))
   end
+
+  defp exclude_current_activity(query, nil), do: query
+  defp exclude_current_activity(query, id), do: where(query, [sa], sa.id != ^id)
 
   def far_enough?(scheduled_at) when is_binary(scheduled_at) do
     with {:ok, scheduled_at} <- Ecto.Type.cast(:naive_datetime, scheduled_at) do
@@ -122,7 +143,8 @@ defmodule Pleroma.ScheduledActivity do
   @spec create(User.t(), map()) :: {:ok, ScheduledActivity.t()} | {:error, Ecto.Changeset.t()}
   def create(%User{} = user, attrs) do
     Multi.new()
-    |> Multi.insert(:scheduled_activity, new(user, attrs))
+    |> lock_user_quota(user.id)
+    |> Multi.insert(:scheduled_activity, fn _changes -> new(user, attrs) end)
     |> maybe_add_jobs(Config.get([ScheduledActivity, :enabled]))
     |> Repo.transaction()
     |> transaction_response
@@ -131,34 +153,99 @@ defmodule Pleroma.ScheduledActivity do
   defp maybe_add_jobs(multi, true) do
     multi
     |> Multi.run(:scheduled_activity_job, fn _repo, %{scheduled_activity: activity} ->
-      %{activity_id: activity.id}
+      %{activity_id: activity.id, scheduled_at: NaiveDateTime.to_iso8601(activity.scheduled_at)}
       |> ScheduledActivityWorker.new(scheduled_at: activity.scheduled_at)
-      |> Oban.insert()
+      |> Oban.insert(retry: false)
     end)
   end
 
   defp maybe_add_jobs(multi, _), do: multi
 
-  def get(%User{} = user, scheduled_activity_id) do
+  defp lock_user_quota(multi, user_id) do
+    Multi.run(multi, :scheduled_quota, fn repo, _changes ->
+      # Creation and moves between days share one admission boundary across
+      # nodes. Lock before evaluating a changeset, not after its count queries.
+      # Acquire this before a draft row lock to keep admission lock order stable.
+      repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+        "unfathomably:scheduled-activity-quota:" <> to_string(user_id)
+      ])
+
+      {:ok, :locked}
+    end)
+  end
+
+  def get(%User{} = user, scheduled_activity_id)
+      when is_integer(scheduled_activity_id) and scheduled_activity_id > 0 and
+             scheduled_activity_id <= @max_id do
     ScheduledActivity
     |> where(user_id: ^user.id)
     |> where(id: ^scheduled_activity_id)
     |> Repo.one()
   end
 
+  # Nineteen decimal digits plus an optional sign cover every valid bigint.
+  # Reject oversized inputs before integer parsing allocates an unbounded value.
+  def get(%User{} = user, scheduled_activity_id)
+      when is_binary(scheduled_activity_id) and byte_size(scheduled_activity_id) <= 20 do
+    case Ecto.Type.cast(:id, scheduled_activity_id) do
+      {:ok, id} -> get(user, id)
+      :error -> nil
+    end
+  end
+
+  def get(%User{}, _scheduled_activity_id), do: nil
+
+  @doc "Claims a scheduled row inside its owning publication transaction."
+  def get_for_publication(id) when is_integer(id) and id > 0 and id <= @max_id do
+    if not Repo.in_transaction?() do
+      raise ArgumentError, "scheduled publication requires an owning transaction"
+    end
+
+    ScheduledActivity
+    |> where(id: ^id)
+    |> lock("FOR UPDATE")
+    |> Repo.one()
+  end
+
+  def get_for_publication(id) when is_binary(id) and byte_size(id) <= 20 do
+    case Ecto.Type.cast(:id, id) do
+      {:ok, id} -> get_for_publication(id)
+      :error -> nil
+    end
+  end
+
+  def get_for_publication(_id), do: nil
+
   @spec update(ScheduledActivity.t(), map()) ::
           {:ok, ScheduledActivity.t()} | {:error, Ecto.Changeset.t()}
-  def update(%ScheduledActivity{id: id} = scheduled_activity, attrs) do
-    with {:error, %Ecto.Changeset{valid?: true} = changeset} <-
-           {:error, update_changeset(scheduled_activity, attrs)} do
-      Multi.new()
-      |> Multi.update(:scheduled_activity, changeset)
-      |> Multi.update_all(:scheduled_job, job_query(id),
-        set: [scheduled_at: get_field(changeset, :scheduled_at)]
-      )
-      |> Repo.transaction()
-      |> transaction_response
-    end
+  def update(%ScheduledActivity{id: id, user_id: user_id} = scheduled_activity, attrs) do
+    # Do not mutate the deadline of a job already executing on another node.
+    # It retains its immutable generation and cancels after seeing this row's
+    # new deadline. The replacement job belongs to the new committed schedule.
+    Multi.new()
+    |> lock_user_quota(user_id)
+    |> Multi.run(:current_scheduled_activity, fn _repo, _changes ->
+      case get_for_publication(id) do
+        %ScheduledActivity{user_id: ^user_id} = current ->
+          {:ok, current}
+
+        _ ->
+          {:error,
+           scheduled_activity
+           |> Ecto.Changeset.change()
+           |> add_error(:id, "scheduled activity no longer exists")}
+      end
+    end)
+    |> Multi.update(:scheduled_activity, fn %{current_scheduled_activity: current} ->
+      update_changeset(current, attrs)
+    end)
+    |> Multi.delete_all(
+      :scheduled_job,
+      job_query(id) |> where([j], j.state in ^@pending_job_states)
+    )
+    |> maybe_add_jobs(Config.get([ScheduledActivity, :enabled]))
+    |> Repo.transaction()
+    |> transaction_response()
   end
 
   @doc "Deletes a ScheduledActivity and linked jobs."
@@ -223,3 +310,5 @@ defmodule Pleroma.ScheduledActivity do
     )
   end
 end
+
+# end of scheduled_activity.ex

@@ -611,9 +611,11 @@ defmodule Pleroma.User.PostArchiveImport do
   end
 
   defp maybe_fetch_imported_thread(%{"inReplyTo" => parent_id}) when is_binary(parent_id) do
-    %{"op" => "fetch_remote", "id" => parent_id, "depth" => 1, "thread" => true}
-    |> RemoteFetcherWorker.new()
-    |> Oban.insert()
+    RemoteFetcherWorker.enqueue("fetch_remote", %{
+      "id" => parent_id,
+      "depth" => 1,
+      "thread" => true
+    })
 
     :ok
   end

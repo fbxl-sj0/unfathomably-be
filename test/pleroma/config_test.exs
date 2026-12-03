@@ -1,9 +1,35 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: config_test.exs. Tests local configuration and shared feature readiness.
+# Migration workers and timeline queries are covered separately.
 
 defmodule Pleroma.ConfigTest do
   use Pleroma.DataCase
+
+  test "automatic hashtag readiness follows committed migration state" do
+    path = [:features, :improved_hashtag_timeline]
+    clear_config(path, :auto)
+    migration = Pleroma.DataMigration.populate_hashtags_table()
+
+    for {state, locked?, expected?} <- [
+          {:pending, false, false},
+          {:manual, false, false},
+          {:complete, true, false},
+          {:complete, false, true}
+        ] do
+      migration
+      |> Repo.reload!()
+      |> Ecto.Changeset.change(state: state, feature_lock: locked?)
+      |> Repo.update!()
+
+      assert Pleroma.Config.feature_enabled?(:improved_hashtag_timeline) == expected?
+      assert Pleroma.Config.get(path) == :auto
+    end
+
+    Pleroma.Config.put(path, :disabled)
+    refute Pleroma.Config.feature_enabled?(:improved_hashtag_timeline)
+  end
 
   test "get/1 with an atom" do
     assert Pleroma.Config.get(:instance) == Application.get_env(:pleroma, :instance)
@@ -146,3 +172,5 @@ defmodule Pleroma.ConfigTest do
     Pleroma.Config.delete([:ipsum])
   end
 end
+
+# end of config_test.exs

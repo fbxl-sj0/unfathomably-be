@@ -75,7 +75,7 @@ cleanup_dokieli_smoke() {
         cleanup "$status"
     fi
 
-    docker rm -f "$DOKIELI_LDN_CONTAINER" >/dev/null 2>&1 || true
+    docker rm -f -v "$DOKIELI_LDN_CONTAINER" >/dev/null 2>&1 || true
     cleanup "$status"
 }
 
@@ -449,7 +449,7 @@ run_dokieli_smoke() {
     write_ldn_receiver
 
     log "Creating isolated dokieli notification network"
-    docker rm -f \
+    docker rm -f -v \
         "$DOKIELI_LDN_CONTAINER" \
         "$DOKIELI_CONTAINER" \
         "$BE_PROXY_CONTAINER" \

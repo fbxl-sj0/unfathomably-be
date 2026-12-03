@@ -123,6 +123,21 @@ defmodule Pleroma.Web.CommonAPI.UtilsTest do
       refute output =~ "<script"
     end
 
+    test "MFM preserves federated mentions instead of making email links" do
+      {output, [], []} = Utils.format_input("@bob@remote.example hello", "text/x.misskeymarkdown")
+
+      assert output =~ "@bob@remote.example"
+      refute output =~ "mailto:"
+    end
+
+    test "MFM keeps bare URLs containing Markdown delimiters intact" do
+      url = "https://example.org/a*b*c"
+
+      {output, [], []} = Utils.format_input(url, "text/x.misskeymarkdown")
+
+      assert output == ~s(<p><a href="#{url}">#{url}</a></p>)
+    end
+
     test "works for bare text/markdown" do
       text = "**hello world**"
       expected = "<p><strong>hello world</strong></p>"
@@ -208,6 +223,14 @@ defmodule Pleroma.Web.CommonAPI.UtilsTest do
       code = "https://github.com/~foo/bar"
       {result, [], []} = Utils.format_input(code, "text/markdown")
       assert result == ~s[<p><a href="#{code}">#{code}</a></p>]
+    end
+
+    test "markdown link destinations cannot inject HTML attributes" do
+      code = ~S|[link](https://example.org/" onmouseover="alert(1))|
+      {result, [], []} = Utils.format_input(code, "text/markdown")
+
+      assert result =~ ~r/<a href="https:\/\/example\.org\//
+      refute result =~ ~r/<a\b[^>]*\sonmouseover\s*=/i
     end
 
     test "link with local mention" do
@@ -673,6 +696,16 @@ defmodule Pleroma.Web.CommonAPI.UtilsTest do
                Map.merge(object.data, %{"name" => "test-desc"})
              ]
     end
+
+    test "preserves uploaded alt text when descriptions are missing or malformed" do
+      user = insert(:user)
+      object = insert(:attachment, %{user: user})
+      {:ok, object} = Pleroma.Object.update_data(object, %{"name" => "Existing alt"})
+
+      assert Utils.attachments_from_ids_descs([object.id], "{}", user) == [object.data]
+      assert Utils.attachments_from_ids_descs([object.id], "{", user) == [object.data]
+      assert Utils.attachments_from_ids_descs([object.id], %{}, user) == [object.data]
+    end
   end
 
   describe "attachments_from_ids/2" do
@@ -696,6 +729,17 @@ defmodule Pleroma.Web.CommonAPI.UtilsTest do
       user = insert(:user)
       object = insert(:attachment, %{user: user})
       assert Utils.attachments_from_ids(%{media_ids: ["#{object.id}"]}, user) == [object.data]
+    end
+
+    test "keeps the supplied media order" do
+      user = insert(:user)
+      first = insert(:attachment, %{user: user})
+      second = insert(:attachment, %{user: user})
+
+      assert Utils.attachments_from_ids(%{media_ids: [second.id, first.id]}, user) == [
+               second.data,
+               first.data
+             ]
     end
 
     test "returns [] when not pass media_ids" do

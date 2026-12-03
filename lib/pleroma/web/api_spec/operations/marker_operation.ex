@@ -1,3 +1,8 @@
+# Project: Unfathomably marker API specification
+# File: marker_operation.ex
+# Purpose: Describe timeline marker requests, responses and OAuth scopes.
+# This file does not store cursors or acknowledge notifications.
+#
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -42,10 +47,11 @@ defmodule Pleroma.Web.ApiSpec.MarkerOperation do
       summary: "Save position in timeline",
       operationId: "MarkerController.upsert",
       requestBody: Helpers.request_body("Parameters", upsert_request(), required: true),
-      security: [%{"oAuth" => ["follow", "write:blocks"]}],
+      security: [%{"oAuth" => ["write:statuses"]}],
       responses: %{
         200 => Operation.response("Marker", "application/json", response()),
-        403 => Operation.response("Error", "application/json", api_error())
+        403 => Operation.response("Error", "application/json", api_error()),
+        422 => Operation.response("Invalid marker", "application/json", api_error())
       }
     }
   end
@@ -140,3 +146,5 @@ defmodule Pleroma.Web.ApiSpec.MarkerOperation do
     }
   end
 end
+
+# end of marker_operation.ex

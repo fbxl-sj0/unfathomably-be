@@ -1,0 +1,1 @@
+Fixed HA promotion and crash recovery gaps found by destructive two-node drills, including PostgreSQL extension parity and rewind preparation, role-safe host aliases, supervised PDS restoration and stale-container cleanup, proxy service restart policies, and bounded Caddy retries through database restart.

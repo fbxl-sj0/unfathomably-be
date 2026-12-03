@@ -16,11 +16,17 @@ defmodule Pleroma.FeatureAuthorization do
   import Ecto.Changeset
 
   alias Pleroma.Activity
+  alias Pleroma.Object
+  alias Pleroma.Object.Fetcher
   alias Pleroma.Repo
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.Builder
+  alias Pleroma.Web.ActivityPub.JSONLDContext
   alias Pleroma.Web.ActivityPub.Pipeline
   alias Pleroma.Web.Endpoint
+
+  # Ecto's default PostgreSQL primary keys are signed bigint values.
+  @maximum_authorization_id 9_223_372_036_854_775_807
 
   schema "feature_authorizations" do
     belongs_to(:user, User, type: FlakeId.Ecto.CompatType)
@@ -52,7 +58,11 @@ defmodule Pleroma.FeatureAuthorization do
            User.get_cached_by_ap_id(featured_actor),
          %User{is_active: true} <- User.get_cached_by_ap_id(requester_actor) do
       if user.is_discoverable do
-        accept_request(request, user, requester_actor, collection_uri)
+        case verify_requester_collection(collection_uri, requester_actor) do
+          {:ok, true} -> accept_request(request, user, requester_actor, collection_uri)
+          {:ok, false} -> reject_request(request, user)
+          :unavailable -> {:ok, :unanswered}
+        end
       else
         reject_request(request, user)
       end
@@ -64,13 +74,16 @@ defmodule Pleroma.FeatureAuthorization do
   def handle_request(_request), do: {:error, :invalid_feature_request}
 
   def authorization_document(id) do
-    with %__MODULE__{} = authorization <- Repo.get(__MODULE__, id),
+    with {:ok, id} <- authorization_id(id),
+         %__MODULE__{} = authorization <- Repo.get(__MODULE__, id),
          %User{local: true, is_active: true, is_discoverable: true} = user <-
            Repo.preload(authorization, :user).user do
       {:ok,
        %{
+         "@context" => JSONLDContext.outbound(),
          "id" => authorization_uri(authorization),
          "type" => "FeatureAuthorization",
+         "attributedTo" => user.ap_id,
          "interactingObject" => authorization.collection_uri,
          "interactionTarget" => user.ap_id
        }}
@@ -78,6 +91,20 @@ defmodule Pleroma.FeatureAuthorization do
       _other -> {:error, :not_found}
     end
   end
+
+  defp authorization_id(id)
+       when is_integer(id) and id > 0 and id <= @maximum_authorization_id,
+       do: {:ok, id}
+
+  # Bound decimal parsing before Integer.parse/1 can allocate an arbitrary bignum.
+  defp authorization_id(id) when is_binary(id) and byte_size(id) in 1..19 do
+    case Integer.parse(id) do
+      {value, ""} -> authorization_id(value)
+      _other -> :error
+    end
+  end
+
+  defp authorization_id(_id), do: :error
 
   def authorization_uri(%__MODULE__{id: id}) when not is_nil(id),
     do: String.trim_trailing(Endpoint.url(), "/") <> "/feature_authorizations/" <> to_string(id)
@@ -104,6 +131,33 @@ defmodule Pleroma.FeatureAuthorization do
     with {:ok, data, meta} <- Builder.reject(user, request),
          {:ok, activity, _meta} <- Pipeline.common_pipeline(data, [local: true] ++ meta) do
       {:ok, activity}
+    end
+  end
+
+  defp verify_requester_collection(collection_uri, requester_actor) do
+    case Fetcher.fetch_object_from_id(collection_uri) do
+      {:ok, %Object{data: %{} = collection}} ->
+        owned? =
+          collection["id"] == collection_uri and
+            sole_attributed_actor(collection["attributedTo"]) == requester_actor
+
+        {:ok, owned?}
+
+      _fetch_error ->
+        :unavailable
+    end
+  end
+
+  defp attributed_actor_id(actor) when is_binary(actor), do: actor
+
+  defp attributed_actor_id(%{"id" => actor}) when is_binary(actor), do: actor
+
+  defp attributed_actor_id(_actor), do: nil
+
+  defp sole_attributed_actor(attributed_to) do
+    case List.wrap(attributed_to) do
+      [actor] -> attributed_actor_id(actor)
+      _other -> nil
     end
   end
 

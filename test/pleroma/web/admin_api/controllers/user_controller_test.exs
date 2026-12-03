@@ -1,3 +1,9 @@
+# Project: Unfathomably backend
+# File: test/pleroma/web/admin_api/controllers/user_controller_test.exs
+# Purpose: Exercise administrative account APIs and their authorization boundaries.
+# Responsibilities: Validate responses, persisted effects and moderation records.
+# This file does not perform production administration or external federation.
+
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -78,13 +84,16 @@ defmodule Pleroma.Web.AdminAPI.UserControllerTest do
       assert user.is_active
 
       with_mock Pleroma.Web.Federator,
-        publish: fn _ -> nil end,
+        publish: fn _ -> {:ok, %Oban.Job{}} end,
         perform: fn _, _ -> nil end,
         perform: fn _, _, _ -> nil end do
         conn =
           conn
           |> put_req_header("accept", "application/json")
           |> delete("/api/pleroma/admin/users?nickname=#{user.nickname}")
+
+        # Check the response before background cleanup can obscure its cause.
+        assert json_response_and_validate_schema(conn, 200) == [user.nickname]
 
         ObanHelpers.perform_all()
 
@@ -133,6 +142,25 @@ defmodule Pleroma.Web.AdminAPI.UserControllerTest do
                "@#{admin.nickname} deleted users: @#{user_one.nickname}, @#{user_two.nickname}"
 
       assert response -- [user_one.nickname, user_two.nickname] == []
+    end
+
+    test "returns 404 for a nickname that does not resolve", %{conn: conn} do
+      clear_config([:instance, :admin_privileges], [:users_delete])
+
+      user = insert(:user)
+
+      response =
+        conn
+        |> put_req_header("accept", "application/json")
+        |> put_req_header("content-type", "application/json")
+        |> delete("/api/pleroma/admin/users", %{
+          nicknames: [user.nickname, "this-user-does-not-exist"]
+        })
+        |> json_response_and_validate_schema(404)
+
+      assert response == %{"error" => "Not found"}
+      assert Repo.get(User, user.id).is_active
+      refute Repo.one(ModerationLog)
     end
 
     test "Needs privileged role", %{conn: conn} do
@@ -1127,3 +1155,5 @@ defmodule Pleroma.Web.AdminAPI.UserControllerTest do
     |> Map.merge(attrs)
   end
 end
+
+# end of test/pleroma/web/admin_api/controllers/user_controller_test.exs

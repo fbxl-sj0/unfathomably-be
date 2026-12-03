@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "suites": [
+    {
+      "id": "browser-evidence",
+      "type": "tap",
+      "cases": [
+        "browser_accepts_complete_measured_clean_coverage",
+        "browser_rejects_loading_time_as_observed_dwell",
+        "browser_rejects_missing_measured_dwell",
+        "browser_rejects_short_measured_dwell",
+        "browser_rejects_duplicate_route_records",
+        "browser_rejects_missing_required_route",
+        "browser_rejects_unregistered_exact_route",
+        "browser_rejects_wrong_authentication",
+        "browser_rejects_page_warning_hidden_by_summary",
+        "browser_rejects_missing_summary_signals",
+        "browser_rejects_missing_backend_node",
+        "browser_rejects_duplicate_backend_node",
+        "browser_rejects_partial_backend_window",
+        "browser_rejects_invalid_page_window",
+        "browser_rejects_empty_expected_routes",
+        "browser_rejects_missing_expected_nodes",
+        "browser_rejects_nonpositive_contract_duration",
+        "browser_rejects_failed_page",
+        "browser_rejects_backend_warning",
+        "browser_rejects_fractional_measured_dwell",
+        "browser_runner_enforces_measured_dwell"
+      ]
+    }
+  ]
+}

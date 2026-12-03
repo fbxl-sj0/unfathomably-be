@@ -28,6 +28,12 @@ defmodule Pleroma.Web.ApiSpec.MastodonAdmin.ReportOperation do
       parameters:
         [
           Operation.parameter(:resolved, :query, :boolean, "Filter for resolved reports"),
+          Operation.parameter(
+            :unresolved,
+            :query,
+            :boolean,
+            "Filter for unresolved reports; combine with resolved to retrieve all reports"
+          ),
           Operation.parameter(:account_id, :query, :string, "Filter by author account id"),
           Operation.parameter(
             :target_account_id,

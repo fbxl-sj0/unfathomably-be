@@ -111,7 +111,7 @@ cleanup() {
         exit "$status"
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$MISSKEY_PROXY_CONTAINER" \
         "$MISSKEY_CONTAINER" \
         "$MISSKEY_REDIS_CONTAINER" \
@@ -499,6 +499,9 @@ PY
     cat >"$BE_SECRET" <<EOF
 import Config
 
+config :pleroma, :http,
+  private_address_allowlist: ["sharkey-ref.test"]
+
 config :pleroma, Pleroma.Web.Endpoint,
   http: [ip: {0, 0, 0, 0}, port: 4000, protocol_options: [max_request_line_length: 8192]],
   url: [scheme: "https", host: "$BE_HOST", port: 443],
@@ -537,6 +540,7 @@ config :pleroma, :http,
   ]
 config :pleroma, configurable_from_database: false
 config :pleroma, :rate_limit, nil
+config :pleroma, :http, private_address_allowlist: ["$MISSKEY_HOST"]
 config :pleroma, :modules, runtime_dir: "$WORK_DIR/runtime-$BE_HOST"
 config :pleroma, Pleroma.ScheduledActivity, daily_user_limit: 1000, total_user_limit: 10000
 EOF
@@ -671,7 +675,7 @@ docker_run_mix() {
         -v "$BE_SECRET:/work/config/dev.secret.exs:ro" \
         -v "$CA_CERT:/smoke-ca/smoke-ca.crt:ro" \
         "$IMAGE" \
-        bash -lc "set -euo pipefail; cd /work; git config --global --add safe.directory /work >/dev/null 2>&1 || true; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; $*" \
+        bash -lc "set -euo pipefail; cd /work; git config --global --add safe.directory /work >/dev/null 2>&1 || true; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; lexbor_build=deps/fast_html/c_src/lexbor; lexbor_cache=\"\$lexbor_build/CMakeCache.txt\"; lexbor_cache_dir=\"/work/\$lexbor_build\"; if [ -f \"\$lexbor_cache\" ] && ! grep -Fqx \"CMAKE_CACHEFILE_DIR:INTERNAL=\$lexbor_cache_dir\" \"\$lexbor_cache\"; then rm -f -- \"\$lexbor_cache\" \"\$lexbor_build/liblexbor_static.a\" deps/fast_html/priv/fasthtml_worker; rm -rf -- \"\$lexbor_build/CMakeFiles\"; fi; if find \"\$lexbor_build/CMakeFiles/lexbor_static.dir\" -type f -name '*.o' -empty -print -quit 2>/dev/null | grep -q .; then rm -f -- \"\$lexbor_cache\" \"\$lexbor_build/liblexbor_static.a\" deps/fast_html/priv/fasthtml_worker; rm -rf -- \"\$lexbor_build/CMakeFiles\"; fi; mix deps.get >/dev/null; $*" \
         >"$log_file" 2>&1; then
         cat "$log_file" >&2 || true
         fail "mix command failed in $name"
@@ -720,7 +724,7 @@ start_be() {
         -v "$BE_SECRET:/work/config/dev.secret.exs:ro" \
         -v "$CA_CERT:/smoke-ca/smoke-ca.crt:ro" \
         "$IMAGE" \
-        bash -lc 'set -euo pipefail; cd /work; git config --global --add safe.directory /work >/dev/null 2>&1 || true; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; exec mix phx.server' \
+        bash -lc 'set -euo pipefail; cd /work; git config --global --add safe.directory /work >/dev/null 2>&1 || true; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; lexbor_build=deps/fast_html/c_src/lexbor; lexbor_cache="$lexbor_build/CMakeCache.txt"; lexbor_cache_dir="/work/$lexbor_build"; if [ -f "$lexbor_cache" ] && ! grep -Fqx "CMAKE_CACHEFILE_DIR:INTERNAL=$lexbor_cache_dir" "$lexbor_cache"; then rm -f -- "$lexbor_cache" "$lexbor_build/liblexbor_static.a" deps/fast_html/priv/fasthtml_worker; rm -rf -- "$lexbor_build/CMakeFiles"; fi; if find "$lexbor_build/CMakeFiles/lexbor_static.dir" -type f -name "*.o" -empty -print -quit 2>/dev/null | grep -q .; then rm -f -- "$lexbor_cache" "$lexbor_build/liblexbor_static.a" deps/fast_html/priv/fasthtml_worker; rm -rf -- "$lexbor_build/CMakeFiles"; fi; mix deps.get >/dev/null; exec mix phx.server' \
         >/dev/null
 }
 
@@ -765,7 +769,7 @@ create_be_token() {
         http_form POST "$BE_BASE/api/v1/apps" "" 200 \
             "client_name=misskey-smoke-$username" \
             "redirect_uris=urn:ietf:wg:oauth:2.0:oob" \
-            "scopes=read write follow push admin"
+            "scopes=read write follow push"
     )"
     client_id="$(json_get "$app" client_id)"
     client_secret="$(json_get "$app" client_secret)"
@@ -777,7 +781,7 @@ create_be_token() {
             "password=$PASSWORD" \
             "client_id=$client_id" \
             "client_secret=$client_secret" \
-            "scope=read write follow push admin"
+            "scope=read write follow push"
     )"
 
     json_get "$token" access_token
@@ -913,6 +917,53 @@ resolve_misskey_user_id() {
 
     printf '%s\n' "$result" >&2
     fail "$message"
+}
+
+wait_for_misskey_timeline_note_id() {
+    local target_uri="$1"
+    local failure_message="$2"
+    local payload response note_id attempt
+
+    # A home-timeline read proves ordinary federation delivery. `ap/show` can
+    # fetch an object on demand, so it is not delivery evidence for a smoke test.
+    payload="$(json_payload limit=int:100)"
+    attempt=0
+
+    while [ "$attempt" -lt 90 ]; do
+        response="$(misskey_api notes/timeline "$MISSKEY_TOKEN" 200 "$payload" || true)"
+        note_id="$(
+            printf '%s' "$response" |
+                TARGET_URI="$target_uri" python3 -c '
+import json
+import os
+import sys
+
+try:
+    notes = json.load(sys.stdin)
+except (json.JSONDecodeError, TypeError):
+    notes = []
+
+target_uri = os.environ["TARGET_URI"]
+for note in notes if isinstance(notes, list) else []:
+    if isinstance(note, dict) and note.get("uri") == target_uri:
+        note_id = note.get("id")
+        if isinstance(note_id, str) and note_id:
+            print(note_id)
+        break
+'
+        )"
+
+        if [ -n "$note_id" ]; then
+            printf '%s\n' "$note_id"
+            return 0
+        fi
+
+        attempt=$((attempt + 1))
+        sleep 2
+    done
+
+    printf '%s\n' "$failure_message" >&2
+    return 1
 }
 
 resolve_misskey_note_id() {
@@ -1279,7 +1330,7 @@ write_misskey_config
 write_proxy_configs
 
 log "Creating Docker network"
-docker rm -f \
+docker rm -f -v \
     "$MISSKEY_PROXY_CONTAINER" \
     "$MISSKEY_CONTAINER" \
     "$MISSKEY_REDIS_CONTAINER" \
@@ -1361,7 +1412,7 @@ BE_TO_MISSKEY_POST="$(http_form POST "$BE_BASE/api/v1/statuses" "$ALICE_TOKEN" 2
     "visibility=public")"
 BE_TO_MISSKEY_ID="$(json_get "$BE_TO_MISSKEY_POST" id)"
 BE_TO_MISSKEY_URI="$(json_get "$BE_TO_MISSKEY_POST" uri)"
-MISSKEY_VIEW_OF_BE_ID="$(resolve_misskey_note_id "$MISSKEY_TOKEN" "$BE_TO_MISSKEY_URI" "$MISSKEY_LABEL could not resolve Unfathomably post")"
+MISSKEY_VIEW_OF_BE_ID="$(wait_for_misskey_timeline_note_id "$BE_TO_MISSKEY_URI" "$MISSKEY_LABEL did not receive Unfathomably post in its home timeline")"
 
 misskey_api notes/reactions/create "$MISSKEY_TOKEN" 204 "$(json_payload noteId="$MISSKEY_VIEW_OF_BE_ID" reaction="$MISSKEY_REACTION")" >/dev/null
 poll_be_has_emoji_reaction "$BE_TO_MISSKEY_ID" "$MISSKEY_REACTION" "Unfathomably did not receive $MISSKEY_LABEL _misskey_reaction emoji reaction"
@@ -1424,10 +1475,9 @@ BE_POLL_STATUS_ID="$(json_get "$BE_POLL" id)"
 BE_POLL_ID="$(json_get "$BE_POLL" poll.id)"
 BE_POLL_URI="$(json_get "$BE_POLL" uri)"
 MISSKEY_VIEW_OF_BE_POLL_ID="$(
-    resolve_misskey_note_id \
-        "$MISSKEY_TOKEN" \
+        wait_for_misskey_timeline_note_id \
         "$BE_POLL_URI" \
-        "$MISSKEY_LABEL could not resolve Unfathomably poll"
+            "$MISSKEY_LABEL did not receive Unfathomably poll in its home timeline"
 )"
 MISSKEY_BE_POLL_VOTE="$(misskey_api notes/polls/vote "$MISSKEY_TOKEN" 204 "$(json_payload \
     noteId="$MISSKEY_VIEW_OF_BE_POLL_ID" \

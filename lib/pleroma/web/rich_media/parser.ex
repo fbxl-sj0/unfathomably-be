@@ -2,8 +2,14 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Unfathomably rich media parser
+# File: parser.ex
+# Runs the configured metadata parsers and returns bounded preview fields.
+# HTTP policy and individual provider formats live in their own modules.
+
 defmodule Pleroma.Web.RichMedia.Parser do
   alias Pleroma.Web.RichMedia.Helpers
+  alias Pleroma.Web.RichMedia.Parsers.OEmbed
   import Pleroma.Web.Metadata.Utils, only: [scrub_html_and_truncate: 2]
 
   @config_impl Application.compile_env(:pleroma, [__MODULE__, :config_impl], Pleroma.Config)
@@ -21,7 +27,7 @@ defmodule Pleroma.Web.RichMedia.Parser do
           {:ok, map()} | parse_errors() | Helpers.get_errors()
   def parse(url) when is_binary(url) do
     with {_, true} <- {:config, @config_impl.get([:rich_media, :enabled])},
-         {_, :ok} <- {:validate, validate_page_url(url)},
+         {_, :ok} <- {:validate, Helpers.validate_url(url, @config_impl)},
          {_, {:ok, data}} <- {:parse, parse_url(url)} do
       data = Map.put(data, "url", url)
       {:ok, data}
@@ -33,8 +39,20 @@ defmodule Pleroma.Web.RichMedia.Parser do
   end
 
   defp parse_url(url) do
+    with true <- OEmbed in parsers(),
+         {:ok, data} <- OEmbed.fetch_provider(url),
+         {:ok, data} <- data |> clean_parsed_data() |> check_parsed_data() do
+      {:ok, data}
+    else
+      _ -> parse_page(url)
+    end
+  end
+
+  defp parse_page(url) do
+    # PostgreSQL jsonb cannot store NUL, even when Jason can encode it.
+    # Remove raw NUL bytes before HTML metadata reaches the card parser.
     with {:ok, body} <- Helpers.rich_media_get(url),
-         {:ok, html} <- Floki.parse_document(body) do
+         {:ok, html} <- Floki.parse_document(String.replace(body, <<0>>, "")) do
       html
       |> maybe_parse()
       |> enrich_fragment_context(url, html)
@@ -211,46 +229,6 @@ defmodule Pleroma.Web.RichMedia.Parser do
     do: %{data | "description" => scrub_html_and_truncate(desc, 200)}
 
   defp truncate_desc(data), do: data
-
-  @spec validate_page_url(URI.t() | binary()) :: :ok | :error
-  defp validate_page_url(page_url) when is_binary(page_url) do
-    validate_tld = @config_impl.get([Pleroma.Formatter, :validate_tld])
-
-    page_url
-    |> Linkify.Parser.url?(validate_tld: validate_tld)
-    |> parse_uri(page_url)
-  end
-
-  defp validate_page_url(%URI{host: host, scheme: "https"}) do
-    cond do
-      Linkify.Parser.ip?(host) ->
-        :error
-
-      host in @config_impl.get([:rich_media, :ignore_hosts], []) ->
-        :error
-
-      get_tld(host) in @config_impl.get([:rich_media, :ignore_tld], []) ->
-        :error
-
-      true ->
-        :ok
-    end
-  end
-
-  defp validate_page_url(_), do: :error
-
-  defp parse_uri(true, url) do
-    url
-    |> URI.parse()
-    |> validate_page_url
-  end
-
-  defp parse_uri(_, _), do: :error
-
-  defp get_tld(host) do
-    host
-    |> String.split(".")
-    |> Enum.reverse()
-    |> hd
-  end
 end
+
+# end of lib/pleroma/web/rich_media/parser.ex

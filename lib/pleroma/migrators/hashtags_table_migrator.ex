@@ -1,6 +1,8 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: hashtags_table_migrator.ex. Backfills hashtag membership from stored objects.
+# The request path resolves feature readiness from the shared migration record.
 
 defmodule Pleroma.Migrators.HashtagsTableMigrator do
   defmodule State do
@@ -10,7 +12,7 @@ defmodule Pleroma.Migrators.HashtagsTableMigrator do
     defdelegate data_migration(), to: Pleroma.DataMigration, as: :populate_hashtags_table
   end
 
-  use Pleroma.Migrators.Support.BaseMigrator
+  use Pleroma.Migrators.Support.BaseMigrator, shared_feature_readiness: true
 
   alias Pleroma.Hashtag
   alias Pleroma.Migrators.Support.BaseMigrator
@@ -206,3 +208,5 @@ defmodule Pleroma.Migrators.HashtagsTableMigrator do
     {:ok, hashtags_objects_count, hashtags_count}
   end
 end
+
+# end of hashtags_table_migrator.ex

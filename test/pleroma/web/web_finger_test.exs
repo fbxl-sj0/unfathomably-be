@@ -2,6 +2,12 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably BE
+# File: web_finger_test.exs
+# Purpose: Cover local discovery and remote WebFinger parsing and identity checks.
+# Responsibilities: Exercise discovery documents with isolated HTTP fixtures.
+# This file does not contact real peers or deliver federated activities.
+
 defmodule Pleroma.Web.WebFingerTest do
   use Pleroma.DataCase, async: false
   alias Pleroma.Web.ActivityPub.Marketplace
@@ -71,8 +77,10 @@ defmodule Pleroma.Web.WebFingerTest do
                  "JSON"
                )
 
+      username = URI.encode(user.nickname, &URI.char_unreserved?/1)
+
       assert result["subject"] ==
-               "acct:#{user.nickname}@#{Pleroma.Web.WebFinger.domain()}"
+               "acct:#{username}@#{Pleroma.Web.WebFinger.domain()}"
     end
 
     test "works for ap_ids" do
@@ -130,6 +138,33 @@ defmodule Pleroma.Web.WebFingerTest do
       end)
     end
 
+    test "returns non-success HTTP statuses as errors without logging response bodies" do
+      response_body = "private upstream diagnostic"
+
+      Tesla.Mock.mock(fn
+        %{url: "https://webfinger-status.example/.well-known/host-meta"} ->
+          {:ok, %Tesla.Env{status: 404, body: ""}}
+
+        %{
+          url:
+            "https://webfinger-status.example/.well-known/webfinger?resource=acct:alice@webfinger-status.example"
+        } ->
+          {:ok, %Tesla.Env{status: 503, body: response_body}}
+      end)
+
+      logs =
+        capture_log(
+          [level: :debug],
+          fn ->
+            assert {:error, {:http_status, 503}} =
+                     WebFinger.finger("alice@webfinger-status.example")
+          end
+        )
+
+      assert logs =~ "HTTP status 503"
+      refute logs =~ response_body
+    end
+
     test "handles json documents without a links array" do
       Tesla.Mock.mock(fn
         %{url: "https://nolinks.example/.well-known/host-meta"} ->
@@ -153,6 +188,281 @@ defmodule Pleroma.Web.WebFingerTest do
       assert {:ok, data} = WebFinger.finger("alice@nolinks.example")
       assert data["subject"] == "acct:alice@nolinks.example"
       refute Map.has_key?(data, "ap_id")
+    end
+
+    test "rejects successful WebFinger responses that are not JSON objects" do
+      for {host, body} <- [{"array-jrd.example", "[]"}, {"null-jrd.example", "null"}] do
+        host_meta_url = "https://#{host}/.well-known/host-meta"
+        webfinger_url = "https://#{host}/.well-known/webfinger?resource=acct:alice@#{host}"
+
+        Tesla.Mock.mock(fn
+          %{url: ^host_meta_url} ->
+            {:ok, %Tesla.Env{status: 404, body: ""}}
+
+          %{url: ^webfinger_url} ->
+            {:ok,
+             %Tesla.Env{
+               status: 200,
+               body: body,
+               headers: [{"content-type", "application/jrd+json"}]
+             }}
+        end)
+
+        assert {:error, :invalid_webfinger} = WebFinger.finger("alice@#{host}")
+      end
+    end
+
+    test "keeps valid discovery links when malformed siblings follow them" do
+      ap_id = "https://siblings.example/users/alice"
+      template = "https://siblings.example/authorize?acct={uri}"
+
+      for value <- [
+            nil,
+            false,
+            42,
+            [],
+            %{},
+            "",
+            "  ",
+            "javascript:alert(1)//{uri}",
+            "data:text/html,unsafe",
+            "//evil.example/authorize?acct={uri}",
+            "/authorize?acct={uri}",
+            "https:///authorize?acct={uri}",
+            "https://user@evil.example/authorize?acct={uri}"
+          ],
+          media_type <- [
+            "application/activity+json",
+            ~s(application/ld+json; profile="https://www.w3.org/ns/activitystreams")
+          ] do
+        body =
+          Jason.encode!(%{
+            "subject" => "acct:alice@siblings.example",
+            "links" => [
+              %{"rel" => "self", "type" => "application/activity+json", "href" => ap_id},
+              %{"rel" => "http://ostatus.org/schema/1.0/subscribe", "template" => template},
+              %{"rel" => "self", "type" => media_type, "href" => value},
+              %{"rel" => "http://ostatus.org/schema/1.0/subscribe", "template" => value}
+            ]
+          })
+
+        Tesla.Mock.mock(fn
+          %{url: "https://siblings.example/.well-known/host-meta"} ->
+            {:ok, %Tesla.Env{status: 404, body: ""}}
+
+          %{
+            url:
+              "https://siblings.example/.well-known/webfinger?resource=acct:alice@siblings.example"
+          } ->
+            {:ok,
+             %Tesla.Env{
+               status: 200,
+               body: body,
+               headers: [{"content-type", "application/jrd+json"}]
+             }}
+        end)
+
+        assert {:ok, data} = WebFinger.finger("alice@siblings.example")
+        assert data["ap_id"] == ap_id
+        assert data["subscribe_address"] == template
+      end
+    end
+
+    test "omits unsafe subscribe templates from JSON WebFinger results" do
+      domain = "unsafe-subscribe.example"
+      host_meta_url = "https://#{domain}/.well-known/host-meta"
+      webfinger_url = "https://#{domain}/.well-known/webfinger?resource=acct:alice@#{domain}"
+
+      body =
+        Jason.encode!(%{
+          "subject" => "acct:alice@#{domain}",
+          "links" => [
+            %{
+              "rel" => "self",
+              "type" => "application/activity+json",
+              "href" => "https://#{domain}/users/alice"
+            },
+            %{
+              "rel" => "http://ostatus.org/schema/1.0/subscribe",
+              "template" => "javascript:alert(1)//{uri}"
+            }
+          ]
+        })
+
+      Tesla.Mock.mock(fn
+        %{url: ^host_meta_url} ->
+          {:ok, %Tesla.Env{status: 404, body: ""}}
+
+        %{url: ^webfinger_url} ->
+          {:ok,
+           %Tesla.Env{
+             status: 200,
+             body: body,
+             headers: [{"content-type", "application/jrd+json"}]
+           }}
+      end)
+
+      assert {:ok, data} = WebFinger.finger("alice@#{domain}")
+      refute Map.has_key?(data, "subscribe_address")
+    end
+
+    test "omits unsafe subscribe templates from XRD fallback results" do
+      domain = "unsafe-xrd.example"
+      host_meta_url = "https://#{domain}/.well-known/host-meta"
+      webfinger_url = "https://#{domain}/.well-known/webfinger?resource=acct:alice@#{domain}"
+
+      body =
+        "<XRD><Subject>acct:alice@#{domain}</Subject>" <>
+          "<Link rel=\"http://ostatus.org/schema/1.0/subscribe\" " <>
+          "template=\"javascript:alert(1)//{uri}\"/></XRD>"
+
+      Tesla.Mock.mock(fn
+        %{url: ^host_meta_url} ->
+          {:ok, %Tesla.Env{status: 404, body: ""}}
+
+        %{url: ^webfinger_url} ->
+          {:ok,
+           %Tesla.Env{
+             status: 200,
+             body: body,
+             headers: [{"content-type", "application/jrd+json"}]
+           }}
+      end)
+
+      assert {:ok, data} = WebFinger.finger("alice@#{domain}")
+      refute Map.has_key?(data, "subscribe_address")
+    end
+
+    test "skips malformed self links without inventing an actor identifier" do
+      body =
+        Jason.encode!(%{
+          "subject" => "acct:alice@badlinks.example",
+          "links" =>
+            Enum.map([nil, false, 42, [], %{}, "", "  "], fn value ->
+              %{"rel" => "self", "type" => "application/activity+json", "href" => value}
+            end)
+        })
+
+      Tesla.Mock.mock(fn
+        %{url: "https://badlinks.example/.well-known/host-meta"} ->
+          {:ok, %Tesla.Env{status: 404, body: ""}}
+
+        %{
+          url:
+            "https://badlinks.example/.well-known/webfinger?resource=acct:alice@badlinks.example"
+        } ->
+          {:ok,
+           %Tesla.Env{
+             status: 200,
+             body: body,
+             headers: [{"content-type", "application/jrd+json"}]
+           }}
+      end)
+
+      assert {:ok, data} = WebFinger.finger("alice@badlinks.example")
+      assert data["subject"] == "acct:alice@badlinks.example"
+      refute Map.has_key?(data, "ap_id")
+    end
+
+    test "rejects malformed remote subjects without raising" do
+      for subject <- [
+            "acct:alice@",
+            "acct:@malformed.example",
+            "acct:alice@/wrong",
+            "acct:alice@malformed.example:bogus",
+            "acct:alice@malformed.example:65536"
+          ] do
+        Tesla.Mock.mock(fn env ->
+          if String.ends_with?(env.url, "/.well-known/host-meta") do
+            {:ok, %Tesla.Env{status: 404, body: ""}}
+          else
+            assert String.starts_with?(
+                     env.url,
+                     "https://malformed.example/.well-known/webfinger?"
+                   )
+
+            {:ok,
+             %Tesla.Env{
+               status: 200,
+               body: Jason.encode!(%{"subject" => subject}),
+               headers: [{"content-type", "application/jrd+json"}]
+             }}
+          end
+        end)
+
+        assert {:error, {:webfinger_invalid, _request_url, %{"subject" => ^subject}}} =
+                 WebFinger.finger("alice@malformed.example")
+      end
+    end
+
+    test "rejects non-object JSON resource descriptors without raising" do
+      for body <- ["null", "[]", "42", ~s("resource")] do
+        Tesla.Mock.mock(fn
+          %{url: "https://nonobject.example/.well-known/host-meta"} ->
+            {:ok, %Tesla.Env{status: 404, body: ""}}
+
+          %{
+            url:
+              "https://nonobject.example/.well-known/webfinger?resource=acct:alice@nonobject.example"
+          } ->
+            {:ok,
+             %Tesla.Env{
+               status: 200,
+               body: body,
+               headers: [{"content-type", "application/jrd+json"}]
+             }}
+        end)
+
+        assert {:error, :invalid_webfinger} =
+                 WebFinger.finger("alice@nonobject.example")
+      end
+    end
+
+    test "accepts an XRD answer mislabeled as JSON by a cache" do
+      Tesla.Mock.mock(fn
+        %{url: "https://xrd-cache.example/.well-known/host-meta"} ->
+          {:ok, %Tesla.Env{status: 404, body: ""}}
+
+        %{
+          url:
+            "https://xrd-cache.example/.well-known/webfinger?resource=acct:alice@xrd-cache.example"
+        } ->
+          {:ok,
+           %Tesla.Env{
+             status: 200,
+             headers: [{"content-type", "application/jrd+json"}],
+             body:
+               ~s(<?xml version="1.0"?><XRD xmlns="http://docs.oasis-open.org/ns/xri/xrd-1.0"><Subject>acct:alice@xrd-cache.example</Subject><Link rel="self" type="application/activity+json" href="https://xrd-cache.example/users/alice"/></XRD>)
+           }}
+      end)
+
+      assert {:ok, data} = WebFinger.finger("alice@xrd-cache.example")
+      assert data["subject"] == "acct:alice@xrd-cache.example"
+      assert data["ap_id"] == "https://xrd-cache.example/users/alice"
+    end
+
+    test "accepts an ActivityStreams-profiled self link in XRD" do
+      Tesla.Mock.mock(fn
+        %{url: "https://xrd-ld.example/.well-known/host-meta"} ->
+          {:ok, %Tesla.Env{status: 404, body: ""}}
+
+        %{
+          url: "https://xrd-ld.example/.well-known/webfinger?resource=acct:alice@xrd-ld.example"
+        } ->
+          {:ok,
+           %Tesla.Env{
+             status: 200,
+             headers: [{"content-type", "application/xrd+xml"}],
+             body:
+               ~s(<?xml version="1.0"?><XRD xmlns="http://docs.oasis-open.org/ns/xri/xrd-1.0">) <>
+                 ~s(<Subject>acct:alice@xrd-ld.example</Subject>) <>
+                 ~s(<Link rel="self" type='application/ld+json; profile="https://www.w3.org/ns/activitystreams"' href="https://xrd-ld.example/users/alice"/>) <>
+                 ~s(</XRD>)
+           }}
+      end)
+
+      assert {:ok, data} = WebFinger.finger("alice@xrd-ld.example")
+      assert data["ap_id"] == "https://xrd-ld.example/users/alice"
     end
 
     test "returns error when there is no content-type header" do
@@ -263,6 +573,47 @@ defmodule Pleroma.Web.WebFingerTest do
       assert {:ok, %{"ap_id" => ^actor_id}} = WebFinger.finger(actor_id)
     end
 
+    test "delegated verification consumes the original WebFinger deadline" do
+      owner = self()
+      actor_id = "https://origin-deadline.example/users/alice"
+
+      response = %Tesla.Env{
+        status: 200,
+        body:
+          Jason.encode!(%{
+            "subject" => "acct:alice@handle-deadline.example",
+            "links" => [
+              %{"rel" => "self", "type" => "application/activity+json", "href" => actor_id}
+            ]
+          }),
+        headers: [{"content-type", "application/jrd+json"}]
+      }
+
+      Tesla.Mock.mock(fn %{url: url} ->
+        uri = URI.parse(url)
+
+        if uri.path == "/.well-known/host-meta" do
+          {:ok, %Tesla.Env{status: 404}}
+        else
+          send(owner, {:webfinger_request, uri.host})
+          # Both responses fit a fresh 800 ms limit. Their combined latency
+          # exceeds one lookup budget even if the follow-up starts immediately.
+          Process.sleep(500)
+          {:ok, response}
+        end
+      end)
+
+      log =
+        capture_log(fn ->
+          assert {:error, :timeout} = WebFinger.finger("alice@origin-deadline.example", 800)
+        end)
+
+      assert log =~ "WebFinger lookup timed out"
+      assert log =~ "timeout_ms: 800"
+      assert_received {:webfinger_request, "origin-deadline.example"}
+      assert_received {:webfinger_request, "handle-deadline.example"}
+    end
+
     test "respects json content-type" do
       Tesla.Mock.mock(fn
         %{
@@ -359,3 +710,5 @@ defmodule Pleroma.Web.WebFingerTest do
     end
   end
 end
+
+# end of web_finger_test.exs

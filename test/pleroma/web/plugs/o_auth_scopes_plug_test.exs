@@ -178,4 +178,12 @@ defmodule Pleroma.Web.Plugs.OAuthScopesPlugTest do
       assert f.(["admin:read"], ["write", "admin"]) == ["admin:read"]
     end
   end
+
+  test "malformed scope values are ignored instead of raising" do
+    assert OAuthScopesPlug.filter_descendants(["read", %{}, 1], ["read"]) == ["read"]
+    assert OAuthScopesPlug.filter_descendants(["read"], [nil, 1]) == []
+
+    assert Pleroma.Web.OAuth.Scopes.validate([%{}], ["read"]) ==
+             {:error, :unsupported_scopes}
+  end
 end

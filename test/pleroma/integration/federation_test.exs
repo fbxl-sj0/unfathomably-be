@@ -2,13 +2,20 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably legacy federation tests
+# File: federation_test.exs
+# Purpose: Exercise the separate-database legacy peer interface.
+# Responsibilities: Binding capture, endpoint identity and owned-peer cleanup.
+# Does not qualify the shared-database HA deployment.
+
 defmodule Pleroma.Integration.FederationTest do
   use Pleroma.DataCase
   @moduletag :federated
   import Pleroma.Cluster
 
   setup_all do
-    Pleroma.Cluster.spawn_default_cluster()
+    nodes = Pleroma.Cluster.spawn_default_cluster()
+    on_exit(fn -> Pleroma.Cluster.stop_cluster(nodes) end)
     :ok
   end
 
@@ -45,3 +52,5 @@ defmodule Pleroma.Integration.FederationTest do
     end
   end
 end
+
+# end of federation_test.exs

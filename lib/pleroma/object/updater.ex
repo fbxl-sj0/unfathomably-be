@@ -1,14 +1,18 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+#
+# File: updater.ex
+# Purpose: Apply ordered edits and native representation upgrades to objects.
+# Responsibilities: Preserve authority, edit history and cache ordering under a row lock.
+# This file does not authenticate actors or fetch remote objects.
 
 defmodule Pleroma.Object.Updater do
-  import Ecto.Query, only: [from: 2]
-
   require Pleroma.Constants
 
   alias Pleroma.Maps
   alias Pleroma.Object
+  alias Pleroma.Object.PublicAudienceWithdrawal
   alias Pleroma.Repo
   alias Pleroma.Web.ActivityPub.CustomObject
   alias Pleroma.Workers.EventReminderWorker
@@ -18,7 +22,7 @@ defmodule Pleroma.Object.Updater do
   # need to be stored, but they must not make clients report that the author
   # edited the post or add a duplicate formerRepresentation.
   @meaningful_edit_fields ~w[
-    source content summary sensitive attachment language startTime endTime
+    source content summary sensitive attachment language startTime endTime joinMode
     location location_id location_provider name
   ]
 
@@ -45,8 +49,62 @@ defmodule Pleroma.Object.Updater do
         %{data: data, edited: edited, updated: updated}
       end
     )
+    |> update_event_status(orig_object_data, updated_object)
     |> update_standard_extension_fields(orig_object_data, updated_object)
+    |> remove_explicitly_withdrawn_quote(updated_object)
+    |> remove_explicitly_withdrawn_authorization(updated_object)
+    |> PublicAudienceWithdrawal.narrow(orig_object_data, updated_object)
   end
+
+  # A content-only edit can omit lifecycle metadata. It must not turn a
+  # cancelled or postponed event back into an implicitly scheduled event.
+  defp update_event_status(result, %{"type" => "Event"}, %{
+         "type" => "Event",
+         "eventStatus" => status
+       })
+       when is_binary(status) and status != "" do
+    if result.data["eventStatus"] == status do
+      result
+    else
+      %{result | data: Map.put(result.data, "eventStatus", status), edited: true, updated: true}
+    end
+  end
+
+  defp update_event_status(result, _original, _incoming), do: result
+
+  # A missing quote field can be a partial Update. Only an explicit null
+  # withdraws the quoted target and the proof that belonged to that target.
+  # An omitted stamp is a partial Update. Explicit null instead withdraws an
+  # existing stamp; it must not fall back to permission-free legacy rendering.
+  defp remove_explicitly_withdrawn_authorization(
+         %{data: %{"quoteAuthorization" => stamp} = data} = result,
+         %{"quoteAuthorization" => nil}
+       )
+       when is_binary(stamp) do
+    next_data = data |> Map.delete("quoteAuthorization") |> Map.put("quoteState", "revoked")
+    %{result | data: next_data, edited: true, updated: true}
+  end
+
+  defp remove_explicitly_withdrawn_authorization(result, _incoming), do: result
+
+  defp remove_explicitly_withdrawn_quote(%{data: data} = result, %{"quoteUrl" => nil}) do
+    cleaned =
+      Map.drop(
+        data,
+        ~w[quoteUrl quoteUri quoteURL _misskey_quote quote quoteAuthorization quoteRequest]
+      )
+
+    changed? = cleaned != data
+
+    %{
+      result
+      | data: cleaned,
+        edited: result.edited or changed?,
+        updated: result.updated or changed?
+    }
+  end
+
+  defp remove_explicitly_withdrawn_quote(result, _incoming), do: result
 
   defp update_standard_extension_fields(result, original, incoming) do
     incoming_fields = CustomObject.standard_extension_fields(incoming)
@@ -57,30 +115,30 @@ defmodule Pleroma.Object.Updater do
       original_fields = CustomObject.standard_extension_fields(original)
       fields = Enum.uniq(original_fields ++ incoming_fields)
 
-      Enum.reduce(fields, result, fn field,
-                                     %{data: data, edited: edited, updated: updated} = result ->
-        next_data =
-          if Map.has_key?(incoming, field) do
-            Map.put(data, field, incoming[field])
-          else
-            Map.delete(data, field)
-          end
-
-        changed? = next_data != data
-
-        %{
-          result
-          | data: next_data,
-            edited: edited or changed?,
-            updated: updated or changed?
-        }
-      end)
+      fields
+      |> Enum.reduce(result, &replace_standard_extension(&1, &2, incoming))
       |> then(fn %{data: data} = result ->
         marker = incoming[CustomObject.internal_field()]
         next_data = Map.put(data, CustomObject.internal_field(), marker)
         %{result | data: next_data, updated: result.updated or next_data != data}
       end)
     end
+  end
+
+  defp replace_standard_extension(field, %{data: data} = result, incoming) do
+    next_data =
+      if Map.has_key?(incoming, field),
+        do: Map.put(data, field, incoming[field]),
+        else: Map.delete(data, field)
+
+    changed? = next_data != data
+
+    %{
+      result
+      | data: next_data,
+        edited: result.edited or changed?,
+        updated: result.updated or changed?
+    }
   end
 
   defp preserve_edit_timestamp(updated_object, orig_object_data) do
@@ -126,9 +184,7 @@ defmodule Pleroma.Object.Updater do
     updated = opts[:updated]
     use_history_in_new_object? = opts[:use_history_in_new_object?]
 
-    if not updated do
-      %{updated_object: updated_object, used_history_in_new_object?: false}
-    else
+    if updated do
       # Put edit history
       # Note that we may have got the edit history by first fetching the object
       {new_history, used_history_in_new_object?} =
@@ -156,6 +212,8 @@ defmodule Pleroma.Object.Updater do
         |> Map.put("formerRepresentations", new_history)
 
       %{updated_object: updated_object, used_history_in_new_object?: used_history_in_new_object?}
+    else
+      %{updated_object: updated_object, used_history_in_new_object?: false}
     end
   end
 
@@ -203,9 +261,7 @@ defmodule Pleroma.Object.Updater do
       original_data
       |> update_content_fields(new_data)
 
-    if not edited do
-      updated_data
-    else
+    if edited do
       %{updated_object: updated_data} =
         updated_data
         |> maybe_update_history(original_data,
@@ -215,6 +271,8 @@ defmodule Pleroma.Object.Updater do
 
       updated_data
       |> Map.put("updated", date)
+    else
+      updated_data
     end
   end
 
@@ -289,7 +347,8 @@ defmodule Pleroma.Object.Updater do
 
   def for_each_history_item(%{"orderedItems" => items} = history, _object, fun) do
     new_items =
-      Enum.map(items, fun)
+      items
+      |> Enum.map(fun)
       |> Enum.reduce_while(
         {:ok, []},
         fn
@@ -348,18 +407,18 @@ defmodule Pleroma.Object.Updater do
     if is_binary(actor) and CustomObject.compatibility_upgrade?(incoming, original, actor) do
       original
       |> CustomObject.standard_extension_fields()
-      |> Enum.reduce(incoming, fn field, data ->
-        if Map.has_key?(original, field) do
-          Map.put_new(data, field, original[field])
-        else
-          data
-        end
-      end)
+      |> Enum.reduce(incoming, &put_missing_extension(&1, &2, original))
       |> Map.put("type", original["type"])
       |> Map.put(CustomObject.internal_field(), original[CustomObject.internal_field()])
     else
       incoming
     end
+  end
+
+  defp put_missing_extension(field, data, original) do
+    if Map.has_key?(original, field),
+      do: Map.put_new(data, field, original[field]),
+      else: data
   end
 
   defp compatibility_actor(%{"actor" => actor}) when is_binary(actor), do: actor
@@ -376,51 +435,43 @@ defmodule Pleroma.Object.Updater do
   # comparison and persistence in one serialized operation. Without this, an
   # older Update can overwrite a newer edit and produce duplicate edit events.
   defp persist_locked_update(orig_object, updated_object, touch_changeset?, opts) do
-    case Repo.transaction(fn ->
-           current_object =
-             Repo.one(
-               from(object in Object,
-                 where: object.id == ^orig_object.id,
-                 lock: "FOR UPDATE"
-               )
-             )
+    Object.with_locked_object(orig_object, fn current_object ->
+      updated_object =
+        current_object.data
+        |> maybe_advance_inherited_update_timestamp(updated_object, opts)
+        |> preserve_native_compatibility_representation(current_object.data)
+        |> then(&Object.apply_sensitive_override(current_object, &1))
 
-           case current_object do
-             %Object{} ->
-               updated_object =
-                 maybe_advance_inherited_update_timestamp(
-                   current_object.data,
-                   updated_object,
-                   opts
-                 )
-                 |> preserve_native_compatibility_representation(current_object.data)
+      %{
+        updated_data: updated_object_data,
+        updated: updated,
+        used_history_in_new_object?: used_history_in_new_object?
+      } = make_new_object_data_from_update_object(current_object.data, updated_object)
 
-               %{
-                 updated_data: updated_object_data,
-                 updated: updated,
-                 used_history_in_new_object?: used_history_in_new_object?
-               } = make_new_object_data_from_update_object(current_object.data, updated_object)
+      changeset =
+        current_object
+        |> Repo.preload(:hashtags)
+        |> Object.change(%{data: updated_object_data})
+        |> maybe_touch_changeset(touch_changeset?)
 
-               changeset =
-                 current_object
-                 |> Repo.preload(:hashtags)
-                 |> Object.change(%{data: updated_object_data})
-                 |> maybe_touch_changeset(touch_changeset?)
+      with {:ok, new_object} <- persist_and_invalidate_cache(changeset) do
+        {:ok, {new_object, updated, used_history_in_new_object?}}
+      end
+    end)
+  end
 
-               case Repo.update(changeset) do
-                 {:ok, new_object} ->
-                   {new_object, updated, used_history_in_new_object?}
+  defp persist_and_invalidate_cache(changeset) do
+    changeset =
+      Ecto.Changeset.update_change(changeset, :data, fn current ->
+        PublicAudienceWithdrawal.sanitize(changeset.data.data, current)
+      end)
 
-                 {:error, reason} ->
-                   Repo.rollback(reason)
-               end
-
-             nil ->
-               Repo.rollback(:object_not_found)
-           end
-         end) do
-      {:ok, result} -> {:ok, result}
-      {:error, reason} -> {:error, reason}
+    with {:ok, new_object} <- Repo.update(changeset),
+         :ok <- PublicAudienceWithdrawal.synchronize(changeset.data, new_object),
+         {:ok, _} <- Object.invalid_object_cache(new_object),
+         {:ok, _} <- Object.set_cache(new_object),
+         :ok <- Pleroma.Activity.HTML.invalidate_cache_for_object(new_object) do
+      {:ok, new_object}
     end
   end
 
@@ -429,26 +480,10 @@ defmodule Pleroma.Object.Updater do
   end
 
   def do_update_and_invalidate_cache(orig_object, updated_object, touch_changeset?, opts) do
-    orig_object_ap_id = updated_object["id"]
-
-    with {:ok, {new_object, updated, used_history_in_new_object?}} <-
-           persist_locked_update(orig_object, updated_object, touch_changeset?, opts),
-         {:ok, _} <- Object.invalid_object_cache(new_object),
-         {:ok, _} <- Object.set_cache(new_object),
-         # The metadata/utils.ex uses the object id for the cache.
-         {:ok, _} <- Pleroma.Activity.HTML.invalidate_cache_for(new_object.id) do
-      if used_history_in_new_object? do
-        with create_activity when not is_nil(create_activity) <-
-               Pleroma.Activity.get_create_by_object_ap_id(orig_object_ap_id),
-             {:ok, _} <- Pleroma.Activity.HTML.invalidate_cache_for(create_activity.id) do
-          nil
-        else
-          _ -> nil
-        end
-      end
-
+    with {:ok, {new_object, updated, _used_history?}} <-
+           persist_locked_update(orig_object, updated_object, touch_changeset?, opts) do
+      # Persistence invalidates every Create alias, including history edits.
       EventReminderWorker.schedule_event_reminder(new_object)
-
       {:ok, new_object, updated}
     end
   end
@@ -463,10 +498,20 @@ defmodule Pleroma.Object.Updater do
   `updated` timestamp but preserves the object's original `published` value.
   """
   def do_custom_update_and_invalidate_cache(orig_object, updated_object, opts \\ []) do
-    original_data = orig_object.data
+    orig_object
+    |> Object.with_locked_object(fn current_object ->
+      persist_custom_update(current_object, updated_object, opts)
+    end)
+    |> custom_update_result()
+  end
+
+  defp persist_custom_update(current_object, updated_object, opts) do
+    original_data = current_object.data
 
     updated_object =
-      maybe_advance_inherited_update_timestamp(original_data, updated_object, opts)
+      original_data
+      |> maybe_advance_inherited_update_timestamp(updated_object, opts)
+      |> then(&Object.apply_sensitive_override(current_object, &1))
 
     ordered_update? =
       newer_update?(original_data, updated_object) or
@@ -496,19 +541,16 @@ defmodule Pleroma.Object.Updater do
         |> CustomObject.put_internal_metadata()
 
       changeset =
-        orig_object
+        current_object
         |> Repo.preload(:hashtags)
         |> Object.change(%{data: updated_data})
         |> maybe_touch_changeset(true)
 
-      with {:ok, new_object} <- Repo.update(changeset),
-           {:ok, _} <- Object.invalid_object_cache(new_object),
-           {:ok, _} <- Object.set_cache(new_object),
-           {:ok, _} <- Pleroma.Activity.HTML.invalidate_cache_for(new_object.id) do
-        {:ok, new_object, true}
+      with {:ok, new_object} <- persist_and_invalidate_cache(changeset) do
+        {:ok, {new_object, true}}
       end
     else
-      {:ok, orig_object, false}
+      {:ok, {current_object, false}}
     end
   end
 
@@ -520,28 +562,37 @@ defmodule Pleroma.Object.Updater do
   fields absent from the native representation remain anchored locally.
   """
   def do_custom_compatibility_upgrade(orig_object, incoming_object, actor) do
-    if CustomObject.compatibility_upgrade?(orig_object.data, incoming_object, actor) do
+    orig_object
+    |> Object.with_locked_object(fn current_object ->
+      persist_compatibility_upgrade(current_object, incoming_object, actor)
+    end)
+    |> custom_update_result()
+  end
+
+  defp persist_compatibility_upgrade(current_object, incoming_object, actor) do
+    if CustomObject.compatibility_upgrade?(current_object.data, incoming_object, actor) do
       upgraded_data =
-        orig_object.data
+        current_object.data
         |> Map.merge(incoming_object)
         |> CustomObject.put_internal_metadata()
+        |> then(&Object.apply_sensitive_override(current_object, &1))
 
       changeset =
-        orig_object
+        current_object
         |> Repo.preload(:hashtags)
         |> Object.change(%{data: upgraded_data})
         |> maybe_touch_changeset(true)
 
-      with {:ok, new_object} <- Repo.update(changeset),
-           {:ok, _} <- Object.invalid_object_cache(new_object),
-           {:ok, _} <- Object.set_cache(new_object),
-           {:ok, _} <- Pleroma.Activity.HTML.invalidate_cache_for(new_object.id) do
-        {:ok, new_object, true}
+      with {:ok, new_object} <- persist_and_invalidate_cache(changeset) do
+        {:ok, {new_object, true}}
       end
     else
-      {:ok, orig_object, false}
+      {:ok, {current_object, false}}
     end
   end
+
+  defp custom_update_result({:ok, {object, updated}}), do: {:ok, object, updated}
+  defp custom_update_result({:error, _reason} = error), do: error
 
   defp newer_update?(original_data, updated_object) do
     with updated when is_binary(updated) <- updated_object["updated"],
@@ -608,3 +659,5 @@ defmodule Pleroma.Object.Updater do
       updated_object["type"] == original_data["type"]
   end
 end
+
+# end of updater.ex

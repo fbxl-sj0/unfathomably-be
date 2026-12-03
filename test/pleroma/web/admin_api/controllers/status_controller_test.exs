@@ -5,6 +5,8 @@
 defmodule Pleroma.Web.AdminAPI.StatusControllerTest do
   use Pleroma.Web.ConnCase, async: false
 
+  require Pleroma.Constants
+
   import Pleroma.Factory
 
   alias Pleroma.Activity
@@ -114,6 +116,20 @@ defmodule Pleroma.Web.AdminAPI.StatusControllerTest do
         |> json_response_and_validate_schema(:ok)
 
       assert response["visibility"] == "private"
+
+      updated = Activity.get_by_id(id)
+      object_id = updated.data["object"]
+
+      assert %Activity{
+               data: %{"type" => "Delete", "object" => ^object_id, "to" => recipients}
+             } =
+               Repo.all(Activity)
+               |> Enum.find(fn activity ->
+                 activity.data["type"] == "Delete" and activity.data["object"] == object_id
+               end)
+
+      assert Pleroma.Constants.as_public() in recipients
+      assert %Pleroma.Object{data: %{"type" => "Note"}} = Pleroma.Object.get_by_ap_id(object_id)
 
       response =
         conn

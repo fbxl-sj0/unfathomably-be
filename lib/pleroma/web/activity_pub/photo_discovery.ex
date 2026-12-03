@@ -89,8 +89,8 @@ defmodule Pleroma.Web.ActivityPub.PhotoDiscovery do
   defp photo_query(search, scan_limit) do
     query =
       from(object in Object,
-        where: fragment("unfathomably_native_discoverable(?) = true", object.data),
-        where: fragment("unfathomably_native_family(?) = 'photo'", object.data),
+        where: fragment("unfathomably_native_discoverable_v2(?) = true", object.data),
+        where: fragment("unfathomably_native_family_v2(?) = 'photo'", object.data),
         order_by: [desc: object.id],
         limit: ^scan_limit
       )

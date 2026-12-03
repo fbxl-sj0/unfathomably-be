@@ -2,13 +2,16 @@
 <rss version="2.0"
      xmlns:webfeeds="http://webfeeds.org/rss/1.0"
      xmlns:content="http://purl.org/rss/1.0/modules/content/"
+     xmlns:dc="http://purl.org/dc/elements/1.1/"
      xmlns:media="http://search.yahoo.com/mrss/"
+     xmlns:atom="http://www.w3.org/2005/Atom"
      xmlns:thr="http://purl.org/syndication/thread/1.0">
   <channel>
 
     <title>#<%= @tag %></title>
     <description><%= Gettext.dpgettext("static_pages", "tag feed description", "These are public toots tagged with #%{tag}. You can interact with them if you have an account anywhere in the fediverse.", tag: @tag) %></description>
-    <link><%= "#{Routes.tag_feed_url(@conn, :feed, @tag)}.rss" %></link>
+    <link><%= Pleroma.Web.Endpoint.url() <> "/tag/" <> URI.encode(@tag) %></link>
+    <atom:link href="<%= feed_self_url(@conn) %>" rel="self" type="application/rss+xml" />
     <webfeeds:logo><%= feed_logo() %></webfeeds:logo>
     <webfeeds:icon><%= feed_logo() %></webfeeds:icon>
     <webfeeds:accentColor>2b90d9</webfeeds:accentColor>

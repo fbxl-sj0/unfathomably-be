@@ -2,6 +2,11 @@
 # Copyright Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: two_factor_authentication_controller.ex
+# Purpose: Expose owner-scoped MFA setup and settings changes.
+# Responsibilities: Enforce OAuth scopes, password proof, and verified mutation APIs.
+# Does not verify TOTP cryptography or implement privileged administrative recovery.
+
 defmodule Pleroma.Web.PleromaAPI.TwoFactorAuthenticationController do
   @moduledoc "The module represents actions to manage MFA"
   use Pleroma.Web, :controller
@@ -17,6 +22,11 @@ defmodule Pleroma.Web.PleromaAPI.TwoFactorAuthenticationController do
   plug(
     OAuthScopesPlug,
     %{scopes: ["write:security"]} when action in [:setup, :confirm, :disable, :backup_codes]
+  )
+
+  plug(
+    Pleroma.Web.Plugs.SensitiveReauthentication,
+    [] when action in [:confirm, :disable, :backup_codes]
   )
 
   defp json_response(conn, status, json), do: ControllerHelper.json_response(conn, status, json)
@@ -86,8 +96,8 @@ defmodule Pleroma.Web.PleromaAPI.TwoFactorAuthenticationController do
   Disable mfa method and disable mfa if need.
   """
   def disable(%{assigns: %{user: user}} = conn, %{"method" => "totp"} = params) do
-    with {:ok, user} <- Utils.confirm_current_password(user, params["password"]),
-         {:ok, _user} <- MFA.disable_totp(user) do
+    with {:ok, user} <- confirm_password(user, params["password"]),
+         {:ok, _user} <- MFA.disable_totp(user, params["code"]) do
       json(conn, %{})
     else
       {:error, message} ->
@@ -96,8 +106,8 @@ defmodule Pleroma.Web.PleromaAPI.TwoFactorAuthenticationController do
   end
 
   def disable(%{assigns: %{user: user}} = conn, %{"method" => "mfa"} = params) do
-    with {:ok, user} <- Utils.confirm_current_password(user, params["password"]),
-         {:ok, _user} <- MFA.disable(user) do
+    with {:ok, user} <- confirm_password(user, params["password"]),
+         {:ok, _user} <- MFA.disable(user, params["code"]) do
       json(conn, %{})
     else
       {:error, message} ->
@@ -109,26 +119,30 @@ defmodule Pleroma.Web.PleromaAPI.TwoFactorAuthenticationController do
     json_response(conn, :bad_request, %{error: "undefined mfa method"})
   end
 
-  @doc """
-  Generates backup codes.
-
-  ## Endpoint
-  GET /api/pleroma/accounts/mfa/backup_codes
-
-  ## Response
-  ### Success
-  `{codes: [codes]}`
-
-  ### Error
-  `{error: [error_message]}`
-
-  """
-  def backup_codes(%{assigns: %{user: user}} = conn, _params) do
-    with {:ok, codes} <- MFA.generate_backup_codes(user) do
+  @doc "Regenerates recovery codes after password and current MFA verification."
+  def backup_codes(%{method: "POST", assigns: %{user: user}} = conn, params) do
+    with {:ok, user} <- confirm_password(user, params["password"]),
+         {:ok, codes} <- MFA.generate_backup_codes(user, params["code"]) do
       json(conn, %{codes: codes})
     else
       {:error, message} ->
         json_response(conn, :unprocessable_entity, %{error: message})
     end
   end
+
+  # Confirmation returns the initial recovery codes after TOTP validation.
+  # A read request must never mint or rotate them, even during setup.
+  def backup_codes(%{method: "GET"} = conn, _params) do
+    json_response(conn, :method_not_allowed, %{
+      error:
+        "Recovery codes are returned after TOTP confirmation. Use POST to replace active codes."
+    })
+  end
+
+  defp confirm_password(user, password) when is_binary(password),
+    do: Utils.confirm_current_password(user, password)
+
+  defp confirm_password(user, _password), do: Utils.confirm_current_password(user, "")
 end
+
+# end of two_factor_authentication_controller.ex

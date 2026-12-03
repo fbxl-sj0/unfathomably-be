@@ -111,7 +111,7 @@ EOF
         return 0
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$FE_CONTAINER" \
         "$BE_PROXY_CONTAINER" \
         "$BE_CONTAINER" \
@@ -451,6 +451,9 @@ config :pleroma, :media_proxy, enabled: false
 config :pleroma, Pleroma.Uploaders.Local, uploads: "$uploads"
 config :pleroma, :instance, static_dir: "$static_dir"
 config :pleroma, :http,
+  # Permit the exact Docker Mastodon peer so its actor can be hydrated in this
+  # isolated smoke network; all other private destinations remain blocked.
+  private_address_allowlist: ["$MASTODON_HOST"],
   adapter: [
     insecure: true,
     ssl_options: [
@@ -683,7 +686,7 @@ create_be_token() {
     app="$(http_json POST "$base/api/v1/apps" "" 200 \
         "client_name=mastodon-smoke-$username" \
         "redirect_uris=urn:ietf:wg:oauth:2.0:oob" \
-        "scopes=read write follow push admin")"
+        "scopes=read write follow push")"
 
     local client_id
     local client_secret
@@ -697,7 +700,7 @@ create_be_token() {
         "password=$PASSWORD" \
         "client_id=$client_id" \
         "client_secret=$client_secret" \
-        "scope=read write follow push admin")"
+        "scope=read write follow push")"
 
     json_get "$token" access_token
 }
@@ -724,7 +727,7 @@ prepare_frontend_static() {
             -v "$FE_ROOT:/work" \
             -v "$FE_BUILD_DIR:/out" \
             "$NODE_IMAGE" \
-            bash -lc 'set -euo pipefail; cd /work; corepack enable >/dev/null; yarn install --immutable; yarn build; cp -a dist/. /out/'
+            bash -lc 'set -euo pipefail; cd /work; if ! command -v corepack >/dev/null 2>&1; then npm install --global corepack@0.36.0 >/dev/null; fi; corepack enable >/dev/null; yarn install --immutable; yarn build; cp -a dist/. /out/'
 
         FE_STATIC_ROOT="$FE_BUILD_DIR"
     fi

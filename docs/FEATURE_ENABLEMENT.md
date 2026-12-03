@@ -111,10 +111,23 @@ config :pleroma, Pleroma.ATProto,
   local_pds_enabled: true,
   local_pds_url: "https://pds.example",
   local_handle_domain: "bsky.example",
+  local_managed_email_address: "atproto@example.com",
   local_pds_admin_password_file: "/etc/pleroma/pds-admin-password"
 ```
 
 The password file should be readable only by the backend service account.
+When a PDS rejects a user's stored email domain, `local_managed_email_address`
+provides an operator-owned recovery mailbox. Provisioning adds a stable,
+per-user plus alias to that address so PDS email records remain unique. The
+mailbox domain must accept mail; do not use a synthetic or null-MX domain.
+Managed identities also receive a bounded follower refresh every 30 minutes.
+This imports only their AppView follower pages, never the global firehose. The
+projected local relationships make Bluesky subscribers visible in ordinary
+follower counts and lists without publishing ActivityPub Follow activities.
+Real Bluesky and Nostr follows use internal, non-federated records for normal
+local notifications; a daily bounded repair pass fills notifications missed
+during transient failures without replaying notifications that already exist.
+Successful complete refreshes reconcile unfollows.
 Provisioning does not install, update, back up, or monitor the PDS itself.
 
 ## Nostr

@@ -114,7 +114,7 @@ EOF
         return
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$FRIENDICA_CONTAINER" \
         "$FRIENDICA_DB_CONTAINER" \
         "$BE_PROXY_CONTAINER" \
@@ -254,7 +254,8 @@ friendica_api() {
     local tmp code
     tmp="$(mktemp)"
 
-    local args=(-sS -X "$method" -u "author:$PASSWORD" -o "$tmp" -w "%{http_code}")
+    # A stalled API must not defeat the bounded worker/poll loop.
+    local args=(-sS --connect-timeout 10 --max-time 60 -X "$method" -u "author:$PASSWORD" -o "$tmp" -w "%{http_code}")
     for field in "$@"; do
         args+=(--data-urlencode "$field")
     done
@@ -481,6 +482,7 @@ docker_run_mix() {
         -e MIX_ENV=dev \
         -e MIX_HOME=/tmp/mix \
         -e HEX_HOME=/tmp/hex \
+        -e "UNFATHOMABLY_TEST_PRIVATE_FEDERATION_PEERS=$FRIENDICA_HOST" \
         -v "$BE_ROOT:/work" \
         -v "$BE_SECRET:/work/config/dev.secret.exs:ro" \
         "$IMAGE" \
@@ -545,6 +547,7 @@ start_be() {
         -e MIX_ENV=dev \
         -e MIX_HOME=/tmp/mix \
         -e HEX_HOME=/tmp/hex \
+        -e "UNFATHOMABLY_TEST_PRIVATE_FEDERATION_PEERS=$FRIENDICA_HOST" \
         -v "$BE_ROOT:/work" \
         -v "$BE_SECRET:/work/config/dev.secret.exs:ro" \
         "$IMAGE" \
@@ -580,7 +583,7 @@ create_be_user() {
     local email="$2"
 
     docker_run_mix "${PREFIX}-user-$nickname" \
-        "mix pleroma.user new '$nickname' '$email' --password '$PASSWORD' --assume-yes >/dev/null && mix run -e \"alias Pleroma.{Repo, User}; User.get_by_nickname(\\\"$nickname\\\") |> Ecto.Changeset.change(is_discoverable: true) |> Repo.update!()\" >/dev/null"
+        "mix pleroma.user new '$nickname' '$email' --password '$PASSWORD' --assume-yes && mix run -e \"alias Pleroma.{Repo, User}; User.get_by_nickname(\\\"$nickname\\\") |> Ecto.Changeset.change(is_discoverable: true) |> Repo.update!()\""
 }
 
 create_be_token() {
@@ -591,7 +594,7 @@ create_be_token() {
         http_form POST "$BE_BASE/api/v1/apps" "" 200 \
             "client_name=friendica-smoke-$username" \
             "redirect_uris=urn:ietf:wg:oauth:2.0:oob" \
-            "scopes=read write follow push admin"
+            "scopes=read write follow push"
     )"
     client_id="$(json_get "$app" client_id)"
     client_secret="$(json_get "$app" client_secret)"
@@ -603,7 +606,7 @@ create_be_token() {
             "password=$PASSWORD" \
             "client_id=$client_id" \
             "client_secret=$client_secret" \
-            "scope=read write follow push admin"
+            "scope=read write follow push"
     )"
 
     json_get "$token" access_token
@@ -881,15 +884,34 @@ friendica_context_status_by_text() {
     local result
 
     result="$(friendica_api GET "/api/v1/statuses/$parent_id/context" 200 || true)"
-    JSON_PAYLOAD="$result" TARGET_TEXT="$text" python3 - <<'PY'
+    JSON_PAYLOAD="$result" TARGET_TEXT="$text" TARGET_PARENT_ID="$parent_id" python3 - <<'PY'
 import json
 import os
 
 data = json.loads(os.environ["JSON_PAYLOAD"])
 target = os.environ["TARGET_TEXT"]
+parent_id = os.environ["TARGET_PARENT_ID"]
 
-for status in data.get("descendants", []):
-    if target in (status.get("content") or ""):
+if not isinstance(data, dict) or not target:
+    raise SystemExit(1)
+descendants = data.get("descendants", [])
+if not isinstance(descendants, list):
+    raise SystemExit(1)
+
+for envelope in descendants:
+    if not isinstance(envelope, dict):
+        continue
+    # Friendica may expose the group's boost instead of the bare reply.
+    # Return the nested reply ID so later deletion checks target that reply.
+    status = envelope.get("reblog")
+    if status is None:
+        status = envelope
+    if not isinstance(status, dict):
+        continue
+    if str(status.get("in_reply_to_id")) != parent_id:
+        continue
+    content = status.get("content")
+    if isinstance(content, str) and target in content:
         print(json.dumps(status))
         raise SystemExit(0)
 
@@ -984,6 +1006,95 @@ friendica_status_deleted_matches() {
     return 1
 }
 
+friendica_group_owned_status_matches() {
+    local status_id="$1"
+    local expected_owner="$2"
+    local expected_author="$3"
+    local expected_uri="$4"
+    local result
+
+    [[ "$status_id" =~ ^[0-9]+$ ]] || return 1
+    result="$(docker exec "$FRIENDICA_DB_CONTAINER" \
+        mariadb -N -B -ufriendica -p"$FRIENDICA_DB_PASSWORD" "$FRIENDICA_DB_NAME" \
+        -e "select json_object('uri', identity.uri, 'owner', owner.url,
+                   'author', author.url, 'gravity', item.gravity,
+                   'deleted', item.deleted, 'visible', item.visible)
+              from post item
+              join \`item-uri\` identity on identity.id = item.\`uri-id\`
+              join contact owner on owner.id = item.\`owner-id\`
+              join contact author on author.id = item.\`author-id\`
+             where item.\`uri-id\` = $status_id;")" || return 1
+
+    JSON_PAYLOAD="$result" EXPECTED_OWNER="$expected_owner" \
+        EXPECTED_AUTHOR="$expected_author" EXPECTED_URI="$expected_uri" python3 - <<'PY'
+import json
+import os
+
+raw = os.environ["JSON_PAYLOAD"]
+if len(raw) > 8192:
+    raise SystemExit(1)
+try:
+    row = json.loads(raw)
+except (TypeError, ValueError):
+    raise SystemExit(1)
+
+# Friendica's Delete matches owner, not author. Only recognize the measured
+# group-owned content case; an ordinary author-owned item must still delete.
+matches = (
+    isinstance(row, dict)
+    and row.get("uri") == os.environ["EXPECTED_URI"]
+    and row.get("owner") == os.environ["EXPECTED_OWNER"]
+    and row.get("author") == os.environ["EXPECTED_AUTHOR"]
+    and row.get("owner") != row.get("author")
+    and type(row.get("gravity")) is int
+    and row["gravity"] in (0, 6)
+    and row.get("deleted") == 0
+    and row.get("visible") == 1
+)
+raise SystemExit(0 if matches else 1)
+PY
+}
+
+friendica_completed_delete_delivery() {
+    local expected_uri="$1"
+    local expected_author="$2"
+    local expected_undo_actor="${3:-}"
+    local result
+
+    # A matching owner row alone must not conceal an undelivered Delete. The
+    # local-group reply also requires its standard Undo(Announce) on the wire.
+    result="$(docker exec -i "$BE_DB_CONTAINER" \
+        psql -X -At -v ON_ERROR_STOP=1 -U postgres -d "$BE_DB_NAME" \
+        -v target_uri="$expected_uri" -v author_uri="$expected_author" \
+        -v undo_actor="$expected_undo_actor" -v peer_host="$FRIENDICA_HOST" <<'SQL'
+WITH delivered AS (
+    SELECT (args #>> '{params,json}')::jsonb AS wire
+    FROM oban_jobs
+    WHERE worker = 'Pleroma.Workers.PublisherWorker'
+      AND state = 'completed'
+      AND args->>'op' = 'publish_one'
+      AND args #>> '{params,inbox}' LIKE ('http://' || :'peer_host' || '/%')
+)
+SELECT EXISTS (
+    SELECT 1 FROM delivered
+    WHERE wire->>'type' = 'Delete'
+      AND wire->>'actor' = :'author_uri'
+      AND coalesce(wire #>> '{object,id}', wire->>'object') = :'target_uri'
+) AND (
+    :'undo_actor' = '' OR EXISTS (
+        SELECT 1 FROM delivered
+        WHERE wire->>'type' = 'Undo'
+          AND wire->>'actor' = :'undo_actor'
+          AND wire #>> '{object,type}' = 'Announce'
+          AND coalesce(wire #>> '{object,object,id}', wire #>> '{object,object}') = :'target_uri'
+    )
+);
+SQL
+)" || return 1
+
+    [ "$result" = "t" ]
+}
+
 poll_friendica_status_count() {
     local status_id="$1"
     local expr="$2"
@@ -1062,7 +1173,7 @@ write_be_secret
 write_be_proxy_config
 
 log "Creating Docker network"
-docker rm -f \
+docker rm -f -v \
     "$FRIENDICA_CONTAINER" \
     "$FRIENDICA_DB_CONTAINER" \
     "$BE_PROXY_CONTAINER" \
@@ -1196,14 +1307,25 @@ BE_REPLY="$(
         "in_reply_to_id=$BE_VIEW_OF_FRIENDICA_POST_ID"
 )"
 BE_REPLY_ID="$(json_get "$BE_REPLY" id)"
+BE_REPLY_URI="$(json_get "$BE_REPLY" uri)"
 friendica_worker 8
 FRIENDICA_VIEW_OF_BE_REPLY="$(poll_friendica_context_status_by_text "$FRIENDICA_TO_BE_ID" "$BE_REPLY_TEXT" "Friendica did not receive Unfathomably reply under Friendica post")"
 FRIENDICA_VIEW_OF_BE_REPLY_ID="$(json_get "$FRIENDICA_VIEW_OF_BE_REPLY" id)"
 
 http_form DELETE "$BE_BASE/api/v1/statuses/$BE_REPLY_ID" "$ALICE_TOKEN" 200 >/dev/null
 friendica_worker 8
-poll_friendica_status_deleted "$FRIENDICA_VIEW_OF_BE_REPLY_ID" \
-    "Friendica did not mark the deleted Unfathomably reply as deleted"
+if friendica_status_deleted_matches "$FRIENDICA_VIEW_OF_BE_REPLY_ID"; then
+    FRIENDICA_REPLY_DELETE_SUMMARY="* supported: Unfathomably reply Delete delivery into Friendica"
+elif friendica_group_owned_status_matches \
+        "$FRIENDICA_VIEW_OF_BE_REPLY_ID" "$BE_GROUP_AP_ID" \
+        "http://$BE_HOST/users/alice" "$BE_REPLY_URI" && \
+        friendica_completed_delete_delivery \
+            "$BE_REPLY_URI" "http://$BE_HOST/users/alice" "$BE_GROUP_AP_ID"; then
+    FRIENDICA_REPLY_DELETE_SUMMARY="* not_supported: stock Friendica retains a group-owned remote reply after its author's Delete and the group's Undo Announce are delivered"
+    printf '%s\n' "$FRIENDICA_REPLY_DELETE_SUMMARY"
+else
+    fail "Friendica did not mark the deleted Unfathomably reply as deleted"
+fi
 
 log "Testing Unfathomably post delivery into Friendica"
 BE_TO_FRIENDICA_TEXT="Unfathomably to Friendica forum smoke $(basename "$WORK_DIR")"
@@ -1213,6 +1335,7 @@ BE_TO_FRIENDICA_POST="$(
         "group_id=$BE_REMOTE_FRIENDICA_GROUP_ID"
 )"
 BE_TO_FRIENDICA_POST_ID="$(json_get "$BE_TO_FRIENDICA_POST" id)"
+BE_TO_FRIENDICA_POST_URI="$(json_get "$BE_TO_FRIENDICA_POST" uri)"
 friendica_worker 10
 FRIENDICA_VIEW_OF_BE_POST="$(poll_friendica_status_by_text "$BE_TO_FRIENDICA_TEXT" "Friendica did not receive Unfathomably group post")"
 FRIENDICA_VIEW_OF_BE_POST_ID="$(json_get "$FRIENDICA_VIEW_OF_BE_POST" id)"
@@ -1287,10 +1410,16 @@ friendica_worker 10
 
 if friendica_status_deleted_matches "$FRIENDICA_VIEW_OF_BE_POST_ID"; then
     FRIENDICA_DELETE_SUMMARY="* supported: Unfathomably top-level post Delete delivery into Friendica"
-else
+elif friendica_group_owned_status_matches \
+        "$FRIENDICA_VIEW_OF_BE_POST_ID" "$FRIENDICA_FORUM_AP_ID" \
+        "http://$BE_HOST/users/alice" "$BE_TO_FRIENDICA_POST_URI" && \
+        friendica_completed_delete_delivery \
+            "$BE_TO_FRIENDICA_POST_URI" "http://$BE_HOST/users/alice"; then
     printf '%s\n' \
         "not_supported: stock Friendica stores group-targeted remote posts as forum-owned copies and does not apply the remote author's Delete to that forum copy"
     FRIENDICA_DELETE_SUMMARY="* not_supported: stock Friendica does not delete forum-owned copies of remote group posts when the remote author sends Delete"
+else
+    fail "Friendica did not delete the Unfathomably group post outside its measured owner limitation"
 fi
 
 log "Unfollowing groups"
@@ -1305,7 +1434,8 @@ Friendica bidirectional smoke passed:
 * supported: Friendica top-level group mention delivery into Unfathomably
 * supported: Unfathomably dislike and undislike propagation into Friendica
 $FRIENDICA_DISLIKE_SUMMARY
-* supported: Unfathomably like, unlike, reply, and reply Delete on Friendica content
+* supported: Unfathomably like, unlike, and reply on Friendica content
+$FRIENDICA_REPLY_DELETE_SUMMARY
 * supported: Unfathomably top-level group post delivery into Friendica
 * supported: Friendica reply and reply Delete on Unfathomably content
 $FRIENDICA_FAVOURITE_SUMMARY

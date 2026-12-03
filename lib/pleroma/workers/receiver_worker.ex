@@ -1,20 +1,44 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: receiver_worker.ex
+# Purpose: Apply verified incoming federation activities from the Oban queue.
+# Responsibilities: Classify recoverable delivery failures and bound their retries.
+# This file intentionally does not fetch or validate remote objects itself.
 
 defmodule Pleroma.Workers.ReceiverWorker do
   import Ecto.Query, only: [from: 2]
 
+  require Logger
+
   alias Pleroma.Config
   alias Pleroma.Repo
   alias Pleroma.Web.ActivityPub.BatchedAnnounce
+  alias Pleroma.Web.ActivityPub.InboxRecipient
   alias Pleroma.Web.Federation.Churn
   alias Pleroma.Web.Federator
   alias Pleroma.Workers.SignatureRetryWorker
   alias Pleroma.Workers.WorkerHelper
 
+  # Only structured database failures bypass semantic validation cancellation.
+  # Oban still owns the configured attempt budget and backoff; no local retry
+  # loop or broad "all SQL errors are transient" rule is introduced here.
+  @retryable_database_codes [
+    :serialization_failure,
+    :deadlock_detected,
+    :lock_not_available,
+    :admin_shutdown,
+    :crash_shutdown,
+    :cannot_connect_now,
+    :too_many_connections,
+    :connection_failure
+  ]
+  @infrastructure_wrapper_limit 8
   @transport_retry_limit 3
   @remote_object_retry_limit 3
+  # A just-published same-origin boost can arrive before its object is fetchable.
+  @fresh_announce_grace_seconds 10 * 60
+  @future_publish_skew_seconds 60
   @native_nostr_retry_limit 3
   @queued_create_retry_seconds 5
   @incomplete_job_states ~w(available scheduled executing retryable suspended)
@@ -23,6 +47,7 @@ defmodule Pleroma.Workers.ReceiverWorker do
     :no_object_actor,
     :pinned_statuses_limit_reached
   ]
+  # DNS resolution can recover; keep its existing bounded Oban retry window.
   @retry_limited_transport_errors [
     :closed,
     :connect_timeout,
@@ -32,6 +57,7 @@ defmodule Pleroma.Workers.ReceiverWorker do
     :enetunreach,
     :nxdomain,
     :recv_response_timeout,
+    :unresolvable_address,
     :timeout,
     :unreachable_host
   ]
@@ -41,14 +67,28 @@ defmodule Pleroma.Workers.ReceiverWorker do
     unique: [
       period: :infinity,
       states: [:available, :scheduled, :executing, :retryable, :suspended],
-      keys: [:op, :activity_key]
+      keys: [:op, :activity_key, :inbox_recipient_id, :inbox_recipient_ap_id]
     ]
 
   @impl Oban.Worker
   def perform(%Job{} = job) do
-    if Pleroma.Federation.enabled?(),
-      do: perform_enabled(job),
-      else: {:cancel, :federation_disabled}
+    try do
+      if Pleroma.Federation.enabled?() do
+        with :ok <- InboxRecipient.validate(job.args) do
+          perform_enabled(job)
+        else
+          {:error, reason} -> {:cancel, reason}
+        end
+      else
+        {:cancel, :federation_disabled}
+      end
+    rescue
+      error in Postgrex.Error ->
+        case database_data_error_sqlstate(error) do
+          {:ok, sqlstate} -> cancel_database_data_error(job, sqlstate)
+          :error -> reraise error, __STACKTRACE__
+        end
+    end
   end
 
   defp perform_enabled(%Job{args: %{"op" => "incoming_ap_doc", "params" => params} = args} = job)
@@ -90,9 +130,8 @@ defmodule Pleroma.Workers.ReceiverWorker do
          %{"type" => "Announce", "object" => objects} = params
        )
        when is_list(objects) do
-    with {:ok, activities} <- BatchedAnnounce.expand(params),
-         {:ok, results} <- perform_incoming_batch(activities) do
-      {:ok, results}
+    with {:ok, activities} <- BatchedAnnounce.expand(params) do
+      perform_incoming_batch(activities, job)
     else
       error -> process_errors(error, job)
     end
@@ -106,18 +145,35 @@ defmodule Pleroma.Workers.ReceiverWorker do
     end
   end
 
-  defp perform_incoming_batch(activities) do
+  defp perform_incoming_batch(activities, %Job{} = job) do
     {results, errors} =
       Enum.reduce(activities, {[], []}, fn activity, {results, errors} ->
-        case Federator.perform(:incoming_ap_doc, activity) do
+        result =
+          case Federator.perform(:incoming_ap_doc, activity) do
+            {:ok, _} = result ->
+              result
+
+            error ->
+              # Classify against this expanded item, retaining the addressed
+              # inbox context and the parent's finite retry budget.
+              item_job = %Job{job | args: Map.put(job.args, "params", activity)}
+              process_errors(error, item_job)
+          end
+
+        case result do
           {:ok, result} -> {[result | results], errors}
-          error -> {results, [error | errors]}
+          failure -> {results, [failure | errors]}
         end
       end)
 
     case errors do
-      [] -> {:ok, Enum.reverse(results)}
-      [error | _rest] -> error
+      [] ->
+        {:ok, Enum.reverse(results)}
+
+      [last_error | _rest] ->
+        # A rejected sibling must not cancel an item that still needs retry.
+        # Stable per-item IDs make completed siblings normal duplicate deliveries.
+        Enum.find(errors, &match?({:error, _}, &1)) || last_error
     end
   end
 
@@ -200,14 +256,70 @@ defmodule Pleroma.Workers.ReceiverWorker do
   defp process_errors({:error, {:error, _} = error}, job), do: process_errors(error, job)
 
   defp process_errors(errors, job) do
-    case Churn.mark_deactivated_actor(errors) do
-      {:ok, actor_id} ->
-        {:cancel, {:remote_actor_deactivated, actor_id}}
+    case database_data_error_sqlstate(errors, @infrastructure_wrapper_limit) do
+      {:ok, sqlstate} ->
+        cancel_database_data_error(job, sqlstate)
 
-      :noop ->
-        process_unclassified_errors(errors, job)
+      :error ->
+        if retryable_infrastructure_error?(errors, @infrastructure_wrapper_limit) do
+          case errors do
+            {:error, _} -> errors
+            error -> {:error, error}
+          end
+        else
+          case Churn.mark_deactivated_actor(errors) do
+            {:ok, actor_id} ->
+              {:cancel, {:remote_actor_deactivated, actor_id}}
+
+            :noop ->
+              process_unclassified_errors(errors, job)
+          end
+        end
     end
   end
+
+  defp database_data_error_sqlstate(%Postgrex.Error{postgres: %{code: code}}, _remaining)
+       when is_atom(code) do
+    sqlstate = Postgrex.ErrorCode.name_to_code(code)
+
+    if String.starts_with?(sqlstate, "22"),
+      do: {:ok, sqlstate},
+      else: :error
+  rescue
+    FunctionClauseError -> :error
+  end
+
+  defp database_data_error_sqlstate({stage, reason}, remaining)
+       when remaining > 0 and
+              stage in [:error, :transmogrifier, :validate, :validate_object, :side_effects],
+       do: database_data_error_sqlstate(reason, remaining - 1)
+
+  defp database_data_error_sqlstate(_error, _remaining), do: :error
+
+  defp database_data_error_sqlstate(error),
+    do: database_data_error_sqlstate(error, @infrastructure_wrapper_limit)
+
+  defp cancel_database_data_error(%Job{id: job_id}, sqlstate) do
+    Logger.warning("Cancelling incoming federation job after PostgreSQL data error",
+      sqlstate: sqlstate,
+      job_id: job_id
+    )
+
+    {:cancel, {:terminal_database_data_error, sqlstate}}
+  end
+
+  defp retryable_infrastructure_error?(_error, 0), do: false
+  defp retryable_infrastructure_error?(%DBConnection.ConnectionError{}, _remaining), do: true
+
+  defp retryable_infrastructure_error?(%Postgrex.Error{postgres: %{code: code}}, _remaining)
+       when code in @retryable_database_codes,
+       do: true
+
+  defp retryable_infrastructure_error?({stage, reason}, remaining)
+       when stage in [:error, :transmogrifier, :validate, :validate_object, :side_effects],
+       do: retryable_infrastructure_error?(reason, remaining - 1)
+
+  defp retryable_infrastructure_error?(_error, _remaining), do: false
 
   defp process_unclassified_errors(errors, job) do
     cond do
@@ -226,87 +338,113 @@ defmodule Pleroma.Workers.ReceiverWorker do
       remote_object_retries_exhausted?(errors, job) ->
         {:cancel, {:remote_object_retries_exhausted, errors}}
 
+      fresh_announce_object_miss?(errors, job) ->
+        # The Oban janitor discards terminal HTTP 404 retries. Keep the
+        # recoverable reason until this short Announce grace window expires.
+        {:error, :remote_object_unavailable}
+
       true ->
         classify_processing_error(errors)
     end
   end
 
-  defp classify_processing_error(errors) do
-    case errors do
-      {:error, :not_found} = reason ->
-        {:cancel, reason}
+  defp classify_processing_error({:error, :not_found} = reason) do
+    {:cancel, reason}
+  end
 
-      {:error, reason}
-      when reason in [:invalid_address, :private_network_address, :unresolvable_address] ->
-        {:cancel, reason}
+  defp classify_processing_error({:error, reason})
+       when reason in [:invalid_address, :private_network_address] do
+    {:cancel, reason}
+  end
 
-      {:error, :forbidden} = reason ->
-        {:cancel, reason}
+  defp classify_processing_error({:error, :forbidden} = reason) do
+    {:cancel, reason}
+  end
 
-      {:error, {:user_active, false} = reason} ->
-        {:cancel, reason}
+  defp classify_processing_error({:error, {:user_active, false} = reason}) do
+    {:cancel, reason}
+  end
 
-      {:error, {:validate, {:error, %Ecto.Changeset{} = changeset}}} ->
-        process_validation_changeset(changeset)
+  defp classify_processing_error({:error, {:validate, {:error, %Ecto.Changeset{} = changeset}}}) do
+    process_validation_changeset(changeset)
+  end
 
-      {:error, %Ecto.Changeset{} = changeset} ->
-        process_validation_changeset(changeset)
+  defp classify_processing_error({:error, %Ecto.Changeset{} = changeset}) do
+    process_validation_changeset(changeset)
+  end
 
-      {:error, :origin_containment_failed} ->
-        {:cancel, :origin_containment_failed}
+  defp classify_processing_error({:error, :origin_containment_failed}) do
+    {:cancel, :origin_containment_failed}
+  end
 
-      {:error, :invalid_batched_announce} ->
-        {:cancel, :invalid_batched_announce}
+  defp classify_processing_error({:error, :invalid_batched_announce}) do
+    {:cancel, :invalid_batched_announce}
+  end
 
-      {:error, :already_present} ->
-        {:ok, :already_present}
+  defp classify_processing_error({:error, :already_present}) do
+    {:ok, :already_present}
+  end
 
-      {:error, {:http, status}} when status in [400, 401, 403, 404, 405, 406, 410, 421, 501] ->
-        {:cancel, {:http, status}}
+  defp classify_processing_error({:error, {:http, status}})
+       when status in [400, 401, 403, 404, 405, 406, 410, 421, 501] do
+    {:cancel, {:http, status}}
+  end
 
-      {:error, {:content_type, _} = reason} ->
-        {:cancel, reason}
+  defp classify_processing_error({:error, {:content_type, _} = reason}) do
+    {:cancel, reason}
+  end
 
-      {:error, {:unsupported_activity_type, _} = reason} ->
-        {:cancel, reason}
+  defp classify_processing_error({:error, {:unsupported_activity_type, _} = reason}) do
+    {:cancel, reason}
+  end
 
-      {:error, {:validate_object, reason}} ->
-        {:cancel, reason}
+  defp classify_processing_error({:error, {:validate_object, reason}}) do
+    {:cancel, reason}
+  end
 
-      {:error, {:validate, reason}} ->
-        {:cancel, reason}
+  defp classify_processing_error({:error, {:validate, reason}}) do
+    {:cancel, reason}
+  end
 
-      {:error, {:reject, reason}} ->
-        {:cancel, reason}
+  defp classify_processing_error({:error, {:reject, reason}}) do
+    {:cancel, reason}
+  end
 
-      {:signature, false} ->
-        {:cancel, :invalid_signature}
+  defp classify_processing_error({:signature, false}) do
+    {:cancel, :invalid_signature}
+  end
 
-      {:same_actor, false} ->
-        {:cancel, :actor_signature_mismatch}
+  defp classify_processing_error({:same_actor, false}) do
+    {:cancel, :actor_signature_mismatch}
+  end
 
-      {:error, reason = "Object has been deleted"} ->
-        {:cancel, reason}
+  defp classify_processing_error({:error, reason = "Object has been deleted"}) do
+    {:cancel, reason}
+  end
 
-      {:error, {:side_effects, {:error, side_effect_error}} = reason}
-      when side_effect_error in @terminal_side_effect_errors ->
-        {:cancel, reason}
+  defp classify_processing_error({:error, {:side_effects, {:error, side_effect_error}} = reason})
+       when side_effect_error in @terminal_side_effect_errors do
+    {:cancel, reason}
+  end
 
-      :missing_incoming_ap_doc_params ->
-        {:cancel, :missing_incoming_ap_doc_params}
+  defp classify_processing_error(:missing_incoming_ap_doc_params) do
+    {:cancel, :missing_incoming_ap_doc_params}
+  end
 
-      :error ->
-        {:cancel, :error}
+  defp classify_processing_error(:error) do
+    {:cancel, :error}
+  end
 
-      {:error, :error} ->
-        {:cancel, :error}
+  defp classify_processing_error({:error, :error}) do
+    {:cancel, :error}
+  end
 
-      {:error, _} = e ->
-        e
+  defp classify_processing_error({:error, _} = e) do
+    e
+  end
 
-      e ->
-        {:error, e}
-    end
+  defp classify_processing_error(e) do
+    {:error, e}
   end
 
   defp transport_retries_exhausted?(%Job{attempt: attempt}),
@@ -321,6 +459,49 @@ defmodule Pleroma.Workers.ReceiverWorker do
        do: attempt >= @remote_object_retry_limit
 
   defp remote_object_retries_exhausted?(_, _), do: false
+
+  defp fresh_announce_object_miss?(
+         error,
+         %Job{
+           attempt: attempt,
+           inserted_at: received_at,
+           args: %{
+             "params" => %{
+               "type" => "Announce",
+               "actor" => actor,
+               "object" => object,
+               "published" => published
+             }
+           }
+         }
+       )
+       when error in [{:error, :not_found}, {:error, {:http, 404}}] and
+              is_integer(attempt) and attempt < @remote_object_retry_limit and
+              is_struct(received_at, DateTime) and is_binary(actor) and
+              is_binary(object) and is_binary(published) do
+    with {:ok, published_at, _offset} <- DateTime.from_iso8601(published),
+         true <- same_origin?(actor, object) do
+      age = DateTime.diff(received_at, published_at, :second)
+      age >= -@future_publish_skew_seconds and age <= @fresh_announce_grace_seconds
+    else
+      _ -> false
+    end
+  end
+
+  defp fresh_announce_object_miss?(_, _), do: false
+
+  defp same_origin?(actor, object) do
+    actor_uri = URI.parse(actor)
+    object_uri = URI.parse(object)
+
+    actor_uri.scheme in ["http", "https"] and
+      actor_uri.scheme == object_uri.scheme and
+      is_binary(actor_uri.host) and actor_uri.host != "" and
+      String.downcase(actor_uri.host) == String.downcase(object_uri.host || "") and
+      actor_uri.port == object_uri.port
+  rescue
+    URI.Error -> false
+  end
 
   defp native_nostr_retries_exhausted?(errors, %Job{attempt: attempt}),
     do: attempt >= @native_nostr_retry_limit and native_nostr_retry_error?(errors)
@@ -392,3 +573,5 @@ defmodule Pleroma.Workers.ReceiverWorker do
       )
   end
 end
+
+# end of receiver_worker.ex

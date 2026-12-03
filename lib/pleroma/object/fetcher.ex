@@ -2,6 +2,9 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: fetcher.ex, Unfathomably remote ActivityPub document resolution.
+# Validates fetched document identity and origin before ingestion. HTTP address
+# validation, TLS verification and per-hop signing remain transport concerns.
 defmodule Pleroma.Object.Fetcher do
   defmodule PrefetchedObject do
     @moduledoc false
@@ -13,7 +16,12 @@ defmodule Pleroma.Object.Fetcher do
   end
 
   alias Pleroma.ATProto.BridgyCompat
-  alias Pleroma.HTTP
+  alias Pleroma.Config
+  alias Pleroma.Helpers.UriHelper
+  alias Pleroma.HTTP.ActivityPubDocument
+  alias Pleroma.HTTP.BoundedLookup
+  alias Pleroma.HTTP.DocumentBudget
+  alias Pleroma.HTTP.RemoteDocument, as: HTTP
   alias Pleroma.Instances
   alias Pleroma.Maps
   alias Pleroma.Nostr.MostrCompat
@@ -22,12 +30,14 @@ defmodule Pleroma.Object.Fetcher do
   alias Pleroma.Signature
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.CustomObject
+  alias Pleroma.Web.ActivityPub.IncomingActivity
   alias Pleroma.Web.ActivityPub.InternalFetchActor
   alias Pleroma.Web.ActivityPub.MRF
   alias Pleroma.Web.ActivityPub.ObjectValidator
   alias Pleroma.Web.ActivityPub.Pipeline
+  alias Pleroma.Web.ActivityPub.Relay
   alias Pleroma.Web.ActivityPub.RemoteReplies
-  alias Pleroma.Web.ActivityPub.Transmogrifier
+  alias Pleroma.Web.ActivityPub.Visibility
   alias Pleroma.Web.Federation.Churn
   alias Pleroma.Web.Federator
 
@@ -37,7 +47,13 @@ defmodule Pleroma.Object.Fetcher do
   @activity_types ~w(Accept Add Announce Block Create Delete Dislike EmojiReact Flag Follow Join Leave Like Listen Lock Move Reject Remove Undo Update)
   @collection_types ~w(Collection OrderedCollection CollectionPage OrderedCollectionPage)
   @max_canonical_html_bytes 1_048_576
+  @max_remote_object_bytes 16_777_216
   @max_canonical_url_bytes 2048
+  # A stale public Update reference may require one additional origin read.
+  @stale_update_reference_types ["Article", "Note"]
+  @stale_update_lookup_timeout :timer.seconds(3)
+  # DNS outages must use the short burst-suppression TTL, not the one-hour
+  # refusal cache used for confirmed unsafe destinations and containment.
   @remote_fetch_failure_ttl :timer.seconds(15)
   @deterministic_fetch_failure_ttl :timer.hours(1)
   @deterministic_fetch_failures [
@@ -46,12 +62,15 @@ defmodule Pleroma.Object.Fetcher do
     :object_identifier_mismatch,
     :object_origin_mismatch,
     :prefetched_object_id_mismatch,
+    :document_resolution_limit,
+    :document_resolution_loop,
+    :document_request_limit,
+    :document_body_limit,
     :invalid_address,
     :private_network_address,
-    :unresolvable_address,
     "Object containment failed."
   ]
-  @cachex Pleroma.Config.get([:cachex, :provider], Cachex)
+  @cachex Config.get([:cachex, :provider], Cachex)
   # Existing objects arrive here without their enclosing Update activity.
   # Reconstructing that envelope lets activity-shaped MRF policies apply the
   # same media, visibility, and moderation rules used for inbox delivery.
@@ -70,7 +89,7 @@ defmodule Pleroma.Object.Fetcher do
 
   @spec reinject_object(struct(), map()) :: {:ok, Object.t()} | {:error, any()}
   defp reinject_object(%Object{data: %{}} = object, new_data) do
-    Logger.debug("Reinjecting object #{Pleroma.Helpers.UriHelper.log_safe_url(new_data["id"])}")
+    Logger.debug("Reinjecting object #{UriHelper.log_safe_url(new_data["id"])}")
 
     with {:ok, new_data, _} <-
            ObjectValidator.validate(new_data,
@@ -107,7 +126,7 @@ defmodule Pleroma.Object.Fetcher do
     end
   end
 
-  def refetch_object(%Object{data: %{"id" => id}} = object) do
+  def refetch_object(%Object{data: %{"id" => id} = original_data} = object) do
     case fetch_native_bridge_object(id) do
       {:ok, %Object{} = native_object} ->
         {:ok, native_object}
@@ -115,6 +134,9 @@ defmodule Pleroma.Object.Fetcher do
       result when result in [:miss, :not_applicable] ->
         with {:local, false} <- {:local, Object.local?(object)},
              {:ok, new_data} <- fetch_and_contain_remote_object_from_id(id),
+             {:id, true} <- {:id, new_data["id"] == id},
+             {:actor, true} <-
+               {:actor, object_fetch_actor(new_data) == object_fetch_actor(original_data)},
              {:ok, object} <- reinject_object(object, new_data) do
           {:ok, object}
         else
@@ -141,6 +163,7 @@ defmodule Pleroma.Object.Fetcher do
     :recv_body_timeout,
     :recv_chunk_timeout,
     :recv_response_timeout,
+    :unresolvable_address,
     :timeout
   ]
 
@@ -149,9 +172,16 @@ defmodule Pleroma.Object.Fetcher do
           {:ok, Object.t()} | {fetcher_errors(), any()} | Pipeline.errors()
   def fetch_object_from_id(id, options \\ []) do
     case fetch_native_bridge_object(id) do
-      {:ok, %Object{} = object} -> {:ok, object}
-      result when result in [:miss, :not_applicable] -> cached_fetch_object_from_id(id, options)
-      {:error, reason} -> {:error, reason}
+      {:ok, %Object{} = object} ->
+        {:ok, object}
+
+      result when result in [:miss, :not_applicable] ->
+        id
+        |> cached_fetch_object_from_id(options)
+        |> normalize_remote_rate_limit()
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -165,22 +195,46 @@ defmodule Pleroma.Object.Fetcher do
     if Keyword.has_key?(options, :prefetched_object) do
       do_fetch_object_from_id(id, options)
     else
-      cache_options = Enum.sort_by(options, &elem(&1, 0))
-      cache_key = {:remote_object_fetch, id, cache_options}
-
-      case @cachex.fetch(:object_cache, cache_key, fn _key ->
-             id
-             |> do_fetch_object_from_id(options)
-             |> cache_fetch_result()
-           end) do
-        {status, result} when status in [:ok, :commit, :ignore] -> result
-        _ -> do_fetch_object_from_id(id, options)
-      end
+      fetch_with_failure_cache(id, options)
     end
+  end
+
+  defp fetch_with_failure_cache(id, options) do
+    cache_options = Enum.sort_by(options, &elem(&1, 0))
+    cache_key = {:remote_object_fetch, id, cache_options}
+
+    case fetch_cached_result(cache_key, fn _key -> captured_remote_fetch(id, options) end) do
+      {status, {:remote_fetch_exception, kind, reason, stacktrace}}
+      when status in [:ok, :commit, :ignore] ->
+        :erlang.raise(kind, reason, stacktrace)
+
+      {status, result} when status in [:ok, :commit, :ignore] ->
+        result
+
+      _ ->
+        do_fetch_object_from_id(id, options)
+    end
+  end
+
+  # Cache outages may bypass caching; ingestion failures must not run twice.
+  # Carry exceptions through Courier without caching them, then re-raise outside
+  # cache recovery with the original failure and stacktrace.
+  defp captured_remote_fetch(id, options) do
+    id
+    |> do_fetch_object_from_id(options)
+    |> cache_fetch_result()
   rescue
-    _ -> do_fetch_object_from_id(id, options)
+    error -> {:ignore, {:remote_fetch_exception, :error, error, __STACKTRACE__}}
   catch
-    _, _ -> do_fetch_object_from_id(id, options)
+    kind, reason -> {:ignore, {:remote_fetch_exception, kind, reason, __STACKTRACE__}}
+  end
+
+  defp fetch_cached_result(cache_key, fallback) do
+    @cachex.fetch(:object_cache, cache_key, fallback)
+  rescue
+    _error -> {:error, :remote_fetch_cache_unavailable}
+  catch
+    _kind, _reason -> {:error, :remote_fetch_cache_unavailable}
   end
 
   defp cache_fetch_result({:ok, %Object{}} = result), do: {:ignore, result}
@@ -234,7 +288,7 @@ defmodule Pleroma.Object.Fetcher do
          params <- prepare_activity_params(data),
          {_, :ok} <- {:containment, contain_fetched_data(id, data, params)},
          {_, {:ok, activity}} <-
-           {:transmogrifier, ingest_fetched_data(id, data, params, options)},
+           {:transmogrifier, ingest_fetched_reference(id, data, params, options)},
          {_, _data, %Object{} = object} <-
            {:object, data, Object.normalize(activity, fetch: false)} do
       {:ok, object}
@@ -247,20 +301,23 @@ defmodule Pleroma.Object.Fetcher do
 
       {:transmogrifier, {:error, {:reject, e}}} ->
         Logger.info(
-          "Rejected #{Pleroma.Helpers.UriHelper.log_safe_url(id)} while fetching: #{Pleroma.Helpers.UriHelper.log_safe_text(e)}"
+          "Rejected #{UriHelper.log_safe_url(id)} while fetching: #{UriHelper.log_safe_text(e)}"
         )
 
         {:reject, e}
 
       {:transmogrifier, {:reject, e}} ->
         Logger.info(
-          "Rejected #{Pleroma.Helpers.UriHelper.log_safe_url(id)} while fetching: #{Pleroma.Helpers.UriHelper.log_safe_text(e)}"
+          "Rejected #{UriHelper.log_safe_url(id)} while fetching: #{UriHelper.log_safe_text(e)}"
         )
 
         {:reject, e}
 
       {:transmogrifier, {:error, {:persist, {:error, %Ecto.Changeset{} = changeset}}} = error} ->
         maybe_return_existing_object(id, changeset, {:transmogrifier, error})
+
+      {:transmogrifier, {:canonical_target, %Object{} = target}} ->
+        {:ok, target}
 
       {:transmogrifier, _} = e ->
         {:error, e}
@@ -277,6 +334,22 @@ defmodule Pleroma.Object.Fetcher do
       {:fetch, {:error, {:content_type, _content_type} = error}}
       when resolve_html_canonical? ->
         resolve_html_canonical_object(id, options, error)
+
+      {:fetch, {:error, {:canonical_object_redirect, canonical_id}}} ->
+        if options[:canonical_redirect_resolved] do
+          {:error, :object_origin_mismatch}
+        else
+          fetch_object_from_id(
+            canonical_id,
+            Keyword.put(options, :canonical_redirect_resolved, true)
+          )
+        end
+
+      # Admission from an existing cooldown did not contact the peer.
+      # Preserve the public 429 result at the entry point without treating
+      # this as another upstream response or starting a new object timer.
+      {:fetch, {:error, :cached_remote_rate_limit} = result} ->
+        result
 
       {:fetch, {:error, error}} ->
         log_fetch_error(id, {:error, error})
@@ -305,9 +378,10 @@ defmodule Pleroma.Object.Fetcher do
   defp fetch_object_data(_id, %PrefetchedObject{}),
     do: {:error, :prefetched_object_id_mismatch}
 
-  defp fetch_object_data(id, _prefetched_data) do
-    fetch_and_contain_remote_object_from_id(id)
-  end
+  defp fetch_object_data(id, _prefetched_data) when is_binary(id),
+    do: fetch_remote_object(id, false)
+
+  defp fetch_object_data(id, _prefetched_data), do: fetch_and_contain_remote_object_from_id(id)
 
   defp maybe_return_existing_object(id, changeset, error) do
     with true <- object_unique_ap_id_error?(changeset),
@@ -355,27 +429,80 @@ defmodule Pleroma.Object.Fetcher do
   end
 
   defp ingest_fetched_data(id, data, params, options) do
-    if CustomObject.direct_resource?(data) do
-      meta =
-        options
-        |> Keyword.put(:local, false)
-        |> Keyword.put(:fetched_from, id)
-        |> Keyword.put(:do_not_federate, true)
+    options = Keyword.put(options, :fetched_from, id)
 
-      case Pipeline.common_pipeline(data, meta) do
-        {:ok, %Object{} = object, _meta} -> {:ok, object}
-        {:error, _reason} = error -> error
-        {:reject, _reason} = error -> error
-      end
+    if CustomObject.direct_resource?(data) do
+      IncomingActivity.handle_resource(data, options)
     else
-      BridgyCompat.handle_incoming(params, fn reconciled ->
-        MostrCompat.handle_incoming(
-          reconciled,
-          &Transmogrifier.handle_incoming(&1, Keyword.put(options, :fetched_from, id))
-        )
-      end)
+      # A fetched status has an object ID but no enclosing activity ID. Only
+      # the synthetic Create from this fetch may use a generated local ID.
+      # A remote Create must still supply its own identifier and audience.
+      params =
+        if params["type"] == "Create" and not Map.has_key?(params, "id") and
+             CustomObject.custom_object?(data) do
+          Map.put(params, "id", Pleroma.Web.ActivityPub.Utils.generate_activity_id())
+        else
+          params
+        end
+
+      IncomingActivity.handle(params, options)
     end
   end
+
+  defp ingest_fetched_reference(id, data, params, options) do
+    case ingest_fetched_data(id, data, params, options) do
+      {:error,
+       {:validate,
+        {:error,
+         %Ecto.Changeset{
+           errors: [object: {"Unknown or stale object can't be updated", _}]
+         }}}} = rejected ->
+        case fetch_stale_update_target(id, data, options) do
+          {:ok, %Object{} = target} -> {:canonical_target, target}
+          _ -> rejected
+        end
+
+      result ->
+        result
+    end
+  end
+
+  # The rejected Update is still invalid. Use its target as a reference only
+  # when the wrapper and embedded post are public and share the author's
+  # origin. Read the canonical post from that origin and ingest it normally.
+  defp fetch_stale_update_target(
+         id,
+         %{
+           "id" => id,
+           "type" => "Update",
+           "actor" => actor,
+           "object" => %{"id" => target, "type" => object_type} = embedded
+         } = update,
+         options
+       )
+       when is_binary(actor) and is_binary(target) and target != id and
+              object_type in @stale_update_reference_types do
+    with ^actor <- object_fetch_actor(embedded),
+         true <- Containment.same_origin?(id, target) and Containment.same_origin?(id, actor),
+         true <- Visibility.is_public?(update) and Visibility.is_public?(embedded),
+         {:ok,
+          {:ok,
+           %PrefetchedObject{data: %{"id" => ^target, "type" => ^object_type} = data} = proof}} <-
+           BoundedLookup.run(
+             fn -> fetch_prefetched_remote_object_from_id(target) end,
+             @stale_update_lookup_timeout
+           ),
+         ^actor <- object_fetch_actor(data),
+         true <- Visibility.is_public?(data),
+         {:ok, %Object{data: %{"id" => ^target, "type" => ^object_type} = stored} = post} <-
+           do_fetch_object_from_id(target, Keyword.put(options, :prefetched_object, proof)),
+         ^actor <- object_fetch_actor(stored),
+         true <- Visibility.is_public?(stored) do
+      {:ok, post}
+    end
+  end
+
+  defp fetch_stale_update_target(_id, _update, _options), do: :unavailable
 
   defp object_fetch_actor(%{"actor" => actor}) when is_binary(actor), do: actor
 
@@ -427,32 +554,28 @@ defmodule Pleroma.Object.Fetcher do
 
   defp log_fetch_error(id, {:error, {:http, code}}) when code in [401, 403, 404, 410] do
     Logger.debug(
-      "Remote object #{Pleroma.Helpers.UriHelper.log_safe_url(id)} returned HTTP #{code} while fetching"
+      "Remote object #{UriHelper.log_safe_url(id)} returned HTTP #{code} while fetching"
     )
   end
 
   defp log_fetch_error(id, {:error, error}) when error in @transient_transport_errors do
     Logger.debug(
-      "Transient error while fetching #{Pleroma.Helpers.UriHelper.log_safe_url(id)}: #{Pleroma.Helpers.UriHelper.log_safe_text(error)}"
+      "Transient error while fetching #{UriHelper.log_safe_url(id)}: #{UriHelper.log_safe_text(error)}"
     )
   end
 
   defp log_fetch_error(id, {:error, {:http, code}}) do
     Logger.warning(
-      "Remote object #{Pleroma.Helpers.UriHelper.log_safe_url(id)} returned HTTP #{code} while fetching"
+      "Remote object #{UriHelper.log_safe_url(id)} returned HTTP #{code} while fetching"
     )
   end
 
   defp log_fetch_error(id, {:error, :not_found}) do
-    Logger.info(
-      "Remote object #{Pleroma.Helpers.UriHelper.log_safe_url(id)} was not found while fetching"
-    )
+    Logger.info("Remote object #{UriHelper.log_safe_url(id)} was not found while fetching")
   end
 
   defp log_fetch_error(id, {:error, :forbidden}) do
-    Logger.info(
-      "Remote object #{Pleroma.Helpers.UriHelper.log_safe_url(id)} refused access while fetching"
-    )
+    Logger.info("Remote object #{UriHelper.log_safe_url(id)} refused access while fetching")
   end
 
   defp log_fetch_error(id, e) do
@@ -464,12 +587,12 @@ defmodule Pleroma.Object.Fetcher do
 
       :noop ->
         Logger.warning(
-          "Error while fetching #{Pleroma.Helpers.UriHelper.log_safe_url(id)}: #{Pleroma.Helpers.UriHelper.log_safe_text(e)}"
+          "Error while fetching #{UriHelper.log_safe_url(id)}: #{UriHelper.log_safe_text(e)}"
         )
     end
   end
 
-  defp make_signature(id, date, actor \\ InternalFetchActor.get_actor()) do
+  defp make_signature(id, date, actor) do
     uri = URI.parse(id)
 
     signature =
@@ -491,7 +614,7 @@ defmodule Pleroma.Object.Fetcher do
       end
 
     case query do
-      query when query in [nil, ""] -> path
+      nil -> path
       query -> "#{path}?#{query}"
     end
   end
@@ -504,36 +627,36 @@ defmodule Pleroma.Object.Fetcher do
     end
   end
 
-  defp sign_fetch(headers, id, date) do
-    if Pleroma.Config.get([:activitypub, :sign_object_fetches]) do
-      [make_signature(id, date) | headers]
+  defp sign_fetch(headers, id, date, actor) do
+    if Config.get([:activitypub, :sign_object_fetches]) do
+      [make_signature(id, date, actor) | headers]
     else
       headers
     end
   end
 
   defp signed_fetch_options do
-    options =
-      if Pleroma.Config.get([:activitypub, :sign_object_fetches]) do
-        actor = InternalFetchActor.get_actor()
+    actor =
+      if Config.get([:activitypub, :sign_object_fetches]),
+        do: InternalFetchActor.get_actor(),
+        else: nil
 
-        [
-          follow_redirect: false,
-          force_redirect: false,
-          redirect_middleware:
-            {Pleroma.Tesla.Middleware.FederationRedirect,
-             signer: {__MODULE__, :resign_fetch_request, [actor]}}
-        ]
-      else
-        []
-      end
+    signed_fetch_options(actor)
+  end
 
-    options
-    |> Keyword.put(:pool, :federation)
-    |> Keyword.put(:public_only, true)
+  defp signed_fetch_options(actor, budget \\ nil) do
+    [
+      document_budget: budget,
+      pool: :federation,
+      public_only: true,
+      signer: {__MODULE__, :resign_fetch_request, [actor]},
+      adapter: [max_body: @max_remote_object_bytes]
+    ]
   end
 
   @doc false
+  def resign_fetch_request(%Tesla.Env{} = env, nil), do: {:ok, env}
+
   def resign_fetch_request(%Tesla.Env{} = env, %User{} = actor) do
     date = Signature.signed_date()
 
@@ -553,7 +676,7 @@ defmodule Pleroma.Object.Fetcher do
   end
 
   defp maybe_date_fetch(headers, date) do
-    if Pleroma.Config.get([:activitypub, :sign_object_fetches]) do
+    if Config.get([:activitypub, :sign_object_fetches]) do
       [{"date", date} | headers]
     else
       headers
@@ -566,15 +689,29 @@ defmodule Pleroma.Object.Fetcher do
     do: fetch_and_contain_remote_object_from_id(id)
 
   def fetch_and_contain_remote_object_from_id(id) when is_binary(id) do
-    case fetch_native_bridge_object(id) do
-      {:ok, %Object{data: data}} -> {:ok, data}
-      result when result in [:miss, :not_applicable] -> fetch_activitypub_object(id)
-      {:error, reason} -> {:error, reason}
-    end
+    id
+    |> fetch_remote_object_document()
+    |> normalize_remote_rate_limit()
   end
 
   def fetch_and_contain_remote_object_from_id(_id),
     do: {:error, "id must be a string"}
+
+  @doc false
+  def fetch_remote_object_document(id) when is_binary(id), do: fetch_remote_object(id, false)
+
+  @doc false
+  def fetch_remote_actor_document(id) when is_binary(id), do: fetch_remote_object(id, true)
+
+  def fetch_remote_actor_document(id), do: fetch_and_contain_remote_object_from_id(id)
+
+  defp fetch_remote_object(id, actor?) do
+    case fetch_native_bridge_object(id) do
+      {:ok, %Object{data: data}} -> {:ok, data}
+      result when result in [:miss, :not_applicable] -> fetch_activitypub_object(id, actor?)
+      {:error, reason} -> {:error, reason}
+    end
+  end
 
   @doc """
   Fetches and contains a remote object for one subsequent internal ingestion.
@@ -598,25 +735,25 @@ defmodule Pleroma.Object.Fetcher do
   def prefetched_object_data(%PrefetchedObject{data: %{} = data}), do: {:ok, data}
   def prefetched_object_data(_prefetched_object), do: {:error, :invalid}
 
-  defp fetch_activitypub_object(id) do
+  defp fetch_activitypub_object(id, actor?) do
     if Pleroma.Federation.enabled?() do
-      do_fetch_activitypub_object(id)
+      do_fetch_activitypub_object(id, actor?)
     else
       {:error, :federation_disabled}
     end
   end
 
-  defp do_fetch_activitypub_object(id) do
-    Logger.debug("Fetching object #{Pleroma.Helpers.UriHelper.log_safe_url(id)} via AP")
+  defp do_fetch_activitypub_object(id, actor?) do
+    Logger.debug("Fetching object #{UriHelper.log_safe_url(id)} via AP")
 
     with {:scheme, true} <- {:scheme, String.starts_with?(id, "http")},
          {:mrf, true} <- {:mrf, MRF.id_filter(id)},
          {:dormant, false} <- {:dormant, Instances.dormant?(id)},
-         {:ok, body, final_url} <- get_object(id),
+         {:ok, body, final_url} <- get_object(id, actor?),
          {:ok, data} <- safe_json_decode(body),
          :ok <- contain_final_response_origin(id, final_url, data),
          :ok <- contain_fetched_identifier(id, final_url, data),
-         :ok <- contain_object_origin(id, data) do
+         :ok <- contain_response_object_origin(id, final_url, data) do
       if not Instances.reachable?(id) do
         Instances.set_reachable(id)
       end
@@ -632,6 +769,10 @@ defmodule Pleroma.Object.Fetcher do
       {:mrf, false} ->
         {:error, {:reject, "Filtered by id"}}
 
+      {:error, {:dns_absence, host, :fresh}} when actor? ->
+        maybe_record_transient_fetch_failure(host, :unresolvable_address)
+        {:error, :unresolvable_address}
+
       {:error, e} ->
         maybe_record_transient_fetch_failure(id, e)
         {:error, e}
@@ -641,7 +782,14 @@ defmodule Pleroma.Object.Fetcher do
     end
   end
 
-  def fetch_and_contain_remote_collection_from_id(id) when is_binary(id) do
+  def fetch_and_contain_remote_collection_from_id(id) do
+    id
+    |> fetch_remote_collection_document()
+    |> normalize_remote_rate_limit()
+  end
+
+  @doc false
+  def fetch_remote_collection_document(id) when is_binary(id) do
     cond do
       MostrCompat.legacy_reference?(id) -> {:error, :native_nostr_required}
       BridgyCompat.legacy_reference?(id) -> {:error, :native_atproto_required}
@@ -649,7 +797,7 @@ defmodule Pleroma.Object.Fetcher do
     end
   end
 
-  def fetch_and_contain_remote_collection_from_id(_id),
+  def fetch_remote_collection_document(_id),
     do: {:error, "id must be a string"}
 
   defp fetch_native_bridge_object(id) do
@@ -668,7 +816,7 @@ defmodule Pleroma.Object.Fetcher do
   end
 
   defp do_fetch_activitypub_collection(id) do
-    Logger.debug("Fetching collection #{Pleroma.Helpers.UriHelper.log_safe_url(id)} via AP")
+    Logger.debug("Fetching collection #{UriHelper.log_safe_url(id)} via AP")
 
     with {:scheme, true} <- {:scheme, String.starts_with?(id, "http")},
          {:dormant, false} <- {:dormant, Instances.dormant?(id)},
@@ -754,6 +902,29 @@ defmodule Pleroma.Object.Fetcher do
     end
   end
 
+  # A migrated permalink can redirect across origins while retaining its old
+  # URL in the canonical document. This is a resolution hint, not permission
+  # to ingest that response under the old identity. The high-level fetcher
+  # independently resolves the canonical ID through normal MRF, HTTP, actor,
+  # and object containment checks, with at most one such transition.
+  defp contain_response_object_origin(id, final_url, %{"id" => canonical_id} = data)
+       when is_binary(canonical_id) do
+    case contain_object_origin(id, data) do
+      :ok ->
+        :ok
+
+      error ->
+        if not same_origin?(id, final_url) and same_origin?(final_url, canonical_id) and
+             advertised_identifier?(data["url"], id) do
+          {:error, {:canonical_object_redirect, canonical_id}}
+        else
+          error
+        end
+    end
+  end
+
+  defp contain_response_object_origin(id, _final_url, data), do: contain_object_origin(id, data)
+
   defp contain_collection_origin(id, %{"id" => _} = data) do
     case Containment.contain_origin_from_id(id, data) do
       :ok -> :ok
@@ -791,29 +962,81 @@ defmodule Pleroma.Object.Fetcher do
       effective_port(left_uri) == effective_port(right_uri)
   end
 
+  # A number of long-form publishers canonicalize an apex host to its www
+  # alias while preserving the same scheme and port. This is the only host
+  # alias accepted here; arbitrary sibling-domain redirects remain rejected.
+  defp same_www_alias_origin?(left, right) do
+    left_uri = URI.parse(left)
+    right_uri = URI.parse(right)
+
+    valid_http_origin?(left_uri) and
+      valid_http_origin?(right_uri) and
+      left_uri.scheme == right_uri.scheme and
+      effective_port(left_uri) == effective_port(right_uri) and
+      www_alias_hosts?(normalize_host(left_uri.host), normalize_host(right_uri.host))
+  end
+
+  defp www_alias_hosts?(left, right) do
+    case {String.starts_with?(left, "www."), String.starts_with?(right, "www.")} do
+      {true, false} -> String.trim_leading(left, "www.") == right
+      {false, true} -> left == String.trim_leading(right, "www.")
+      _ -> false
+    end
+  end
+
   defp valid_http_origin?(%URI{scheme: scheme, host: host}) do
     scheme in ["http", "https"] and is_binary(host) and host != ""
   end
 
+  # Legacy actors can retain an HTTP identifier while their server upgrades
+  # the exact resource to HTTPS. This exception changes transport only; the
+  # fetched document must still pass its original identifier/origin checks.
+  defp same_https_upgrade_resource?(request_url, final_url) do
+    with %URI{scheme: "http", host: host, port: 80, userinfo: nil} = requested
+         when is_binary(host) and host != "" <- URI.parse(request_url),
+         %URI{scheme: "https", host: secure_host, port: 443, userinfo: nil}
+         when is_binary(secure_host) and secure_host != "" <- URI.parse(final_url),
+         true <- normalize_host(host) == normalize_host(secure_host) do
+      requested
+      |> Map.put(:scheme, "https")
+      |> Map.put(:port, 443)
+      |> Map.put(:host, secure_host)
+      |> URI.to_string()
+      |> same_resource_url?(final_url)
+    else
+      _ -> false
+    end
+  end
+
   defp contain_final_response_origin(request_url, final_url, data)
        when is_binary(request_url) and is_binary(final_url) and is_map(data) do
-    if same_resource_url?(request_url, final_url) do
+    if allowed_final_resource_transition?(request_url, final_url) do
       :ok
     else
-      case authoritative_response_identifier(data) do
-        identifier when is_binary(identifier) ->
-          if same_origin?(final_url, identifier),
-            do: :ok,
-            else: {:error, :final_response_origin_mismatch}
-
-        _ ->
-          {:error, :final_response_origin_mismatch}
-      end
+      contain_authoritative_response_origin(final_url, data)
     end
   end
 
   defp contain_final_response_origin(_request_url, _final_url, _data),
     do: {:error, :final_response_origin_mismatch}
+
+  defp allowed_final_resource_transition?(request_url, final_url) do
+    same_resource_url?(request_url, final_url) or
+      same_www_alias_origin?(request_url, final_url) or
+      same_https_upgrade_resource?(request_url, final_url)
+  end
+
+  defp contain_authoritative_response_origin(final_url, data) do
+    case authoritative_response_identifier(data) do
+      identifier when is_binary(identifier) ->
+        if same_origin?(final_url, identifier) or same_www_alias_origin?(final_url, identifier),
+          do: :ok,
+          else: {:error, :final_response_origin_mismatch}
+
+      _ ->
+        {:error, :final_response_origin_mismatch}
+    end
+  end
 
   defp authoritative_response_identifier(%{"id" => id}) when is_binary(id), do: id
 
@@ -862,7 +1085,23 @@ defmodule Pleroma.Object.Fetcher do
     |> URI.to_string()
   end
 
-  defp normalize_host(host) when is_binary(host), do: String.downcase(host)
+  # Normalize DNS names before origin comparison. The caller still compares
+  # scheme and effective port; IP literals and invalid IDNA labels retain the
+  # prior case-insensitive literal comparison.
+  defp normalize_host(host) when is_binary(host) do
+    case :idna.encode(String.to_charlist(host)) do
+      encoded when is_list(encoded) ->
+        encoded |> List.to_string() |> String.downcase()
+
+      _ ->
+        String.downcase(host)
+    end
+  rescue
+    _ -> String.downcase(host)
+  catch
+    _kind, _reason -> String.downcase(host)
+  end
+
   defp normalize_host(_host), do: nil
 
   defp effective_port(%URI{port: nil, scheme: scheme}), do: URI.default_port(scheme)
@@ -884,7 +1123,13 @@ defmodule Pleroma.Object.Fetcher do
 
     with {:ok, %{status: status, body: body, headers: response_headers} = response}
          when status in 200..299 and is_binary(body) <-
-           HTTP.get(id, headers, signed_fetch_options()),
+           HTTP.get(
+             id,
+             headers,
+             signed_fetch_options()
+             |> Keyword.put(:federation_policy, true)
+             |> Keyword.put(:adapter, max_body: @max_canonical_html_bytes)
+           ),
          true <- html_response?(response_headers),
          true <- byte_size(body) <= @max_canonical_html_bytes,
          final_url <- response_url(response, id),
@@ -963,44 +1208,20 @@ defmodule Pleroma.Object.Fetcher do
     _ -> false
   end
 
-  defp get_object(id) do
-    accept = Pleroma.Constants.activity_json_accept_header()
-
-    case get_object(id, accept) do
-      {:error, {:content_type, content_type}} = error when is_binary(content_type) ->
-        # Some peers serve their HTML frontend for a multi-format Accept header
-        # but expose the same URL correctly for this single ActivityPub type.
-        # Retry once, without relaxing response validation or redirect safety.
-        if accept != "application/activity+json" and
-             Pleroma.Web.MediaType.match(content_type, [
-               {"text", "html"},
-               {"application", "xhtml+xml"}
-             ]) do
-          get_object(id, "application/activity+json")
-        else
-          error
-        end
-
-      result ->
-        result
-    end
-  end
-
-  defp get_object(id, accept) do
+  defp get_object(id, actor? \\ false) do
     # Prefetches and collection reads bypass the object-ingestion cache, whose
     # key also varies with thread depth. A peer's rate limit must survive those
     # caller differences. Keep only 429 failures here: successful responses and
     # permission failures still require a fresh signed request and containment.
     cache_key =
-      {:remote_object_rate_limit, id,
-       Pleroma.Config.get([:activitypub, :sign_object_fetches], false)}
+      {:remote_object_rate_limit, id, Config.get([:activitypub, :sign_object_fetches], false)}
 
     case cached_object_rate_limit(cache_key) do
-      {:error, {:http, 429}} = result ->
-        result
+      {:error, {:http, 429}} ->
+        {:error, :cached_remote_rate_limit}
 
       _ ->
-        result = request_object(id, accept)
+        result = request_object(id, actor?)
         remember_object_rate_limit(cache_key, result)
         result
     end
@@ -1030,7 +1251,52 @@ defmodule Pleroma.Object.Fetcher do
 
   defp remember_object_rate_limit(_cache_key, _result), do: :ok
 
-  defp request_object(id, accept) do
+  defp normalize_remote_rate_limit({:error, :cached_remote_rate_limit}),
+    do: {:error, {:http, 429}}
+
+  defp normalize_remote_rate_limit(result), do: result
+
+  defp signature_authentication_failure?(response),
+    do: Pleroma.HTTP.SignatureAuthenticationFailure.retryable?(response)
+
+  defp request_object(id, actor?) do
+    actor =
+      if Config.get([:activitypub, :sign_object_fetches]),
+        do: InternalFetchActor.get_actor(),
+        else: nil
+
+    # One owner encloses redirects, alternates, Accept negotiation and the
+    # narrowly permitted relay-signer retry. Discovery is not identity proof;
+    # decoded results still pass the existing containment and MRF pipeline.
+    # ActivityPub requires the profiled JSON-LD type for retrieval. Some peers
+    # only handle a single Accept value, while legacy peers need the broad list
+    # or the single ActivityPub type. Reuse the same budget for each form.
+    options = [
+      timeout: document_timeout_ms(),
+      fallback_accepts: [
+        Pleroma.Constants.activity_json_accept_header(),
+        "application/activity+json"
+      ]
+    ]
+
+    ActivityPubDocument.load(
+      id,
+      Pleroma.Constants.activity_json_canonical_mime_type(),
+      fn url, negotiated_accept, budget ->
+        request_document(url, negotiated_accept, actor, true, budget, actor?)
+      end,
+      options
+    )
+  end
+
+  defp document_timeout_ms do
+    case Config.get([:http, :document_timeout], 30_000) do
+      timeout when is_integer(timeout) and timeout in 1..30_000 -> timeout
+      _ -> 30_000
+    end
+  end
+
+  defp request_document(id, accept, actor, relay_retry?, budget, actor?) do
     date = Pleroma.Signature.signed_date()
 
     headers =
@@ -1038,35 +1304,30 @@ defmodule Pleroma.Object.Fetcher do
         {"accept", accept}
       ]
       |> maybe_date_fetch(date)
-      |> sign_fetch(id, date)
+      |> sign_fetch(id, date, actor)
 
-    case HTTP.get(id, headers, signed_fetch_options()) do
-      {:ok, %{body: body, status: code, headers: headers} = response} when code in 200..299 ->
-        case List.keyfind(headers, "content-type", 0) do
-          {_, content_type} ->
-            case Pleroma.Web.MediaType.match(content_type, [
-                   {"application", "activity+json"},
-                   {"application", "ld+json"},
-                   {"application", "json"}
-                 ]) do
-              {"application", _subtype, _params} ->
-                # Generic JSON and JSON-LD remain acceptable because decoded
-                # documents still pass containment, validation, and MRF.
-                {:ok, body, response_url(response, id)}
+    options =
+      signed_fetch_options(actor, budget)
+      |> Keyword.put(:federation_policy, true)
+      |> Keyword.put(:classify_cached_dns, actor?)
 
-              nil ->
-                {:error, {:content_type, content_type}}
-            end
+    case HTTP.get(id, headers, options) do
+      {:ok, %{status: code} = response} when code in 200..299 or code == 406 ->
+        {:ok, response}
 
-          _ ->
-            {:error, {:content_type, nil}}
-        end
+      {:ok, %{status: 401} = response} when relay_retry? and not is_nil(actor) ->
+        maybe_retry_document_as_relay(response, id, accept, budget, actor?)
 
       {:ok, %{status: code}} when code in [401, 403] ->
         {:error, :forbidden}
 
       {:ok, %{status: code}} when code in [404, 410] ->
         {:error, :not_found}
+
+      {:ok, %{status: 429} = response} ->
+        if Pleroma.Tesla.Middleware.RemoteCooldown.cached_response?(response),
+          do: {:error, :cached_remote_rate_limit},
+          else: {:error, {:http, 429}}
 
       {:ok, %{status: code}} ->
         {:error, {:http, code}}
@@ -1079,9 +1340,36 @@ defmodule Pleroma.Object.Fetcher do
     end
   end
 
+  # Some peers reject the internal service actor but accept the relay. A retry
+  # requires a stated signature failure and retains the original document budget.
+  defp maybe_retry_document_as_relay(response, id, accept, budget, actor?) do
+    if signature_authentication_failure?(response) do
+      retry_document_as_relay(Relay.get_actor(), id, accept, budget, actor?)
+    else
+      {:error, :forbidden}
+    end
+  end
+
+  defp retry_document_as_relay(%User{} = relay, id, accept, budget, actor?) do
+    request_document(DocumentBudget.current_url(budget, id), accept, relay, false, budget, actor?)
+  end
+
+  defp retry_document_as_relay(_relay, _id, _accept, _budget, _actor?), do: {:error, :forbidden}
+
   defp response_url(%{url: url}, _request_url) when is_binary(url) and url != "", do: url
   defp response_url(_response, request_url), do: request_url
 
   defp safe_json_decode(nil), do: {:ok, nil}
-  defp safe_json_decode(json), do: Jason.decode(json)
+
+  defp safe_json_decode(json) do
+    with {:ok, data} <- Jason.decode(json),
+         true <- Pleroma.Web.ActivityPub.JSONSafety.storable?(data) do
+      {:ok, data}
+    else
+      false -> {:error, :invalid_json_value}
+      error -> error
+    end
+  end
 end
+
+# End of fetcher.ex.

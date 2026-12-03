@@ -1,0 +1,2 @@
+platform,repository,branch,commit_sha,parent_sha,subject,commit_date,ref_source,patch_source
+microblog.pub,~tsileo/microblog.pub,v2,9c8693ea555d6363c8e56798df640489fa6b4f44,febd8c3d260ffafdb77d7584ce42b4092181ed94,Quick hotfix for retries,2023-07-14T15:50:26Z,https://git.sr.ht/~tsileo/microblog.pub/info/refs?service=git-upload-pack,https://github.com/tsileo/microblog.pub/commit/9c8693ea555d6363c8e56798df640489fa6b4f44

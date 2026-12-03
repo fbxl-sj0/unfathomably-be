@@ -702,8 +702,8 @@ defmodule Pleroma.Web.TwitterAPI.UtilControllerTest do
           "target_account" => target_nick
         })
 
-      assert json_response_and_validate_schema(conn, 200) == %{
-               "error" => "Target account must have the origin in `alsoKnownAs`"
+      assert json_response_and_validate_schema(conn, 422) == %{
+               "error" => "The target account must list this account as an alias."
              }
     end
 
@@ -796,8 +796,8 @@ defmodule Pleroma.Web.TwitterAPI.UtilControllerTest do
           "target_account" => target_nick
         })
 
-      assert json_response_and_validate_schema(conn, 200) == %{
-               "error" => "Target account must have the origin in `alsoKnownAs`"
+      assert json_response_and_validate_schema(conn, 422) == %{
+               "error" => "The target account must list this account as an alias."
              }
     end
 
@@ -923,6 +923,39 @@ defmodule Pleroma.Web.TwitterAPI.UtilControllerTest do
       assert json_response_and_validate_schema(conn, 200) == %{"status" => "success"}
     end
 
+    test "rejects migrating an account to itself", %{conn: conn, user: user} do
+      conn =
+        conn
+        |> put_req_header("content-type", "multipart/form-data")
+        |> post("/api/pleroma/move_account", %{
+          password: "test",
+          target_account: User.full_nickname(user)
+        })
+
+      assert json_response_and_validate_schema(conn, 422) == %{
+               "error" => "The source and target accounts must be different."
+             }
+    end
+
+    test "explains when the target does not list the source as an alias", %{
+      conn: conn,
+      user: _user
+    } do
+      target_user = insert(:user, also_known_as: [])
+
+      conn =
+        conn
+        |> put_req_header("content-type", "multipart/form-data")
+        |> post("/api/pleroma/move_account", %{
+          password: "test",
+          target_account: User.full_nickname(target_user)
+        })
+
+      assert json_response_and_validate_schema(conn, 422) == %{
+               "error" => "The target account must list this account as an alias."
+             }
+    end
+
     test "restarts the latest migration without resetting its cooldown", %{
       conn: conn,
       user: user
@@ -942,6 +975,21 @@ defmodule Pleroma.Web.TwitterAPI.UtilControllerTest do
 
       assert response == %{"status" => "success", "moved_to" => target_user.ap_id}
       assert User.get_by_id(user.id).last_move_at == last_move_at
+    end
+
+    test "refuses remote account reauthentication before restarting a migration", %{
+      conn: conn,
+      user: user
+    } do
+      Repo.update!(Ecto.Changeset.change(user, local: false))
+
+      response =
+        conn
+        |> put_req_header("content-type", "multipart/form-data")
+        |> post("/api/pleroma/move_account/restart", %{password: "test"})
+        |> json_response_and_validate_schema(403)
+
+      assert response == %{"error" => "Invalid password."}
     end
   end
 

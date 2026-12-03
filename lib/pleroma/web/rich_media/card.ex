@@ -1,3 +1,9 @@
+# Unfathomably rich-media storage
+# File: card.ex
+# Purpose: Persist URL-keyed previews and serve cached cards.
+# Responsibilities: Validated changesets, card lookups and backfill scheduling.
+# Does not fetch metadata or publish stream updates itself.
+
 defmodule Pleroma.Web.RichMedia.Card do
   use Ecto.Schema
   import Ecto.Changeset
@@ -7,10 +13,11 @@ defmodule Pleroma.Web.RichMedia.Card do
   alias Pleroma.HTML
   alias Pleroma.Object
   alias Pleroma.Repo
+  alias Pleroma.Web.RichMedia.CardFields
   alias Pleroma.Web.RichMedia.Parser
   alias Pleroma.Workers.RichMediaWorker
 
-  @cachex Pleroma.Config.get([:cachex, :provider], Cachex)
+  defp cache_provider, do: Pleroma.Config.get([:cachex, :provider], Cachex)
   @config_impl Application.compile_env(:pleroma, [__MODULE__, :config_impl], Pleroma.Config)
 
   @type t :: %Pleroma.Web.RichMedia.Card{}
@@ -26,95 +33,115 @@ defmodule Pleroma.Web.RichMedia.Card do
   def changeset(card, attrs) do
     card
     |> cast(attrs, [:url_hash, :fields])
+    |> normalize_fields()
     |> validate_required([:url_hash, :fields])
     |> unique_constraint(:url_hash)
   end
 
-  @spec create(String.t(), map()) :: {:ok, t()}
-  def create(url, fields) do
-    url_hash = url_to_hash(url)
+  @spec create(String.t(), map()) :: {:ok, t()} | {:error, :invalid_metadata | Ecto.Changeset.t()}
+  def create(url, fields) when is_map(fields) do
+    with true <- CardFields.valid_url?(url),
+         %Ecto.Changeset{valid?: true} = changeset <-
+           changeset(%__MODULE__{}, %{
+             url_hash: url_to_hash(url),
+             fields: Map.put_new(fields, "url", url)
+           }) do
+      Repo.insert(changeset, on_conflict: {:replace, [:fields]}, conflict_target: :url_hash)
+    else
+      _ -> {:error, :invalid_metadata}
+    end
+  end
 
-    fields = Map.put_new(fields, "url", url)
+  def create(_url, _fields), do: {:error, :invalid_metadata}
 
-    %Pleroma.Web.RichMedia.Card{}
-    |> changeset(%{url_hash: url_hash, fields: fields})
-    |> Repo.insert(on_conflict: {:replace, [:fields]}, conflict_target: :url_hash)
+  defp normalize_fields(changeset) do
+    with {:ok, fields} <- fetch_change(changeset, :fields),
+         {:ok, fields} <- CardFields.normalize(fields) do
+      put_change(changeset, :fields, fields)
+    else
+      :error -> changeset
+      {:error, :invalid_metadata} -> add_error(changeset, :fields, "has invalid preview metadata")
+    end
   end
 
   @spec delete(String.t()) :: {:ok, Ecto.Schema.t()} | {:error, Ecto.Changeset.t()} | :ok
   def delete(url) do
-    url_hash = url_to_hash(url)
-    @cachex.del(:rich_media_cache, url_hash)
+    if CardFields.valid_url?(url) do
+      url_hash = url_to_hash(url)
+      cache_provider().del(:rich_media_cache, url_hash)
 
-    case get_by_url(url) do
-      %Pleroma.Web.RichMedia.Card{} = card -> Repo.delete(card)
-      nil -> :ok
+      case get_by_url(url) do
+        %__MODULE__{} = card -> Repo.delete(card)
+        _ -> :ok
+      end
+    else
+      :ok
     end
   end
 
   @spec get_by_url(String.t() | nil) :: t() | nil | :error
   def get_by_url(url) when is_binary(url) do
-    host = Pleroma.Instances.host(url)
-
-    with true <- @config_impl.get([:rich_media, :enabled]),
-         true <- is_binary(host),
+    with true <- CardFields.valid_url?(url),
+         true <- @config_impl.get([:rich_media, :enabled]),
+         host when is_binary(host) <- Pleroma.Instances.host(url),
          true <- host not in @config_impl.get([:rich_media, :ignore_hosts], []) do
-      url_hash = url_to_hash(url)
-
-      case @cachex.get(:rich_media_cache, url_hash) do
-        {:ok, %Pleroma.Web.RichMedia.Card{} = card} ->
-          card
-
-        {:ok, :error} ->
-          :error
-
-        _ ->
-          __MODULE__
-          |> where(url_hash: ^url_hash)
-          |> Repo.one()
-          |> tap(fn
-            %Pleroma.Web.RichMedia.Card{} = card -> @cachex.put(:rich_media_cache, url_hash, card)
-            _ -> :ok
-          end)
-      end
+      url |> url_to_hash() |> cached_card()
     else
       _ -> :error
     end
   end
 
   def get_by_url(nil), do: nil
+  def get_by_url(_url), do: :error
+
+  defp cached_card(url_hash) do
+    case cache_provider().get(:rich_media_cache, url_hash) do
+      {:ok, %__MODULE__{} = card} -> card
+      {:ok, :error} -> :error
+      _ -> stored_card(url_hash)
+    end
+  end
+
+  defp stored_card(url_hash) do
+    __MODULE__
+    |> where(url_hash: ^url_hash)
+    |> Repo.one()
+    |> cache_stored_card(url_hash)
+  end
+
+  defp cache_stored_card(%__MODULE__{} = card, url_hash) do
+    cache_provider().put(:rich_media_cache, url_hash, card)
+    card
+  end
+
+  defp cache_stored_card(card, _url_hash), do: card
 
   @spec get_or_backfill_by_url(String.t(), keyword()) :: t() | nil
   def get_or_backfill_by_url(url, opts \\ []) do
-    host = Pleroma.Instances.host(url)
-
-    with true <- @config_impl.get([:rich_media, :enabled]),
-         true <- is_binary(host),
+    # Validate decoded input before URI parsing or an Oban JSONB argument write.
+    with true <- CardFields.valid_url?(url),
+         true <- @config_impl.get([:rich_media, :enabled]),
+         host when is_binary(host) <- Pleroma.Instances.host(url),
          true <- host not in @config_impl.get([:rich_media, :ignore_hosts], []) do
-      case get_by_url(url) do
-        %Pleroma.Web.RichMedia.Card{} = card ->
-          card
-
-        nil ->
-          activity_id = Keyword.get(opts, :activity_id, nil)
-          opts = Keyword.get(opts, :opts, %{})
-          stream = Map.get(opts, :stream, true)
-
-          args = %{"op" => "backfill", "url" => url}
-          args = if activity_id, do: Map.put(args, "activity_id", activity_id), else: args
-          args = if stream == false, do: Map.put(args, "stream", false), else: args
-
-          RichMediaWorker.new(args)
-          |> Oban.insert()
-
-          nil
-
-        :error ->
-          nil
-      end
+      maybe_backfill_card(get_by_url(url), url, opts)
     else
       _ -> nil
     end
+  end
+
+  defp maybe_backfill_card(%__MODULE__{} = card, _url, _opts), do: card
+  defp maybe_backfill_card(:error, _url, _opts), do: nil
+
+  defp maybe_backfill_card(nil, url, opts) do
+    activity_id = Keyword.get(opts, :activity_id, nil)
+    stream = opts |> Keyword.get(:opts, %{}) |> Map.get(:stream, true)
+
+    args = %{"op" => "backfill", "url" => url}
+    args = if activity_id, do: Map.put(args, "activity_id", activity_id), else: args
+    args = if stream == false, do: Map.put(args, "stream", false), else: args
+
+    args |> RichMediaWorker.new() |> Oban.insert()
+    nil
   end
 
   @spec get_by_object(Object.t()) :: t() | nil | :error
@@ -135,20 +162,7 @@ defmodule Pleroma.Web.RichMedia.Card do
          false <- sensitive?(object),
          true <- preview_candidate?(object),
          url when not is_nil(url) <- HTML.extract_first_external_url_from_object(object) do
-      case get_by_url(url) do
-        # Cache hit
-        %Pleroma.Web.RichMedia.Card{} = card ->
-          card
-
-        # Cache miss, but fetch for rendering the Draft
-        _ ->
-          with {:ok, fields} <- Parser.parse(url),
-               {:ok, card} <- create(url, fields) do
-            card
-          else
-            _ -> nil
-          end
-      end
+      draft_card(get_by_url(url), url)
     else
       _ ->
         nil
@@ -176,15 +190,29 @@ defmodule Pleroma.Web.RichMedia.Card do
     end
   end
 
+  defp draft_card(%__MODULE__{} = card, _url), do: card
+
+  defp draft_card(_cached, url) do
+    # Draft rendering may fetch synchronously; ordinary status rendering only
+    # schedules a backfill. Keep this existing boundary explicit.
+    with {:ok, fields} <- Parser.parse(url),
+         {:ok, card} <- create(url, fields) do
+      card
+    else
+      _ -> nil
+    end
+  end
+
   @spec url_to_hash(String.t()) :: String.t()
   def url_to_hash(url) do
-    :crypto.hash(:sha256, url) |> Base.encode16(case: :lower)
+    digest = :crypto.hash(:sha256, url)
+    Base.encode16(digest, case: :lower)
   end
 
   defp get_cached_url(object, activity_id) do
     key = "URL|#{activity_id}"
 
-    @cachex.fetch!(:scrubber_cache, key, fn _ ->
+    cache_provider().fetch!(:scrubber_cache, key, fn _ ->
       url = HTML.extract_first_external_url_from_object(object)
       Activity.HTML.add_cache_key_for(activity_id, key)
 
@@ -228,3 +256,5 @@ defmodule Pleroma.Web.RichMedia.Card do
   defp nsfw_tag?(tag) when is_binary(tag), do: String.downcase(tag) == "nsfw"
   defp nsfw_tag?(_), do: false
 end
+
+# end of card.ex

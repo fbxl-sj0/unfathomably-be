@@ -1,0 +1,84 @@
+{
+  "schema": 1,
+  "scope": "pure_modules",
+  "sources": [
+    "lib/pleroma/pagination.ex"
+  ],
+  "tests": [
+    "test/qualification/pagination_query_test.exs"
+  ],
+  "cases": [
+    {
+      "file": "test/qualification/pagination_query_test.exs",
+      "id": "test/qualification/pagination_query_test.exs:an existing max cursor is excluded from the generated predicate"
+    },
+    {
+      "file": "test/qualification/pagination_query_test.exs",
+      "id": "test/qualification/pagination_query_test.exs:a missing max cursor does not skip the next existing row"
+    },
+    {
+      "file": "test/qualification/pagination_query_test.exs",
+      "id": "test/qualification/pagination_query_test.exs:string max cursors retain exclusive ordering"
+    },
+    {
+      "file": "test/qualification/pagination_query_test.exs",
+      "id": "test/qualification/pagination_query_test.exs:min cursors generate an exclusive lower bound"
+    },
+    {
+      "file": "test/qualification/pagination_query_test.exs",
+      "id": "test/qualification/pagination_query_test.exs:since cursors generate an exclusive lower bound"
+    },
+    {
+      "file": "test/qualification/pagination_query_test.exs",
+      "id": "test/qualification/pagination_query_test.exs:combined cursors preserve all three bounds"
+    },
+    {
+      "file": "test/qualification/pagination_query_test.exs",
+      "id": "test/qualification/pagination_query_test.exs:named bindings apply the cursor to the requested joined table"
+    },
+    {
+      "file": "test/qualification/pagination_query_test.exs",
+      "id": "test/qualification/pagination_query_test.exs:an absent named binding retains the root table fallback"
+    },
+    {
+      "file": "test/qualification/pagination_query_test.exs",
+      "id": "test/qualification/pagination_query_test.exs:keyset pagination never adds an offset for a missing cursor"
+    },
+    {
+      "file": "test/qualification/pagination_query_test.exs",
+      "id": "test/qualification/pagination_query_test.exs:offset pagination retains its explicitly requested offset"
+    },
+    {
+      "file": "test/qualification/pagination_query_test.exs",
+      "id": "test/qualification/pagination_query_test.exs:an omitted limit retains the default page size"
+    },
+    {
+      "file": "test/qualification/pagination_query_test.exs",
+      "id": "test/qualification/pagination_query_test.exs:a large limit is clamped to the supported maximum"
+    },
+    {
+      "file": "test/qualification/pagination_query_test.exs",
+      "id": "test/qualification/pagination_query_test.exs:invalid direct limits fall back before query execution"
+    },
+    {
+      "file": "test/qualification/pagination_query_test.exs",
+      "id": "test/qualification/pagination_query_test.exs:API string limits are cast and clamped"
+    },
+    {
+      "file": "test/qualification/pagination_query_test.exs",
+      "id": "test/qualification/pagination_query_test.exs:malformed API limits retain the default"
+    },
+    {
+      "file": "test/qualification/pagination_query_test.exs",
+      "id": "test/qualification/pagination_query_test.exs:max cursor ordering remains descending"
+    },
+    {
+      "file": "test/qualification/pagination_query_test.exs",
+      "id": "test/qualification/pagination_query_test.exs:skip extra order preserves the caller's existing ordering"
+    },
+    {
+      "file": "test/qualification/pagination_query_test.exs",
+      "id": "test/qualification/pagination_query_test.exs:skip order does not add a hidden ordering clause"
+    }
+  ]
+}

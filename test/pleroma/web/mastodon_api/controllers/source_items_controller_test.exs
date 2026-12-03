@@ -167,23 +167,28 @@ defmodule Pleroma.Web.MastodonAPI.SourceItemsControllerTest do
           name: "ZeroHedge News"
         )
 
+      {:ok, feed_body} = Agent.start_link(fn -> rss_feed(feed_url, item_url) end)
+
       Tesla.Mock.mock(fn
         %{method: :get, url: ^feed_url} ->
           %Tesla.Env{
             status: 200,
-            body: rss_feed(feed_url, item_url)
+            body: Agent.get(feed_body, & &1)
           }
       end)
 
+      assert {:ok, %{items: [_item]}} =
+               Pleroma.Web.FederatedTarget.ingest_rss_source_items(source, 20)
+
       assert %{
-               "total_items" => 1,
+               "total_items" => nil,
                "next" => nil,
                "items" => [
                  %{
                    "id" => ^item_id,
                    "type" => "Article",
                    "title" => "First post",
-                   "summary" => "A feed entry.",
+                   "summary" => item_summary,
                    "url" => ^item_url,
                    "published" => "2026-06-24T12:00:00Z",
                    "platform" => "rss",
@@ -212,9 +217,35 @@ defmodule Pleroma.Web.MastodonAPI.SourceItemsControllerTest do
                |> json_response(200)
 
       assert is_binary(status_id)
+      assert item_summary =~ "A feed entry."
       assert status_content =~ "A feed entry."
       assert status_content =~ item_url
+      assert String.length(status_content) < 2_000
+      refute status_content =~ "END-OF-FULL-FEED-BODY"
+      assert length(Regex.scan(~r/First post/, status_content)) == 1
       assert Map.has_key?(item, "status")
+
+      Agent.update(feed_body, &String.replace(&1, "A feed entry.", "Updated feed entry."))
+
+      assert {:ok, %{items: [_item]}} =
+               Pleroma.Web.FederatedTarget.ingest_rss_source_items(source, 20)
+
+      assert %{
+               "items" => [
+                 %{
+                   "status" => %{
+                     "content" => refreshed_status_content
+                   }
+                 }
+               ]
+             } =
+               conn
+               |> get("/api/v1/sources/#{source.id}/items")
+               |> json_response(200)
+
+      assert refreshed_status_content =~ "Updated feed entry."
+      refute refreshed_status_content =~ ">A feed entry.<"
+      assert length(Regex.scan(~r/First post/, refreshed_status_content)) == 1
     end
 
     test "returns 404 when the source does not exist", %{conn: conn} do
@@ -445,7 +476,7 @@ defmodule Pleroma.Web.MastodonAPI.SourceItemsControllerTest do
                |> get("/api/v1/sources/#{source.id}/items")
                |> json_response(502)
 
-      refute Instances.reachable?("broken.example.org")
+      assert Instances.reachable?("broken.example.org")
     end
 
     test "caps remote source preview titles and summaries", %{conn: conn} do
@@ -657,6 +688,8 @@ defmodule Pleroma.Web.MastodonAPI.SourceItemsControllerTest do
   end
 
   defp rss_feed(feed_url, item_url) do
+    long_body = String.duplicate("Additional feed detail. ", 200)
+
     """
     <?xml version="1.0" encoding="utf-8"?>
     <rss version="2.0">
@@ -668,7 +701,7 @@ defmodule Pleroma.Web.MastodonAPI.SourceItemsControllerTest do
           <title>First post</title>
           <link>#{item_url}</link>
           <guid>#{feed_url}#item-1</guid>
-          <description>&lt;p&gt;A feed entry.&lt;/p&gt;</description>
+          <description>&lt;span&gt;First post&lt;/span&gt;&lt;p&gt;A feed entry. #{long_body} END-OF-FULL-FEED-BODY&lt;/p&gt;</description>
           <pubDate>Wed, 24 Jun 2026 12:00:00 GMT</pubDate>
         </item>
       </channel>

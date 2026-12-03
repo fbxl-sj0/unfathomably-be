@@ -43,4 +43,36 @@ defmodule Pleroma.Web.MastodonAPI.ConversationViewTest do
 
     assert conversation.last_status.pleroma.direct_conversation_id == participation.id
   end
+
+  test "keeps a direct-message reply in the same conversation and returns it as the latest status" do
+    user = insert(:user)
+    other_user = insert(:user)
+
+    {:ok, first_activity} =
+      CommonAPI.post(user, %{
+        status: "first message @#{other_user.nickname}",
+        visibility: "direct"
+      })
+
+    [first_participation] = Participation.for_user_with_last_activity_id(user)
+
+    {:ok, reply_activity} =
+      CommonAPI.post(other_user, %{
+        status: "reply @#{user.nickname}",
+        visibility: "direct",
+        in_reply_to_id: first_activity.id
+      })
+
+    [participation] = Participation.for_user_with_last_activity_id(user)
+
+    conversation =
+      ConversationView.render("participation.json", %{participation: participation, for: user})
+
+    assert participation.id == first_participation.id
+    assert conversation.id == participation.id |> to_string()
+    assert conversation.last_status.id == reply_activity.id
+    assert conversation.last_status.account.id == other_user.id
+    assert [account] = conversation.accounts
+    assert account.id == other_user.id
+  end
 end

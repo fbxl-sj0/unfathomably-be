@@ -2,6 +2,10 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: activity_builder.ex
+# Purpose: Build valid private test activities with independent protocol IDs.
+# Does not import remote data or replace production ActivityPub validation.
+
 defmodule Pleroma.Builders.ActivityBuilder do
   alias Pleroma.Web.ActivityPub.ActivityPub
 
@@ -46,12 +50,11 @@ defmodule Pleroma.Builders.ActivityBuilder do
   def public_and_non_public do
     user = Pleroma.Factory.insert(:user)
 
-    public = build(%{"id" => 1}, %{user: user})
+    public = build(%{}, %{user: user})
 
     non_public =
       build(
         %{
-          "id" => 2,
           "to" => [user.follower_address],
           "object" => %{
             "type" => "Note",
@@ -72,3 +75,5 @@ defmodule Pleroma.Builders.ActivityBuilder do
     }
   end
 end
+
+# end of activity_builder.ex

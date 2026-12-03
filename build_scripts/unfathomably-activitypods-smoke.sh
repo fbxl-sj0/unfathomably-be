@@ -29,6 +29,9 @@
 
 set -euo pipefail
 
+# Stock Pod provisioning can outlast nginx's one-minute default during a cold smoke run.
+export GTS_PROXY_READ_TIMEOUT="${GTS_PROXY_READ_TIMEOUT:-180s}"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FAMILY_HARNESS="$SCRIPT_DIR/unfathomably-gotosocial-smoke.sh"
 NATIVE_BROWSER_HELPER="$SCRIPT_DIR/unfathomably-native-workflow-browser.sh"
@@ -90,11 +93,29 @@ cleanup_activitypods_smoke() {
     local incoming_status="$?"
     local status="${1:-$incoming_status}"
 
+    if [ "$status" -ne 0 ]; then
+        local container
+
+        log "Capturing ActivityPods failure logs before smoke cleanup"
+
+        for container in \
+            "$ACTIVITYPODS_FE_CONTAINER" \
+            "${GTS_PROXY_CONTAINER:-}" \
+            "${GTS_CONTAINER:-}"; do
+            [ -n "$container" ] || continue
+            if docker inspect "$container" >/dev/null 2>&1; then
+                printf '\n--- %s ---\n' "$container" >&2
+                docker logs --tail 120 "$container" 2>&1 | \
+                    sed -E 's/(Bearer[[:space:]]+)[^[:space:]]+/\1[REDACTED]/Ig' >&2 || true
+            fi
+        done
+    fi
+
     if [ "$KEEP_CONTAINERS" = "1" ]; then
         cleanup "$status"
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$ACTIVITYPODS_FE_CONTAINER" \
         "$ACTIVITYPODS_MAIL_CONTAINER" \
         "$ACTIVITYPODS_REDIS_CONTAINER" \
@@ -146,9 +167,12 @@ start_activitypods() {
     docker run -d \
         --name "$ACTIVITYPODS_FUSEKI_CONTAINER" \
         --hostname "$ACTIVITYPODS_FUSEKI_CONTAINER" \
+        --memory=2g \
+        --memory-swap=2g \
         --network "$NETWORK" \
         --network-alias "$ACTIVITYPODS_FUSEKI_CONTAINER" \
         -e ADMIN_PASSWORD=admin \
+        -e "JAVA_TOOL_OPTIONS=-Xms128m -Xmx1g" \
         -v "$ACTIVITYPODS_FUSEKI_VOLUME:/fuseki" \
         "$ACTIVITYPODS_FUSEKI_IMAGE" >/dev/null
 
@@ -286,6 +310,8 @@ activitypods_post_location() {
     local token="$2"
     local payload="$3"
     local expected="${4:-201}"
+    local content_type="${5:-application/ld+json}"
+    local accept_type="${6:-application/ld+json}"
     local headers_file="$WORK_DIR/activitypods-post-headers.$RANDOM"
     local body_file="$WORK_DIR/activitypods-post-body.$RANDOM"
     local status location
@@ -294,8 +320,8 @@ activitypods_post_location() {
         -D "$headers_file" \
         -o "$body_file" \
         -w '%{http_code}' \
-        -H 'Accept: application/ld+json' \
-        -H 'Content-Type: application/ld+json' \
+        -H "Accept: $accept_type" \
+        -H "Content-Type: $content_type" \
         -H "Authorization: Bearer $token" \
         --data "$payload" \
         "$url")"
@@ -369,10 +395,16 @@ PY
 activitypods_outbox_activity() {
     local payload="$1"
 
+    # The stock SemApps negotiator does not accept the parameterized JSON-LD
+    # profile here. It falls through to file parsing instead of decoding JSON.
+    # The ActivityStreams media type preserves the same JSON-LD document while
+    # selecting the peer's ordinary ActivityPub JSON parser.
     activitypods_post_location \
         "$GTS_BASE/$GTS_USERNAME/outbox" \
         "$ACTIVITYPODS_TOKEN" \
-        "$payload"
+        "$payload" \
+        201 \
+        'application/activity+json'
 }
 
 activitypods_collection_find() {
@@ -532,16 +564,64 @@ activitypods_login() {
     json_get "$response" token
 }
 
+poll_activitypods_json_assert() {
+    local fetch_function="$1"
+    local expr="$2"
+    local message="$3"
+    local result=""
+    shift 3
+
+    case "$fetch_function" in
+        activitypods_json|http_form|be_object_json) ;;
+        *) fail "Unsupported ActivityPods smoke fetch helper: $fetch_function" ;;
+    esac
+
+    for _ in $(seq 1 90); do
+        result="$("$fetch_function" "$@" 2>/dev/null || true)"
+
+        if [ -n "$result" ] && JSON_INPUT="$result" python3 - "$expr" <<'PY'
+import json
+import os
+import sys
+
+data = json.loads(os.environ["JSON_INPUT"])
+expr = sys.argv[1]
+safe_builtins = {
+    "all": all,
+    "any": any,
+    "dict": dict,
+    "int": int,
+    "isinstance": isinstance,
+    "len": len,
+    "list": list,
+    "str": str,
+}
+if not eval(expr, {"__builtins__": safe_builtins}, {"data": data}):
+    raise SystemExit(1)
+PY
+        then
+            printf '%s\n' "$result"
+            return 0
+        fi
+
+        sleep 2
+    done
+
+    printf '%s\n' "$result" >&2
+    fail "$message"
+}
+
 poll_relationship_not_following() {
     local base="$1"
     local token="$2"
     local account_id="$3"
     local message="$4"
 
-    poll_json_assert \
-        "http_form GET '$base/api/v1/accounts/relationships?id[]=$account_id' '$token' 200" \
+    poll_activitypods_json_assert http_form \
         'len(data) >= 1 and data[0].get("following") is not True and data[0].get("requested") is not True' \
-        "$message" >/dev/null
+        "$message" \
+        GET "$base/api/v1/accounts/relationships?id[]=$account_id" "$token" 200 \
+        >/dev/null
 }
 
 poll_be_group_membership() {
@@ -743,7 +823,7 @@ run_activitypods_smoke() {
     write_proxy_configs
 
     log "Creating isolated ActivityPods federation network"
-    docker rm -f \
+    docker rm -f -v \
         "$ACTIVITYPODS_MAIL_CONTAINER" \
         "$ACTIVITYPODS_REDIS_CONTAINER" \
         "$ACTIVITYPODS_FUSEKI_CONTAINER" \
@@ -782,10 +862,11 @@ run_activitypods_smoke() {
     [ "$ACTIVITYPODS_ACTOR" = "https://$GTS_HOST/$GTS_USERNAME" ] || \
         fail "ActivityPods returned a noncanonical actor ID: $ACTIVITYPODS_ACTOR"
 
-    actor="$(poll_json_assert \
-        "activitypods_json GET '$GTS_BASE/$GTS_USERNAME' '' 200" \
+    actor="$(poll_activitypods_json_assert \
+        activitypods_json \
         "data.get('id') == '$ACTIVITYPODS_ACTOR' and 'Person' in data.get('type', []) and data.get('inbox') == '$ACTIVITYPODS_ACTOR/inbox' and data.get('outbox') == '$ACTIVITYPODS_ACTOR/outbox' and data.get('pim:storage') == '$ACTIVITYPODS_ACTOR/data' and data.get('publicKey', {}).get('owner') == '$ACTIVITYPODS_ACTOR'" \
-        "ActivityPods did not expose its complete Person/WebID actor")"
+        "ActivityPods did not expose its complete Person/WebID actor" \
+        GET "$GTS_BASE/$GTS_USERNAME" "" 200)"
     storage="$(json_get "$actor" pim:storage)"
 
     group_status="$(curl -sS -o "$WORK_DIR/activitypods-group-create.json" -w '%{http_code}' \
@@ -797,10 +878,11 @@ run_activitypods_smoke() {
     ACTIVITYPODS_GROUP_ACTOR="https://$GTS_HOST/coordinators"
 
     if [ "$group_status" = "201" ]; then
-        group_payload="$(poll_json_assert \
-            "activitypods_json GET '$GTS_BASE/coordinators' '' 200" \
+        group_payload="$(poll_activitypods_json_assert \
+            activitypods_json \
             "data.get('id') == '$ACTIVITYPODS_GROUP_ACTOR' and ('Group' in data.get('type', []) or 'foaf:Group' in data.get('type', [])) and data.get('inbox') == '$ACTIVITYPODS_GROUP_ACTOR/inbox'" \
-            "ActivityPods did not expose the native Group actor")"
+            "ActivityPods did not expose the native Group actor" \
+            GET "$GTS_BASE/coordinators" "" 200)"
         printf '%s' "$group_payload" >/dev/null
         group_boundary="supported; the native Group actor was created and fetched"
     elif [ "$group_status" = "403" ] && \
@@ -866,32 +948,37 @@ run_activitypods_smoke() {
     alice_ap_id="$(json_get "$alice_account" url)"
 
     log "Following Person actors in both directions"
-    person_follow_payload="$(python3 - "$alice_ap_id" <<'PY'
+    person_follow_payload="$(python3 - "$ACTIVITYPODS_ACTOR" "$alice_ap_id" <<'PY'
 import json
 import sys
 
-target = sys.argv[1]
+actor, target = sys.argv[1:3]
 print(json.dumps({
     "@context": "https://www.w3.org/ns/activitystreams",
     "type": "Follow",
+    "actor": actor,
     "object": target,
     "to": target,
 }))
 PY
 )"
     person_follow_uri="$(activitypods_outbox_activity "$person_follow_payload")"
-    poll_activitypods_collection \
-        "$ACTIVITYPODS_ACTOR/following" "$ACTIVITYPODS_TOKEN" \
-        "$alice_ap_id" true \
-        "ActivityPods did not accept its Follow of Unfathomably"
-
     activitypods_account_id="$(resolve_account_id \
         "$BE_BASE" "$ALICE_TOKEN" "$GTS_USERNAME@$GTS_HOST" \
         "Unfathomably could not resolve the ActivityPods Person")"
-    poll_json_assert \
-        "http_form GET '$BE_BASE/api/v1/accounts/relationships?id[]=$activitypods_account_id' '$ALICE_TOKEN' 200" \
+    poll_activitypods_json_assert http_form \
         'len(data) >= 1 and data[0].get("followed_by") is True' \
-        "Unfathomably did not retain ActivityPods' incoming Follow" >/dev/null
+        "Unfathomably did not retain ActivityPods' incoming Follow" \
+        GET "$BE_BASE/api/v1/accounts/relationships?id[]=$activitypods_account_id" "$ALICE_TOKEN" 200 \
+        >/dev/null
+
+    # ActivityPub adds an outgoing Follow target to `following` only after the
+    # target server accepts the Follow. Check local acceptance before polling
+    # ActivityPods' collection so inbox-auth failures surface at their origin.
+    poll_activitypods_collection \
+        "$ACTIVITYPODS_ACTOR/following" "$ACTIVITYPODS_TOKEN" \
+        "$alice_ap_id" true \
+        "ActivityPods did not receive an Accept for its Follow of Unfathomably"
 
     be_follow="$(http_form POST \
         "$BE_BASE/api/v1/accounts/$activitypods_account_id/follow" \
@@ -899,10 +986,11 @@ PY
     json_assert "$be_follow" \
         'data.get("following") is True or data.get("requested") is True' \
         "Unfathomably could not follow ActivityPods"
-    poll_json_assert \
-        "http_form GET '$BE_BASE/api/v1/accounts/relationships?id[]=$activitypods_account_id' '$ALICE_TOKEN' 200" \
+    poll_activitypods_json_assert http_form \
         'len(data) >= 1 and data[0].get("following") is True' \
-        "ActivityPods did not accept Unfathomably's Follow" >/dev/null
+        "ActivityPods did not accept Unfathomably's Follow" \
+        GET "$BE_BASE/api/v1/accounts/relationships?id[]=$activitypods_account_id" "$ALICE_TOKEN" 200 \
+        >/dev/null
     poll_activitypods_collection \
         "$ACTIVITYPODS_ACTOR/followers" "$ACTIVITYPODS_TOKEN" \
         "$alice_ap_id" true \
@@ -1150,10 +1238,11 @@ PY
         "$ALICE_TOKEN" 200)"
     json_assert "$be_like" 'data.get("favourited") is True' \
         "Unfathomably could not Like the ActivityPods Project"
-    project_after_like="$(poll_json_assert \
-        "activitypods_json GET '$(activitypods_local_url "$native_project_uri")' '$ACTIVITYPODS_TOKEN' 200" \
+    project_after_like="$(poll_activitypods_json_assert \
+        activitypods_json \
         "data.get('likes') is not None" \
-        "ActivityPods did not attach a Likes collection to its Project")"
+        "ActivityPods did not attach a Likes collection to its Project" \
+        GET "$(activitypods_local_url "$native_project_uri")" "$ACTIVITYPODS_TOKEN" 200)"
     project_likes_uri="$(JSON_INPUT="$project_after_like" python3 - <<'PY'
 import json
 import os
@@ -1246,10 +1335,11 @@ PY
     json_assert "$browser_issue_status" \
         "data.get('uri') == '$browser_issue_uri' and data.get('pleroma', {}).get('native', {}).get('type') == 'Ticket' and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('repository') == '$browser_project_uri' and data.get('pleroma', {}).get('native', {}).get('fields', {}).get('state') == 'open'" \
         "The browser-created issue lost its project context or reopened lifecycle state"
-    project_with_replies="$(poll_json_assert \
-        "activitypods_json GET '$(activitypods_local_url "$native_project_uri")' '$ACTIVITYPODS_TOKEN' 200" \
+    project_with_replies="$(poll_activitypods_json_assert \
+        activitypods_json \
         "data.get('replies') is not None" \
-        "ActivityPods did not attach a Replies collection to its Project")"
+        "ActivityPods did not attach a Replies collection to its Project" \
+        GET "$(activitypods_local_url "$native_project_uri")" "$ACTIVITYPODS_TOKEN" 200)"
     project_replies_uri="$(JSON_INPUT="$project_with_replies" python3 - <<'PY'
 import json
 import os
@@ -1351,10 +1441,11 @@ print(json.dumps({
 PY
 )"
     activitypods_outbox_activity "$project_update_payload" >/dev/null
-    updated_project_object="$(poll_json_assert \
-        "be_object_json '$native_project_uri'" \
+    updated_project_object="$(poll_activitypods_json_assert \
+        be_object_json \
         "data.get('content') == 'Updated ActivityPods coordination state' and data.get('pair:description') == 'Updated ActivityPods coordination state' and data.get('cc') == ['https://www.w3.org/ns/activitystreams#Public']" \
-        "Unfathomably did not apply ActivityPods' linked Project Update")"
+        "Unfathomably did not apply ActivityPods' linked Project Update" \
+        "$native_project_uri")"
     printf '%s' "$updated_project_object" >/dev/null
     updated_project_status="$(http_form GET \
         "$BE_BASE/api/v1/statuses/$native_project_status_id" \
@@ -1410,10 +1501,11 @@ print(json.dumps({
 PY
 )"
     activitypods_block_uri="$(activitypods_outbox_activity "$activitypods_block_payload")"
-    poll_json_assert \
-        "http_form GET '$BE_BASE/api/v1/accounts/relationships?id[]=$activitypods_account_id' '$ALICE_TOKEN' 200" \
+    poll_activitypods_json_assert http_form \
         "len(data) >= 1 and data[0].get('blocked_by') is True" \
-        "Unfathomably did not retain ActivityPods' incoming Block" >/dev/null
+        "Unfathomably did not retain ActivityPods' incoming Block" \
+        GET "$BE_BASE/api/v1/accounts/relationships?id[]=$activitypods_account_id" "$ALICE_TOKEN" 200 \
+        >/dev/null
     activitypods_unblock_payload="$(python3 - \
         "$ACTIVITYPODS_ACTOR" "$activitypods_block_uri" "$alice_ap_id" <<'PY'
 import json
@@ -1435,10 +1527,11 @@ print(json.dumps({
 PY
 )"
     activitypods_outbox_activity "$activitypods_unblock_payload" >/dev/null
-    poll_json_assert \
-        "http_form GET '$BE_BASE/api/v1/accounts/relationships?id[]=$activitypods_account_id' '$ALICE_TOKEN' 200" \
+    poll_activitypods_json_assert http_form \
         "len(data) >= 1 and data[0].get('blocked_by') is not True" \
-        "Unfathomably retained ActivityPods' Block after Undo" >/dev/null
+        "Unfathomably retained ActivityPods' Block after Undo" \
+        GET "$BE_BASE/api/v1/accounts/relationships?id[]=$activitypods_account_id" "$ALICE_TOKEN" 200 \
+        >/dev/null
 
     be_block="$(http_form POST \
         "$BE_BASE/api/v1/accounts/$activitypods_account_id/block" \
@@ -1484,10 +1577,11 @@ PY
         "$ACTIVITYPODS_ACTOR/following" "$ACTIVITYPODS_TOKEN" \
         "$alice_ap_id" false \
         "ActivityPods retained its Unfathomably Follow after Undo"
-    poll_json_assert \
-        "http_form GET '$BE_BASE/api/v1/accounts/relationships?id[]=$activitypods_account_id' '$ALICE_TOKEN' 200" \
+    poll_activitypods_json_assert http_form \
         "len(data) >= 1 and data[0].get('followed_by') is not True" \
-        "Unfathomably retained ActivityPods' Follow after Undo" >/dev/null
+        "Unfathomably retained ActivityPods' Follow after Undo" \
+        GET "$BE_BASE/api/v1/accounts/relationships?id[]=$activitypods_account_id" "$ALICE_TOKEN" 200 \
+        >/dev/null
 
     # Blocking an account intentionally removes its existing follow.  Restore
     # that relationship so this section exercises a real, explicit Unfollow
@@ -1498,10 +1592,11 @@ PY
     json_assert "$be_follow" \
         'data.get("following") is True or data.get("requested") is True' \
         "Unfathomably could not restore its ActivityPods Follow"
-    poll_json_assert \
-        "http_form GET '$BE_BASE/api/v1/accounts/relationships?id[]=$activitypods_account_id' '$ALICE_TOKEN' 200" \
+    poll_activitypods_json_assert http_form \
         'len(data) >= 1 and data[0].get("following") is True' \
-        "ActivityPods did not accept the restored Unfathomably Follow" >/dev/null
+        "ActivityPods did not accept the restored Unfathomably Follow" \
+        GET "$BE_BASE/api/v1/accounts/relationships?id[]=$activitypods_account_id" "$ALICE_TOKEN" 200 \
+        >/dev/null
     poll_activitypods_collection \
         "$ACTIVITYPODS_ACTOR/followers" "$ACTIVITYPODS_TOKEN" \
         "$alice_ap_id" true \

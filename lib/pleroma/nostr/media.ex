@@ -71,6 +71,29 @@ defmodule Pleroma.Nostr.Media do
 
   def outbound_tags(_object), do: []
 
+  def profile_image_tags(attachments, profile_urls)
+      when is_list(attachments) and is_list(profile_urls) do
+    allowed_urls =
+      profile_urls
+      |> Enum.filter(&is_binary/1)
+      |> MapSet.new()
+
+    %{"attachment" => attachments}
+    |> outbound_tags()
+    |> Enum.filter(fn
+      ["imeta" | fields] ->
+        Enum.any?(fields, fn
+          "url " <> url -> MapSet.member?(allowed_urls, url)
+          _field -> false
+        end)
+
+      _tag ->
+        false
+    end)
+  end
+
+  def profile_image_tags(_attachments, _profile_urls), do: []
+
   def outbound(content, object) when is_binary(content) and is_map(object) do
     tags = outbound_tags(object)
 

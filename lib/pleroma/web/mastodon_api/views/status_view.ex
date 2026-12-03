@@ -1,6 +1,12 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+#
+# Project: Unfathomably backend
+# File: status_view.ex
+# Purpose: Render authorized activities for HTTP and streaming clients.
+# Responsibilities: Status metadata, media presentation and viewer context.
+# This file does not fetch timeline pages or grant ActivityPub authority.
 
 defmodule Pleroma.Web.MastodonAPI.StatusView do
   use Pleroma.Web, :view
@@ -21,6 +27,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
   alias Pleroma.UserRelationship
   alias Pleroma.Web.ActivityPub.Addressing
   alias Pleroma.Web.ActivityPub.CustomObject
+  alias Pleroma.Web.ActivityPub.NativeFeedFilters
   alias Pleroma.Web.ActivityPub.QuotePolicy
   alias Pleroma.Web.ActivityPub.ReplyPolicy
   alias Pleroma.Web.CommonAPI
@@ -31,24 +38,23 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
   alias Pleroma.Web.MastodonAPI.FilterView
   alias Pleroma.Web.MastodonAPI.LocalReference
   alias Pleroma.Web.MastodonAPI.PollView
+  alias Pleroma.Web.MastodonAPI.StatusTimestamp
   alias Pleroma.Web.MastodonAPI.StatusView
   alias Pleroma.Web.MediaProxy
   alias Pleroma.Web.PleromaAPI.EmojiReactionController
   alias Pleroma.Web.RichMedia.Card
+  alias Pleroma.Workers.PurgeExpiredActivity
 
   @quote_hydration_depth 1
 
   import Pleroma.Web.ActivityPub.Visibility,
-    only: [get_visibility: 1, visible_for_user?: 3]
+    only: [get_visibility: 1, load_publication_authors: 2, visible_for_user?: 4]
 
-  # This is a naive way to do this, just spawning a process per activity
-  # to fetch the preview. However it should be fine considering
-  # pagination is restricted to 40 activities at a time
-  defp fetch_rich_media_for_activities(activities, opts) do
-    opts = Map.put(opts, :stream, false)
-
-    Enum.each(activities, fn activity ->
-      Card.get_by_activity(activity, opts)
+  # Look up misses once too. A card miss can query PostgreSQL and enqueue a
+  # backfill, so checking it again while rendering a status adds request work.
+  defp rich_media_cards_by_activity(activities, opts) do
+    Map.new(activities, fn activity ->
+      {activity.id, lookup_rich_media_card(activity, opts)}
     end)
   end
 
@@ -96,6 +102,24 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
       object = Object.normalize(activity, fetch: false)
       if object, do: Map.put(acc, object.data["id"], activity), else: acc
     end)
+  end
+
+  defp get_quoted_activities_by_object_ids(object_ids) do
+    object_ids = object_ids |> Enum.filter(&is_binary/1) |> Enum.uniq()
+
+    if object_ids == [] do
+      %{}
+    else
+      object_ids
+      |> Activity.create_by_object_ap_id_with_object()
+      |> Repo.all()
+      |> Enum.reduce(%{}, fn activity, acc ->
+        case Object.normalize(activity, fetch: false) do
+          %Object{} = object -> Map.put(acc, object.data["id"], activity)
+          _ -> acc
+        end
+      end)
+    end
   end
 
   defp get_status_groups_by_address(activities, reading_user) do
@@ -260,7 +284,8 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
   defp get_context_id(%{data: %{"context" => context}}) when is_binary(context) do
     import Bitwise
 
-    :erlang.crc32(context)
+    context
+    |> :erlang.crc32()
     |> band(bnot(0x8000_0000))
   end
 
@@ -279,18 +304,54 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
   # False if the user is logged out
   defp reblogged?(_activity, _user), do: false
 
+  # Only the authenticated AdminAPI calls this explicit moderation entry point.
+  # Do not propagate a permission-bypass option into ordinary rendering or
+  # nested quotes. Moderators can inspect an ordinary private stored post;
+  # boosts still use the normal original/envelope checks.
+  def render_for_moderation(%{activity: %Activity{data: %{"type" => "Announce"}}} = opts),
+    do: render("show.json", opts)
+
+  def render_for_moderation(%{activity: %Activity{data: %{"object" => _}} = activity} = opts) do
+    if valid_status_actor?(status_envelope_actor(activity)),
+      do: render_status_with_object(activity, Object.normalize(activity, fetch: false), opts),
+      else: nil
+  end
+
+  def render_for_moderation(_opts), do: nil
+
   def render("index.json", opts) do
     reading_user = opts[:for]
+    following = opts[:following] || (reading_user && User.following(reading_user))
+    opts = Map.put(opts, :following, following)
 
-    # To do: check AdminAPIControllerTest on the reasons behind nil activities in the list
-    activities = Enum.filter(opts.activities, & &1)
+    # Cached query envelopes are not an authorization grant. Check both
+    # audiences before any preview work, and never hydrate over the network
+    # from an HTTP or socket renderer.
+    prepared =
+      Enum.flat_map(opts.activities, fn
+        %Activity{} = activity ->
+          [%{activity | object: Object.normalize(activity, fetch: false)}]
 
-    # Start prefetching rich media before doing anything else
-    fetch_rich_media_for_activities(activities, opts)
+        _ ->
+          []
+      end)
+
+    authors = load_publication_authors(prepared, %{})
+    opts = Map.put(opts, :publication_authors, authors)
+    activities = Enum.filter(prepared, &cached_status_visible_to_reader?(&1, &1.object, opts))
+
+    # Only authorized activities can schedule URL backfills.
+    rich_media_cards = rich_media_cards_by_activity(activities, opts)
     replied_to_activities = get_replied_to_activities(activities)
     quoted_activities = get_quoted_activities(activities)
 
     parent_activities = announce_parent_activities(activities, reading_user)
+
+    related_activities =
+      parent_activities ++ Map.values(replied_to_activities) ++ Map.values(quoted_activities)
+
+    opts =
+      Map.put(opts, :publication_authors, load_publication_authors(related_activities, authors))
 
     relationships_opt =
       cond do
@@ -304,7 +365,12 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
           # Note: unresolved users are filtered out
           actors =
             (activities ++ parent_activities)
-            |> Enum.map(&CommonAPI.get_user(&1.data["actor"], false))
+            |> Enum.map(&status_envelope_actor/1)
+            |> Enum.filter(&valid_status_actor?/1)
+            |> Enum.uniq()
+            |> Enum.map(fn actor ->
+              Map.get(opts.publication_authors, actor) || CommonAPI.get_user(actor, false)
+            end)
             |> Enum.filter(& &1)
 
           UserRelationship.view_relationships_option(reading_user, actors, subset: :source_mutes)
@@ -313,8 +379,18 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
     opts =
       opts
       |> Map.put(:replied_to_activities, replied_to_activities)
+      |> Map.put(
+        :status_reader_state,
+        Activity.status_reader_state(activities ++ related_activities, reading_user)
+      )
       |> Map.put(:quoted_activities, quoted_activities)
       |> Map.put(:parent_activities, parent_activities)
+      |> Map.put(:rich_media_cards_by_activity, rich_media_cards)
+      |> Map.put(:rendered_accounts, render_index_accounts(activities, opts))
+      |> Map.put(
+        :status_expirations,
+        get_status_expirations(activities ++ parent_activities, reading_user)
+      )
       |> Map.put(
         :groups_by_address,
         get_status_groups_by_address(activities ++ parent_activities, reading_user)
@@ -336,86 +412,125 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
         "show.json",
         %{activity: %{data: %{"type" => "Announce", "object" => _object}} = activity} = opts
       ) do
-    user = CommonAPI.get_user(activity.data["actor"])
-    created_at = Utils.to_masto_date(activity.data["published"])
-    object = Object.normalize(activity, fetch: false)
+    # A queued boost can outlive its object or parent activity. Do not fetch
+    # remotely from a socket renderer or emit an empty status in its place.
+    with %Object{data: %{"id" => object_id, "type" => type}} = object
+         when type != "Tombstone" <- Object.normalize(activity, fetch: false),
+         true <- cached_status_visible_to_reader?(activity, object, opts),
+         %User{} = user <- resolved_status_author(status_envelope_actor(activity), opts),
+         %Activity{} = reblogged_parent_activity <- announce_parent_activity(object_id, opts),
+         reblogged_parent_activity =
+           Activity.apply_status_reader_state(
+             reblogged_parent_activity,
+             opts[:status_reader_state]
+           ),
+         true <-
+           status_visible_for_reader?(reblogged_parent_activity, opts),
+         true <- status_visible_for_reader?(object, opts),
+         %{} = reblogged <-
+           render("show.json", Map.put(opts, :activity, reblogged_parent_activity)) do
+      created_at = Utils.to_masto_date(activity.data["published"])
 
-    reblogged_parent_activity =
-      if opts[:parent_activities] do
-        Activity.Queries.find_by_object_ap_id(
-          opts[:parent_activities],
-          object.data["id"]
-        )
-      else
-        object.data["id"]
-        |> load_announce_parent_activities(opts[:for])
-        |> List.first()
-      end
+      favorited = opts[:for] && opts[:for].ap_id in (object.data["likes"] || [])
 
-    reblog_rendering_opts = Map.put(opts, :activity, reblogged_parent_activity)
-    reblogged = render("show.json", reblog_rendering_opts)
+      bookmark = Activity.get_bookmark(reblogged_parent_activity, opts[:for])
+      bookmarked = bookmark != nil
+      bookmark_folder = status_bookmark_folder(bookmark)
 
-    favorited = opts[:for] && opts[:for].ap_id in (object.data["likes"] || [])
+      mentions =
+        activity.recipients
+        |> Enum.map(&mention_user(&1, opts))
+        |> Enum.filter(& &1)
+        |> Enum.map(fn user -> AccountView.render("mention.json", %{user: user}) end)
 
-    bookmark = Activity.get_bookmark(reblogged_parent_activity, opts[:for])
-    bookmarked = bookmark != nil
-    bookmark_folder = if bookmark, do: Map.get(bookmark, :folder_id), else: nil
+      {pinned?, pinned_at} = pin_data(object, user)
 
-    mentions =
-      activity.recipients
-      |> Enum.map(&mention_user(&1, opts))
-      |> Enum.filter(& &1)
-      |> Enum.map(fn user -> AccountView.render("mention.json", %{user: user}) end)
-
-    {pinned?, pinned_at} = pin_data(object, user)
-
-    %{
-      id: to_string(activity.id),
-      uri: object.data["id"],
-      url: object.data["id"],
-      account: rendered_account(user, opts),
-      in_reply_to_id: nil,
-      in_reply_to_account_id: nil,
-      reblog: reblogged,
-      content: reblogged[:content] || "",
-      created_at: created_at,
-      reblogs_count: 0,
-      replies_count: 0,
-      favourites_count: 0,
-      reblogged: reblogged?(reblogged_parent_activity, opts[:for]),
-      favourited: present?(favorited),
-      bookmarked: present?(bookmarked),
-      muted: false,
-      pinned: pinned?,
-      sensitive: false,
-      spoiler_text: "",
-      visibility: get_visibility(activity),
-      media_attachments: reblogged[:media_attachments] || [],
-      mentions: mentions,
-      tags: reblogged[:tags] || [],
-      application: build_application(object.data["generator"]),
-      language: get_language(object),
-      emojis: [],
-      filtered: reblogged[:filtered] || [],
-      group: reblogged[:group] || status_group(activity, object, opts),
-      pleroma: %{
-        local: activity.local,
-        local_references: get_in(reblogged, [:pleroma, :local_references]) || %{},
-        native: get_in(reblogged, [:pleroma, :native]),
-        nostr: get_in(reblogged, [:pleroma, :nostr]),
-        atproto: get_in(reblogged, [:pleroma, :atproto]),
-        diaspora: get_in(reblogged, [:pleroma, :diaspora]),
-        comments_enabled: ReplyPolicy.open?(object),
-        pinned_at: pinned_at,
-        bookmark_folder: bookmark_folder
+      %{
+        id: to_string(activity.id),
+        uri: object.data["id"],
+        url: object.data["id"],
+        account: rendered_account(user, opts),
+        in_reply_to_id: nil,
+        in_reply_to_account_id: nil,
+        reblog: reblogged,
+        content: reblogged[:content] || "",
+        created_at: StatusTimestamp.created_at(created_at, nil, activity.inserted_at),
+        reblogs_count: 0,
+        replies_count: 0,
+        favourites_count: 0,
+        reblogged: reblogged?(reblogged_parent_activity, opts[:for]),
+        favourited: present?(favorited),
+        bookmarked: present?(bookmarked),
+        muted: false,
+        pinned: pinned?,
+        sensitive: reblogged[:sensitive] || false,
+        spoiler_text: reblogged[:spoiler_text] || "",
+        visibility: get_visibility(activity),
+        media_attachments: reblogged[:media_attachments] || [],
+        mentions: mentions,
+        tags: reblogged[:tags] || [],
+        application: build_application(object.data["generator"]),
+        language: get_language(object),
+        emojis: [],
+        filtered: reblogged[:filtered] || [],
+        group: reblogged[:group] || status_group(activity, object, opts),
+        pleroma: %{
+          local: activity.local,
+          local_references: get_in(reblogged, [:pleroma, :local_references]) || %{},
+          native: get_in(reblogged, [:pleroma, :native]),
+          nostr: get_in(reblogged, [:pleroma, :nostr]),
+          atproto: get_in(reblogged, [:pleroma, :atproto]),
+          diaspora: get_in(reblogged, [:pleroma, :diaspora]),
+          comments_enabled: ReplyPolicy.open?(object),
+          pinned_at: pinned_at,
+          bookmark_folder: bookmark_folder
+        }
       }
-    }
+    else
+      _ -> nil
+    end
   end
 
-  def render("show.json", %{activity: %{data: %{"object" => _object}} = activity} = opts) do
+  # Report-owned snapshots are not live statuses. This explicit internal
+  # template requires a staff identity supplied by the authorized report
+  # controller; ordinary renderers still enforce audience and Tombstone checks.
+  def render(
+        "staff_snapshot.json",
+        %{activity: %Activity{} = activity, for: %User{is_active: true} = reviewer} = opts
+      )
+      when reviewer.is_admin or reviewer.is_moderator do
+    case Object.normalize(activity, fetch: false) do
+      %Object{data: %{"type" => "Tombstone"}} ->
+        nil
+
+      %Object{} = object ->
+        if valid_status_actor?(status_envelope_actor(activity)) and
+             valid_status_actor?(object.data["actor"] || activity.actor),
+           do:
+             render_status_with_object(
+               activity,
+               object,
+               staff_snapshot_options(activity, object, opts)
+             ),
+           else: nil
+
+      _ ->
+        nil
+    end
+  end
+
+  def render("staff_snapshot.json", _opts), do: nil
+
+  # Report evidence is only rendered after the explicit staff-role check.
+  def render("show.json", %{activity: %Activity{id: "pleroma:fake:" <> _}}), do: nil
+
+  def render("show.json", %{activity: %Activity{data: %{"object" => _}} = activity} = opts) do
     object = Object.normalize(activity, fetch: false)
 
-    render_status_with_object(activity, object, opts)
+    if cached_status_visible_to_reader?(activity, object, opts) do
+      activity = Activity.apply_status_reader_state(activity, opts[:status_reader_state])
+      render_status_with_object(activity, object, opts)
+    end
   end
 
   def render("show.json", _) do
@@ -442,10 +557,20 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
 
   def render("translation.json", opts), do: render_translation(opts)
 
+  defp announce_parent_activity(object_id, opts) do
+    if opts[:parent_activities] do
+      Activity.Queries.find_by_object_ap_id(opts[:parent_activities], object_id)
+    else
+      object_id
+      |> load_announce_parent_activities(opts[:for])
+      |> List.first()
+    end
+  end
+
   defp announce_parent_activities(activities, reading_user) do
     activities
     |> Enum.filter(&(&1.data["type"] == "Announce" && &1.data["object"]))
-    |> Enum.map(&Object.normalize(&1, fetch: false).data["id"])
+    |> Enum.map(&announce_parent_object_id/1)
     |> Enum.filter(&is_binary/1)
     |> Enum.uniq()
     |> load_announce_parent_activities(reading_user)
@@ -496,15 +621,19 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
     end
   end
 
+  defp render_status_with_object(_activity, %Object{data: %{"type" => "Tombstone"}}, _opts),
+    do: nil
+
   defp render_status_with_object(activity, %Object{} = object, opts) do
-    actor = object.data["actor"] || activity.actor
+    case status_author(activity, object, opts) do
+      %User{} = user -> render_status_with_author(activity, object, user, opts)
+      _ -> nil
+    end
+  end
 
-    user =
-      Map.get(opts[:users_by_ap_id] || %{}, actor) ||
-        CommonAPI.get_user(actor)
+  defp render_status_with_object(_activity, _object, _opts), do: nil
 
-    user_follower_address = user.follower_address
-
+  defp render_status_with_author(activity, object, user, opts) do
     like_count = object.data["like_count"] || 0
     announcement_count = object.data["announcement_count"] || 0
 
@@ -513,93 +642,34 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
 
     tags = Object.tags(object)
 
-    tag_mentions =
-      tags
-      |> Enum.filter(fn tag -> is_map(tag) and tag["type"] == "Mention" end)
-      |> Enum.map(fn tag -> tag["href"] end)
+    mentions = status_mentions(object, tags, user, opts)
 
-    mentions =
-      object.data["to"]
-      |> Addressing.filter_implicit_mention_ap_ids(object.data, opts[:mention_users])
-      |> Kernel.++(tag_mentions)
-      |> Enum.uniq()
-      |> Enum.map(fn
-        Pleroma.Constants.as_public() ->
-          nil
-
-        ^user_follower_address ->
-          nil
-
-        ap_id ->
-          case mention_user(ap_id, opts) do
-            nil -> nil
-            user -> {ap_id, user}
-          end
-      end)
-      |> Enum.filter(& &1)
-      |> Enum.reject(fn {ap_id, user} ->
-        FederatedTarget.group?(user) and ap_id not in tag_mentions
-      end)
-      |> Enum.map(fn {_ap_id, user} -> AccountView.render("mention.json", %{user: user}) end)
-
-    favorited = opts[:for] && opts[:for].ap_id in (object.data["likes"] || [])
+    favorited = status_favorited?(object, opts)
 
     bookmark = Activity.get_bookmark(activity, opts[:for])
     bookmarked = bookmark != nil
-    bookmark_folder = if bookmark, do: Map.get(bookmark, :folder_id), else: nil
+    bookmark_folder = status_bookmark_folder(bookmark)
 
-    client_posted_this_activity = opts[:for] && user.id == opts[:for].id
+    expires_at = status_expiration(activity, user, opts)
 
-    expires_at =
-      with true <- client_posted_this_activity,
-           %Oban.Job{scheduled_at: scheduled_at} <-
-             Pleroma.Workers.PurgeExpiredActivity.get_expiration(activity.id) do
-        scheduled_at
-      else
-        _ -> nil
-      end
-
-    thread_muted? =
-      cond do
-        is_nil(opts[:for]) -> false
-        is_boolean(activity.thread_muted?) -> activity.thread_muted?
-        true -> CommonAPI.thread_muted?(opts[:for], activity)
-      end
+    thread_muted? = status_thread_muted?(activity, opts)
 
     attachment_data = media_attachment_data(object.data["attachment"])
     attachments = render_many(attachment_data, StatusView, "attachment.json", as: :attachment)
 
     created_at = Utils.to_masto_date(object.data["published"])
 
-    edited_at =
-      with %{"updated" => updated} <- object.data,
-           date <- Utils.to_masto_date(updated),
-           true <- date != "" do
-        date
-      else
-        _ ->
-          nil
-      end
+    edited_at = status_edited_at(object)
 
     reply_to = get_reply_to(activity, opts)
-    reply_to_user = reply_to && CommonAPI.get_user(reply_to.data["actor"])
+    reply_to_user = status_reply_author(reply_to)
 
     quote_activity = get_quote(activity, opts)
 
-    quote_id =
-      case quote_activity do
-        %Activity{id: id} -> id
-        _ -> nil
-      end
+    quote_visible = visible_quote_target?(quote_activity, opts)
+    quote_id = if quote_visible, do: status_quote_id(quote_activity)
 
-    quote_post =
-      if visible_for_user?(quote_activity, opts[:for], opts[:following]) and
-           opts[:show_quote] != false do
-        quote_rendering_opts = Map.merge(opts, %{activity: quote_activity, show_quote: false})
-        render("show.json", quote_rendering_opts)
-      else
-        nil
-      end
+    quote_post = render_visible_quote(quote_activity, quote_visible, opts)
 
     content =
       object
@@ -615,6 +685,8 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
         "mastoapi:content:#{chrono_order}"
       )
 
+    content_plaintext = Pleroma.EventText.plain(object.data, content_plaintext)
+
     summary = object.data["summary"] || ""
 
     summary_plaintext =
@@ -629,31 +701,11 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
       |> Enum.reject(&(&1 in [nil, ""]))
       |> Enum.join("\n")
 
-    card =
-      case Card.get_by_activity(activity, Map.put(opts, :stream, false)) do
-        %Card{} = result -> render("card.json", result)
-        _ -> fallback_link_card(object.data)
-      end
+    card = status_card(activity, object, opts)
 
-    url =
-      if user.local do
-        Pleroma.Web.Router.Helpers.o_status_url(Pleroma.Web.Endpoint, :notice, activity)
-      else
-        object.data["url"] || object.data["external_url"] || object.data["id"]
-      end
+    url = status_url(activity, object, user)
 
-    direct_conversation_id =
-      with {_, nil} <- {:direct_conversation_id, opts[:direct_conversation_id]},
-           {_, true} <- {:include_id, opts[:with_direct_conversation_id]},
-           {_, %User{} = for_user} <- {:for_user, opts[:for]} do
-        Activity.direct_conversation_id(activity, for_user)
-      else
-        {:direct_conversation_id, participation_id} when is_integer(participation_id) ->
-          participation_id
-
-        _e ->
-          nil
-      end
+    direct_conversation_id = status_direct_conversation_id(activity, opts)
 
     emoji_reactions =
       object
@@ -668,18 +720,10 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
       |> Stream.reject(&(&1.count == 0))
       |> Enum.to_list()
 
-    dislike = Enum.find(emoji_reactions, &(&1.name == "👎"))
+    dislike = Enum.find(emoji_reactions, %{count: 0, me: false}, &(&1.name == "👎"))
 
     # Status muted state (would do 1 request per status unless user mutes are preloaded)
-    muted =
-      thread_muted? ||
-        UserRelationship.exists?(
-          get_in(opts, [:relationships, :user_relationships]),
-          :mute,
-          opts[:for],
-          user,
-          fn for_user, user -> User.mutes?(for_user, user) end
-        )
+    muted = status_muted?(thread_muted?, user, opts)
 
     {pinned?, pinned_at} = pin_data(object, user)
 
@@ -688,26 +732,26 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
       uri: object.data["id"],
       url: url,
       account: rendered_account(user, opts),
-      in_reply_to_id: reply_to && to_string(reply_to.id),
-      in_reply_to_account_id: reply_to_user && to_string(reply_to_user.id),
+      in_reply_to_id: status_reference_id(reply_to),
+      in_reply_to_account_id: status_reference_id(reply_to_user),
       reblog: nil,
       card: card,
       content: content_html,
-      text: opts[:with_source] && get_source_text(object.data["source"]),
-      created_at: created_at,
+      text: status_source_text(object, opts),
+      created_at: StatusTimestamp.created_at(created_at, object, activity.inserted_at),
       edited_at: edited_at,
       reblogs_count: announcement_count,
       replies_count: replies_count(object),
       favourites_count: like_count,
-      dislikes_count: (dislike && dislike.count) || 0,
+      dislikes_count: dislike.count,
       reblogged: reblogged?(activity, opts[:for]),
       favourited: present?(favorited),
-      disliked: (dislike && dislike.me) || false,
+      disliked: dislike.me,
       bookmarked: present?(bookmarked),
       muted: muted,
       pinned: pinned?,
       sensitive: sensitive,
-      spoiler_text: summary,
+      spoiler_text: native_spoiler_text(object, summary),
       visibility: get_visibility(object),
       media_attachments: attachments,
       poll: render(PollView, "show.json", object: object, for: opts[:for]),
@@ -724,11 +768,11 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
         local_references: local_references_for_activity(activity, opts),
         conversation_id: get_context_id(activity),
         context: object.data["context"],
-        in_reply_to_account_acct: reply_to_user && reply_to_user.nickname,
+        in_reply_to_account_acct: status_reply_nickname(reply_to_user),
         quote: quote_post,
         quote_id: quote_id,
         quote_url: object.data["quoteUrl"],
-        quote_visible: visible_for_user?(quote_activity, opts[:for], opts[:following]),
+        quote_visible: quote_visible,
         quote_state: object.data["quoteState"],
         quote_authorization: object.data["quoteAuthorization"],
         quote_approval_required: object.data["quoteState"] == "pending",
@@ -740,18 +784,18 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
         distinguished: object.data["distinguished"] == true,
         answer: object.data["answer"] == true,
         content: %{"text/plain" => content_plaintext},
-        spoiler_text: %{"text/plain" => summary_plaintext},
+        spoiler_text: %{"text/plain" => native_spoiler_text(object, summary_plaintext)},
         expires_at: expires_at,
         direct_conversation_id: direct_conversation_id,
         thread_muted: thread_muted?,
         emoji_reactions: emoji_reactions,
-        parent_visible: visible_for_user?(reply_to, opts[:for], opts[:following]),
+        parent_visible: status_visible_for_reader?(reply_to, opts),
         pinned_at: pinned_at,
         bookmark_folder: bookmark_folder,
-        content_type: opts[:with_source] && (object.data["content_type"] || "text/plain"),
+        content_type: status_source_content_type(object, opts),
         quotes_count: object.data["quotesCount"] || 0,
         event: build_event(object.data, opts[:for], attachments),
-        native: CustomObject.presentation(object.data),
+        native: native_presentation(object.data),
         nostr: nostr_provenance(object.data["unfathomably:nostr"]),
         atproto: atproto_provenance(object.data["unfathomably:atproto"]),
         diaspora: diaspora_provenance(object.data["unfathomably:diaspora"])
@@ -759,7 +803,20 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
     }
   end
 
-  defp render_status_with_object(_activity, _object, _opts), do: nil
+  # SQL pagination and live status payloads share the exact media semantics.
+  # Recompute this bounded field from stored object data, never peer metadata.
+  defp native_presentation(data) do
+    case CustomObject.presentation(data) do
+      %{fields: fields} = presentation when is_map(fields) ->
+        %{
+          presentation
+          | fields: Map.put(fields, :media_types, NativeFeedFilters.media_types(data))
+        }
+
+      presentation ->
+        presentation
+    end
+  end
 
   @filter_contexts ~w(home notifications public thread)
 
@@ -807,6 +864,40 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
 
   defp mention_user(ap_id, _opts), do: User.get_cached_by_ap_id(ap_id)
 
+  defp render_index_accounts(activities, opts) do
+    # Timeline posts often share one author. Resolve and render each author
+    # once for this reader after the page's audience check. Boosts and quotes
+    # still render their accounts only after their own visibility checks.
+    existing = opts[:rendered_accounts] || %{}
+
+    activities
+    |> Enum.flat_map(fn
+      %Activity{data: %{"type" => "Create"}, object: %Object{data: data}} = activity ->
+        [data["actor"] || activity.actor]
+
+      _activity ->
+        []
+    end)
+    |> Enum.frequencies()
+    |> Enum.reduce(existing, fn
+      {actor, count}, accounts when count > 1 ->
+        reuse_index_account(accounts, actor, opts)
+
+      {_actor, _count}, accounts ->
+        accounts
+    end)
+  end
+
+  defp reuse_index_account(accounts, actor, opts) do
+    with %User{id: id} = user when not is_nil(id) <- resolved_status_author(actor, opts),
+         false <- Map.has_key?(accounts, id),
+         %{} = account <- safe_render(AccountView, "show.json", %{user: user, for: opts[:for]}) do
+      Map.put(accounts, id, account)
+    else
+      _ -> accounts
+    end
+  end
+
   defp rendered_account(user, opts) do
     Map.get(opts[:rendered_accounts] || %{}, user.id) ||
       AccountView.render("show.json", %{user: user, for: opts[:for]})
@@ -851,7 +942,8 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
     user = CommonAPI.get_user(activity.data["actor"])
 
     past_history =
-      Object.Updater.history_for(object.data)
+      object.data
+      |> Object.Updater.history_for()
       |> Map.get("orderedItems")
       |> Enum.map(&Map.put(&1, "id", object.data["id"]))
       |> Enum.map(&%Object{data: &1, id: object.id})
@@ -871,11 +963,17 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
         }
       end)
 
+    quoted_activities =
+      history
+      |> Enum.map(fn %{object: object} -> object.data["quoteUrl"] end)
+      |> get_quoted_activities_by_object_ids()
+
     individual_opts =
       opts
       |> Map.put(:as, :item)
       |> Map.put(:user, user)
       |> Map.put(:hashtags, hashtags)
+      |> Map.put(:quoted_activities, quoted_activities)
 
     render_many(history, StatusView, "history_item.json", individual_opts)
   end
@@ -909,16 +1007,48 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
 
     summary = object.data["summary"] || ""
 
+    quote =
+      case Map.get(opts[:quoted_activities] || %{}, object.data["quoteUrl"]) do
+        %Activity{} = quote_activity ->
+          quote_activity
+          |> visible_quote_target?(opts)
+          |> then(&render_visible_quote(quote_activity, &1, opts))
+
+        _ ->
+          nil
+      end
+
     %{
       account: rendered_account(user, opts),
       content: content_html,
       sensitive: sensitive,
-      spoiler_text: summary,
-      created_at: created_at,
+      spoiler_text: native_spoiler_text(object, summary),
+      created_at: StatusTimestamp.created_at(created_at, object),
       media_attachments: attachments,
       emojis: build_emojis(object.data["emoji"]),
-      poll: render(PollView, "show.json", object: object, for: opts[:for])
+      poll: render(PollView, "show.json", object: object, for: opts[:for]),
+      quote: quote
     }
+  end
+
+  # PhotoAlbum summary is descriptive metadata. Only an explicit sensitivity
+  # flag or the separately retained native warning should conceal an album.
+  # Other object types keep their existing summary-as-warning interpretation.
+  defp native_spoiler_text(%Object{data: data}, fallback) do
+    if Pleroma.Web.ActivityPub.CustomObject.short_type(data["type"]) == "PhotoAlbum" do
+      case data do
+        %{"https://unfathomably.social/ns#contentWarning" => warning} when is_binary(warning) ->
+          Pleroma.HTML.strip_tags(warning)
+
+        %{"sensitive" => true} ->
+          fallback
+
+        _ ->
+          ""
+      end
+    else
+      fallback
+    end
   end
 
   defp render_source(%{activity: %{data: %{"object" => _object}} = activity} = _opts) do
@@ -927,7 +1057,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
     %{
       id: activity.id,
       text: get_source_text(Map.get(object.data, "source", "")),
-      spoiler_text: Map.get(object.data, "summary", ""),
+      spoiler_text: native_spoiler_text(object, Map.get(object.data, "summary", "")),
       content_type: get_source_content_type(object.data["source"]),
       location: build_source_location(object.data)
     }
@@ -939,6 +1069,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
     page_url = page_url_data |> to_string
 
     image_url = proxied_url(rich_media["image"], page_url_data)
+    thumbnail_url = proxied_url(rich_media["thumbnail_url"], page_url_data)
     audio_url = proxied_url(rich_media["audio"], page_url_data)
     video_url = proxied_url(rich_media["video"], page_url_data)
 
@@ -955,6 +1086,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
         opengraph:
           rich_media
           |> Maps.put_if_present("image", image_url)
+          |> Maps.put_if_present("thumbnail_url", thumbnail_url)
           |> Maps.put_if_present("audio", audio_url)
           |> Maps.put_if_present("video", video_url)
       }
@@ -962,10 +1094,32 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
   end
 
   defp media_attachment_data(attachments) when is_list(attachments) do
-    Enum.reject(attachments, &is_binary(HTML.link_attachment_url(&1)))
+    attachments
+    |> Enum.filter(&is_map/1)
+    |> Enum.reject(&plain_link_attachment?/1)
   end
 
   defp media_attachment_data(_), do: []
+
+  defp plain_link_attachment?(%{"type" => "Link"} = attachment) do
+    attachment_url =
+      attachment_url_data(attachment["url"] || attachment["href"], attachment["mediaType"]) || %{}
+
+    media_type =
+      attachment_url["mediaType"] || attachment_url["mimeType"] || attachment["mediaType"] ||
+        attachment["mimeType"]
+
+    not is_binary(HTML.link_attachment_url(attachment)) or not media_link_mime_type?(media_type)
+  end
+
+  defp plain_link_attachment?(_attachment), do: false
+
+  defp media_link_mime_type?(media_type) when is_binary(media_type) do
+    media_type = media_type |> String.trim() |> String.downcase()
+    String.starts_with?(media_type, ["image/", "audio/", "video/"])
+  end
+
+  defp media_link_mime_type?(_media_type), do: false
 
   defp local_references_by_activity(activities, reading_user) do
     activities
@@ -1061,46 +1215,44 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
   defp object_image_description(_image), do: nil
 
   defp render_attachment(%{attachment: attachment}) do
-    attachment_url = attachment_url_data(attachment["url"]) || %{}
+    attachment_url =
+      attachment_url_data(attachment["url"] || attachment["href"], attachment["mediaType"]) || %{}
+
     href_remote = attachment_url["href"] || ""
 
-    media_type =
-      (attachment_url["mediaType"] || attachment_url["mimeType"] || attachment["mediaType"] ||
-         attachment["mimeType"])
-      |> attachment_media_type(href_remote)
+    media_type = rendered_attachment_media_type(attachment, attachment_url, href_remote)
 
-    href = href_remote |> MediaProxy.url()
-    href_preview = attachment_url["href"] |> MediaProxy.preview_url()
+    # ActivityStreams Link attachments can point to web pages rather than media.
+    # Keep those destinations intact so opening an article does not ask the
+    # media proxy to download and serve the page as an attachment.
+    non_media_link? =
+      attachment["type"] == "Link" and
+        (not is_binary(media_type) or
+           not String.starts_with?(media_type, ["image/", "audio/", "video/"]))
+
+    href = if non_media_link?, do: href_remote, else: MediaProxy.url(href_remote)
+
+    href_preview =
+      if non_media_link?,
+        do: href_remote,
+        else: MediaProxy.preview_url(attachment_url["href"])
+
     meta = render("attachment_meta.json", %{attachment: attachment})
 
-    type =
-      cond do
-        String.contains?(media_type, "image") -> "image"
-        String.contains?(media_type, "video") -> "video"
-        String.contains?(media_type, "audio") -> "audio"
-        attachment["type"] == "Image" -> "image"
-        true -> "unknown"
-      end
+    type = rendered_attachment_type(attachment, media_type)
 
-    attachment_id =
-      with {_, ap_id} when is_binary(ap_id) <- {:ap_id, attachment["id"]},
-           {_, %Object{data: _object_data, id: object_id}} <-
-             {:object, Object.get_by_ap_id(ap_id)} do
-        to_string(object_id)
-      else
-        _ ->
-          <<hash_id::signed-32, _rest::binary>> = :crypto.hash(:md5, href)
-          to_string(attachment["id"] || hash_id)
-      end
+    attachment_id = rendered_attachment_id(attachment, href)
 
     summary = present_attachment_text(attachment["summary"])
     description = HTML.strip_tags(summary || attachment["name"] || "")
     name = if summary, do: attachment["name"]
+    image_sizes = MediaProxy.image_previews(href_remote, media_type, attachment_url)
 
     pleroma =
       %{mime_type: media_type}
       |> Maps.put_if_present(:name, name)
       |> Maps.put_if_present(:license, attachment_license(attachment, attachment_url))
+      |> Maps.put_if_present(:image_sizes, if(image_sizes != [], do: image_sizes))
 
     %{
       id: attachment_id,
@@ -1116,24 +1268,52 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
     |> Maps.put_if_present(:meta, meta)
   end
 
-  defp attachment_url_data([first | rest]) do
-    case attachment_url_data(first) do
-      nil -> attachment_url_data(rest)
-      url -> url
-    end
+  defp attachment_url_data(urls, expected_media_type) when is_list(urls) do
+    Enum.reduce_while(urls, nil, fn value, first_valid ->
+      case attachment_url_data(value, expected_media_type) do
+        %{} = url ->
+          if same_media_type_family?(url["mediaType"], expected_media_type) do
+            {:halt, url}
+          else
+            {:cont, first_valid || url}
+          end
+
+        nil ->
+          {:cont, first_valid}
+      end
+    end)
   end
 
-  defp attachment_url_data(%{"href" => href} = url) when is_binary(href), do: url
+  defp attachment_url_data(%{"href" => href} = url, _expected_media_type)
+       when is_binary(href),
+       do: url
 
-  defp attachment_url_data(%{"url" => nested_url} = url) do
-    case attachment_url_data(nested_url) do
+  defp attachment_url_data(%{"url" => nested_url} = url, expected_media_type) do
+    case attachment_url_data(nested_url, expected_media_type) do
       %{} = nested -> Map.merge(url, nested)
       nil -> nil
     end
   end
 
-  defp attachment_url_data(url) when is_binary(url), do: %{"href" => url}
-  defp attachment_url_data(_url), do: nil
+  defp attachment_url_data(url, _expected_media_type) when is_binary(url), do: %{"href" => url}
+  defp attachment_url_data(_url, _expected_media_type), do: nil
+
+  defp same_media_type_family?(candidate, expected) do
+    candidate_family = media_type_family(candidate)
+    expected_family = media_type_family(expected)
+
+    is_binary(candidate_family) and candidate_family == expected_family
+  end
+
+  defp media_type_family(value) when is_binary(value) do
+    case String.split(value, "/", parts: 2) do
+      [family, subtype] when family != "" and subtype != "" -> String.downcase(family)
+      [family] when family != "" -> String.downcase(family)
+      _ -> nil
+    end
+  end
+
+  defp media_type_family(_value), do: nil
 
   defp present_attachment_text(value) when is_binary(value) do
     if String.trim(value) == "", do: nil, else: value
@@ -1177,7 +1357,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
   defp render_attachment_meta(%{
          attachment: %{"url" => [%{"width" => width, "height" => height} | _]}
        })
-       when is_integer(width) and is_integer(height) and height > 0 do
+       when is_integer(width) and is_integer(height) and width > 0 and height > 0 do
     %{
       width: width,
       height: height,
@@ -1303,19 +1483,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
           seen = MapSet.put(seen, parent_id)
           ancestors = [parent_id | ancestors]
 
-          case Object.normalize(parent_activity, fetch: false) do
-            %Object{data: %{"inReplyTo" => next_parent_id}}
-            when is_binary(next_parent_id) ->
-              walk_context_ancestors(
-                next_parent_id,
-                activities_by_object_id,
-                seen,
-                ancestors
-              )
-
-            _ ->
-              ancestors
-          end
+          walk_loaded_context_parent(parent_activity, activities_by_object_id, seen, ancestors)
       end
     end
   end
@@ -1323,6 +1491,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
   defp render_translation(%{
          content: content,
          detected_source_language: detected_source_language,
+         poll: poll,
          provider: provider,
          spoiler_text: spoiler_text
        }) do
@@ -1330,7 +1499,8 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
       content: content,
       spoiler_text: spoiler_text,
       detected_source_language: detected_source_language,
-      provider: provider
+      provider: provider,
+      poll: poll
     }
   end
 
@@ -1352,30 +1522,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
   defp infer_media_type_from_href(href) when is_binary(href) do
     case URI.parse(href) do
       %URI{path: path} when is_binary(path) ->
-        case String.downcase(Path.extname(path)) do
-          ".jpg" ->
-            "image/jpeg"
-
-          ".jpeg" ->
-            "image/jpeg"
-
-          ".svg" ->
-            "image/svg+xml"
-
-          extension when extension in [".avif", ".gif", ".png", ".webp"] ->
-            "image/" <> String.trim_leading(extension, ".")
-
-          extension
-          when extension in [".m4v", ".mov", ".mp4", ".mpeg", ".mpg", ".ogv", ".webm"] ->
-            "video/" <> String.trim_leading(extension, ".")
-
-          extension
-          when extension in [".aac", ".flac", ".m4a", ".mp3", ".oga", ".ogg", ".opus", ".wav"] ->
-            "audio/" <> String.trim_leading(extension, ".")
-
-          _ ->
-            "application/octet-stream"
-        end
+        path |> Path.extname() |> String.downcase() |> media_type_for_extension()
 
       _ ->
         "application/octet-stream"
@@ -1409,18 +1556,10 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
     with true <- QuoteAuthorization.visible_state?(object.data),
          quote_url when is_binary(quote_url) and quote_url != "" <- object.data["quoteUrl"] do
       # For when a quote post is inside an Announce
-      case quoted_activities[quote_url] ||
-             Activity.get_create_by_object_ap_id_with_object(quote_url) do
-        %Activity{} = quote_activity ->
-          if Object.normalize(quote_activity, fetch: false) do
-            quote_activity
-          else
-            enqueue_missing_quote(object, opts)
-          end
+      quote_activity =
+        quoted_activities[quote_url] || Activity.get_create_by_object_ap_id_with_object(quote_url)
 
-        _ ->
-          enqueue_missing_quote(object, opts)
-      end
+      usable_quote_target(quote_activity, object, opts)
     else
       _ -> nil
     end
@@ -1431,17 +1570,8 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
 
     with true <- QuoteAuthorization.visible_state?(object.data),
          quote_url when is_binary(quote_url) and quote_url != "" <- object.data["quoteUrl"] do
-      case Activity.get_create_by_object_ap_id_with_object(quote_url) do
-        %Activity{} = quote_activity ->
-          if Object.normalize(quote_activity, fetch: false) do
-            quote_activity
-          else
-            enqueue_missing_quote(object, opts)
-          end
-
-        _ ->
-          enqueue_missing_quote(object, opts)
-      end
+      quote_activity = Activity.get_create_by_object_ap_id_with_object(quote_url)
+      usable_quote_target(quote_activity, object, opts)
     else
       _ -> nil
     end
@@ -1542,7 +1672,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
     %{
       name: data["name"],
       start_time: data["startTime"],
-      end_time: data["endTime"],
+      end_time: if(data["displayEndTime"] == false, do: nil, else: data["endTime"]),
       join_mode: data["joinMode"],
       participants_count: data["participation_count"],
       location: build_event_location(data["location"]),
@@ -1551,6 +1681,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
     }
     |> Maps.put_if_present(:banner, banner)
     |> Maps.put_if_present(:links, event_links(attachments, banner))
+    |> Maps.put_if_present(:lifecycle, Pleroma.EventStatus.from_object(data))
   end
 
   defp build_event(_, _, _), do: nil
@@ -1648,7 +1779,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
       name: Pleroma.Web.PleromaAPI.EmojiReactionView.emoji_name(emoji, url),
       count: length(users),
       url: MediaProxy.url(url),
-      me: !!(current_user && current_user.ap_id in user_ap_ids),
+      me: present?(current_user && current_user.ap_id in user_ap_ids),
       account_ids: Enum.map(users, & &1.id)
     }
   end
@@ -1682,7 +1813,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
   end
 
   defp build_image_url(%URI{} = image_url_data, %URI{} = page_url_data) do
-    URI.merge(page_url_data, image_url_data) |> to_string
+    page_url_data |> URI.merge(image_url_data) |> to_string
   end
 
   defp build_image_url(_, _), do: nil
@@ -1694,7 +1825,9 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
       if same_page_url?(resolved_url, page_url_data) do
         nil
       else
-        MediaProxy.url(resolved_url)
+        # Browser cards must satisfy the strict same-origin CSP, including when
+        # the source host is otherwise allowed by the media-proxy whitelist.
+        MediaProxy.browser_url(resolved_url)
       end
     else
       nil
@@ -1786,7 +1919,8 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
   end
 
   def build_source_location(%{"location_id" => location_id}) when is_binary(location_id) do
-    location = Geospatial.Service.service().get_by_id(location_id) |> List.first()
+    locations = Geospatial.Service.service().get_by_id(location_id)
+    location = List.first(locations)
 
     if location do
       Pleroma.Web.PleromaAPI.SearchView.render("show_location.json", %{location: location})
@@ -1796,4 +1930,328 @@ defmodule Pleroma.Web.MastodonAPI.StatusView do
   end
 
   def build_source_location(_), do: nil
+
+  # Synthetic report IDs are not Flake IDs. Staff authorization has already
+  # succeeded, but bookmark, expiry, mute and local-reference SQL lookups
+  # must not treat retained evidence as a persisted, interactive status.
+  # Resolve its declared actor by exact cached ID, never by guessed nickname.
+  defp staff_snapshot_options(%Activity{id: "pleroma:fake:" <> _} = activity, object, opts) do
+    actor = object.data["actor"] || activity.actor
+    author = User.get_cached_by_ap_id(actor) || User.error_user(actor)
+
+    opts
+    |> Map.put(:for, nil)
+    |> Map.put(:local_references_by_activity, %{})
+    |> Map.put(:with_direct_conversation_id, false)
+    |> Map.put(:users_by_ap_id, %{actor => author})
+  end
+
+  defp staff_snapshot_options(_activity, _object, opts), do: opts
+
+  defp cached_status_visible_to_reader?(
+         _activity,
+         %Object{data: %{"type" => "Tombstone"}},
+         _opts
+       ),
+       do: false
+
+  defp cached_status_visible_to_reader?(%Activity{} = activity, %Object{} = object, opts) do
+    valid_status_actor?(status_envelope_actor(activity)) and
+      valid_status_actor?(object.data["actor"] || activity.actor) and
+      status_visible_for_reader?(%{activity | object: object}, opts) and
+      status_visible_for_reader?(object, opts)
+  end
+
+  defp cached_status_visible_to_reader?(_activity, _object, _opts), do: false
+
+  defp status_visible_for_reader?(message, opts) do
+    visible_for_user?(message, opts[:for], opts[:following], opts[:publication_authors] || %{})
+  end
+
+  defp status_envelope_actor(activity), do: activity.data["actor"] || activity.actor
+
+  defp valid_status_actor?(actor), do: is_binary(actor) and actor != ""
+
+  defp status_author(activity, object, opts),
+    do: resolved_status_author(object.data["actor"] || activity.actor, opts)
+
+  defp resolved_status_author(actor, opts) when is_binary(actor) and actor != "" do
+    # A valid but not-yet-cached actor keeps the existing placeholder account.
+    # Missing or malformed actor data is not an identity and must not reach
+    # CommonAPI's nickname/URI lookup or account rendering.
+    Map.get(opts[:users_by_ap_id] || %{}, actor) ||
+      Map.get(opts[:publication_authors] || %{}, actor) ||
+      CommonAPI.get_user(actor)
+  end
+
+  defp resolved_status_author(_actor, _opts), do: nil
+
+  defp status_mentions(object, tags, user, opts) do
+    user_follower_address = user.follower_address
+
+    tag_mentions =
+      tags
+      |> Enum.filter(fn tag -> is_map(tag) and tag["type"] == "Mention" end)
+      |> Enum.map(fn tag -> tag["href"] end)
+
+    mentions =
+      object.data["to"]
+      |> Addressing.filter_implicit_mention_ap_ids(object.data, opts[:mention_users])
+      |> Kernel.++(tag_mentions)
+      |> Enum.uniq()
+      |> Enum.map(fn
+        Pleroma.Constants.as_public() ->
+          nil
+
+        ^user_follower_address ->
+          nil
+
+        ap_id ->
+          case mention_user(ap_id, opts) do
+            nil -> nil
+            user -> {ap_id, user}
+          end
+      end)
+      |> Enum.filter(& &1)
+      |> Enum.reject(fn {ap_id, user} ->
+        FederatedTarget.group?(user) and ap_id not in tag_mentions
+      end)
+      |> Enum.map(fn {_ap_id, user} -> AccountView.render("mention.json", %{user: user}) end)
+
+    mentions
+  end
+
+  defp status_favorited?(object, opts) do
+    opts[:for] && opts[:for].ap_id in (object.data["likes"] || [])
+  end
+
+  @doc "Load expiration times for the reader's own preloaded status objects."
+  def get_status_expirations(activities, %User{} = reader) do
+    ids =
+      activities
+      |> Enum.flat_map(fn
+        %Activity{id: id, object: %Object{data: data}, actor: actor} when is_binary(id) ->
+          if (data["actor"] || actor) == reader.ap_id, do: [id], else: []
+
+        _ ->
+          []
+      end)
+      |> Enum.uniq()
+
+    {reader.id, PurgeExpiredActivity.get_expirations(ids)}
+  end
+
+  def get_status_expirations(_activities, _reader), do: nil
+
+  defp status_expiration(%Activity{id: activity_id}, %User{id: author_id}, opts) do
+    if opts[:for] && author_id == opts[:for].id do
+      case opts[:status_expirations] do
+        {^author_id, %{^activity_id => expiration}} ->
+          expiration
+
+        _ ->
+          case PurgeExpiredActivity.get_expiration(activity_id) do
+            %Oban.Job{scheduled_at: expiration} -> expiration
+            _ -> nil
+          end
+      end
+    end
+  end
+
+  defp status_thread_muted?(activity, opts) do
+    cond do
+      is_nil(opts[:for]) -> false
+      is_boolean(activity.thread_muted?) -> activity.thread_muted?
+      true -> CommonAPI.thread_muted?(opts[:for], activity)
+    end
+  end
+
+  defp status_edited_at(object) do
+    with %{"updated" => updated} <- object.data,
+         date <- Utils.to_masto_date(updated),
+         true <- date != "" do
+      date
+    else
+      _ ->
+        nil
+    end
+  end
+
+  defp status_reply_author(reply_to),
+    do: reply_to && CommonAPI.get_user(reply_to.data["actor"])
+
+  defp status_quote_id(quote_activity) do
+    case quote_activity do
+      %Activity{id: id} -> id
+      _ -> nil
+    end
+  end
+
+  defp visible_quote_target?(%Activity{} = activity, opts) do
+    # A public Create envelope does not make a private quoted object public.
+    with %Object{} = object <- Object.normalize(activity, fetch: false) do
+      status_visible_for_reader?(activity, opts) and status_visible_for_reader?(object, opts)
+    else
+      _ -> false
+    end
+  end
+
+  defp visible_quote_target?(_, _), do: false
+
+  defp render_visible_quote(quote_activity, quote_visible, opts) do
+    if quote_visible and opts[:show_quote] != false do
+      quote_rendering_opts = Map.merge(opts, %{activity: quote_activity, show_quote: false})
+      render("show.json", quote_rendering_opts)
+    else
+      nil
+    end
+  end
+
+  defp status_card(activity, object, opts) do
+    cards = opts[:rich_media_cards_by_activity] || %{}
+
+    case Map.get_lazy(cards, activity.id, fn -> lookup_rich_media_card(activity, opts) end) do
+      %Card{} = result -> render("card.json", result)
+      _ -> fallback_link_card(object.data)
+    end
+  end
+
+  defp lookup_rich_media_card(activity, opts) do
+    Card.get_by_activity(activity, Map.put(opts, :stream, false))
+  end
+
+  defp status_url(activity, object, user) do
+    if user.local do
+      Pleroma.Web.Router.Helpers.o_status_url(Pleroma.Web.Endpoint, :notice, activity)
+    else
+      object.data["url"] || object.data["external_url"] || object.data["id"]
+    end
+  end
+
+  defp status_direct_conversation_id(activity, opts) do
+    with {_, nil} <- {:direct_conversation_id, opts[:direct_conversation_id]},
+         {_, true} <- {:include_id, opts[:with_direct_conversation_id]},
+         {_, %User{} = for_user} <- {:for_user, opts[:for]} do
+      Activity.direct_conversation_id(activity, for_user)
+    else
+      {:direct_conversation_id, participation_id} when is_integer(participation_id) ->
+        participation_id
+
+      _e ->
+        nil
+    end
+  end
+
+  defp status_muted?(thread_muted?, user, opts) do
+    thread_muted? ||
+      UserRelationship.exists?(
+        get_in(opts, [:relationships, :user_relationships]),
+        :mute,
+        opts[:for],
+        user,
+        fn for_user, user -> User.mutes?(for_user, user) end
+      )
+  end
+
+  defp status_reference_id(reference), do: reference && to_string(reference.id)
+
+  defp status_reply_nickname(user), do: user && user.nickname
+
+  defp status_source_text(object, opts),
+    do: opts[:with_source] && get_source_text(object.data["source"])
+
+  defp status_source_content_type(object, opts),
+    do: opts[:with_source] && (object.data["content_type"] || "text/plain")
+
+  defp status_bookmark_folder(bookmark) do
+    if bookmark, do: Map.get(bookmark, :folder_id), else: nil
+  end
+
+  defp rendered_attachment_media_type(attachment, attachment_url, href_remote) do
+    media_type =
+      (attachment_url["mediaType"] || attachment_url["mimeType"] || attachment["mediaType"] ||
+         attachment["mimeType"])
+      |> attachment_media_type(href_remote)
+
+    media_type
+  end
+
+  defp rendered_attachment_type(attachment, media_type) do
+    cond do
+      String.contains?(media_type, "image") -> "image"
+      String.contains?(media_type, "video") -> "video"
+      String.contains?(media_type, "audio") -> "audio"
+      attachment["type"] == "Image" -> "image"
+      true -> "unknown"
+    end
+  end
+
+  defp rendered_attachment_id(attachment, href) do
+    with {_, ap_id} when is_binary(ap_id) <- {:ap_id, attachment["id"]},
+         {_, %Object{data: _object_data, id: object_id}} <-
+           {:object, Object.get_by_ap_id(ap_id)} do
+      to_string(object_id)
+    else
+      _ ->
+        <<hash_id::signed-32, _rest::binary>> = :crypto.hash(:md5, href)
+        to_string(attachment["id"] || hash_id)
+    end
+  end
+
+  defp walk_loaded_context_parent(parent_activity, activities_by_object_id, seen, ancestors) do
+    case Object.normalize(parent_activity, fetch: false) do
+      %Object{data: %{"inReplyTo" => next_parent_id}}
+      when is_binary(next_parent_id) ->
+        walk_context_ancestors(
+          next_parent_id,
+          activities_by_object_id,
+          seen,
+          ancestors
+        )
+
+      _ ->
+        ancestors
+    end
+  end
+
+  defp media_type_for_extension(extension) do
+    case extension do
+      ".jpg" ->
+        "image/jpeg"
+
+      ".jpeg" ->
+        "image/jpeg"
+
+      ".svg" ->
+        "image/svg+xml"
+
+      extension when extension in [".avif", ".gif", ".png", ".webp"] ->
+        "image/" <> String.trim_leading(extension, ".")
+
+      extension
+      when extension in [".m4v", ".mov", ".mp4", ".mpeg", ".mpg", ".ogv", ".webm"] ->
+        "video/" <> String.trim_leading(extension, ".")
+
+      extension
+      when extension in [".aac", ".flac", ".m4a", ".mp3", ".oga", ".ogg", ".opus", ".wav"] ->
+        "audio/" <> String.trim_leading(extension, ".")
+
+      _ ->
+        "application/octet-stream"
+    end
+  end
+
+  defp usable_quote_target(%Activity{} = activity, object, opts) do
+    if Object.normalize(activity, fetch: false),
+      do: activity,
+      else: enqueue_missing_quote(object, opts)
+  end
+
+  defp usable_quote_target(_activity, object, opts), do: enqueue_missing_quote(object, opts)
 end
+
+# end of status_view.ex
+
+# End of status_view.ex.
+
+# end of lib/pleroma/web/mastodon_api/views/status_view.ex

@@ -18,7 +18,8 @@
 
 defmodule Pleroma.Web.ActivityPub.MobilizonSearchDiscovery do
   alias Pleroma.Config
-  alias Pleroma.HTTP
+  alias Pleroma.HTTP.RemoteDocument, as: HTTP
+  alias Pleroma.Web.ActivityPub.DiscoveryInputs
 
   @default_indexes ["https://search.mobilizon.fr"]
   @event_path "/api/v1/search/events"
@@ -27,14 +28,15 @@ defmodule Pleroma.Web.ActivityPub.MobilizonSearchDiscovery do
   @max_limit 20
   @max_offset 5_000
   @max_query_length 200
+  @max_response_bytes 1_000_000
 
   @type mode :: :events | :groups
 
   @spec search(map(), mode()) :: map()
   def search(params, mode) when is_map(params) and mode in [:events, :groups] do
     query = params |> value("q") |> normalize_query()
-    limit = params |> value("limit") |> bounded_integer(16, 1, @max_limit)
-    offset = params |> value("offset") |> bounded_integer(0, 0, @max_offset)
+    limit = params |> value("limit") |> DiscoveryInputs.bounded_integer(16, 1, @max_limit)
+    offset = params |> value("offset") |> DiscoveryInputs.bounded_integer(0, 0, @max_offset)
 
     if String.length(query) < 2 do
       response(mode, query, offset, limit, [], [], false)
@@ -128,7 +130,7 @@ defmodule Pleroma.Web.ActivityPub.MobilizonSearchDiscovery do
         "?" <>
         URI.encode_query(query_params)
 
-    case HTTP.get(url, [{"accept", "application/json"}]) do
+    case HTTP.get(url, [{"accept", "application/json"}], adapter: [max_body: @max_response_bytes]) do
       {:ok, %{status: 200, body: body}} ->
         with {:ok, payload} <- decode_body(body),
              data when is_list(data) <- value(payload, "data") do
@@ -161,9 +163,9 @@ defmodule Pleroma.Web.ActivityPub.MobilizonSearchDiscovery do
   defp decode_body(_body), do: {:error, :invalid_body}
 
   defp normalize_item(item, :events, root) when is_map(item) do
-    id = value(item, "id") |> safe_url()
+    id = item |> value("id") |> safe_url()
     url = (value(item, "url") || id) |> safe_url()
-    title = value(item, "name") |> short_text(300)
+    title = item |> value("name") |> short_text(300)
 
     if id && url && title do
       location = value(item, "location")
@@ -176,12 +178,12 @@ defmodule Pleroma.Web.ActivityPub.MobilizonSearchDiscovery do
         family: "event",
         kind: "event",
         title: title,
-        summary: value(item, "description") |> plain_text(1_500),
+        summary: item |> value("description") |> plain_text(1_500),
         url: url,
         activitypub_url: id,
-        image_url: value(item, "banner") |> safe_url() |> Pleroma.Web.MediaProxy.browser_url(),
-        begins_at: value(item, "startTime") |> short_text(80),
-        ends_at: value(item, "endTime") |> short_text(80),
+        image_url: item |> value("banner") |> safe_url() |> Pleroma.Web.MediaProxy.browser_url(),
+        begins_at: item |> value("startTime") |> short_text(80),
+        ends_at: item |> value("endTime") |> short_text(80),
         venue_name: location_name(location),
         venue_address: location_address(location),
         organizer_name: actor_name(organizer),
@@ -190,10 +192,10 @@ defmodule Pleroma.Web.ActivityPub.MobilizonSearchDiscovery do
         creator_url: actor_url(creator),
         group_name: actor_name(group),
         group_url: actor_url(group),
-        category: value(item, "category") |> short_text(80),
-        language: value(item, "language") |> short_text(24),
-        status: value(item, "status") |> short_text(40),
-        join_mode: value(item, "joinMode") |> short_text(40),
+        category: item |> value("category") |> short_text(80),
+        language: item |> value("language") |> short_text(24),
+        status: item |> value("status") |> short_text(40),
+        join_mode: item |> value("joinMode") |> short_text(40),
         is_online: value(item, "isOnline") == true,
         participant_count: nonnegative_integer(value(item, "participantCount")),
         capacity: nonnegative_integer(value(item, "maximumAttendeeCapacity")),
@@ -213,23 +215,23 @@ defmodule Pleroma.Web.ActivityPub.MobilizonSearchDiscovery do
     title = (value(item, "displayName") || value(item, "name")) |> short_text(300)
 
     if id && url && title do
-      host = value(item, "host") |> short_text(255)
-      name = value(item, "name") |> short_text(255)
+      host = item |> value("host") |> short_text(255)
+      name = item |> value("name") |> short_text(255)
 
       %{
         id: id,
         family: "event",
         kind: "organizer",
         title: title,
-        summary: value(item, "description") |> plain_text(1_500),
+        summary: item |> value("description") |> plain_text(1_500),
         url: url,
         activitypub_url: id,
-        image_url: value(item, "avatar") |> safe_url() |> Pleroma.Web.MediaProxy.browser_url(),
+        image_url: item |> value("avatar") |> safe_url() |> Pleroma.Web.MediaProxy.browser_url(),
         handle: actor_handle(name, host),
         member_count: nonnegative_integer(value(item, "memberCount")),
-        openness: value(item, "openness") |> short_text(40),
+        openness: item |> value("openness") |> short_text(40),
         manually_approves_followers: value(item, "manuallyApprovesFollowers") == true,
-        language: value(item, "language") |> short_text(24),
+        language: item |> value("language") |> short_text(24),
         source_host: host || source_host(id),
         provider_host: provider_host(root),
         local_action: "resolve"
@@ -270,7 +272,8 @@ defmodule Pleroma.Web.ActivityPub.MobilizonSearchDiscovery do
   defp actor_handle(_name, _host), do: nil
 
   defp location_name(location) when is_map(location) do
-    value(location, "name")
+    location
+    |> value("name")
     |> short_text(300)
   end
 
@@ -334,27 +337,6 @@ defmodule Pleroma.Web.ActivityPub.MobilizonSearchDiscovery do
   end
 
   defp normalize_query(_value), do: ""
-
-  defp bounded_integer(value, default, minimum, maximum) do
-    parsed =
-      case value do
-        integer when is_integer(integer) ->
-          integer
-
-        binary when is_binary(binary) ->
-          case Integer.parse(binary) do
-            {integer, ""} -> integer
-            _ -> default
-          end
-
-        _ ->
-          default
-      end
-
-    parsed
-    |> max(minimum)
-    |> min(maximum)
-  end
 
   defp nonnegative_integer(value) when is_integer(value) and value >= 0, do: value
   defp nonnegative_integer(value) when is_float(value) and value >= 0, do: trunc(value)

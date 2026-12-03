@@ -394,9 +394,11 @@ async function publishLocalAudio(page, audit) {
   };
 }
 
-async function openAudioEditor(page, audit) {
-  await openTrackStatus(page);
-  await page.getByText(trackTitle, { exact: false }).first().waitFor({ timeout: 30000 });
+async function openAudioEditor(page, audit, { navigate = true, review = false } = {}) {
+  if (navigate) {
+    await openTrackStatus(page);
+    await page.getByText(trackTitle, { exact: false }).first().waitFor({ timeout: 30000 });
+  }
 
   const reveal = page.getByRole('button', { name: /^Edit audio details$/ });
   await audit.requireVisibleControl('Edit audio details', reveal);
@@ -410,6 +412,13 @@ async function openAudioEditor(page, audit) {
   await audit.requireVisibleControl('Track title', title);
   await audit.requireVisibleControl('Artist', artist);
   await audit.requireVisibleControl('Album or series', album);
+  if (review && (
+    await title.inputValue() !== editedTrackTitle
+    || await artist.inputValue() !== editedArtist
+    || await album.inputValue() !== editedAlbum
+  )) {
+    throw new Error('Reopening the conflicting editor did not show the streamed current track');
+  }
   await title.fill(editedTrackTitle);
   await artist.fill(editedArtist);
   await album.fill(editedAlbum);
@@ -418,6 +427,22 @@ async function openAudioEditor(page, audit) {
   await audit.requireVisibleControl('Save audio details', save);
 
   return { album, artist, editor, save, title };
+}
+
+// Optimistic revision protection permits one winner, not two stale overwrites.
+// An unexpected error must still fail; only the deliberately raced 409 is valid.
+function classifyAudioEditResponses(statuses, concurrent) {
+  const accepted = [];
+  const conflicts = [];
+  statuses.forEach((status, index) => {
+    if (status >= 200 && status < 300) accepted.push(index);
+    else if (status === 409) conflicts.push(index);
+  });
+  const valid = concurrent
+    ? statuses.length === 2 && accepted.length === 1 && conflicts.length === 1
+    : statuses.length === 1 && accepted.length === 1;
+  if (!valid) throw new Error(`Unexpected audio edit responses: ${JSON.stringify(statuses)}`);
+  return { accepted, conflicts };
 }
 
 async function editLocalAudio(context, page, audit, statusCountBefore) {
@@ -465,12 +490,53 @@ async function editLocalAudio(context, page, audit, statusCountBefore) {
     && new URL(response.url()).pathname === `/api/v1/discovery/native-objects/${statusId}`
   ), { timeout: 60000 }));
   const streamCheckpoints = editPages.map(({ audit: editAudit }) => editAudit.streamCheckpoint());
-  await Promise.all(editPages.map(({ editor }) => editor.save.click()));
-  const responses = await Promise.all(responsePromises);
+  const gatedRevisions = [];
+  const routes = [];
+  let releaseRequests;
+  let releaseTimer;
+  if (proveConcurrentEdit) {
+    const gate = new Promise(resolve => { releaseRequests = resolve; });
+    // Bound a missing second submission rather than leaving a routed request
+    // parked indefinitely. The response/count assertions still fail that case.
+    releaseTimer = setTimeout(releaseRequests, 30000);
+    for (const { page: editPage, audit: editAudit } of editPages) {
+      editAudit.allowConsoleErrorOnce(
+        'Failed to load resource: the server responded with a status of 409 (Conflict)',
+      );
+      const pattern = `**/api/v1/discovery/native-objects/${statusId}`;
+      const handler = async route => {
+        if (route.request().method() !== 'PUT') return route.continue();
+        gatedRevisions.push(route.request().postDataJSON().expected_updated_at);
+        if (gatedRevisions.length === editPages.length) releaseRequests();
+        await gate;
+        await route.continue();
+      };
+      await editPage.route(pattern, handler);
+      routes.push({ page: editPage, pattern, handler });
+    }
+  }
+  let responses;
+  try {
+    await Promise.all(editPages.map(({ editor }) => editor.save.click()));
+    responses = await Promise.all(responsePromises);
+  } finally {
+    if (releaseRequests) releaseRequests();
+    clearTimeout(releaseTimer);
+    await Promise.all(routes.map(route => route.page.unroute(route.pattern, route.handler)));
+  }
+  if (proveConcurrentEdit && (
+    gatedRevisions.length !== 2
+    || typeof gatedRevisions[0] !== 'string'
+    || gatedRevisions[0].length === 0
+    || gatedRevisions[0] !== gatedRevisions[1]
+  )) {
+    throw new Error('The concurrent audio edits did not submit the same revision');
+  }
+  const outcomes = classifyAudioEditResponses(responses.map(response => response.status()), proveConcurrentEdit);
   const statuses = [];
 
-  for (const response of responses) {
-    if (!response.ok()) throw new Error(`Editing the local audio returned HTTP ${response.status()}`);
+  for (const index of outcomes.accepted) {
+    const response = responses[index];
     const status = await responseJson(response);
     const serialized = JSON.stringify(status);
     if (String(status.id) !== statusId || !serialized.includes(editedTrackTitle) ||
@@ -487,6 +553,32 @@ async function editLocalAudio(context, page, audit, statusCountBefore) {
     editPage.getByText(editedArtist, { exact: true }).waitFor({ timeout: 30000 })
   )));
 
+  const conflictRetries = [];
+  for (const index of outcomes.conflicts) {
+    const entry = editPages[index];
+    const rejected = await responseJson(responses[index]);
+    if (typeof rejected.error !== 'string' || !rejected.error.trim()) {
+      throw new Error('The stale audio edit did not return a useful conflict message');
+    }
+    await entry.page.getByRole('alert').filter({ hasText: rejected.error }).waitFor({ timeout: 30000 });
+    const cancel = entry.editor.editor.getByRole('button', { name: 'Cancel', exact: true });
+    await entry.audit.requireVisibleControl('Close conflicting audio draft', cancel);
+    await cancel.click();
+    const editor = await openAudioEditor(entry.page, entry.audit, { navigate: false, review: true });
+    const responsePromise = entry.page.waitForResponse(response => (
+      response.request().method() === 'PUT'
+      && new URL(response.url()).pathname === `/api/v1/discovery/native-objects/${statusId}`
+    ), { timeout: 60000 });
+    await editor.save.click();
+    const response = await responsePromise;
+    if (!response.ok()) throw new Error(`Retrying the reviewed audio edit returned HTTP ${response.status()}`);
+    const status = await responseJson(response);
+    if (String(status.id) !== statusId || !JSON.stringify(status).includes(editedTrackTitle)) {
+      throw new Error('The reviewed audio retry returned the wrong track');
+    }
+    conflictRetries.push(response.status());
+  }
+
   const credentialsAfterEdit = await responseJson(await fetch(`${site}/api/v1/accounts/verify_credentials`, {
     headers: { authorization: `Bearer ${token}` },
   }));
@@ -494,13 +586,18 @@ async function editLocalAudio(context, page, audit, statusCountBefore) {
     throw new Error('Editing audio unexpectedly published another status');
   }
 
-  for (const { page: editPage } of editPages.slice(1)) await editPage.close();
+  for (const { page: editPage, audit: editAudit } of editPages.slice(1)) {
+    await editAudit.directPass('edit-audio-metadata');
+    editAudit.finish(['edit-audio-metadata']);
+    await editPage.close();
+  }
 
   await audit.directPass('edit-audio-metadata');
   audit.finish(['edit-audio-metadata']);
 
   return {
     concurrentStatuses: responses.map(response => response.status()),
+    conflictRetries,
     editedAlbum,
     editedArtist,
     editedTrackTitle,

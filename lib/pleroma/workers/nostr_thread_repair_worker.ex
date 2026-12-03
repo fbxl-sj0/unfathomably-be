@@ -20,7 +20,7 @@ defmodule Pleroma.Workers.NostrThreadRepairWorker do
     queue: "background",
     max_attempts: 6,
     unique: [
-      period: 300,
+      period: :infinity,
       states: :incomplete,
       keys: [:event_id]
     ]
@@ -53,6 +53,7 @@ defmodule Pleroma.Workers.NostrThreadRepairWorker do
   ]
   @max_waiting_children 100
   @parent_wait_seconds 5
+  @max_parent_wait_seconds 300
 
   def enqueue_for_activity(%Activity{id: activity_id}) do
     case Store.get_by_ap_activity_id(activity_id) do
@@ -120,16 +121,16 @@ defmodule Pleroma.Workers.NostrThreadRepairWorker do
   def enqueue_waiting_children(_event), do: :ok
 
   @impl Oban.Worker
-  def perform(%Job{args: %{"event_id" => event_id}, attempt: attempt}) do
+  def perform(%Job{args: %{"event_id" => event_id}} = job) do
     case Store.get(event_id) do
-      %Event{} = event -> repair_or_hydrate(event, attempt)
+      %Event{} = event -> repair_or_hydrate(event, job)
       _ -> {:cancel, :event_not_found}
     end
   end
 
   def perform(%Job{}), do: {:cancel, :bad_request}
 
-  defp repair_or_hydrate(%Event{} = event, attempt) do
+  defp repair_or_hydrate(%Event{} = event, job) do
     case Thread.reply_id(event) do
       nil ->
         {:cancel, :not_a_reply}
@@ -140,15 +141,15 @@ defmodule Pleroma.Workers.NostrThreadRepairWorker do
             repair_projection(event, parent_activity_id)
 
           %Event{} = parent ->
-            reproject_parent(event, parent, attempt)
+            reproject_parent(event, parent, job)
 
           nil ->
-            wait_for_parent(event, attempt)
+            wait_for_parent(event, job)
         end
     end
   end
 
-  defp reproject_parent(event, parent, attempt) do
+  defp reproject_parent(event, parent, job) do
     case Bridge.ingest_event(parent.data, parent.relay_url, :relay) do
       {:ok, _event} ->
         case Store.get(parent.id) do
@@ -156,22 +157,34 @@ defmodule Pleroma.Workers.NostrThreadRepairWorker do
             repair_projection(event, parent_activity_id)
 
           _parent ->
-            wait_for_parent(event, attempt)
+            wait_for_parent(event, job)
         end
 
       _result ->
-        wait_for_parent(event, attempt)
+        wait_for_parent(event, job)
     end
   end
 
-  defp wait_for_parent(event, attempt) do
-    request_parent(event)
-
-    if attempt < 6 do
+  defp wait_for_parent(event, %Job{} = job) do
+    # Oban restores the attempt consumed by a snooze. Its durable snooze count
+    # must therefore participate in our budget, including jobs from older code.
+    # A parent already present is still repaired before reaching this branch.
+    if parent_wait_remaining?(job) do
+      request_parent(event)
       {:snooze, @parent_wait_seconds}
     else
       {:cancel, :parent_unavailable}
     end
+  end
+
+  defp parent_wait_remaining?(%Job{attempt: attempt, meta: meta, inserted_at: inserted_at}) do
+    snoozed = Map.get(meta, "snoozed", 0)
+
+    within_age =
+      is_nil(inserted_at) or
+        DateTime.diff(DateTime.utc_now(), inserted_at) < @max_parent_wait_seconds
+
+    is_integer(snoozed) and snoozed >= 0 and attempt + snoozed < 6 and within_age
   end
 
   defp request_parent(%Event{ap_activity_id: activity_id}) when is_binary(activity_id) do

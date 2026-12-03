@@ -2,6 +2,12 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably ActivityPub message rewrite
+# File: object_age_policy.ex
+# Purpose: Apply configured audience and rejection rules to old Create activities.
+# Responsibilities: Compare publication age and rewrite the addressed recipients.
+# Does not persist posts or deliver activities.
+
 defmodule Pleroma.Web.ActivityPub.MRF.ObjectAgePolicy do
   alias Pleroma.Config
   alias Pleroma.User
@@ -37,20 +43,26 @@ defmodule Pleroma.Web.ActivityPub.MRF.ObjectAgePolicy do
   defp check_delist(activity, actions) do
     if :delist in actions do
       with %User{} = user <- User.get_cached_by_ap_id(activity["actor"]) do
-        to =
-          List.delete(recipient_list(activity["to"]), Pleroma.Constants.as_public()) ++
-            [user.follower_address]
+        public = Pleroma.Constants.as_public()
+        followers = user.follower_address
+        to = recipient_list(activity["to"])
+        cc = recipient_list(activity["cc"])
 
-        cc =
-          List.delete(recipient_list(activity["cc"]), user.follower_address) ++
-            [Pleroma.Constants.as_public()]
+        # Delisting changes the order of existing audiences. It must never
+        # grant access to Public or to followers that were not addressed.
+        new_to = move_recipient(cc, to, followers, public)
+        new_cc = move_recipient(to, cc, public, followers)
 
         activity =
-          activity
-          |> Map.put("to", to)
-          |> Map.put("cc", cc)
-          |> Kernel.put_in(["object", "to"], to)
-          |> Kernel.put_in(["object", "cc"], cc)
+          if new_to != to or new_cc != cc do
+            activity
+            |> Map.put("to", new_to)
+            |> Map.put("cc", new_cc)
+            |> Kernel.put_in(["object", "to"], new_to)
+            |> Kernel.put_in(["object", "cc"], new_cc)
+          else
+            activity
+          end
 
         {:ok, activity}
       else
@@ -62,11 +74,19 @@ defmodule Pleroma.Web.ActivityPub.MRF.ObjectAgePolicy do
     end
   end
 
+  defp move_recipient(source, destination, incoming, outgoing) do
+    remaining = Enum.reject(destination, &(&1 == outgoing))
+
+    if is_binary(incoming) and incoming in source and incoming not in remaining,
+      do: remaining ++ [incoming],
+      else: remaining
+  end
+
   defp check_strip_followers(activity, actions) do
     if :strip_followers in actions do
       with %User{} = user <- User.get_cached_by_ap_id(activity["actor"]) do
-        to = List.delete(recipient_list(activity["to"]), user.follower_address)
-        cc = List.delete(recipient_list(activity["cc"]), user.follower_address)
+        to = Enum.reject(recipient_list(activity["to"]), &(&1 == user.follower_address))
+        cc = Enum.reject(recipient_list(activity["cc"]), &(&1 == user.follower_address))
 
         activity =
           activity
@@ -145,3 +165,5 @@ defmodule Pleroma.Web.ActivityPub.MRF.ObjectAgePolicy do
     }
   end
 end
+
+# end of object_age_policy.ex

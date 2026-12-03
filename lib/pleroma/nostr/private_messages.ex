@@ -49,13 +49,29 @@ defmodule Pleroma.Nostr.PrivateMessages do
   @max_tag_value_bytes 2_048
   @default_history_seconds 30 * 24 * 60 * 60
 
-  def validate(%{"kind" => @gift_wrap_kind, "tags" => [["p", recipient]]} = event) do
+  def validate(%{"kind" => @gift_wrap_kind, "tags" => tags} = event) when is_list(tags) do
     with {:ok, _validated_event} <- Protocol.validate_event(event),
-         true <- valid_pubkey?(recipient),
+         [recipient] <- Protocol.tag_values(event, "p"),
+         true <- is_binary(recipient) and byte_size(recipient) == 64 and valid_pubkey?(recipient),
+         true <- length(tags) <= @max_tag_count and Enum.all?(tags, &valid_gift_wrap_tag?/1),
          true <- bounded_binary?(event["content"], 1, @max_ciphertext_bytes) do
       :ok
     else
       _ -> invalid("NIP-59 gift wraps require one valid recipient and bounded ciphertext")
+    end
+  end
+
+  # NIP-59 live wraps use the same signed outer envelope, but can carry
+  # routing/PoW metadata. They are ephemeral transport, not offline NIP-17
+  # chat entries, and must never reach the persistent chat projection.
+  def validate(%{"kind" => 21_059} = event) do
+    with {:ok, _verified} <- Protocol.validate_event(event),
+         [recipient] <- Protocol.tag_values(event, "p"),
+         true <- is_binary(recipient) and byte_size(recipient) == 64 and valid_pubkey?(recipient),
+         true <- bounded_binary?(event["content"], 1, @max_ciphertext_bytes) do
+      :ok
+    else
+      _invalid -> invalid("NIP-59 live wraps require one valid recipient and bounded ciphertext")
     end
   end
 
@@ -80,14 +96,17 @@ defmodule Pleroma.Nostr.PrivateMessages do
 
   def validate_outbound(%User{} = sender, %User{} = recipient, content, opts) do
     case Identity.get_by_user(recipient) do
-      %Entity{kind: "mirror_profile"} ->
-        if sender.local and not opts[:nostr_ingest] do
+      %Entity{kind: "mirror_profile"} = entity ->
+        if sender.local == true and opts[:nostr_ingest] != true do
           cond do
             opts[:media_id] ->
               {:error, "Encrypted attachments are not yet supported for native Nostr chats"}
 
             not bounded_binary?(content, 1, @max_message_bytes) ->
               {:error, "Native Nostr chats require a non-empty text message"}
+
+            recipient_relays(recipient, entity) == [] ->
+              {:error, "This Nostr account has not advertised an available private-message inbox"}
 
             true ->
               :ok
@@ -112,10 +131,11 @@ defmodule Pleroma.Nostr.PrivateMessages do
       )
       when is_function(publisher, 3) do
     with true <- NostrBridge.bridge_enabled?(),
-         true <- sender.local,
+         %User{local: true, is_active: true} = sender <- User.get_by_id(sender.id),
          false <- Identity.mirror?(sender),
          %Entity{kind: "mirror_profile", pubkey: recipient_pubkey} = entity <-
            Identity.get_by_user(recipient),
+         [_relay | _rest] = inbox_relays <- recipient_relays(recipient, entity),
          true <- bounded_binary?(content, 1, @max_message_bytes),
          {:ok, private_key} <- Keys.private_key("actor:#{sender.id}"),
          {:ok, gift_wraps} <- NIP17.send_dm(private_key, [recipient_pubkey], content),
@@ -123,7 +143,7 @@ defmodule Pleroma.Nostr.PrivateMessages do
            publish_gift_wraps(
              gift_wraps,
              recipient_pubkey,
-             recipient_relays(recipient, entity),
+             inbox_relays,
              sender_relays(),
              activity_mapping(activity),
              publisher
@@ -132,6 +152,7 @@ defmodule Pleroma.Nostr.PrivateMessages do
     else
       false -> :ok
       nil -> :ok
+      [] -> {:error, :private_message_inbox_unavailable}
       {:error, _reason} = error -> error
       _other -> :ok
     end
@@ -140,19 +161,26 @@ defmodule Pleroma.Nostr.PrivateMessages do
   def publish_chat_message(_activity, _sender, _recipient, _content, _publisher), do: :ok
 
   def publish_relay_list(
-        %User{local: true},
+        %User{local: true, id: actor_id},
         %Entity{},
         private_key,
         relays,
         publisher
       )
-      when is_binary(private_key) and is_list(relays) and is_function(publisher, 3) do
-    advertised_relays = sender_relays(relays)
-    tags = Enum.map(advertised_relays, &["relay", &1])
+      when is_binary(actor_id) and is_binary(private_key) and is_list(relays) and
+             is_function(publisher, 3) do
+    # Profile jobs can outlive their cached sender. This is a new advertisement,
+    # not removal work, even if the caller already holds a derived signing key.
+    with %User{local: true, is_active: true} <- User.get_by_id(actor_id) do
+      advertised_relays = sender_relays(relays)
+      tags = Enum.map(advertised_relays, &["relay", &1])
 
-    with {:ok, event} <- Protocol.sign_event(@relay_list_kind, tags, "", private_key),
-         :ok <- publisher.(event, advertised_relays, []) do
-      :ok
+      with {:ok, event} <- Protocol.sign_event(@relay_list_kind, tags, "", private_key),
+           :ok <- publisher.(event, advertised_relays, []) do
+        :ok
+      end
+    else
+      _inactive_or_missing -> :ok
     end
   end
 
@@ -167,54 +195,45 @@ defmodule Pleroma.Nostr.PrivateMessages do
            end) do
       :ok
     else
-      _other -> :ok
+      # The envelope validator returns a three-element client error. A
+      # two-element identity/persistence failure is operational and must reach
+      # the ingest worker rather than acknowledging an inbox update we lost.
+      {:error, _reason} -> {:error, :private_message_inbox_update_failed}
+      _invalid -> :ok
     end
   end
 
   def import_relay_list(_event, _relay_url), do: :ok
 
-  def import(%{"id" => event_id} = event, stored, relay_url) do
-    result =
-      with :ok <- validate(event),
-           %Entity{kind: "local_actor", user: %User{} = recipient} <- local_recipient(event),
-           true <- recipient.is_active,
-           true <- recipient.accepts_chat_messages != false,
-           {:ok, private_key} <- Keys.private_key("actor:#{recipient.id}"),
-           {:ok, message} <- decode_message(event, private_key, recipient_pubkey(event)),
-           {:ok, sender} <-
-             Identity.resolve(%{
-               type: :profile,
-               pubkey: message.sender_pubkey,
-               relays: [relay_url]
-             }),
-           {:ok, activity} <-
-             CommonAPI.post_chat_message(sender, recipient, message.content,
-               local: false,
-               nostr_ingest: true,
-               nostr_event_id: event_id,
-               published: message.created_at,
-               idempotency_key: "nostr-dm:#{event_id}"
-             ) do
-        object = Object.normalize(activity, fetch: false)
-        object_id = object && object.data["id"]
-        claim_projection(stored, activity, object_id)
-      end
+  # Outer keys are deliberately random. Admission is bound to a real local
+  # recipient; only the decrypted, signed seal can identify the sender.
+  def receivable?(%{"kind" => kind} = event) when kind in [1_059, 21_059],
+    do: match?({:ok, _recipient}, authorized_recipient(event))
 
-    case result do
-      :ok ->
-        :ok
+  def receivable?(_event), do: false
 
-      {:error, reason} ->
+  def import(%{"kind" => @gift_wrap_kind, "id" => event_id} = event, stored, relay_url) do
+    with :ok <- validate_import_envelope(event),
+         {:ok, recipient} <- authorized_recipient(event),
+         {:ok, private_key} <- recipient_key(recipient, event),
+         {:ok, message} <- decode_import_message(event, private_key),
+         {:ok, sender} <- resolve_message_sender(message, relay_url),
+         :ok <- check_chat_policy(sender, recipient, message),
+         {:ok, activity} <- project_message(sender, recipient, message, event),
+         :ok <- map_projected_message(stored, activity) do
+      :ok
+    else
+      {:ignore, reason} ->
         Logger.debug("Discarding invalid or unauthorized Nostr private message",
           relay: relay_url,
           event_id: event_id,
-          reason: inspect(reason)
+          reason: reason
         )
 
         :ok
 
-      _other ->
-        :ok
+      {:error, _stage} = error ->
+        error
     end
   end
 
@@ -236,6 +255,7 @@ defmodule Pleroma.Nostr.PrivateMessages do
          receivers: tag_values(rumor, "p"),
          reply_to: tag_values(rumor, "e") |> List.first(),
          sender_pubkey: rumor["pubkey"],
+         rumor_id: rumor["id"],
          subject: tag_values(rumor, "subject") |> List.first()
        }}
     end
@@ -304,6 +324,140 @@ defmodule Pleroma.Nostr.PrivateMessages do
     ]
   end
 
+  defp validate_import_envelope(event) do
+    case validate(event) do
+      :ok -> :ok
+      _invalid -> {:ignore, :invalid_envelope}
+    end
+  end
+
+  defp authorized_recipient(event) do
+    case local_recipient(event) do
+      %Entity{kind: "local_actor", user: %User{local: true, is_active: true} = recipient}
+      when recipient.accepts_chat_messages != false ->
+        {:ok, recipient}
+
+      _unavailable ->
+        {:ignore, :recipient_unavailable}
+    end
+  end
+
+  defp recipient_key(recipient, event) do
+    case Keys.private_key("actor:#{recipient.id}") do
+      {:ok, private_key} ->
+        if Nostr.Crypto.pubkey(private_key) == recipient_pubkey(event),
+          do: {:ok, private_key},
+          else: {:error, :private_message_key_mismatch}
+
+      _unavailable ->
+        {:error, :private_message_key_unavailable}
+    end
+  end
+
+  defp decode_import_message(event, private_key) do
+    case decode_message(event, private_key, recipient_pubkey(event)) do
+      {:ok, message} -> {:ok, message}
+      {:error, reason} -> {:ignore, reason}
+    end
+  end
+
+  defp resolve_message_sender(message, relay_url) do
+    case Identity.resolve(%{type: :profile, pubkey: message.sender_pubkey, relays: [relay_url]}) do
+      {:ok, %User{} = sender} -> {:ok, sender}
+      _failure -> {:error, :private_message_sender_resolution_failed}
+    end
+  end
+
+  defp check_chat_policy(sender, recipient, message) do
+    limit = Config.get([:instance, :chat_limit], 5_000)
+
+    cond do
+      sender.is_active != true ->
+        {:ignore, :inactive_sender}
+
+      User.blocks?(recipient, sender) or User.blocks?(sender, recipient) ->
+        {:ignore, :blocked_participant}
+
+      is_integer(limit) and limit >= 0 and String.length(message.content) > limit ->
+        {:ignore, :chat_length_policy}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp project_message(sender, recipient, message, event) do
+    # The verified rumor is stable across rewrapping. Scope its hash to both
+    # parties; the core object lock and idempotent Create lookup then work
+    # across database connections and application nodes, not just a cache.
+    message_id =
+      [recipient_pubkey(event), message.sender_pubkey, message.rumor_id]
+      |> Jason.encode!()
+      |> then(&:crypto.hash(:sha256, &1))
+      |> Base.encode16(case: :lower)
+
+    case CommonAPI.post_chat_message(sender, recipient, message.content,
+           local: false,
+           nostr_ingest: true,
+           nostr_event_id: event["id"],
+           nostr_message_id: message_id,
+           published: message.created_at
+         ) do
+      {:ok, %Activity{} = activity} -> {:ok, activity}
+      {:reject, _moderation} -> {:ignore, :moderation_rejected}
+      _failure -> recover_projected_message(sender, recipient, message_id)
+    end
+  end
+
+  # Chat validation may reject an existing object before Pipeline reaches its
+  # idempotent Create guard. Recover only the committed winner for this verified
+  # rumor and both participants. A similarly named object, changed recipient or
+  # unrelated storage failure must remain an operational error.
+  defp recover_projected_message(sender, recipient, message_id) do
+    object_id = "#{Pleroma.Web.Endpoint.url()}/objects/nostr-dm-#{message_id}"
+
+    with %Activity{actor: actor, data: %{"type" => "Create", "object" => ^object_id}} = activity <-
+           Activity.get_create_by_object_ap_id(object_id),
+         true <- actor == sender.ap_id,
+         true <- activity.data["to"] == [recipient.ap_id],
+         %Object{data: %{"type" => "ChatMessage", "to" => [recipient_id]}} <-
+           Object.get_by_ap_id(object_id),
+         true <- recipient_id == recipient.ap_id do
+      {:ok, activity}
+    else
+      _missing_or_mismatched -> {:error, :private_message_chat_projection_failed}
+    end
+  end
+
+  defp map_projected_message(stored, activity) do
+    object = Object.normalize(activity, fetch: false)
+
+    case claim_projection(stored, activity, object && object.data["id"]) do
+      :ok -> :ok
+      _failure -> {:error, :private_message_mapping_failed}
+    end
+  end
+
+  # The hint is metadata only; it cannot select a relay, recipient or signer.
+  defp valid_gift_wrap_tag?(["p", _recipient]), do: true
+
+  defp valid_gift_wrap_tag?(["p", _recipient, relay_hint]) when is_binary(relay_hint),
+    do:
+      bounded_binary?(relay_hint, 1, @max_tag_value_bytes) and
+        is_binary(Protocol.normalize_relay_url(relay_hint))
+
+  defp valid_gift_wrap_tag?(["expiration", timestamp]) when is_binary(timestamp) do
+    case Integer.parse(timestamp) do
+      {value, ""} when value in 0..9_999_999_999 -> true
+      _invalid -> false
+    end
+  end
+
+  defp valid_gift_wrap_tag?(["alt", description]),
+    do: bounded_binary?(description, 1, @max_tag_value_bytes)
+
+  defp valid_gift_wrap_tag?(_tag), do: false
+
   defp claim_projection(%{id: event_id}, activity, object_id) do
     case Store.claim_activity(event_id, activity.id, object_id) do
       {:ok, _claim} -> :ok
@@ -321,24 +475,15 @@ defmodule Pleroma.Nostr.PrivateMessages do
 
   defp recipient_pubkey(event), do: Protocol.tag_value(event, "p")
 
-  defp recipient_relays(recipient, entity) do
-    configured =
-      case recipient.actor_extensions do
-        %{"nostr" => %{"dm_relays" => relays}} -> List.wrap(relays)
-        %{nostr: %{dm_relays: relays}} -> List.wrap(relays)
-        _other -> []
-      end
-
-    candidates = configured ++ Identity.relay_urls(entity, :write)
-
-    case allowed_relays(candidates) do
-      [] ->
-        allowed_relays(
-          Identity.relay_urls(entity, :both) ++ NostrBridge.profile_discovery_relays()
-        )
-
-      relays ->
-        relays
+  # NIP-17 kind10050 is explicit inbox consent. Public profile relays and
+  # discovery defaults do not imply private-message readiness. An empty or
+  # disallowed advertised list withdraws consent; never reconstruct it from
+  # the actor's ordinary public relay metadata.
+  defp recipient_relays(recipient, _entity) do
+    case recipient.actor_extensions do
+      %{"nostr" => %{"dm_relays" => relays}} when is_list(relays) -> allowed_relays(relays)
+      %{nostr: %{dm_relays: relays}} when is_list(relays) -> allowed_relays(relays)
+      _unadvertised -> []
     end
   end
 

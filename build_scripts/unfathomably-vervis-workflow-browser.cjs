@@ -218,6 +218,7 @@ const main = async () => {
 
     let factoryReady = false;
     const factoryDeadline = Date.now() + 120000;
+    let factoryPollDelay = 1000;
     while (Date.now() < factoryDeadline) {
       await vervisPage.goto(`${vervisSite}/new-deck`, {
         waitUntil: 'domcontentloaded',
@@ -227,7 +228,10 @@ const main = async () => {
         factoryReady = true;
         break;
       }
-      await new Promise(resolve => setTimeout(resolve, 1000));
+      // The form is server-rendered, so reloading is needed after peer ingestion.
+      // Back off during the bounded wait instead of polling the Vervis UI every second.
+      await new Promise(resolve => setTimeout(resolve, factoryPollDelay));
+      factoryPollDelay = Math.min(factoryPollDelay * 2, 15000);
     }
     if (!factoryReady) {
       throw new Error('The stock Vervis Factory did not become available to its TicketTracker form');

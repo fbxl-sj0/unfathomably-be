@@ -197,6 +197,39 @@ federation work supplies the active lessons for that family.
 
 ## Next review
 
+### September 27 follow-up checkpoint (partial, no cursor advance)
+
+This follow-up screens recent commits, but does not replace the exhaustive
+per-project cursors above. Manyfold's 70 commits since September 20 and the
+first 100 Pixelfed commits returned by GitHub were screened by subject; the
+Pixelfed range may have another page. Ghost ActivityPub's eight commits in the
+same window were dependency and build updates, with no behavior ported.
+
+- Manyfold `67e2bd3` documents FEP-844e capabilities. Local actors already
+  advertise the tested RFC 9421 capability through `generator.implements`;
+  the other newly documented FEPs need their own compatibility checks before
+  they can be claimed.
+- Manyfold `5fe347a` protects writable creator and collection associations
+  during bulk model updates. Native model creation here records these as
+  metadata strings, not writable Manyfold relationships, so that permission
+  change cannot be transplanted directly.
+- Pixelfed `710bdb8` prevents a stateless boost response from embedding a
+  private original. `StatusView` already checks both the parent activity and
+  the underlying object against the viewer before rendering an Announce.
+- Pixelfed `75a85ea` prevents private-post backfill without an accepted follow.
+  Cached feed and unblock paths here still need a separate relationship audit;
+  this checkpoint does not claim they are covered.
+- Pixelfed `2cc3c9b` prompted a local reply-counter audit. Increments already
+  coalesce missing values, but decrements did not. A BE source fix and
+  regression test are pending Linux qualification and deployment.
+- BookWyrm `3c92253` adds invalid-ISBN data-quality reporting. The local
+  native-book field accepted malformed lengths despite stricter catalogue
+  validation. BE validation and API tests are pending formatting, Linux
+  qualification, and deployment.
+
+Resume the Pixelfed scan after the first 100 commits returned for the
+September 20 window, and continue patch review of its private-feed paths.
+
 Resume each project strictly after the head recorded in the scope table. When
 a short cursor is shown, resolve it in that project's official repository
 before reviewing descendants.

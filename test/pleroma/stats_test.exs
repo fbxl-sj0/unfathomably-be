@@ -1,3 +1,9 @@
+# Project: Unfathomably statistics
+# File: stats_test.exs
+# Purpose: Verify instance statistics and public counters.
+# Responsibilities: Cover native accounts, peer hosts, and status visibility.
+# This file does not publish production content or benchmark SQL queries.
+#
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -38,6 +44,23 @@ defmodule Pleroma.StatsTest do
 
       assert match?(%{stats: %{user_count: 1}}, Stats.calculate_stat_data())
       assert User.active_user_count() == 1
+    end
+  end
+
+  describe "peer list" do
+    test "it excludes this instance host" do
+      local_host =
+        Pleroma.Config.get([Pleroma.Web.Endpoint, :url, :host]) || "localhost"
+
+      remote_host = "peer.example"
+
+      _local_mirror = insert(:user, local: false, nickname: "mirror@#{local_host}")
+      _remote_user = insert(:user, local: false, nickname: "actor@#{remote_host}")
+
+      %{peers: peers, stats: %{domain_count: domain_count}} = Stats.calculate_stat_data()
+
+      assert peers == [remote_host]
+      assert domain_count == length(peers)
     end
   end
 
@@ -141,3 +164,5 @@ defmodule Pleroma.StatsTest do
     end
   end
 end
+
+# end of stats_test.exs

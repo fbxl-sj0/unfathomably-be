@@ -2,13 +2,20 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: lib/pleroma/http/adapter/gun.ex
+# Purpose: Send and receive requests through a checked-out Gun connection.
+# Responsibilities: Own stream limits and finish or cancel each request.
+# TLS and peer authorization are owned by the HTTP transport policy.
+
 defmodule Pleroma.HTTP.Adapter.Gun do
   @behaviour Tesla.Adapter
 
   alias Pleroma.Gun.ConnectionPool
+  alias Pleroma.HTTP.DocumentBudget
   alias Tesla.Multipart
 
   @default_timeout 1_000
+  @body_timeout_message "(timed out reading response body)"
 
   @impl Tesla.Adapter
   def call(env, opts) do
@@ -20,9 +27,22 @@ defmodule Pleroma.HTTP.Adapter.Gun do
       )
       |> Map.new()
 
-    with {:ok, status, headers, body} <- request(env, adapter_opts) do
+    with {:ok, status, headers, body} <- request_with_deadline(env, adapter_opts) do
       env = %{env | status: status, headers: format_headers(headers), body: body}
       {:ok, put_stream_ref(env, body)}
+    end
+  end
+
+  defp request_with_deadline(env, adapter_opts) do
+    case DocumentBudget.transport_deadline(env.opts[:document_budget]) do
+      {:ok, deadline} ->
+        request(env, Map.put(adapter_opts, :document_deadline, deadline))
+
+      {:error, reason} ->
+        # The middleware has already checked out a connection, but no
+        # stream opened when the remaining document time was too short.
+        :ok = ConnectionPool.release_conn(adapter_opts.conn)
+        {:error, {:gun_stream_error, reason}}
     end
   end
 
@@ -54,6 +74,14 @@ defmodule Pleroma.HTTP.Adapter.Gun do
     response = read_response(conn, stream, opts)
 
     case response do
+      {:error, {:response_body_timeout, status, headers}} ->
+        # The response status can decide whether an ActivityPub delivery is
+        # terminal. Preserve it after a body timeout, while cancelling the
+        # incomplete stream before returning control to the caller.
+        :ok = ConnectionPool.cancel_stream(conn, stream)
+        if opts[:close_conn], do: :gun.close(conn)
+        {:ok, status, headers, @body_timeout_message}
+
       {:error, reason} ->
         ConnectionPool.cancel_stream(conn, stream)
         {:error, {:gun_stream_error, reason}}
@@ -153,6 +181,7 @@ defmodule Pleroma.HTTP.Adapter.Gun do
 
   defp read_response(conn, stream, opts) do
     receive? = opts[:receive]
+    {timeout, failure} = receive_window(opts, :recv_response_timeout)
 
     receive do
       {:gun_response, ^conn, ^stream, :fin, status, headers} ->
@@ -167,6 +196,12 @@ defmodule Pleroma.HTTP.Adapter.Gun do
       {:gun_error, ^conn, reason} ->
         {:error, reason}
 
+      {:gun_error, ^conn, ^stream, reason}
+      when reason in [:closed, {:closed, {:error, :closed}}] ->
+        # Gun can report the same close during body reads. Tag it here while
+        # we know that no response headers or bytes have been accepted.
+        {:error, {:connection_closed_before_headers, reason}}
+
       {:gun_error, ^conn, ^stream, reason} ->
         {:error, reason}
 
@@ -176,7 +211,7 @@ defmodule Pleroma.HTTP.Adapter.Gun do
       {:DOWN, _ref, :process, ^conn, reason} ->
         {:error, reason}
     after
-      opts[:timeout] || @default_timeout -> {:error, :recv_response_timeout}
+      timeout -> {:error, failure}
     end
   end
 
@@ -184,6 +219,9 @@ defmodule Pleroma.HTTP.Adapter.Gun do
     case read_body(conn, stream, opts) do
       {:ok, body} ->
         {:ok, status, headers, body}
+
+      {:error, error} when error in [:timeout, :recv_body_timeout] ->
+        {:error, {:response_body_timeout, status, headers}}
 
       {:error, error} ->
         :ok = :gun.flush(stream)
@@ -219,6 +257,8 @@ defmodule Pleroma.HTTP.Adapter.Gun do
   end
 
   defp read_body(conn, stream, opts, acc \\ "") do
+    {timeout, failure} = receive_window(opts, :recv_body_timeout)
+
     receive do
       {:gun_data, ^conn, ^stream, :fin, body} ->
         append_body(acc, body, opts[:max_body])
@@ -234,15 +274,39 @@ defmodule Pleroma.HTTP.Adapter.Gun do
       {:DOWN, _ref, :process, ^conn, reason} ->
         {:error, reason}
     after
-      opts[:timeout] || @default_timeout -> {:error, :recv_body_timeout}
+      timeout -> {:error, failure}
+    end
+  end
+
+  # Gun's ordinary timeout is an inactivity timer. Recompute the remaining
+  # document time on every receive so another body chunk cannot extend the
+  # absolute budget or leave the guardian to kill an active lease owner.
+  defp receive_window(opts, ordinary_failure) do
+    timeout = opts[:timeout] || @default_timeout
+
+    case opts[:document_deadline] do
+      deadline when is_integer(deadline) ->
+        remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+        if timeout == :infinity or remaining <= timeout,
+          do: {remaining, :timeout},
+          else: {timeout, ordinary_failure}
+
+      nil ->
+        {timeout, ordinary_failure}
     end
   end
 
   defp append_body(acc, part, nil), do: {:ok, acc <> part}
 
   defp append_body(acc, part, limit) do
-    body = acc <> part
-    if byte_size(body) <= limit, do: {:ok, body}, else: {:error, :body_too_large}
+    # Check before concatenation so an oversized chunk does not allocate a
+    # second, over-limit response binary.
+    if byte_size(acc) + byte_size(part) > limit do
+      {:error, :body_too_large}
+    else
+      {:ok, acc <> part}
+    end
   end
 
   defp format_headers(headers) do
@@ -251,3 +315,5 @@ defmodule Pleroma.HTTP.Adapter.Gun do
     end)
   end
 end
+
+# end of lib/pleroma/http/adapter/gun.ex

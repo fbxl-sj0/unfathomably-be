@@ -1,6 +1,12 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+#
+# Project: Unfathomably backend
+# File: timeline_operation.ex
+# Purpose: Define bounded public timeline query and response schemas.
+# Responsibilities: Preserve existing behavior while exposing native feed facets.
+# This file does not implement frontend filter controls or infer peer capabilities.
 
 defmodule Pleroma.Web.ApiSpec.TimelineOperation do
   alias OpenApiSpex.Operation
@@ -67,6 +73,22 @@ defmodule Pleroma.Web.ApiSpec.TimelineOperation do
         only_native_param(),
         native_family_param(),
         native_query_param(),
+        native_media_param(
+          :native_media_types,
+          "Include native objects with any selected media kind"
+        ),
+        native_media_param(
+          :native_exclude_media_types,
+          "Exclude native objects with any selected media kind"
+        ),
+        native_tag_param(
+          :native_tags,
+          "Include native objects with any selected hashtag, without #"
+        ),
+        native_tag_param(
+          :native_exclude_tags,
+          "Exclude native objects with any selected hashtag, without #"
+        ),
         remote_param(),
         with_muted_param(),
         exclude_visibilities_param(),
@@ -270,6 +292,40 @@ defmodule Pleroma.Web.ApiSpec.TimelineOperation do
     )
   end
 
+  # Bound both query work and cursor URL sizes. Kinds describe actual media,
+  # not software brands, domains or filename extensions. Only native feeds
+  # accept these facets; ordinary public queries reject them rather than ignore.
+  defp native_media_param(name, description) do
+    Operation.parameter(
+      name,
+      :query,
+      %Schema{
+        type: :array,
+        maxItems: 4,
+        items: %Schema{type: :string, enum: ~w[image audio video file]}
+      },
+      description
+    )
+  end
+
+  defp native_tag_param(name, description) do
+    Operation.parameter(
+      name,
+      :query,
+      %Schema{
+        type: :array,
+        maxItems: 10,
+        items: %Schema{
+          type: :string,
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[^\\s#]+$(?![\\s\\S])"
+        }
+      },
+      description
+    )
+  end
+
   defp native_query_param do
     Operation.parameter(
       :native_query,
@@ -292,3 +348,5 @@ defmodule Pleroma.Web.ApiSpec.TimelineOperation do
     )
   end
 end
+
+# end of timeline_operation.ex

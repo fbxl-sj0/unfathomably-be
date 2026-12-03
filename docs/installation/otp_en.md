@@ -85,10 +85,16 @@ RUM indexes are an alternative indexing scheme that is not included in PostgreSQ
     ```
 
 === "Debian/Ubuntu"
-    ```
-    # Available only on Buster/19.04
-    apt install postgresql-11-rum
-    ```
+    The `postgresql-11-rum` package listed by older guides was only available
+    on Debian 10 (Buster) and Ubuntu 19.04. Debian ended official LTS for
+    Buster on June 30, 2024, and Ubuntu 19.04 reached end of life on January
+    23, 2020. Do not install either release to obtain this optional extension.
+    See the [Debian release lifecycle](https://www.debian.org/News/2024/20240615)
+    and [Ubuntu 19.04 release notes](https://documentation.ubuntu.com/release-notes/19.04/).
+
+    RUM indexing is optional. On a supported operating system, use only a
+    maintained package that matches the installed PostgreSQL version. If no
+    such package is available, skip RUM and use PostgreSQL's built-in indexes.
 
 #### (Optional) Performance configuration
 It is encouraged to check [Optimizing your PostgreSQL performance](../configuration/postgresql.md) document, for tips on PostgreSQL tuning.

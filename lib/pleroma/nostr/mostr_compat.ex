@@ -53,10 +53,7 @@ defmodule Pleroma.Nostr.MostrCompat do
         if legacy_envelope?(data) do
           {:reject, :native_nostr_required}
         else
-          case rewrite_references(data) do
-            {:ok, rewritten} -> fallback.(rewritten)
-            {:error, reason} -> {:error, reason}
-          end
+          rewrite_and_deliver(data, fallback)
         end
     end
   end
@@ -76,22 +73,7 @@ defmodule Pleroma.Nostr.MostrCompat do
     legacy_reference? = legacy_event_reference?(reference)
 
     with event_id when is_binary(event_id) <- reference_event_id(reference) do
-      if NativeNostr.enabled?() do
-        case native_object(event_id) do
-          %Object{} = object ->
-            {:ok, object}
-
-          nil ->
-            case fetch_native_object_from_relays(event_id) do
-              :miss when legacy_reference? -> {:error, :native_nostr_not_found}
-              result -> result
-            end
-        end
-      else
-        if legacy_reference?,
-          do: {:error, :native_nostr_disabled},
-          else: :not_applicable
-      end
+      lookup_native_object(event_id, legacy_reference?)
     else
       _ -> :not_applicable
     end
@@ -119,11 +101,7 @@ defmodule Pleroma.Nostr.MostrCompat do
   def resolve_native_actor(reference) do
     with pubkey when is_binary(pubkey) <- reference_pubkey(reference) do
       if NativeNostr.enabled?() do
-        with {:ok, identity} <- Protocol.decode_identifier(pubkey),
-             {:ok, %User{} = user} <- Identity.resolve(identity) do
-          NostrProfileBackfillWorker.enqueue(user)
-          {:ok, user}
-        end
+        resolve_and_refresh_native_actor(pubkey)
       else
         {:error, :native_nostr_disabled}
       end
@@ -272,10 +250,7 @@ defmodule Pleroma.Nostr.MostrCompat do
     Enum.reduce_while(fields, {:ok, object}, fn field, {:ok, acc} ->
       case Map.fetch(acc, field) do
         {:ok, value} ->
-          case rewrite_reference(value) do
-            {:ok, rewritten} -> {:cont, {:ok, Map.put(acc, field, rewritten)}}
-            {:error, _reason} = error -> {:halt, error}
-          end
+          rewrite_present_field(value, field, acc)
 
         :error ->
           {:cont, {:ok, acc}}
@@ -284,7 +259,8 @@ defmodule Pleroma.Nostr.MostrCompat do
   end
 
   defp rewrite_reference(references) when is_list(references) do
-    Enum.reduce_while(references, {:ok, []}, fn reference, {:ok, acc} ->
+    references
+    |> Enum.reduce_while({:ok, []}, fn reference, {:ok, acc} ->
       case rewrite_reference(reference) do
         {:ok, rewritten} -> {:cont, {:ok, [rewritten | acc]}}
         {:error, _reason} = error -> {:halt, error}
@@ -323,67 +299,79 @@ defmodule Pleroma.Nostr.MostrCompat do
       NativeNostr.profile_discovery_relays()
       |> Enum.take(native_lookup_max_relays())
 
-    pending =
-      Enum.reduce(relays, MapSet.new(), fn relay_url, pending ->
-        RelayManager.ensure_connection(relay_url)
-        subscription_id = native_lookup_subscription_id(event_id)
-
-        case RelayConnection.request(
-               relay_url,
-               subscription_id,
-               [%{"ids" => [event_id], "limit" => 1}],
-               self(),
-               native_lookup_timeout_ms()
-             ) do
-          :ok -> MapSet.put(pending, {relay_url, subscription_id})
-          _ -> pending
+    {pending, failed?} =
+      Enum.reduce(relays, {%{}, relays == []}, fn relay_url, {pending, failed?} ->
+        case request_native_object(relay_url, event_id) do
+          {:ok, key} -> {Map.put(pending, key, true), failed?}
+          _unavailable -> {pending, true}
         end
       end)
 
     deadline =
       System.monotonic_time(:millisecond) + native_lookup_timeout_ms() + 250
 
-    collect_native_object(pending, event_id, deadline)
+    collect_native_object(pending, event_id, deadline, failed?)
   end
 
-  defp collect_native_object(pending, event_id, deadline) do
-    if MapSet.size(pending) == 0 do
-      :miss
+  defp request_native_object(relay_url, event_id) do
+    RelayManager.ensure_connection(relay_url)
+    subscription_id = native_lookup_subscription_id(event_id)
+
+    with :ok <-
+           RelayConnection.request(
+             relay_url,
+             subscription_id,
+             [%{"ids" => [event_id], "limit" => 1}],
+             self(),
+             native_lookup_timeout_ms()
+           ) do
+      {:ok, {relay_url, subscription_id}}
+    end
+  end
+
+  defp collect_native_object(pending, _event_id, _deadline, failed?)
+       when map_size(pending) == 0 do
+    if failed?, do: {:error, :native_nostr_lookup_failed}, else: :miss
+  end
+
+  defp collect_native_object(pending, event_id, deadline, failed?) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    if remaining == 0 do
+      {:error, :native_nostr_lookup_failed}
     else
-      remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+      receive_native_object(pending, event_id, deadline, remaining, failed?)
+    end
+  end
 
-      if remaining == 0 do
-        :miss
-      else
-        receive do
-          {:nostr_relay_event, relay_url, subscription_id, %{"id" => ^event_id} = event} ->
-            key = {relay_url, subscription_id}
-
-            if MapSet.member?(pending, key) do
-              case Bridge.ingest_event(event, relay_url, :relay) do
-                {:ok, _event} ->
-                  case native_object(event_id) do
-                    %Object{} = object -> {:ok, object}
-                    nil -> collect_native_object(pending, event_id, deadline)
-                  end
-
-                _rejected ->
-                  collect_native_object(pending, event_id, deadline)
-              end
-            else
-              collect_native_object(pending, event_id, deadline)
-            end
-
-          {:nostr_relay_eose, relay_url, subscription_id, _reason} ->
-            pending = MapSet.delete(pending, {relay_url, subscription_id})
-            collect_native_object(pending, event_id, deadline)
-
-          _other ->
-            collect_native_object(pending, event_id, deadline)
-        after
-          remaining -> :miss
+  defp receive_native_object(pending, event_id, deadline, remaining, failed?) do
+    # Ingestion can recursively resolve a parent in this same process. Select
+    # only this lookup's subscriptions, leaving outer replies and control
+    # messages in the mailbox instead of silently swallowing them.
+    receive do
+      {:nostr_relay_event, relay_url, subscription_id, %{"id" => ^event_id} = event}
+      when is_map_key(pending, {relay_url, subscription_id}) ->
+        case import_native_object(event, relay_url) do
+          %Object{} = object -> {:ok, object}
+          _unprojected -> collect_native_object(pending, event_id, deadline, true)
         end
-      end
+
+      {:nostr_relay_eose, relay_url, subscription_id, reason}
+      when is_map_key(pending, {relay_url, subscription_id}) ->
+        pending = Map.delete(pending, {relay_url, subscription_id})
+        collect_native_object(pending, event_id, deadline, failed? or reason != :complete)
+    after
+      remaining -> {:error, :native_nostr_lookup_failed}
+    end
+  end
+
+  defp import_native_object(event, relay_url) do
+    # Keep cryptographic verification and community authorization in the
+    # normal bridge path. An exact-ID thread hydration request admits a signed
+    # referenced post without opening the relay's general writer subscription.
+    with {:ok, _event} <-
+           Bridge.ingest_event(event, relay_url, {:thread_hydration, [event["id"]]}) do
+      native_object(event["id"])
     end
   end
 
@@ -557,7 +545,8 @@ defmodule Pleroma.Nostr.MostrCompat do
   defp allowed_mostr_host?(host) when is_binary(host) do
     normalized_host = String.downcase(host)
 
-    Config.get([Pleroma.Nostr, :mostr_hosts], @default_mostr_hosts)
+    [Pleroma.Nostr, :mostr_hosts]
+    |> Config.get(@default_mostr_hosts)
     |> List.wrap()
     |> Kernel.++(@default_mostr_hosts)
     |> Enum.filter(&is_binary/1)
@@ -582,6 +571,51 @@ defmodule Pleroma.Nostr.MostrCompat do
   end
 
   defp valid_pubkey(_pubkey), do: nil
+
+  defp rewrite_and_deliver(data, fallback) do
+    case rewrite_references(data) do
+      {:ok, rewritten} -> fallback.(rewritten)
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp resolve_native_object(event_id, legacy_reference?) do
+    case native_object(event_id) do
+      %Object{} = object ->
+        {:ok, object}
+
+      nil ->
+        case fetch_native_object_from_relays(event_id) do
+          :miss when legacy_reference? -> {:error, :native_nostr_not_found}
+          result -> result
+        end
+    end
+  end
+
+  defp lookup_native_object(event_id, legacy_reference?) do
+    if NativeNostr.enabled?() do
+      resolve_native_object(event_id, legacy_reference?)
+    else
+      if legacy_reference?,
+        do: {:error, :native_nostr_disabled},
+        else: :not_applicable
+    end
+  end
+
+  defp resolve_and_refresh_native_actor(pubkey) do
+    with {:ok, identity} <- Protocol.decode_identifier(pubkey),
+         {:ok, %User{} = user} <- Identity.resolve(identity) do
+      NostrProfileBackfillWorker.enqueue(user)
+      {:ok, user}
+    end
+  end
+
+  defp rewrite_present_field(value, field, acc) do
+    case rewrite_reference(value) do
+      {:ok, rewritten} -> {:cont, {:ok, Map.put(acc, field, rewritten)}}
+      {:error, _reason} = error -> {:halt, error}
+    end
+  end
 end
 
 # end of nostr/mostr_compat.ex

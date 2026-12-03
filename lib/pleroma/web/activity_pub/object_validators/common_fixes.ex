@@ -1,3 +1,6 @@
+# Unfathomably BE - common_fixes.ex
+# Normalizes shared ActivityPub fields before object-specific validation.
+# Owns wire compatibility, not signature verification, fetching or permission.
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -7,6 +10,8 @@
 defmodule Pleroma.Web.ActivityPub.ObjectValidators.CommonFixes do
   @dcterms_subject_keys ["dcterms:subject", "http://purl.org/dc/terms/subject"]
   @misskey_quote_rel "https://misskey-hub.net/ns#_misskey_quote"
+  # Quote references are optional metadata, not unbounded payload containers.
+  @maximum_quote_uri_bytes 2_048
 
   alias Pleroma.EctoType.ActivityPub.ObjectValidators
   alias Pleroma.Maps
@@ -55,6 +60,15 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CommonFixes do
 
   defp normalize_recipient_value(%{"href" => href}) when is_binary(href) do
     [normalize_public_recipient(href)]
+  end
+
+  defp normalize_recipient_value(%{} = value) do
+    # Recover the bounded sparse-index shape before normalizing object defaults.
+    # Otherwise the shared fixer discards it before the Ecto caster can run.
+    case ObjectValidators.Recipients.cast(value) do
+      {:ok, recipients} -> recipients
+      _ -> []
+    end
   end
 
   defp normalize_recipient_value(_), do: []
@@ -245,23 +259,34 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CommonFixes do
 
   defp group_actor?(_actor), do: false
 
-  def fix_quote_url(%{"quoteUrl" => _quote_url} = data), do: data
+  # JSON-LD peers can express an IRI as an @id or @value object. Keep the
+  # stored quote URL a plain, validated HTTP object ID for hydration and SQL
+  # lookups. A malformed optional reference must not reject the whole post.
+  # An explicit null is a withdrawal, unlike a malformed optional reference.
+  def fix_quote_url(%{"quoteUrl" => nil} = data), do: data
+
+  def fix_quote_url(%{"quoteUrl" => quote_url} = data) do
+    case quote_object_id(quote_url) do
+      nil -> Map.delete(data, "quoteUrl")
+      url -> Map.put(data, "quoteUrl", url)
+    end
+  end
 
   # Fedibird
   # https://github.com/fedibird/mastodon/commit/dbd7ae6cf58a92ec67c512296b4daaea0d01e6ac
   def fix_quote_url(%{"quoteUri" => quote_url} = data) do
-    Map.put(data, "quoteUrl", quote_url)
+    data |> Map.put("quoteUrl", quote_url) |> fix_quote_url()
   end
 
   # Old Fedibird (bug)
   # https://github.com/fedibird/mastodon/issues/9
   def fix_quote_url(%{"quoteURL" => quote_url} = data) do
-    Map.put(data, "quoteUrl", quote_url)
+    data |> Map.put("quoteUrl", quote_url) |> fix_quote_url()
   end
 
   # Misskey fallback
   def fix_quote_url(%{"_misskey_quote" => quote_url} = data) do
-    Map.put(data, "quoteUrl", quote_url)
+    data |> Map.put("quoteUrl", quote_url) |> fix_quote_url()
   end
 
   # BookWyrm quotation objects use `quote` for the quoted passage itself. It
@@ -272,13 +297,13 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CommonFixes do
     if bookwyrm_quotation_id?(id) do
       data
     else
-      Map.put(data, "quoteUrl", quote_url)
+      data |> Map.put("quoteUrl", quote_url) |> fix_quote_url()
     end
   end
 
   # Hubzilla compatibility.
   def fix_quote_url(%{"quote" => quote_url} = data) when is_binary(quote_url) do
-    Map.put(data, "quoteUrl", quote_url)
+    data |> Map.put("quoteUrl", quote_url) |> fix_quote_url()
   end
 
   def fix_quote_url(%{"tag" => [_ | _] = tags} = data) do
@@ -287,12 +312,39 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CommonFixes do
     if not is_nil(tag) do
       data
       |> Map.put("quoteUrl", tag["href"])
+      |> fix_quote_url()
     else
       data
     end
   end
 
   def fix_quote_url(data), do: data
+
+  defp quote_object_id(%{} = value) do
+    # JSON-LD IRI values are scalars. Do not descend into nested remote maps.
+    Enum.find_value(["@id", "@value", "id"], &quote_uri(Map.get(value, &1)))
+  end
+
+  defp quote_object_id(value), do: quote_uri(value)
+
+  defp quote_uri(value)
+       when is_binary(value) and byte_size(value) <= @maximum_quote_uri_bytes do
+    # URI.parse/1 accepts malformed ports and spaces that cannot be fetched.
+    # Validate this optional reference without widening the ObjectID contract.
+    with {:ok, %URI{scheme: scheme, host: host, port: port, userinfo: nil}} <- URI.new(value),
+         true <- scheme in ["http", "https"] and is_binary(host) and host != "",
+         true <- is_integer(port) and port > 0 and port <= 65_535,
+         {:ok, url} <- ObjectValidators.ObjectID.cast(value) do
+      url
+    else
+      _ -> nil
+    end
+  rescue
+    ArgumentError -> nil
+    URI.Error -> nil
+  end
+
+  defp quote_uri(_value), do: nil
 
   defp bookwyrm_quotation_id?(id) do
     case URI.parse(id) do
@@ -348,3 +400,5 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CommonFixes do
 
   defp quote_link_rel?(_), do: false
 end
+
+# end of common_fixes.ex

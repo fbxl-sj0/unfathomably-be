@@ -6,39 +6,37 @@ defmodule Pleroma.Upload.Filter.MogrifunTest do
   use Pleroma.DataCase
   import Mock
 
+  alias Pleroma.Helpers.MediaTransform
   alias Pleroma.Upload
   alias Pleroma.Upload.Filter
 
   test "apply mogrify filter" do
+    tempfile = Path.join(System.tmp_dir!(), "uf-mogrifun-#{Ecto.UUID.generate()}.jpg")
+
     File.cp!(
       "test/fixtures/image.jpg",
-      "test/fixtures/image_tmp.jpg"
+      tempfile
     )
+
+    on_exit(fn -> File.rm(tempfile) end)
 
     upload = %Upload{
       name: "an… image.jpg",
       content_type: "image/jpeg",
-      path: Path.absname("test/fixtures/image_tmp.jpg"),
-      tempfile: Path.absname("test/fixtures/image_tmp.jpg")
+      path: tempfile,
+      tempfile: tempfile
     }
 
-    task =
-      Task.async(fn ->
-        assert_receive {:apply_filter, {}}, 4_000
-      end)
-
-    with_mocks([
-      {Mogrify, [],
-       [
-         open: fn _f -> %Mogrify.Image{} end,
-         custom: fn _m, _a -> send(task.pid, {:apply_filter, {}}) end,
-         custom: fn _m, _a, _o -> send(task.pid, {:apply_filter, {}}) end,
-         save: fn _f, _o -> :ok end
-       ]}
-    ]) do
+    with_mock MediaTransform,
+      mogrify: fn path, operations ->
+        assert path == upload.tempfile
+        assert is_list(operations) and operations != []
+        :ok
+      end do
       assert Filter.Mogrifun.filter(upload) == {:ok, :filtered}
+      assert_called(MediaTransform.mogrify(upload.tempfile, :_))
     end
-
-    Task.await(task)
   end
 end
+
+# end of mogrifun_test.exs

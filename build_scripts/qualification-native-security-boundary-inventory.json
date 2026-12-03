@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "suites": [
+    {
+      "id": "native-security-boundaries",
+      "type": "cases",
+      "cases": [
+        "Elixir.Pleroma.Emoji.PlaintextBoundaryTest:test plaintext markup never becomes an element",
+        "Elixir.Pleroma.Emoji.PlaintextBoundaryTest:test plaintext entities remain literal rather than decoding twice",
+        "Elixir.Pleroma.Emoji.PlaintextBoundaryTest:test nil display names render as empty text",
+        "Elixir.Pleroma.Emoji.PlaintextBoundaryTest:test nil emoji metadata cannot bypass plaintext escaping",
+        "Elixir.Pleroma.Emoji.PlaintextBoundaryTest:test trusted emoji survives beside literal name markup",
+        "Elixir.Pleroma.Emoji.PlaintextBoundaryTest:test quoted emoji codes cannot create new attributes",
+        "Elixir.Pleroma.Emoji.PlaintextBoundaryTest:test quoted emoji URLs remain one literal source attribute",
+        "Elixir.Pleroma.Emoji.PlaintextBoundaryTest:test local emoji structs use raw code and media URL exactly once",
+        "Elixir.Pleroma.Emoji.PlaintextBoundaryTest:test escaped emoji shortcodes in plaintext names preserve literal attribute values",
+        "Elixir.Pleroma.Emoji.PlaintextBoundaryTest:test escaped emoji shortcodes in sanitized HTML retain literal attributes",
+        "Elixir.Pleroma.Emoji.PlaintextBoundaryTest:test malformed emoji entries do not crash or render partial markup",
+        "Elixir.Pleroma.Web.StaticFE.PlaintextBoundaryTest:test profile display names preserve literal markup",
+        "Elixir.Pleroma.Web.StaticFE.PlaintextBoundaryTest:test notice author names cannot inject elements",
+        "Elixir.Pleroma.Web.StaticFE.PlaintextBoundaryTest:test Page names remain plaintext on notice routes",
+        "Elixir.Pleroma.Web.StaticFE.PlaintextBoundaryTest:test content warnings remain plaintext on notice routes",
+        "Elixir.Pleroma.Web.StaticFE.PlaintextBoundaryTest:test allowed rich post bodies stay separate from escaped titles",
+        "Elixir.Pleroma.Web.StaticFE.PlaintextBoundaryTest:test profile names retain trusted emoji rendering",
+        "Elixir.Pleroma.Web.StaticFE.PlaintextBoundaryTest:test missing title metadata retains ordinary body rendering",
+        "Elixir.Pleroma.Web.Plugs.ByteDigestParserTest:test JSON parsing preserves digests of exact original bytes",
+        "Elixir.Pleroma.Web.Plugs.ByteDigestParserTest:test reserialized JSON cannot substitute for the signed byte body",
+        "Elixir.Pleroma.Web.Plugs.ByteDigestParserTest:test parser consumes the body once without losing integrity metadata",
+        "Elixir.Pleroma.Web.ActivityPub.DeletedReportScopeTest:test report lookup and resolution do not revive an undone like",
+        "Elixir.Pleroma.Web.ActivityPub.DeletedReportScopeTest:test deleted report lookup cannot restore interaction snapshots",
+        "Elixir.Pleroma.Web.MastodonAPI.MembershipParameterTest:test structured membership roles return client errors",
+        "Elixir.Pleroma.Web.MastodonAPI.MembershipParameterTest:test list membership roles return client errors",
+        "Elixir.Pleroma.Web.MastodonAPI.MembershipParameterTest:test private user fields cannot determine member sort order"
+      ],
+      "files": [
+        "test/pleroma/emoji/plaintext_boundary_test.exs",
+        "test/pleroma/web/static_fe/plaintext_boundary_test.exs",
+        "test/pleroma/web/plugs/byte_digest_parser_test.exs",
+        "test/pleroma/web/activity_pub/deleted_report_scope_test.exs",
+        "test/pleroma/web/mastodon_api/controllers/membership_parameter_test.exs"
+      ]
+    }
+  ]
+}

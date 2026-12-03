@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "suites": [
+    {
+      "id": "private-phase-tests",
+      "type": "tap",
+      "cases": [
+        "combined phase evidence records the guarded startup separately from compile",
+        "split launcher evidence requires an explicit historical layout",
+        "the default layout cannot accept an old three VM execution",
+        "incomplete successful phases cannot claim a passing run",
+        "a failed compile cannot be followed by another phase",
+        "a failed guarded test phase remains a failed run",
+        "duplicate and out of order phases are rejected",
+        "overlapping phase windows are rejected",
+        "backwards phase clocks are rejected",
+        "phase duration stays inside the private launcher watchdog",
+        "timestamps must be bounded safe decimal integers",
+        "phase schema and column identities must match",
+        "truncated and redirected line endings are rejected",
+        "exit status must fit the native process status range",
+        "oversized timing evidence is rejected before parsing",
+        "empty evidence and unknown layouts are rejected",
+        "the timing CLI preserves successful structured evidence",
+        "the timing CLI cannot turn an incomplete run into success",
+        "the launcher keeps strict compile and a single guarded test VM",
+        "the launcher retains namespace source and independent teardown guards"
+      ]
+    }
+  ]
+}

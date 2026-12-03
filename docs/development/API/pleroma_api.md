@@ -125,11 +125,15 @@ The `/api/v1/pleroma/*` path is backwards compatible with `/api/pleroma/*` (`/ap
 * Example response: `{"error": "Invalid password."}`
 
 ## `/api/pleroma/accounts/mfa/backup_codes`
-####  Generstes backup codes MFA for user account.
-* method: `GET`
+#### Replace recovery codes for an account with active MFA.
+* method: `POST`
 * Authentication: required
 * OAuth scope: `write:security`
-* Response: JSON. Returns `{"codes": codes}`when successful, otherwise HTTP 422 `{"error": "[error message]"}`
+* Params:
+    * `password`: current account password
+    * `code`: current authenticator or recovery code
+* Response: JSON. Returns `{"codes": codes}` once on success, otherwise HTTP 422 `{"error": "[error message]"}`.
+* `GET` returns HTTP 405 and never creates or rotates codes. Initial codes are returned by successful `POST /api/pleroma/accounts/mfa/confirm/totp` after TOTP verification.
 
 ## `/api/v1/pleroma/admin/`
 See [Admin-API](admin_api.md)
@@ -700,7 +704,7 @@ Emoji reactions work a lot like favourites do. They make it possible to react to
 ## `GET /api/oauth_tokens`
 ### Retrieve a list of active sessions for the user
 * Method: `GET`
-* Authentication: required
+* OAuth scope: `read:security` or `read`
 * Params: none
 * Response: JSON
 * Example response:
@@ -728,6 +732,13 @@ Emoji reactions work a lot like favourites do. They make it possible to react to
 ## `DELETE /api/oauth_tokens/:id`
 ### Revoke a user session by its ID
 * Method: `DELETE`
-* Authentication: required
+* OAuth scope: `write:security` or `write`
 * Params: none
-* Response: HTTP 200 on success, 500 on error
+* Response: HTTP 201 on success
+
+## `DELETE /api/oauth_tokens`
+### Revoke all sessions for the user
+* Method: `DELETE`
+* OAuth scope: `write:security` or `write`
+* Params: none
+* Response: HTTP 201 on success

@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: authorization.ex
+# Purpose: Persist and consume application-bound OAuth authorization codes.
+# Responsibilities: Validate redirect/PKCE proof and claim current, unexpired codes once.
+# Does not authenticate account passwords or create access tokens.
+
 defmodule Pleroma.Web.OAuth.Authorization do
   use Ecto.Schema
 
@@ -9,7 +14,6 @@ defmodule Pleroma.Web.OAuth.Authorization do
   alias Pleroma.User
   alias Pleroma.Web.OAuth.App
   alias Pleroma.Web.OAuth.Authorization
-  alias Pleroma.Web.OAuth.Token
 
   import Ecto.Changeset
   import Ecto.Query
@@ -146,7 +150,9 @@ defmodule Pleroma.Web.OAuth.Authorization do
   end
 
   defp add_lifetime(changeset) do
-    lifespan = Token.lifespan()
+    # OAuth authorization codes are bearer credentials intended for immediate
+    # exchange. They must not inherit the much longer access-token lifetime.
+    lifespan = Pleroma.Config.get([:oauth2, :authorization_expires_in], 600)
     put_change(changeset, :valid_until, NaiveDateTime.add(NaiveDateTime.utc_now(), lifespan))
   end
 
@@ -159,15 +165,46 @@ defmodule Pleroma.Web.OAuth.Authorization do
 
   @spec use_token(Authorization.t()) ::
           {:ok, Authorization.t()} | {:error, Ecto.Changeset.t()} | {:error, String.t()}
-  def use_token(%Authorization{used: false, valid_until: valid_until} = auth) do
-    if NaiveDateTime.diff(NaiveDateTime.utc_now(), valid_until) < 0 do
-      Repo.update(use_changeset(auth, %{used: true}))
-    else
-      {:error, "token expired"}
+  def use_token(%Authorization{id: id, app_id: app_id, token: token} = auth)
+      when is_integer(id) and is_integer(app_id) and is_binary(token) do
+    now = NaiveDateTime.utc_now()
+
+    # The database, not a previously fetched struct, owns code consumption.
+    # PostgreSQL rechecks this predicate after a competing UPDATE completes.
+    # RETURNING supplies the current scope and identity, never stale claims.
+    query =
+      from(current in Authorization,
+        where:
+          current.id == ^id and current.app_id == ^app_id and current.token == ^token and
+            current.used == false and current.valid_until > ^now,
+        select: current
+      )
+
+    query =
+      if is_nil(auth.user_id),
+        do: where(query, [current], is_nil(current.user_id)),
+        else: where(query, [current], current.user_id == ^auth.user_id)
+
+    case Repo.update_all(query,
+           set: [used: true, updated_at: NaiveDateTime.truncate(now, :second)]
+         ) do
+      {1, [current]} -> {:ok, current}
+      {0, _} -> failed_claim(auth)
     end
   end
 
-  def use_token(%Authorization{used: true}), do: {:error, "already used"}
+  def use_token(%Authorization{}), do: {:error, "token not found"}
+
+  defp failed_claim(auth) do
+    case Repo.get(Authorization, auth.id) do
+      %Authorization{app_id: app_id, token: token, user_id: user_id} = current
+      when app_id == auth.app_id and token == auth.token and user_id == auth.user_id ->
+        if current.used, do: {:error, "already used"}, else: {:error, "token expired"}
+
+      _ ->
+        {:error, "token not found"}
+    end
+  end
 
   @spec delete_user_authorizations(User.t()) :: {integer(), any()}
   def delete_user_authorizations(%User{} = user) do
@@ -187,3 +224,5 @@ defmodule Pleroma.Web.OAuth.Authorization do
     |> Repo.find_resource()
   end
 end
+
+# end of authorization.ex

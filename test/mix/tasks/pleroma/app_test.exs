@@ -1,6 +1,8 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: app_test.exs. Checks trusted OAuth registration and one-time CLI output.
+# Token exchanges are covered by the OAuth API tests.
 
 defmodule Mix.Tasks.Pleroma.AppTest do
   use Pleroma.DataCase, async: false
@@ -57,9 +59,13 @@ defmodule Mix.Tasks.Pleroma.AppTest do
     assert message == "App client_id: #{app.client_id}"
 
     assert_receive {:mix_shell, :info, [message]}
-    assert message == "App client_secret: #{app.client_secret}"
+    assert "App client_secret: " <> issued_secret = message
+    assert Pleroma.Web.OAuth.App.client_secret_matches?(app, issued_secret)
+    refute issued_secret == app.client_secret
 
     assert app.scopes == scopes
     assert app.redirect_uris == redirect
   end
 end
+
+# end of app_test.exs

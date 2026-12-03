@@ -122,6 +122,34 @@ defmodule Pleroma.Object.ContainmentTest do
                  "actor" => "also not a uri"
                })
     end
+
+    test "contain_origin() compares DNS hosts without case sensitivity" do
+      assert :ok ==
+               Containment.contain_origin("https://REMOTE.example/activities/1", %{
+                 "actor" => "https://remote.EXAMPLE/users/alice"
+               })
+    end
+
+    test "contain_origin() treats Unicode and punycode DNS hosts as the same origin" do
+      assert :ok ==
+               Containment.contain_origin("https://xn--bcher-kva.example/activities/1", %{
+                 "actor" => "https://bücher.example/users/alice"
+               })
+    end
+
+    test "same_origin?() treats Unicode and punycode DNS hosts as the same origin" do
+      assert Containment.same_origin?(
+               "https://bücher.example/activities/1",
+               "https://xn--bcher-kva.example/users/alice"
+             )
+    end
+
+    test "same_origin?() rejects malformed IDNA host labels" do
+      refute Containment.same_origin?(
+               "https://xn--.example/activities/1",
+               "https://xn--.example/users/alice"
+             )
+    end
   end
 
   describe "containment of children" do

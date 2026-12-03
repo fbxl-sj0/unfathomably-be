@@ -4,6 +4,11 @@
 
 # credo:disable-for-this-file Credo.Check.Readability.PredicateFunctionNames
 
+# File: token.ex
+# Purpose: Issue and revoke application-bound OAuth credentials.
+# Responsibilities: Use current account authority and atomic authorization-code exchange.
+# Does not authenticate passwords, grant endpoint permissions, or trust cached account state.
+
 defmodule Pleroma.Web.OAuth.Token do
   use Ecto.Schema
 
@@ -19,17 +24,49 @@ defmodule Pleroma.Web.OAuth.Token do
 
   @type t :: %__MODULE__{}
   @derive {Inspect, except: [:token, :refresh_token]}
+  @activity_interval_seconds 3_600
+  @activity_timeout_ms 1_000
 
   schema "oauth_tokens" do
     field(:token, :string)
     field(:refresh_token, :string)
     field(:scopes, {:array, :string}, default: [])
     field(:valid_until, :naive_datetime_usec)
+    field(:last_active, :naive_datetime_usec)
     belongs_to(:user, User, type: FlakeId.Ecto.CompatType)
     belongs_to(:app, App)
 
     timestamps()
   end
+
+  @doc "Records approximate last use for a successfully authenticated user token."
+  @spec record_activity(t()) :: t()
+  def record_activity(%Token{user_id: user_id} = token) when not is_nil(user_id) do
+    now = NaiveDateTime.utc_now()
+    cutoff = NaiveDateTime.add(now, -@activity_interval_seconds, :second)
+
+    # The row read for authentication is enough for the common recent case.
+    # Recheck on the writer so peers with the same stale row cannot both update.
+    if is_nil(token.last_active) or NaiveDateTime.compare(token.last_active, cutoff) != :gt do
+      query =
+        from(t in Token,
+          where: t.id == ^token.id and t.user_id == ^user_id,
+          where: is_nil(t.last_active) or t.last_active <= ^cutoff
+        )
+
+      case Repo.update_all(query, [set: [last_active: now]], timeout: @activity_timeout_ms) do
+        {1, nil} -> %{token | last_active: now}
+        {0, nil} -> token
+      end
+    else
+      token
+    end
+  rescue
+    # Activity is advisory. A failed tracking write must not fail authentication.
+    _ in [DBConnection.ConnectionError, Postgrex.Error] -> token
+  end
+
+  def record_activity(%Token{} = token), do: token
 
   def lifespan do
     Pleroma.Config.get!([:oauth2, :token_expires_in])
@@ -63,17 +100,22 @@ defmodule Pleroma.Web.OAuth.Token do
   @spec exchange_token(App.t(), Authorization.t(), map()) ::
           {:ok, Token.t()} | {:error, Changeset.t() | atom() | String.t()}
   def exchange_token(app, auth, params \\ %{}) do
-    with :ok <- Authorization.validate_exchange(auth, params),
-         {:ok, auth} <- Authorization.use_token(auth),
-         true <- auth.app_id == app.id do
-      user = if auth.user_id, do: User.get_cached_by_id(auth.user_id), else: %User{}
-
-      create(
-        app,
-        user,
-        %{scopes: auth.scopes}
-      )
-    end
+    Repo.transaction(fn ->
+      # Match the application before claiming a code. Lock the account before
+      # the authorization row, matching account-deactivation lock order.
+      # A failed insert rolls the code claim back so a valid retry remains possible.
+      with true <- auth.app_id == app.id,
+           :ok <- Authorization.validate_exchange(auth, params),
+           {:ok, user} <- lock_current_user(%User{id: auth.user_id}),
+           {:ok, auth} <- Authorization.use_token(auth),
+           :ok <- Authorization.validate_exchange(auth, params),
+           {:ok, token} <- create(app, user, %{scopes: auth.scopes}) do
+        token
+      else
+        {:error, reason} -> Repo.rollback(reason)
+        _ -> Repo.rollback(:invalid_grant)
+      end
+    end)
   end
 
   defp put_token(changeset) do
@@ -101,9 +143,25 @@ defmodule Pleroma.Web.OAuth.Token do
     |> validate_required([:valid_until])
   end
 
-  @spec create(App.t(), User.t(), map()) :: {:ok, Token.t()} | {:error, Changeset.t()}
+  @spec create(App.t(), User.t(), map()) ::
+          {:ok, Token.t()} | {:error, Changeset.t() | :invalid_grant | :unsupported_scopes}
   def create(%App{} = app, %User{} = user, attrs \\ %{}) do
-    with {:ok, token} <- do_create(app, user, attrs) do
+    result =
+      Repo.transaction(fn ->
+        with {:ok, current} <- lock_current_user(user),
+             {:ok, scopes} <-
+               Pleroma.Web.OAuth.Scopes.validate_user_scopes(
+                 current,
+                 attrs[:scopes] || app.scopes
+               ),
+             {:ok, token} <- do_create(app, current, Map.put(attrs, :scopes, scopes)) do
+          token
+        else
+          {:error, reason} -> Repo.rollback(reason)
+        end
+      end)
+
+    with {:ok, token} <- result do
       if Pleroma.Config.get([:oauth2, :clean_expired_tokens]) do
         Pleroma.Workers.PurgeExpiredToken.enqueue(%{
           token_id: token.id,
@@ -115,6 +173,25 @@ defmodule Pleroma.Web.OAuth.Token do
       {:ok, token}
     end
   end
+
+  # App-only client-credentials tokens intentionally have no account. Every
+  # user-bound token is checked against the current SQL row while holding its
+  # lock, so a disable/delete cannot leave a concurrently issued token behind.
+  defp lock_current_user(%User{id: nil} = user), do: {:ok, user}
+
+  defp lock_current_user(%User{id: id}) when is_binary(id) do
+    case Repo.one(from(user in User, where: user.id == ^id, lock: "FOR UPDATE")) do
+      %User{} = current ->
+        if User.account_status(current) == :active,
+          do: {:ok, current},
+          else: {:error, :invalid_grant}
+
+      nil ->
+        {:error, :invalid_grant}
+    end
+  end
+
+  defp lock_current_user(_user), do: {:error, :invalid_grant}
 
   defp do_create(app, user, attrs) do
     %__MODULE__{user_id: user.id, app_id: app.id}
@@ -201,3 +278,5 @@ defmodule Pleroma.Web.OAuth.Token do
 
   def is_expired?(_), do: false
 end
+
+# end of token.ex

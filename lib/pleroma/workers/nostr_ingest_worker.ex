@@ -16,11 +16,16 @@
 # relay connections.
 
 defmodule Pleroma.Workers.NostrIngestWorker do
-  # Nostr event IDs are immutable, so one accepted native relay copy is enough.
+  # Completed events are immutable. Failed or policy-rejected attempts are
+  # not successful acceptance; allow a later relay replay after recovery.
   use Pleroma.Workers.WorkerHelper,
     queue: "nostr",
     max_attempts: 3,
-    unique: [period: :infinity, states: Oban.Job.states(), keys: [:event_id, :provenance]]
+    unique: [
+      period: :infinity,
+      states: Oban.Job.states() -- [:cancelled, :discarded],
+      keys: [:event_id, :provenance]
+    ]
 
   alias Pleroma.Nostr
   alias Pleroma.Nostr.Bridge
@@ -70,10 +75,17 @@ defmodule Pleroma.Workers.NostrIngestWorker do
           :ok
 
         {:error, prefix, reason}
-        when prefix in ["duplicate", "restricted", "error", "invalid"] ->
+        when prefix in ["duplicate", "restricted", "invalid"] ->
           {:cancel, {prefix, reason}}
 
+        {:error, "error", reason}
+        when reason in [":private_message_key_unavailable", ":private_message_key_mismatch"] ->
+          # Configuration/key recovery is not malformed ciphertext. Snooze
+          # without spending the finite transport retry budget or chattering.
+          {:snooze, 300}
+
         {:error, prefix, reason} ->
+          @cachex.del(@dedup_cache, {"native", event_key(event)})
           {:error, {prefix, reason}}
       end
     end

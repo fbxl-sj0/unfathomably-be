@@ -39,6 +39,19 @@ defmodule Pleroma.Web.Plugs.UserIsStaffPlugTest do
     assert conn.status == 403
   end
 
+  test "denies inactive staff even when their role flags remain set" do
+    for role <- [:is_admin, :is_moderator] do
+      user = insert(:user, [{role, true}, {:is_active, false}])
+
+      conn =
+        build_conn()
+        |> assign(:user, user)
+        |> UserIsStaffPlug.call(%{})
+
+      assert conn.status == 403
+    end
+  end
+
   test "denies when a user isn't set" do
     conn = UserIsStaffPlug.call(build_conn(), %{})
 

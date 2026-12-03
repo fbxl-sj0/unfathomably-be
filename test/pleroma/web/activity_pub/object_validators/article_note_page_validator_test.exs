@@ -67,6 +67,24 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.ArticleNotePageValidatorTest 
       assert %{"type" => "Hashtag", "name" => "#woodworking"} in validate_res["tag"]
     end
 
+    test "a note with a single-object Emoji tag keeps its emoji metadata", %{note: note} do
+      emoji_url = "https://remote.example/emoji/test.png"
+
+      note =
+        Map.put(note, "tag", %{
+          "type" => "Emoji",
+          "name" => ":test:",
+          "icon" => %{
+            "type" => "Image",
+            "mediaType" => "image/png",
+            "url" => emoji_url
+          }
+        })
+
+      assert {:ok, validate_res, []} = ObjectValidator.validate(note, [])
+      assert validate_res["emoji"] == %{"test" => emoji_url}
+    end
+
     test "a note with malformed attachments validates without crashing", %{note: note} do
       note =
         Map.put(note, "attachment", [
@@ -125,6 +143,34 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.ArticleNotePageValidatorTest 
       assert valid.valid?
       refute invalid.valid?
       assert {"is longer than the configured remote post limit", []} = invalid.errors[:content]
+    end
+
+    test "a note with a single attachment object keeps it", %{note: note} do
+      note =
+        Map.put(note, "attachment", %{
+          "type" => "Document",
+          "mediaType" => "image/png",
+          "url" => "https://example.test/single.png"
+        })
+
+      cng = ArticleNotePageValidator.cast_and_validate(note)
+
+      assert cng.valid?
+
+      assert {:ok, applied} = Ecto.Changeset.apply_action(cng, :insert)
+
+      assert [
+               %{url: [%{href: "https://example.test/single.png"}]}
+             ] = applied.attachment
+
+      assert {:ok, validated, []} =
+               Pleroma.Web.ActivityPub.ObjectValidator.validate(note, [])
+
+      assert [%{"type" => "Document"}] =
+               validated
+               |> Jason.encode!()
+               |> Jason.decode!()
+               |> Map.fetch!("attachment")
     end
 
     test "a note with a non-list attachment field drops it without crashing", %{note: note} do
@@ -258,6 +304,29 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.ArticleNotePageValidatorTest 
       refute changeset.valid?
       assert {"protected reply parent is unavailable", []} = changeset.errors[:inReplyTo]
     end
+
+    test "an unresolved same-origin remote protected reply remains ingestible" do
+      actor =
+        insert(:user,
+          local: false,
+          ap_id: "https://reply.example/users/replier",
+          follower_address: "https://reply.example/users/replier/followers"
+        )
+
+      reply = %{
+        "id" => "https://reply.example/statuses/child",
+        "type" => "Note",
+        "actor" => actor.ap_id,
+        "attributedTo" => actor.ap_id,
+        "inReplyTo" => "https://reply.example/statuses/protected-parent",
+        "to" => ["https://reply.example/users/parent"],
+        "cc" => [],
+        "content" => "Protected reply delivered before its parent",
+        "context" => "https://reply.example/contexts/1"
+      }
+
+      assert ArticleNotePageValidator.cast_and_validate(reply).valid?
+    end
   end
 
   describe "Note with history" do
@@ -380,6 +449,40 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.ArticleNotePageValidatorTest 
 
     assert cng.valid?
     assert cng.changes.quoteUrl == "https://fedibird.com/users/yamako/statuses/107699333438289729"
+  end
+
+  test "JSON-LD IRI quote URLs do not reject otherwise valid posts" do
+    user = insert(:user, ap_id: "https://example.org/users/alice")
+
+    data = %{
+      "id" => "https://example.org/notes/1",
+      "type" => "Note",
+      "actor" => user.ap_id,
+      "attributedTo" => user.ap_id,
+      "to" => [Pleroma.Constants.as_public()],
+      "cc" => [user.follower_address],
+      "content" => "Quoted post.",
+      "context" => "https://example.org/contexts/1"
+    }
+
+    for reference <- [
+          %{"@id" => "https://example.org/notes/quoted"},
+          %{"@value" => "https://example.org/notes/quoted"},
+          %{"@id" => "not a URL", "@value" => "https://example.org/notes/quoted"}
+        ] do
+      changeset = ArticleNotePageValidator.cast_and_validate(Map.put(data, "quoteUrl", reference))
+
+      assert changeset.valid?
+      assert changeset.changes.quoteUrl == "https://example.org/notes/quoted"
+    end
+
+    changeset =
+      ArticleNotePageValidator.cast_and_validate(
+        Map.put(data, "quoteUrl", %{"@id" => "not a URL"})
+      )
+
+    assert changeset.valid?
+    refute Map.has_key?(changeset.changes, :quoteUrl)
   end
 
   test "Misskey quote post" do

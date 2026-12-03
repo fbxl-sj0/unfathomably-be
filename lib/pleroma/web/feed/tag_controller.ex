@@ -9,6 +9,8 @@ defmodule Pleroma.Web.Feed.TagController do
   alias Pleroma.Web.ActivityPub.ActivityPub
   alias Pleroma.Web.Feed.FeedView
 
+  plug(Pleroma.Web.Plugs.RateLimiter, [name: :feed] when action == :feed)
+
   def feed(conn, %{"tag" => raw_tag} = params) do
     if frontend_request?(conn, raw_tag) do
       Pleroma.Web.Fallback.RedirectController.redirector(conn, nil)
@@ -33,7 +35,7 @@ defmodule Pleroma.Web.Feed.TagController do
     {format, tag} = parse_tag(raw_tag)
 
     activities =
-      %{type: ["Create"], tag: tag}
+      %{type: ["Create"], tag: tag, limit: feed_limit(params)}
       |> Pleroma.Maps.put_if_present(:max_id, params["max_id"])
       |> ActivityPub.fetch_public_activities()
 
@@ -57,6 +59,15 @@ defmodule Pleroma.Web.Feed.TagController do
         {"atom", raw_tag}
     end
   end
+
+  defp feed_limit(%{"limit" => limit}) when is_binary(limit) do
+    case Integer.parse(limit) do
+      {limit, ""} -> limit |> max(1) |> min(100)
+      _ -> 20
+    end
+  end
+
+  defp feed_limit(_params), do: 20
 
   defp frontend_request?(conn, raw_tag) when is_binary(raw_tag) do
     extensionless =

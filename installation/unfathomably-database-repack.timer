@@ -1,0 +1,16 @@
+# Unfathomably PostgreSQL online bloat repair timer.
+# Random delay prevents both HA nodes from probing the database together.
+
+[Unit]
+Description=Schedule Unfathomably online PostgreSQL bloat repair
+
+[Timer]
+OnCalendar=Sun *-*-* 03:30:00
+RandomizedDelaySec=6h
+Persistent=true
+Unit=unfathomably-database-repack.service
+
+[Install]
+WantedBy=timers.target
+
+# end of unfathomably-database-repack.timer

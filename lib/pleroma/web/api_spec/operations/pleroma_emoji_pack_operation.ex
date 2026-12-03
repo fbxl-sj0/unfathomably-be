@@ -2,6 +2,10 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: pleroma_emoji_pack_operation.ex
+# Purpose: Describe pack APIs, ordinary names and distinct peer/local errors.
+# Owns OpenAPI contracts, not permission checks or remote requests.
+
 defmodule Pleroma.Web.ApiSpec.PleromaEmojiPackOperation do
   alias OpenApiSpex.Operation
   alias OpenApiSpex.Schema
@@ -37,6 +41,13 @@ defmodule Pleroma.Web.ApiSpec.PleromaEmojiPackOperation do
       operationId: "PleromaAPI.EmojiPackController.remote",
       responses: %{
         200 => emoji_packs_response(),
+        400 =>
+          Operation.response(
+            "Invalid instance or unsupported sharing",
+            "application/json",
+            ApiError
+          ),
+        502 => Operation.response("Remote instance failure", "application/json", ApiError),
         500 => Operation.response("Error", "application/json", ApiError)
       }
     }
@@ -90,7 +101,8 @@ defmodule Pleroma.Web.ApiSpec.PleromaEmojiPackOperation do
       responses: %{
         200 => Operation.response("Emoji Pack", "application/json", emoji_pack()),
         400 => Operation.response("Bad Request", "application/json", ApiError),
-        404 => Operation.response("Not Found", "application/json", ApiError)
+        404 => Operation.response("Not Found", "application/json", ApiError),
+        500 => Operation.response("Local pack storage error", "application/json", ApiError)
       }
     }
   end
@@ -122,6 +134,8 @@ defmodule Pleroma.Web.ApiSpec.PleromaEmojiPackOperation do
       requestBody: request_body("Parameters", download_request(), required: true),
       responses: %{
         200 => ok_response(),
+        400 => Operation.response("Invalid instance or pack name", "application/json", ApiError),
+        502 => Operation.response("Remote pack failure", "application/json", ApiError),
         500 => Operation.response("Error", "application/json", ApiError)
       }
     }
@@ -136,7 +150,8 @@ defmodule Pleroma.Web.ApiSpec.PleromaEmojiPackOperation do
       requestBody: request_body("Parameters", download_zip_request(), required: true),
       responses: %{
         200 => ok_response(),
-        400 => Operation.response("Bad Request", "application/json", ApiError)
+        400 => Operation.response("Bad Request", "application/json", ApiError),
+        500 => Operation.response("Local pack storage error", "application/json", ApiError)
       }
     }
   end
@@ -151,8 +166,8 @@ defmodule Pleroma.Web.ApiSpec.PleromaEmojiPackOperation do
           format: :uri,
           description: "URL of the instance to download from"
         },
-        name: %Schema{type: :string, format: :uri, description: "Pack Name"},
-        as: %Schema{type: :string, format: :uri, description: "Save as"}
+        name: %Schema{type: :string, description: "Pack Name"},
+        as: %Schema{type: :string, description: "Save as"}
       }
     }
   end
@@ -219,6 +234,8 @@ defmodule Pleroma.Web.ApiSpec.PleromaEmojiPackOperation do
       responses: %{
         200 => Operation.response("Metadata", "application/json", metadata()),
         400 => Operation.response("Bad Request", "application/json", ApiError),
+        502 =>
+          Operation.response("Remote fallback download failed", "application/json", ApiError),
         500 => Operation.response("Error", "application/json", ApiError)
       }
     }
@@ -380,3 +397,5 @@ defmodule Pleroma.Web.ApiSpec.PleromaEmojiPackOperation do
     }
   end
 end
+
+# end of pleroma_emoji_pack_operation.ex

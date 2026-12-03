@@ -1,3 +1,6 @@
+# Unfathomably BE - common_fixes_test.exs
+# Covers shared ActivityPub normalization without remote network requests.
+# Owns input-shape regressions, not HTTP authentication or frontend rendering.
 # Pleroma: A lightweight social networking server
 # Copyright (C) 2017-2026 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -7,12 +10,134 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CommonFixesTest do
 
   require Pleroma.Constants
 
+  alias Pleroma.Constants
   alias Pleroma.Object
+  alias Pleroma.Web.ActivityPub.ObjectValidators.ArticleNotePageValidator
   alias Pleroma.Web.ActivityPub.ObjectValidators.CommonFixes
 
   import Pleroma.Factory
 
+  describe "cast_and_filter_recipients/4" do
+    test "preserves sparse-index recipients before object schema validation" do
+      alice = "https://remote.example/users/alice"
+      bob = "https://remote.example/users/bob"
+      data = %{"to" => %{"0" => bob, "2" => alice, "9" => bob}}
+
+      assert %{"to" => [^alice, ^bob]} =
+               CommonFixes.cast_and_filter_recipients(data, "to", nil)
+    end
+
+    test "still filters unrelated follower collections from indexed recipients" do
+      followers = "https://remote.example/users/alice/followers"
+      reader = "https://remote.example/users/reader"
+
+      data = %{
+        "cc" => %{
+          "0" => followers,
+          "2" => "https://remote.example/users/other/followers",
+          "4" => reader
+        }
+      }
+
+      fixed = CommonFixes.cast_and_filter_recipients(data, "cc", followers)
+      assert fixed["cc"] == Enum.sort([followers, reader])
+    end
+
+    test "does not reinterpret malformed recipient objects" do
+      actor = "https://remote.example/users/alice"
+
+      for value <- [%{"audience" => actor}, %{"0" => actor, "2" => nil}] do
+        assert %{"to" => []} =
+                 CommonFixes.cast_and_filter_recipients(%{"to" => value}, "to", nil)
+      end
+    end
+
+    test "drops non-string list members and preserves embedded recipient references" do
+      actor = "https://remote.example/users/alice"
+      group = "https://remote.example/groups/reading"
+
+      data = %{
+        "to" => [nil, 17, false, %{"id" => actor}, %{"href" => group}]
+      }
+
+      assert %{"to" => recipients} =
+               CommonFixes.cast_and_filter_recipients(data, "to", nil)
+
+      assert Enum.sort(recipients) == Enum.sort([actor, group])
+    end
+  end
+
   describe "fix_quote_url/1" do
+    test "normalizes supported JSON-LD quote IRI representations" do
+      url = "https://remote.example/objects/quoted"
+
+      for value <- [url, %{"@id" => url}, %{"@value" => url}, %{"id" => url}] do
+        assert CommonFixes.fix_quote_url(%{"quoteUrl" => value})["quoteUrl"] == url
+      end
+    end
+
+    test "drops malformed optional quote references instead of rejecting the post" do
+      for value <- [
+            "",
+            "/",
+            "not a URL",
+            "https://remote.example:bad/quote",
+            42,
+            [],
+            %{"@id" => "/"},
+            %{"@value" => false},
+            "https://remote.example/" <> String.duplicate("x", 2_048)
+          ] do
+        fixed = CommonFixes.fix_quote_url(%{"quoteUrl" => value, "content" => "Keep this."})
+        refute Map.has_key?(fixed, "quoteUrl")
+        assert fixed["content"] == "Keep this."
+      end
+    end
+
+    test "does not reinterpret explicit quote withdrawal as missing metadata" do
+      data = %{"quoteUrl" => nil, "quoteUri" => "https://remote.example/old-quote"}
+      assert CommonFixes.fix_quote_url(data) == data
+    end
+
+    test "validates legacy quote aliases and Link targets by the same rules" do
+      for key <- ["quoteUri", "quoteURL", "_misskey_quote", "quote"] do
+        refute Map.has_key?(CommonFixes.fix_quote_url(%{key => "/"}), "quoteUrl")
+      end
+
+      data = %{
+        "tag" => [
+          %{
+            "type" => "Link",
+            "mediaType" => "application/activity+json",
+            "rel" => "https://misskey-hub.net/ns#_misskey_quote",
+            "href" => "/"
+          }
+        ]
+      }
+
+      refute Map.has_key?(CommonFixes.fix_quote_url(data), "quoteUrl")
+    end
+
+    test "an incoming Note remains valid when its optional quote URI is malformed" do
+      actor = insert(:user, local: false)
+
+      data = %{
+        "id" => actor.ap_id <> "/notes/malformed-quote",
+        "type" => "Note",
+        "attributedTo" => actor.ap_id,
+        "content" => "<p>This post still matters.</p>",
+        "published" => DateTime.to_iso8601(DateTime.utc_now()),
+        "to" => [Constants.as_public()],
+        "cc" => [],
+        "quoteUrl" => "https://remote.example:bad/quote"
+      }
+
+      changeset = ArticleNotePageValidator.cast_and_validate(data)
+      assert changeset.valid?
+      assert Ecto.Changeset.get_field(changeset, :content) == data["content"]
+      assert is_nil(Ecto.Changeset.get_field(changeset, :quoteUrl))
+    end
+
     test "does not treat BookWyrm quotation text as an object reference" do
       quotation = %{
         "id" => "https://books.example/user/alice/quotation/123",
@@ -300,3 +425,5 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CommonFixesTest do
     end
   end
 end
+
+# end of common_fixes_test.exs

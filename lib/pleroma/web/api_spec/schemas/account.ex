@@ -186,6 +186,7 @@ defmodule Pleroma.Web.ApiSpec.Schemas.Account do
           },
           privacy: VisibilityScope,
           sensitive: %Schema{type: :boolean},
+          language: %Schema{type: :string, nullable: true},
           pleroma: %Schema{
             type: :object,
             properties: %{

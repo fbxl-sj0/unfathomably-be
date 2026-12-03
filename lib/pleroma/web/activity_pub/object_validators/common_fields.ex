@@ -84,6 +84,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.CommonFields do
     quote bind_quoted: binding() do
       field(:startTime, ObjectValidators.DateTime)
       field(:endTime, ObjectValidators.DateTime)
+      field(:displayEndTime, :boolean)
 
       field(:joinMode, :string)
       field(:eventStatus, :string)

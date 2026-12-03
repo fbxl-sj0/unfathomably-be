@@ -36,6 +36,16 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AnnounceValidationTest do
       assert {:ok, _object, _meta} = ObjectValidator.validate(valid_announce, [])
     end
 
+    test "accepts an announced object encoded as a singleton array", %{
+      valid_announce: valid_announce
+    } do
+      object_id = valid_announce["object"]
+      announce = Map.put(valid_announce, "object", [object_id])
+
+      assert {:ok, validated, _meta} = ObjectValidator.validate(announce, [])
+      assert validated["object"] == object_id
+    end
+
     test "keeps announced object context", %{valid_announce: valid_announce} do
       assert %Object{data: %{"context" => object_context}} =
                Object.get_cached_by_ap_id(valid_announce["object"])
@@ -64,6 +74,25 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AnnounceValidationTest do
       {:error, cng} = ObjectValidator.validate(nonexisting_object, [])
 
       assert {:object, {"can't find object", []}} in cng.errors
+    end
+
+    test "does not materialize an unknown object from embedded announce data", %{
+      valid_announce: valid_announce
+    } do
+      object_id = "https://victim.example/objects/forged"
+
+      embedded_object = %{
+        "id" => object_id,
+        "type" => "Note",
+        "actor" => "https://attacker.example/users/attacker",
+        "content" => "untrusted embedded content"
+      }
+
+      announce = Map.put(valid_announce, "object", embedded_object)
+
+      assert {:error, changeset} = ObjectValidator.validate(announce, [])
+      assert {:object, {"can't find object", []}} in changeset.errors
+      assert is_nil(Object.get_cached_by_ap_id(object_id))
     end
 
     test "rejects malformed object references without raising", %{
@@ -111,6 +140,45 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AnnounceValidationTest do
 
       assert {:actor, {"already announced this object", []}} in cng.errors
       assert {:object, {"already announced by this actor", []}} in cng.errors
+    end
+
+    test "allows a remote group to reannounce a public object with a new ID", %{
+      post_activity: post_activity
+    } do
+      group = insert(:user, actor_type: "Group", local: false)
+      object = Object.normalize(post_activity, fetch: false)
+
+      insert(:activity,
+        user: group,
+        local: false,
+        data: %{
+          "type" => "Announce",
+          "object" => object.data["id"]
+        }
+      )
+
+      {:ok, announce, []} = Builder.announce(group, object, public: true)
+
+      assert {:ok, validated, _meta} = ObjectValidator.validate(announce, [])
+      assert validated["object"] == object.data["id"]
+    end
+
+    test "still rejects a second local group announce", %{post_activity: post_activity} do
+      group = insert(:user, actor_type: "Group")
+      object = Object.normalize(post_activity, fetch: false)
+
+      insert(:activity,
+        user: group,
+        data: %{
+          "type" => "Announce",
+          "object" => object.data["id"]
+        }
+      )
+
+      {:ok, announce, []} = Builder.announce(group, object, public: true)
+
+      assert {:error, changeset} = ObjectValidator.validate(announce, [])
+      assert {:actor, {"already announced this object", []}} in changeset.errors
     end
 
     test "returns an error if the actor can't announce the object", %{

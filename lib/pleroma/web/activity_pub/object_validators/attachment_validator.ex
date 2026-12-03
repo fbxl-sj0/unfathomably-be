@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: attachment_validator.ex
+# Purpose: Normalize and validate remote ActivityPub attachment metadata.
+# Responsibilities: Validate safe media URLs and preserve attachment MIME data.
+# This file does not fetch media or modify uploaded bytes.
 
 defmodule Pleroma.Web.ActivityPub.ObjectValidators.AttachmentValidator do
   use Ecto.Schema
@@ -14,10 +18,13 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AttachmentValidator do
   # status renderer needs a small set of usable alternatives, not an unbounded
   # copy of peer-controlled metadata.
   @max_url_candidates 32
+  @unknown_media_types [nil, "", "application/octet-stream"]
+  @guessable_media_types ~w[image video audio]
 
   embedded_schema do
     field(:id, :string)
     field(:type, :string, default: "Link")
+    field(:href, ObjectValidators.Uri)
     field(:mediaType, ObjectValidators.MIME, default: "application/octet-stream")
     field(:name, :string)
     field(:summary, :string)
@@ -50,11 +57,19 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AttachmentValidator do
       data
       |> fix_media_type()
       |> fix_url()
+      |> fix_url_media_types()
+
+    # Media targets have been normalized into :url. An unrelated raw href must
+    # not override that representation or invalidate an otherwise safe URL.
+    data =
+      if data["type"] in ~w[Document Audio Image Video],
+        do: Map.delete(data, "href"),
+        else: data
 
     struct
-    |> cast(data, [:id, :type, :mediaType, :name, :summary, :blurhash, :size])
+    |> cast(data, [:id, :type, :href, :mediaType, :name, :summary, :blurhash, :size])
     |> validate_number(:size, greater_than_or_equal_to: 0)
-    |> cast_embed(:url, with: &url_changeset/2, required: true)
+    |> cast_embed(:url, with: &url_changeset/2)
   end
 
   def url_changeset(struct, data) do
@@ -68,12 +83,81 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AttachmentValidator do
   end
 
   def fix_media_type(data) do
-    Map.put(
-      data,
-      "mediaType",
-      data["mediaType"] || data["mimeType"] || "application/octet-stream"
-    )
+    media_type =
+      Enum.find([data["mediaType"], data["mimeType"]], &(&1 not in @unknown_media_types)) ||
+        guess_media_type(data) || "application/octet-stream"
+
+    Map.put(data, "mediaType", media_type)
   end
+
+  # Some peers omit attachment MIME metadata. A safe URL extension or the
+  # ActivityPub media type can still tell clients how to display the link.
+  defp guess_media_type(data) do
+    media_type_from_extension(media_href(data)) || media_type_from_object_type(data["type"])
+  end
+
+  defp media_href(data) do
+    case Map.get(data, "url") do
+      href when is_binary(href) ->
+        href
+
+      %{} = url ->
+        Map.get(url, "href") || Map.get(url, "url") || Map.get(data, "href")
+
+      urls when is_list(urls) ->
+        urls
+        |> Enum.take(@max_url_candidates)
+        |> Enum.find_value(fn
+          %{} = url -> Map.get(url, "href") || Map.get(url, "url")
+          _url -> nil
+        end) || Map.get(data, "href")
+
+      _url ->
+        Map.get(data, "href")
+    end
+  end
+
+  defp media_type_from_extension(href) when is_binary(href) do
+    with %URI{scheme: scheme, host: host, userinfo: nil, path: path}
+         when scheme in ["http", "https"] and is_binary(host) and host != "" and
+                is_binary(path) <- URI.parse(href),
+         media_type <- MIME.from_path(path),
+         [kind, subtype] when kind in @guessable_media_types and subtype != "" <-
+           String.split(media_type, "/", parts: 2) do
+      media_type
+    else
+      _other -> nil
+    end
+  rescue
+    _error -> nil
+  end
+
+  defp media_type_from_extension(_href), do: nil
+
+  defp media_type_from_object_type("Image"), do: "image/*"
+  defp media_type_from_object_type("Video"), do: "video/*"
+  defp media_type_from_object_type("Audio"), do: "audio/*"
+  defp media_type_from_object_type(_type), do: nil
+
+  # A URL alternative without usable MIME data inherits the attachment type.
+  defp fix_url_media_types(%{"url" => urls, "mediaType" => media_type} = data)
+       when is_list(urls) do
+    Map.put(data, "url", Enum.map(urls, &fix_url_media_type(&1, media_type)))
+  end
+
+  defp fix_url_media_types(data), do: data
+
+  defp fix_url_media_type(%{} = url, media_type) do
+    url = fix_media_type(url)
+
+    if url["mediaType"] in @unknown_media_types do
+      Map.put(url, "mediaType", media_type)
+    else
+      url
+    end
+  end
+
+  defp fix_url_media_type(url, _media_type), do: url
 
   defp handle_href(href, mediaType, data) do
     [
@@ -90,6 +174,9 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AttachmentValidator do
 
   defp fix_url(data) do
     cond do
+      data["type"] == "Link" and is_binary(data["href"]) ->
+        data
+
       is_binary(data["url"]) ->
         Map.put(
           data,
@@ -165,5 +252,46 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AttachmentValidator do
     cng
     |> validate_inclusion(:type, ~w[Link Document Audio Image Video])
     |> validate_required([:mediaType, :type])
+    |> validate_attachment_target()
+  end
+
+  defp validate_attachment_target(cng) do
+    case {get_field(cng, :type), get_field(cng, :href)} do
+      {"Link", href} when is_binary(href) ->
+        cng
+        |> validate_required([:href])
+        |> validate_link_href()
+
+      {"Link", _href} ->
+        validate_media_urls(cng)
+
+      {_media_type, _href} ->
+        validate_media_urls(cng)
+    end
+  end
+
+  # Ecto's validate_required/3 does not validate embeds_many fields. Require a
+  # usable representation explicitly after unsafe URL candidates are removed.
+  defp validate_media_urls(cng) do
+    case get_field(cng, :url) do
+      [_ | _] -> cng
+      _ -> add_error(cng, :url, "can't be blank", validation: :required)
+    end
+  end
+
+  defp validate_link_href(cng) do
+    case get_field(cng, :href) do
+      href when is_binary(href) ->
+        if safe_http_url?(href) do
+          cng
+        else
+          add_error(cng, :href, "must be an HTTP(S) URL without user information")
+        end
+
+      _ ->
+        cng
+    end
   end
 end
+
+# end of attachment_validator.ex

@@ -2,8 +2,15 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably BE
+# File: web_finger.ex
+# Purpose: Publish local account discovery and resolve remote WebFinger documents.
+# Responsibilities: Parse discovery links and validate remote account identity.
+# This file does not fetch actor profiles or handle ActivityPub inbox delivery.
+
 defmodule Pleroma.Web.WebFinger do
   alias Pleroma.HTTP
+  alias Pleroma.HTTP.BoundedLookup
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.Marketplace
   alias Pleroma.Web.Endpoint
@@ -11,6 +18,10 @@ defmodule Pleroma.Web.WebFinger do
   alias Pleroma.Web.XML
   alias Pleroma.XmlBuilder
   require Logger
+
+  # Discovery documents should not consume unbounded memory before XML/JSON parsing.
+  @max_remote_discovery_bytes 1_048_576
+  @lookup_timeout 10_000
 
   def host_meta do
     base_url = Endpoint.url()
@@ -30,7 +41,7 @@ defmodule Pleroma.Web.WebFinger do
     |> XmlBuilder.to_doc()
   end
 
-  def webfinger(resource, fmt) when fmt in ["XML", "JSON"] do
+  def webfinger(resource, fmt) when is_binary(resource) and fmt in ["XML", "JSON"] do
     if server_prefix_resource?(resource) do
       {:ok, represent_server(fmt)}
     else
@@ -38,12 +49,17 @@ defmodule Pleroma.Web.WebFinger do
     end
   end
 
+  def webfinger(_resource, fmt) when fmt in ["XML", "JSON"],
+    do: {:error, "Couldn't find user"}
+
   defp user_webfinger(resource, fmt) do
     host = Pleroma.Web.Endpoint.host()
 
     domains =
       [host, Pleroma.Config.get([__MODULE__, :domain])]
       |> Enum.filter(&is_binary/1)
+      |> Enum.flat_map(fn domain -> [domain, ascii_webfinger_domain(domain)] end)
+      |> Enum.uniq()
       |> Enum.map(&Regex.escape/1)
       |> Enum.join("|")
 
@@ -51,21 +67,48 @@ defmodule Pleroma.Web.WebFinger do
     # included so decomposed characters remain resolvable, while punctuation
     # stays limited to the characters already accepted for local nicknames.
     regex =
-      ~r/\A(?:acct:)?(?<username>[\p{L}\p{N}\p{M}_.-]+)@(?:#{domains})\z/u
+      ~r/\A(?:acct:)?(?<username>(?:[\p{L}\p{N}\p{M}_.-]|%[0-9A-Fa-f]{2})+)@(?:#{domains})\z/ui
 
     with %{"username" => username} <- Regex.named_captures(regex, resource),
+         {:ok, username} <- decode_webfinger_nickname(username),
          %User{} = user <- get_local_user_by_webfinger_nickname(username) do
-      {:ok, represent_user(user, fmt)}
+      represent_local_user(user, fmt)
     else
       _e ->
         with %User{} = user <- User.get_cached_by_ap_id(resource) do
-          {:ok, represent_user(user, fmt)}
+          represent_local_user(user, fmt)
         else
           _e ->
             {:error, "Couldn't find user"}
         end
     end
   end
+
+  defp decode_webfinger_nickname(username) do
+    with true <- String.valid?(username),
+         nickname <- URI.decode(username),
+         true <- String.valid?(nickname),
+         true <- Regex.match?(~r/\A[\p{L}\p{N}\p{M}_.-]+\z/u, nickname) do
+      {:ok, nickname}
+    else
+      _ -> {:error, :invalid_webfinger_nickname}
+    end
+  end
+
+  # A cached actor URI is not proof that this server owns the account. Internal
+  # actors without a public nickname must not acquire an empty acct: subject.
+  # Keep the marketplace alias available through its explicit nickname mapping.
+  defp represent_local_user(%User{local: true} = user, fmt) do
+    nickname = Marketplace.webfinger_nickname(user)
+
+    if is_binary(nickname) and String.trim(nickname) != "" do
+      {:ok, represent_user(user, fmt)}
+    else
+      {:error, "Couldn't find user"}
+    end
+  end
+
+  defp represent_local_user(_user, _fmt), do: {:error, "Couldn't find user"}
 
   defp represent_server("JSON") do
     %{
@@ -116,8 +159,6 @@ defmodule Pleroma.Web.WebFinger do
   rescue
     URI.Error -> false
   end
-
-  defp server_prefix_resource?(_resource), do: false
 
   defp server_prefix do
     endpoint_uri = URI.parse(Endpoint.url())
@@ -188,7 +229,7 @@ defmodule Pleroma.Web.WebFinger do
 
   def represent_user(user, "JSON") do
     %{
-      "subject" => "acct:#{Marketplace.webfinger_nickname(user)}@#{domain()}",
+      "subject" => webfinger_subject(user),
       "aliases" => gather_aliases(user),
       "links" => gather_links(user)
     }
@@ -208,7 +249,7 @@ defmodule Pleroma.Web.WebFinger do
       :XRD,
       %{xmlns: "http://docs.oasis-open.org/ns/xri/xrd-1.0"},
       [
-        {:Subject, "acct:#{Marketplace.webfinger_nickname(user)}@#{domain()}"}
+        {:Subject, webfinger_subject(user)}
       ] ++ aliases ++ links
     }
     |> XmlBuilder.to_doc()
@@ -217,6 +258,30 @@ defmodule Pleroma.Web.WebFinger do
   def domain do
     Pleroma.Config.get([__MODULE__, :domain]) || Pleroma.Web.Endpoint.host()
   end
+
+  defp webfinger_subject(user) do
+    nickname = Marketplace.webfinger_nickname(user)
+    host = domain()
+
+    if is_binary(nickname) and is_binary(host) do
+      username = URI.encode(nickname, &URI.char_unreserved?/1)
+      "acct:#{username}@#{ascii_webfinger_domain(host)}"
+    else
+      "acct:#{nickname}@#{host}"
+    end
+  end
+
+  defp ascii_webfinger_domain(domain) when is_binary(domain) do
+    domain
+    |> String.to_charlist()
+    |> :idna.encode()
+    |> to_string()
+    |> String.downcase()
+  rescue
+    _ -> domain
+  end
+
+  defp ascii_webfinger_domain(domain), do: domain
 
   defp webfinger_from_xml(body) do
     with {:ok, doc} <- XML.parse_document(body) do
@@ -227,34 +292,37 @@ defmodule Pleroma.Web.WebFinger do
         |> XML.string_from_xpath(doc)
 
       ap_id =
-        ~s{//Link[@rel="self" and @type="application/activity+json"]/@href}
-        |> XML.string_from_xpath(doc)
+        XML.string_from_xpath(
+          ~s{//Link[@rel="self" and @type="application/activity+json"]/@href},
+          doc
+        ) ||
+          XML.string_from_xpath(
+            ~s{//Link[@rel="self" and @type='application/ld+json; profile="https://www.w3.org/ns/activitystreams"']/@href},
+            doc
+          )
 
-      data = %{
-        "subject" => subject,
-        "subscribe_address" => subscribe_address,
-        "ap_id" => ap_id
-      }
+      data = %{"subject" => subject, "ap_id" => ap_id}
+      data = put_webfinger_value(data, "subscribe_address", subscribe_address)
 
       {:ok, data}
     end
   end
 
   defp webfinger_from_json(body) do
-    with {:ok, doc} <- Jason.decode(body) do
-      links = if is_list(doc["links"]), do: doc["links"], else: []
+    with {:ok, %{} = doc} <- Jason.decode(body) do
+      links = if is_list(doc["links"]), do: Enum.filter(doc["links"], &is_map/1), else: []
 
       data =
         Enum.reduce(links, %{"subject" => doc["subject"]}, fn link, data ->
           case {link["type"], link["rel"]} do
             {"application/activity+json", "self"} ->
-              Map.put(data, "ap_id", link["href"])
+              put_webfinger_value(data, "ap_id", link["href"])
 
             {"application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\"", "self"} ->
-              Map.put(data, "ap_id", link["href"])
+              put_webfinger_value(data, "ap_id", link["href"])
 
             {nil, "http://ostatus.org/schema/1.0/subscribe"} ->
-              Map.put(data, "subscribe_address", link["template"])
+              put_webfinger_value(data, "subscribe_address", link["template"])
 
             _ ->
               Logger.debug("Unhandled type: #{inspect(link["type"])}")
@@ -263,7 +331,49 @@ defmodule Pleroma.Web.WebFinger do
         end)
 
       {:ok, data}
+    else
+      {:error, %Jason.DecodeError{}} = error ->
+        # An intermediary that ignores Vary: Accept can return XRD with a JRD
+        # content type. Keep the XML fallback narrow and use the hardened parser.
+        if xrd_webfinger_body?(body), do: webfinger_from_xml(body), else: error
+
+      {:ok, _} ->
+        {:error, :invalid_webfinger}
     end
+  end
+
+  # A malformed sibling must not erase an earlier usable discovery link. Keep
+  # nonblank values unchanged because actor identifiers are compared exactly.
+  defp put_webfinger_value(data, "subscribe_address", value) when is_binary(value) do
+    if safe_subscribe_template?(value), do: Map.put(data, "subscribe_address", value), else: data
+  end
+
+  defp put_webfinger_value(data, key, value) when is_binary(value) do
+    if String.trim(value) == "", do: data, else: Map.put_new(data, key, value)
+  end
+
+  defp put_webfinger_value(data, _key, _value), do: data
+
+  defp safe_subscribe_template?(value) when is_binary(value) do
+    with true <- String.valid?(value),
+         true <- value != "" and String.trim(value) == value,
+         false <-
+           Enum.any?(String.to_charlist(value), fn char -> char <= 0x20 or char == 0x7F end),
+         %URI{scheme: scheme, host: host, userinfo: nil} <- URI.parse(value),
+         true <- is_binary(scheme) and is_binary(host) and host != "",
+         true <- String.downcase(scheme) in ["http", "https"],
+         true <- not is_nil(HTTP.RedirectCredentials.origin(value)) do
+      true
+    else
+      _ -> false
+    end
+  rescue
+    _ -> false
+  end
+
+  defp xrd_webfinger_body?(body) when is_binary(body) do
+    prefix = binary_part(body, 0, min(byte_size(body), 256))
+    :binary.match(prefix, "<XRD") != :nomatch
   end
 
   def get_template_from_xml(body) do
@@ -292,7 +402,11 @@ defmodule Pleroma.Web.WebFinger do
     meta_url = "https://#{domain}/.well-known/host-meta"
 
     with {:ok, %{status: status, body: body}} when status in 200..299 <-
-           HTTP.get(meta_url, [], pool: :federation, public_only: true) do
+           HTTP.get(meta_url, [],
+             pool: :federation,
+             public_only: true,
+             adapter: [max_body: @max_remote_discovery_bytes]
+           ) do
       get_template_from_xml(body)
     else
       error ->
@@ -306,27 +420,138 @@ defmodule Pleroma.Web.WebFinger do
 
   defp get_address_from_domain(domain, account)
        when is_binary(domain) and is_binary(account) do
-    resource = if String.starts_with?(account, "acct:"), do: account, else: "acct:#{account}"
+    with {:ok, normalized_domain} <- normalize_webfinger_domain(domain),
+         {:ok, resource} <- normalize_webfinger_resource(account, domain, normalized_domain) do
+      encoded_account =
+        resource
+        # RFC 7033 section 4.1 requires '&' and '=' within a resource value
+        # to be encoded. A URL fragment must also remain data, not truncate
+        # the WebFinger request URI.
+        |> URI.encode(&(&1 not in [?&, ?=, ?#] and URI.char_unescaped?(&1)))
+        |> String.replace("[", "%5B")
+        |> String.replace("]", "%5D")
 
-    encoded_account =
-      resource
-      |> URI.encode()
-      |> String.replace("[", "%5B")
-      |> String.replace("]", "%5D")
+      case find_lrdd_template(normalized_domain) do
+        {:ok, template} ->
+          String.replace(template, "{uri}", encoded_account)
 
-    case find_lrdd_template(domain) do
-      {:ok, template} ->
-        String.replace(template, "{uri}", encoded_account)
-
-      _ ->
-        "https://#{domain}/.well-known/webfinger?resource=#{encoded_account}"
+        _ ->
+          "https://#{normalized_domain}/.well-known/webfinger?resource=#{encoded_account}"
+      end
     end
   end
 
   defp get_address_from_domain(_, _), do: {:error, :webfinger_no_domain}
 
-  @spec finger(String.t()) :: {:ok, map()} | {:error, any()}
-  def finger(account), do: do_finger(account, true)
+  defp normalize_webfinger_resource(account, domain, normalized_domain) do
+    case URI.parse(account) do
+      %URI{scheme: scheme} = uri when scheme in ["http", "https"] ->
+        # Actor URL resources are already identifiers, not account handles.
+        # Resolve discovery on the normalized host without adding acct: or
+        # changing the URL's path, query, or exact identity.
+        if is_binary(uri.host) and uri.host != "" and is_nil(uri.userinfo) and
+             valid_webfinger_authority?(uri) do
+          {:ok, account}
+        else
+          {:error, :webfinger_invalid_domain}
+        end
+
+      _ ->
+        normalize_acct_resource(account, domain, normalized_domain)
+    end
+  end
+
+  defp normalize_acct_resource(account, domain, normalized_domain) do
+    resource = if String.starts_with?(account, "acct:"), do: account, else: "acct:#{account}"
+    domain_marker = "@" <> domain
+
+    if String.contains?(resource, domain_marker) do
+      {:ok, String.replace(resource, domain_marker, "@" <> normalized_domain, global: false)}
+    else
+      {:error, :webfinger_invalid_domain}
+    end
+  end
+
+  defp normalize_webfinger_domain(domain) do
+    uri = URI.parse("https://#{String.trim(domain)}/")
+
+    if uri.scheme == "https" and is_binary(uri.host) and uri.host != "" and
+         valid_webfinger_authority?(uri) and is_nil(uri.userinfo) and uri.path == "/" and
+         is_nil(uri.query) and is_nil(uri.fragment) do
+      normalize_webfinger_authority(uri)
+    else
+      {:error, :webfinger_invalid_domain}
+    end
+  rescue
+    _ -> {:error, :webfinger_invalid_domain}
+  end
+
+  # RFC 7565 requires A-labels in acct URI hosts. Use the same canonical
+  # authority for the network request and the account resource.
+  defp normalize_webfinger_authority(%URI{host: host, authority: authority, port: port}) do
+    if String.contains?(host, ":") do
+      {:ok, authority}
+    else
+      ascii_host =
+        host
+        |> String.to_charlist()
+        |> :idna.encode()
+        |> to_string()
+        |> String.downcase()
+
+      # URI.parse/1 supplies HTTPS's default port even when it was absent from
+      # the handle. Adding it to an acct resource changes the account identity.
+      # Only preserve a port that was explicitly present in the authority.
+      authority = if authority == host, do: ascii_host, else: "#{ascii_host}:#{port}"
+      {:ok, authority}
+    end
+  rescue
+    _ -> {:error, :webfinger_invalid_domain}
+  catch
+    :exit, _ -> {:error, :webfinger_invalid_domain}
+  end
+
+  # URI.parse can leave a malformed port in authority while still extracting
+  # a host. Only canonical host[:port] authorities may become fetch targets.
+  defp valid_webfinger_authority?(%URI{host: host, authority: authority, port: port}) do
+    host = bracket_ipv6_host(host)
+
+    (is_nil(port) or port in 1..65_535) and
+      (authority == host or (is_integer(port) and authority == "#{host}:#{port}"))
+  end
+
+  # An acct resource ends at its host (RFC 7565). Keep malformed domain
+  # suffixes intact so authority validation rejects them before HTTP. Actor
+  # URL resources use their parsed authority, even when their path contains @.
+  defp webfinger_host(account) when is_binary(account) do
+    case URI.parse(account) do
+      %URI{scheme: scheme} when scheme in ["http", "https"] ->
+        uri_authority(account)
+
+      _ ->
+        case String.split(account, "@") do
+          [_name, host] -> host
+          _ -> nil
+        end
+    end
+  end
+
+  # Discovery includes host-meta and may verify a delegated handle. Keep
+  # the entire lookup under one deadline so that each leg cannot renew it.
+  @spec finger(String.t(), pos_integer()) :: {:ok, map()} | {:error, any()} | :error
+  def finger(account, timeout \\ @lookup_timeout) do
+    case BoundedLookup.run(fn -> do_finger(account, true) end, timeout) do
+      {:ok, result} ->
+        result
+
+      {:error, :lookup_timeout} ->
+        Logger.warning("WebFinger lookup timed out", timeout_ms: timeout)
+        {:error, :timeout}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
 
   defp do_finger(account, follow_redirects) do
     account =
@@ -335,12 +560,7 @@ defmodule Pleroma.Web.WebFinger do
       |> String.trim()
       |> String.trim_leading("@")
 
-    domain =
-      with [_name, domain] <- String.split(account, "@") do
-        domain
-      else
-        _e -> uri_authority(account)
-      end
+    domain = webfinger_host(account)
 
     with address when is_binary(address) <- get_address_from_domain(domain, account),
          {:ok, %{status: status, body: body, headers: headers}} when status in 200..299 <-
@@ -350,7 +570,8 @@ defmodule Pleroma.Web.WebFinger do
                {"accept", "application/jrd+json, application/json, application/xrd+xml;q=0.9"}
              ],
              pool: :federation,
-             public_only: true
+             public_only: true,
+             adapter: [max_body: @max_remote_discovery_bytes]
            ) do
       case List.keyfind(headers, "content-type", 0) do
         {_, content_type} ->
@@ -385,16 +606,38 @@ defmodule Pleroma.Web.WebFinger do
           error
       end
     else
-      error ->
-        Logger.debug("Couldn't finger #{account}: #{inspect(error)}")
+      {:ok, %{status: status}} when is_integer(status) ->
+        Logger.debug("Couldn't finger #{account}: HTTP status #{status}")
+        {:error, {:http_status, status}}
+
+      {:error, reason} = error ->
+        Logger.debug("Couldn't finger #{account}: #{webfinger_transport_error(reason)}")
+
         error
+
+      _unexpected ->
+        Logger.debug("Couldn't finger #{account}: invalid response")
+        {:error, :invalid_webfinger_response}
     end
   end
 
+  defp webfinger_transport_error(reason) when is_atom(reason),
+    do: "transport error #{reason}"
+
+  defp webfinger_transport_error({reason, _details}) when is_atom(reason),
+    do: "transport error #{reason}"
+
+  defp webfinger_transport_error(%{__struct__: module}) when is_atom(module),
+    do: "transport error #{inspect(module)}"
+
+  defp webfinger_transport_error(_reason), do: "transport error"
+
   defp validate_webfinger(request_url, %{"subject" => "acct:" <> acct = subject} = data) do
-    with [_name, acct_host] <- String.split(acct, "@"),
-         {_, resolved_url} <- {:address, get_address_from_domain(acct_host, subject)},
-         {_, true} <- {:url_match, resolved_webfinger_matches?(request_url, resolved_url, data)} do
+    with [name, acct_host] <- String.split(acct, "@"),
+         true <- String.trim(name) != "" and String.trim(acct_host) != "",
+         resolved_url when is_binary(resolved_url) <-
+           get_address_from_domain(webfinger_host(acct), subject),
+         true <- resolved_webfinger_matches?(request_url, resolved_url, data) do
       {:ok, data}
     else
       _ -> {:error, {:webfinger_invalid, request_url, data}}
@@ -416,8 +659,6 @@ defmodule Pleroma.Web.WebFinger do
   rescue
     URI.Error -> nil
   end
-
-  defp uri_authority(_), do: nil
 
   defp bracket_ipv6_host(host) do
     if String.contains?(host, ":") and not String.starts_with?(host, "[") do
@@ -449,9 +690,6 @@ defmodule Pleroma.Web.WebFinger do
       true ->
         true
 
-      false ->
-        false
-
       :refetch ->
         with {:ok, %{"subject" => "acct:" <> new_acct} = new_data} <- do_finger(acct, false),
              true <- acct == new_acct,
@@ -469,24 +707,20 @@ defmodule Pleroma.Web.WebFinger do
   end
 
   defp webfinger_url_match_status(request_url, resolved_url) do
-    request_uri = URI.parse(request_url)
-    resolved_uri = URI.parse(resolved_url)
-
-    cond do
-      String.downcase(request_url) == String.downcase(resolved_url) ->
-        true
-
-      request_uri.host != resolved_uri.host ->
-        false
-
-      true ->
-        :refetch
-    end
+    # A custom handle can live on another domain. That domain must independently
+    # confirm the same subject and self link; do_finger/2 disables further
+    # delegation so an untrusted answer cannot start an unbounded lookup chain.
+    if String.downcase(request_url) == String.downcase(resolved_url),
+      do: true,
+      else: :refetch
   end
 
-  defp webfinger_data_matches?(%{"ap_id" => ap_id}, %{"ap_id" => ap_id}) when ap_id != "" do
+  defp webfinger_data_matches?(%{"ap_id" => ap_id}, %{"ap_id" => ap_id})
+       when is_binary(ap_id) and ap_id != "" do
     true
   end
 
   defp webfinger_data_matches?(_data, _new_data), do: false
 end
+
+# end of web_finger.ex

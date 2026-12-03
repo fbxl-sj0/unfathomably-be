@@ -1184,29 +1184,32 @@ Loads json generated from `config/descriptions.exs`.
 ### Get moderation log
 
 - Params:
-  - *optional* `page`: **integer** page number
-  - *optional* `page_size`: **integer** number of log entries per page (default is `50`)
-  - *optional* `start_date`: **datetime (ISO 8601)** filter logs by creation date, start from `start_date`. Accepts datetime in ISO 8601 format (YYYY-MM-DDThh:mm:ss), e.g. `2005-08-09T18:31:42`
-  - *optional* `end_date`: **datetime (ISO 8601)** filter logs by creation date, end by from `end_date`. Accepts datetime in ISO 8601 format (YYYY-MM-DDThh:mm:ss), e.g. 2005-08-09T18:31:42
-  - *optional* `user_id`: **integer** filter logs by actor's id
-  - *optional* `search`: **string** search logs by the log message
+  - *optional* `page`: positive **integer** page number (default `1`). The resulting offset must fit a signed 64-bit integer.
+  - *optional* `page_size`: **integer** number of log entries per page, from `1` to `200` (default `50`).
+  - *optional* `start_date`: **datetime (ISO 8601)** inclusive start of the creation-date interval. Explicit offsets are normalized to UTC. Legacy timestamps without an offset, such as `2005-08-09T18:31:42`, mean UTC.
+  - *optional* `end_date`: **datetime (ISO 8601)** inclusive end of the interval, using the same rules as `start_date`.
+  - *optional* `user_id`: actor ID **string** (up to 128 UTF-8 bytes), or a legacy positive **integer** ID.
+  - *optional* `search`: **string** literal, case-insensitive substring of the log message (up to 4096 UTF-8 bytes). `%`, `_`, `!` and backslash are literal characters, not search operators.
+- Empty controls behave as absent filters. Malformed values, reversed date intervals and out-of-range pagination return `400`; they never silently widen the scope. Both the page and its total use the same filters.
 - Response:
 
 ```json
-[
-  {
+{
+  "items": [{
     "id": 1234,
     "data": {
       "actor": {
         "id": 1,
-        "nickname": "lain"
+        "nickname": "nick0"
       },
-      "action": "relay_follow"
+      "action": "relay_follow",
+      "target": "https://example.org/relay"
     },
-    "time": 1502812026, // timestamp
-    "message": "[2017-08-15 15:47:06] @nick0 followed relay: https://example.org/relay" // log message
-  }
-]
+    "time": 1502812026,
+    "message": "@nick0 followed relay: https://example.org/relay"
+  }],
+  "total": 1
+}
 ```
 
 ## `POST /api/v1/pleroma/admin/reload_emoji`
@@ -1258,6 +1261,9 @@ Loads json generated from `config/descriptions.exs`.
 
 ### List OAuth app
 
+The optional `client_secret` field is present for legacy applications
+with readable stored credentials.
+
 - Params:
   - *optional* `name`
   - *optional* `client_id`
@@ -1274,7 +1280,6 @@ Loads json generated from `config/descriptions.exs`.
       "id": 1,
       "name": "App name",
       "client_id": "yHoDSiWYp5mPV6AfsaVOWjdOyt5PhWRiafi6MRd1lSk",
-      "client_secret": "nLmis486Vqrv2o65eM9mLQx_m_4gH-Q6PcDpGIMl6FY",
       "redirect_uri": "https://example.com/oauth-callback",
       "website": "https://example.com",
       "trusted": true
@@ -1289,6 +1294,9 @@ Loads json generated from `config/descriptions.exs`.
 ## `POST /api/v1/pleroma/admin/oauth_app`
 
 ### Create OAuth App
+
+Save the issued `client_secret` from this response. New application secrets
+are stored as digests and are omitted from subsequent responses.
 
 - Params:
   - `name`
@@ -1323,6 +1331,8 @@ Loads json generated from `config/descriptions.exs`.
 
 ### Update OAuth App
 
+The optional `client_secret` field follows the same rules as the list response.
+
 - Params:
   -  *optional* `name`
   -  *optional* `redirect_uris`
@@ -1337,7 +1347,6 @@ Loads json generated from `config/descriptions.exs`.
   "id": 1,
   "name": "App name",
   "client_id": "yHoDSiWYp5mPV6AfsaVOWjdOyt5PhWRiafi6MRd1lSk",
-  "client_secret": "nLmis486Vqrv2o65eM9mLQx_m_4gH-Q6PcDpGIMl6FY",
   "redirect_uri": "https://example.com/oauth-callback",
   "website": "https://example.com",
   "trusted": true

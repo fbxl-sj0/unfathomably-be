@@ -40,6 +40,12 @@ defmodule Mix.Pleroma do
 
     Enum.each(apps, &Application.ensure_all_started/1)
 
+    # Mix tasks use a reduced supervisor instead of Pleroma.Application, but
+    # they still hydrate remote actors and therefore need the configured HTML
+    # scrubbers before task code processes profile content.
+    Code.compiler_options(ignore_module_conflict: true)
+    Pleroma.HTML.compile_scrubbers()
+
     oban_config = [
       crontab: [],
       repo: Pleroma.Repo,
@@ -62,7 +68,8 @@ defmodule Mix.Pleroma do
 
     cachex_children = Enum.map(@cachex_children, &Pleroma.Application.build_cachex(&1, []))
 
-    Supervisor.start_link(children ++ cachex_children,
+    # Cache-backed Mix tasks use the same recovery barrier as normal startup.
+    Supervisor.start_link(children ++ cachex_children ++ [Pleroma.CacheRecovery],
       strategy: :one_for_one,
       name: Pleroma.Supervisor
     )

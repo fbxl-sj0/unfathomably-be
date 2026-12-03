@@ -2,8 +2,12 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Covers queue counters and privacy-bounded timeout diagnostics.
+# Does not run background jobs or retain incoming activity payloads.
 defmodule Pleroma.JobQueueMonitorTest do
   use ExUnit.Case, async: true
+
+  import ExUnit.CaptureLog
 
   alias Pleroma.JobQueueMonitor
 
@@ -39,6 +43,43 @@ defmodule Pleroma.JobQueueMonitorTest do
               worker: "Pleroma.Workers.BackgroundWorker"
             }}
 
+  test "timeout diagnostics keep activity identity but not post content" do
+    activity_id = "https://example.org/activities/" <> String.duplicate("x", 400)
+
+    metadata = %{
+      args: %{
+        "op" => "incoming_ap_doc",
+        "params" => %{
+          "actor" => %{"id" => "https://example.org/users/alice"},
+          "id" => activity_id,
+          "type" => "Create",
+          "object" => %{"content" => "private message body"}
+        }
+      },
+      attempt: 1,
+      error: %Oban.TimeoutError{message: "timed out", reason: :timeout},
+      id: 42,
+      queue: "federator_incoming",
+      worker: "Pleroma.Workers.ReceiverWorker"
+    }
+
+    log =
+      capture_log(fn ->
+        JobQueueMonitor.handle_event(
+          [:oban, :job, :exception],
+          %{duration: 90_000},
+          metadata,
+          nil
+        )
+      end)
+
+    assert log =~ "actor_host=\"example.org\""
+    assert log =~ "activity_type=\"Create\""
+    assert log =~ "job_id=42"
+    refute log =~ "private message body"
+    refute log =~ activity_id
+  end
+
   test "stats/0" do
     assert %{processed_jobs: _, queues: _, workers: _} = JobQueueMonitor.stats()
   end
@@ -68,3 +109,5 @@ defmodule Pleroma.JobQueueMonitorTest do
            }
   end
 end
+
+# end of job_queue_monitor_test.exs

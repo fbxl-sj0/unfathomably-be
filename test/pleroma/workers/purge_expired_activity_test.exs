@@ -1,6 +1,9 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+#
+# File: purge_expired_activity_test.exs
+# Purpose: Verify activity removal and the scheduled deadlines shown to authors.
 
 defmodule Pleroma.Workers.PurgeExpiredActivityTest do
   use Pleroma.DataCase, async: true
@@ -45,6 +48,33 @@ defmodule Pleroma.Workers.PurgeExpiredActivityTest do
     )
   end
 
+  test "reads scheduled deadlines in bulk and leaves duplicate jobs for the single lookup" do
+    expires_at = DateTime.utc_now() |> DateTime.add(3601) |> DateTime.truncate(:second)
+    ids = ~w(scheduled available duplicate missing)
+
+    for id <- ["scheduled", "duplicate", "duplicate"] do
+      %{activity_id: id}
+      |> PurgeExpiredActivity.new(scheduled_at: expires_at, unique: false)
+      |> Oban.insert!()
+    end
+
+    %{activity_id: "available"}
+    |> PurgeExpiredActivity.new(unique: false)
+    |> Oban.insert!()
+
+    times = PurgeExpiredActivity.get_expirations(ids)
+
+    assert DateTime.compare(times["scheduled"], expires_at) == :eq
+    assert %{"available" => nil, "missing" => nil} = times
+    refute Map.has_key?(times, "duplicate")
+
+    assert_raise Ecto.MultipleResultsError, fn ->
+      PurgeExpiredActivity.get_expiration("duplicate")
+    end
+
+    assert PurgeExpiredActivity.get_expirations([]) == %{}
+  end
+
   test "cancels if user was not found" do
     activity = insert(:note_activity)
 
@@ -72,3 +102,5 @@ defmodule Pleroma.Workers.PurgeExpiredActivityTest do
              perform_job(Pleroma.Workers.PurgeExpiredActivity, %{activity_id: "some_if"})
   end
 end
+
+# end of purge_expired_activity_test.exs

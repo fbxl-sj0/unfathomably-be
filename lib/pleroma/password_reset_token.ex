@@ -2,10 +2,18 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Unfathomably BE
+# File: password_reset_token.ex
+# Purpose: issue and redeem local password-reset tokens.
+# Responsibilities: token lifetime, one-use state, and binding to the current
+# account password state.
+# Does not contain: email rendering or password hashing policy.
+
 defmodule Pleroma.PasswordResetToken do
   use Ecto.Schema
 
   import Ecto.Changeset
+  import Ecto.Query
 
   alias Pleroma.PasswordResetToken
   alias Pleroma.Repo
@@ -15,6 +23,7 @@ defmodule Pleroma.PasswordResetToken do
     belongs_to(:user, User, type: FlakeId.Ecto.CompatType)
     field(:token, :string)
     field(:used, :boolean, default: false)
+    field(:password_hash_digest, :binary)
 
     timestamps()
   end
@@ -23,13 +32,14 @@ defmodule Pleroma.PasswordResetToken do
       when is_binary(password_hash) and byte_size(password_hash) > 0 do
     token = Pleroma.Crypto.Random.urlsafe(:high)
 
-    token = %PasswordResetToken{
+    reset_token = %PasswordResetToken{
       user_id: user.id,
       used: false,
-      token: token
+      token: token,
+      password_hash_digest: password_hash_digest(password_hash)
     }
 
-    Repo.insert(token)
+    Repo.insert(reset_token)
   end
 
   def create_token(%User{}), do: {:error, :password_not_set}
@@ -42,14 +52,37 @@ defmodule Pleroma.PasswordResetToken do
 
   @spec reset_password(binary(), map()) :: {:ok, User.t()} | {:error, binary()}
   def reset_password(token, data) do
-    with %{used: false} = token <- Repo.get_by(PasswordResetToken, %{token: token}),
-         false <- expired?(token),
-         %User{} = user <- User.get_cached_by_id(token.user_id),
-         {:ok, _user} <- User.reset_password(user, data),
-         {:ok, token} <- Repo.update(used_changeset(token)) do
-      {:ok, token}
-    else
-      _e -> {:error, token}
+    result =
+      Repo.transaction(fn ->
+        # Serialize competing redemption attempts and observe password changes
+        # committed by another active-active node before authorizing the reset.
+        with %{used: false} = reset_token <-
+               Repo.one(
+                 from(record in PasswordResetToken,
+                   where: record.token == ^token,
+                   lock: "FOR UPDATE"
+                 )
+               ),
+             false <- expired?(reset_token),
+             %User{} = user <-
+               Repo.one(
+                 from(record in User,
+                   where: record.id == ^reset_token.user_id,
+                   lock: "FOR UPDATE"
+                 )
+               ),
+             true <- password_hash_matches?(reset_token.password_hash_digest, user.password_hash),
+             {:ok, _user} <- User.reset_password(user, data),
+             {:ok, reset_token} <- Repo.update(used_changeset(reset_token)) do
+          reset_token
+        else
+          _reason -> Repo.rollback(:invalid_token)
+        end
+      end)
+
+    case result do
+      {:ok, reset_token} -> {:ok, reset_token}
+      {:error, _reason} -> {:error, token}
     end
   end
 
@@ -62,4 +95,16 @@ defmodule Pleroma.PasswordResetToken do
 
     difference > validity
   end
+
+  defp password_hash_digest(password_hash),
+    do: :crypto.hash(:sha256, password_hash)
+
+  defp password_hash_matches?(digest, password_hash)
+       when is_binary(digest) and byte_size(digest) == 32 and is_binary(password_hash) do
+    Plug.Crypto.secure_compare(digest, password_hash_digest(password_hash))
+  end
+
+  defp password_hash_matches?(_digest, _password_hash), do: false
 end
+
+# End of password_reset_token.ex

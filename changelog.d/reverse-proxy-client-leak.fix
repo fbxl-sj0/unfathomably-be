@@ -1,0 +1,1 @@
+Release response leases on bodyless, completed-buffer and stream-error paths, and handle Hackney pooled bodyless responses without double-closing.

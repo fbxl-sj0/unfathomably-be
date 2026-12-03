@@ -114,6 +114,41 @@ defmodule Pleroma.Web.Feed.TagControllerTest do
     assert xpath(xml, ~x"//feed/entry/title/text()"s) == "A titled federated object"
   end
 
+  test "renders only valid per-item languages in RSS", %{conn: conn} do
+    user = insert(:user)
+
+    for {status, language} <- [
+          {"valid #rsslanguage", "en-GB"},
+          {"missing #rsslanguage", :missing},
+          {"invalid #rsslanguage", "en&<script>"}
+        ] do
+      {:ok, activity} = CommonAPI.post(user, %{status: status})
+      object = Object.normalize(activity, fetch: false)
+
+      data =
+        case language do
+          :missing -> Map.delete(object.data, "language")
+          value -> Map.put(object.data, "language", value)
+        end
+
+      object
+      |> Ecto.Changeset.change(data: data)
+      |> Pleroma.Repo.update!()
+    end
+
+    resp =
+      conn
+      |> put_req_header("accept", "application/rss+xml")
+      |> get(tag_feed_path(conn, :feed, "rsslanguage.rss"))
+      |> response(200)
+
+    xml = parse(resp)
+
+    assert resp =~ ~s(xmlns:dc="http://purl.org/dc/elements/1.1/")
+    assert xpath(xml, ~x"//channel/item/dc:language/text()"l) == [~c"en-GB"]
+    refute resp =~ "en&<script>"
+  end
+
   test "gets a feed (RSS)", %{conn: conn} do
     clear_config(
       [:feed, :post_title],
@@ -160,6 +195,9 @@ defmodule Pleroma.Web.Feed.TagControllerTest do
              "These are public toots tagged with #pleromaart. You can interact with them if you have an account anywhere in the fediverse."
 
     assert xpath(xml, ~x"//channel/link/text()") ==
+             ~c"#{Pleroma.Web.Endpoint.url()}/tag/pleromaart"
+
+    assert xpath(xml, ~x"//channel/atom:link[@rel='self']/@href") ==
              ~c"#{Pleroma.Web.Endpoint.url()}/tags/pleromaart.rss"
 
     assert xpath(xml, ~x"//channel/webfeeds:logo/text()") ==

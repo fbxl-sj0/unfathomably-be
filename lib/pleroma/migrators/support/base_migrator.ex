@@ -1,6 +1,8 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: base_migrator.ex. Coordinates globally registered data migration workers.
+# Individual migrators own their source queries and destination records.
 
 defmodule Pleroma.Migrators.Support.BaseMigrator do
   @moduledoc """
@@ -13,7 +15,25 @@ defmodule Pleroma.Migrators.Support.BaseMigrator do
   @callback query() :: Ecto.Query.t()
   @callback fault_rate_allowance() :: integer() | float()
 
-  defmacro __using__(_opts) do
+  @doc false
+  @spec normalize_start_result(GenServer.on_start()) :: GenServer.on_start()
+  def normalize_start_result({:error, {:already_started, pid}}) when is_pid(pid),
+    do: {:ok, pid}
+
+  def normalize_start_result(result), do: result
+
+  defmacro __using__(opts) do
+    enable_feature =
+      if Keyword.get(opts, :shared_feature_readiness, false) do
+        # Keep :auto for readers that resolve readiness from the shared row.
+        :ok
+      else
+        quote do
+          Pleroma.Config.put(feature_config_path(), :enabled)
+          :ok
+        end
+      end
+
     quote do
       use GenServer
 
@@ -42,7 +62,9 @@ defmodule Pleroma.Migrators.Support.BaseMigrator do
       def start_link(_) do
         case whereis() do
           nil ->
-            GenServer.start_link(__MODULE__, nil, name: @reg_name)
+            __MODULE__
+            |> GenServer.start_link(nil, name: @reg_name)
+            |> Pleroma.Migrators.Support.BaseMigrator.normalize_start_result()
 
           pid ->
             {:ok, pid}
@@ -131,8 +153,7 @@ defmodule Pleroma.Migrators.Support.BaseMigrator do
 
           :noop
         else
-          Config.put(feature_config_path(), :enabled)
-          :ok
+          unquote(enable_feature)
         end
       end
 
@@ -209,3 +230,5 @@ defmodule Pleroma.Migrators.Support.BaseMigrator do
     end
   end
 end
+
+# end of base_migrator.ex

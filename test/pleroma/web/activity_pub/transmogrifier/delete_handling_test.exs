@@ -23,7 +23,7 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.DeleteHandlingTest do
 
   test "it works for incoming deletes" do
     activity = insert(:note_activity)
-    deleting_user = insert(:user)
+    deleting_user = User.get_cached_by_ap_id(activity.data["actor"])
 
     data =
       File.read!("test/fixtures/mastodon-delete.json")
@@ -54,7 +54,7 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.DeleteHandlingTest do
       |> Ecto.Changeset.change(%{data: Map.delete(activity.data, "id")})
       |> Repo.update()
 
-    deleting_user = insert(:user)
+    deleting_user = User.get_cached_by_ap_id(activity.data["actor"])
 
     data =
       File.read!("test/fixtures/mastodon-delete.json")
@@ -82,7 +82,7 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.DeleteHandlingTest do
 
     Object.invalid_object_cache(object)
 
-    deleting_user = insert(:user)
+    deleting_user = User.get_cached_by_ap_id(activity.data["actor"])
 
     data =
       File.read!("test/fixtures/mastodon-delete.json")

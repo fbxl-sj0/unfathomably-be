@@ -20,7 +20,7 @@ defmodule Pleroma.XmlBuilder do
   def to_xml({tag, content}), do: to_xml({tag, %{}, content})
 
   def to_xml(content) when is_binary(content) do
-    to_string(content)
+    escape_text(content)
   end
 
   def to_xml(content) when is_list(content) do
@@ -39,11 +39,24 @@ defmodule Pleroma.XmlBuilder do
   defp make_open_tag(tag, attributes) do
     attributes_string =
       for {attribute, value} <- attributes do
-        value = String.replace(value, "\"", "&quot;")
+        value = value |> to_string() |> escape_attribute()
         "#{attribute}=\"#{value}\""
       end
       |> Enum.join(" ")
 
     [tag, attributes_string] |> Enum.join(" ") |> String.trim()
+  end
+
+  defp escape_text(value) do
+    value
+    |> String.replace("&", "&amp;")
+    |> String.replace("<", "&lt;")
+    |> String.replace(">", "&gt;")
+  end
+
+  defp escape_attribute(value) do
+    value
+    |> escape_text()
+    |> String.replace("\"", "&quot;")
   end
 end

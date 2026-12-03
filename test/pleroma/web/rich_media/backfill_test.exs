@@ -1,6 +1,11 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+#
+# File: backfill_test.exs
+# Purpose: Verify cached card results and asynchronous preview backfills.
+# Responsibilities: Exercise worker and status-renderer backfill boundaries.
+# Does not make live requests to external preview providers.
 
 defmodule Pleroma.Web.RichMedia.BackfillTest do
   use Pleroma.DataCase
@@ -105,12 +110,35 @@ defmodule Pleroma.Web.RichMedia.BackfillTest do
     Backfill.run(%{"url" => url, "activity_id" => "#{activity.data["id"]}", "stream" => false})
   end
 
-  # NOTE: Below two MastoAPI tests cover almost the same code paths.
-  # index.json will always prefetch rich media, while show.json will try to get the card and
-  # fetch it when it isn't cached (both use Card.get_by_activity in the end).
-  # So if index.json doesn't fetch the rich media, show.json will when it renders the post,
-  # hence why index.json test will only call ActivityPub.stream_out twice,
-  # if streaming is re-enabled for in both.
+  test "reuses a card miss when rendering a status on an index page" do
+    url = "https://example.com/uncached-preview"
+    hash = Card.url_to_hash(url)
+    user = insert(:user)
+    {:ok, activity} = CommonAPI.post(user, %{status: "Preview #{url}"})
+    probe = make_ref()
+
+    stub(Pleroma.CachexMock, :get, fn
+      :rich_media_cache, ^hash ->
+        send(self(), {probe, :card_lookup})
+        {:ok, nil}
+
+      cache, key ->
+        Pleroma.NullCache.get(cache, key)
+    end)
+
+    assert [%{id: id}] =
+             Pleroma.Web.MastodonAPI.StatusView.render("index.json", %{
+               activities: [activity],
+               as: :activity
+             })
+
+    assert id == activity.id
+    assert_received {^probe, :card_lookup}
+    refute_received {^probe, :card_lookup}
+  end
+
+  # Both status renderers schedule cache misses without publishing a stream
+  # update. The original post's normal streaming remains enabled.
   test "does not stream out in MastoAPI StatusView index" do
     url = "https://example.com"
     user = insert(:user)
@@ -169,3 +197,5 @@ defmodule Pleroma.Web.RichMedia.BackfillTest do
     ObanHelpers.perform_all()
   end
 end
+
+# end of backfill_test.exs

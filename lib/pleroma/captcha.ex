@@ -12,27 +12,38 @@ defmodule Pleroma.Captcha do
   @doc """
   Ask the configured captcha service for a new captcha
   """
-  def new do
-    if not enabled?() do
+  def new, do: new_captcha(false)
+
+  @doc """
+  Generate a challenge for an administrator's provider check, even when
+  registration CAPTCHA enforcement is disabled. This function does not create
+  an account; callers must restrict access to trusted administrators.
+  """
+  def new_for_configuration_test, do: new_captcha(true)
+
+  defp new_captcha(force?) do
+    if not force? and not enabled?() do
       %{type: :none}
     else
-      new_captcha = method().new()
+      case method().new() do
+        %{error: _reason} = error ->
+          error
 
-      # This make salt a little different for two keys
-      {secret, sign_secret} = secret_pair(new_captcha[:token])
+        %{token: token, answer_data: answer_data} = captcha
+        when is_binary(token) and token != "" and byte_size(token) <= 256 ->
+          # The token separates encryption keys for independent challenges.
+          {secret, sign_secret} = secret_pair(token)
 
-      # Basically copy what Phoenix.Token does here, add the time to
-      # the actual data and make it a binary to then encrypt it
-      encrypted_captcha_answer =
-        %{
-          at: DateTime.now_utc(),
-          answer_data: new_captcha[:answer_data]
-        }
-        |> :erlang.term_to_binary()
-        |> MessageEncryptor.encrypt(secret, sign_secret)
+          encrypted_captcha_answer =
+            %{at: DateTime.now_utc(), answer_data: answer_data}
+            |> :erlang.term_to_binary()
+            |> MessageEncryptor.encrypt(secret, sign_secret)
 
-      # Replace the answer with the encrypted answer
-      %{new_captcha | answer_data: encrypted_captcha_answer}
+          Map.put(captcha, :answer_data, encrypted_captcha_answer)
+
+        _ ->
+          %{error: :captcha_error}
+      end
     end
   end
 

@@ -51,6 +51,56 @@ defmodule Pleroma.Nostr.RelayConnectionTest do
     assert_receive {:subscribe_filter, "unfathomably-0", ^new_filter}
   end
 
+  test "does not let empty NIP-01 selector lists broaden relay filters" do
+    invalid_filters = [
+      %{"ids" => []},
+      %{"authors" => []},
+      %{"kinds" => []},
+      %{"#e" => []},
+      %{"#p" => []},
+      %{authors: []},
+      %{"limit" => 10, "#t" => []}
+    ]
+
+    valid_filter = %{"authors" => ["pubkey"], "kinds" => [1]}
+
+    assert {:ok, refreshed} =
+             RelayConnection.handle_cast(
+               {:refresh, invalid_filters ++ [valid_filter]},
+               relay_state()
+             )
+
+    assert refreshed.subscription_count == 1
+    assert refreshed.subscription_filters == [valid_filter]
+    assert_receive {:subscribe_filter, "unfathomably-0", ^valid_filter}
+  end
+
+  test "rejects one-shot requests when all selector lists are empty" do
+    assert {:error, :empty_filters} =
+             RelayConnection.request(
+               "wss://relay.example",
+               "empty-selectors",
+               [%{"authors" => []}, %{"#e" => []}],
+               self(),
+               1_000
+             )
+  end
+
+  test "closing refreshes after filtering every unsatisfiable selector" do
+    old_filter = %{"authors" => ["old"], "kinds" => [1]}
+
+    state =
+      relay_state()
+      |> Map.put(:subscription_count, 1)
+      |> Map.put(:subscription_filters, [old_filter])
+
+    assert {:ok, refreshed} = RelayConnection.handle_cast({:refresh, [%{"#e" => []}]}, state)
+    assert refreshed.subscription_count == 0
+    assert refreshed.subscription_filters == []
+    assert_receive {:close_subscription, "unfathomably-0"}
+    refute_receive {:subscribe_filter, _subscription_id, _filter}
+  end
+
   test "schedules another keepalive after sending a ping" do
     assert {:reply, :ping, refreshed} =
              RelayConnection.handle_info(:keepalive_ping, relay_state())

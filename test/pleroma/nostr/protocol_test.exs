@@ -102,6 +102,32 @@ defmodule Pleroma.Nostr.ProtocolTest do
     refute Protocol.matches?(event, Map.put(filter, "#h", ["other-group"]))
   end
 
+  test "treats explicit empty NIP-01 filter lists as no-match" do
+    event = %{
+      "id" => String.duplicate("a", 64),
+      "pubkey" => String.duplicate("b", 64),
+      "kind" => 1,
+      "created_at" => 1_700_000_000,
+      "tags" => [["e", String.duplicate("c", 64)]],
+      "content" => "group post"
+    }
+
+    filters = [
+      %{"ids" => []},
+      %{"authors" => []},
+      %{"kinds" => []},
+      %{"#e" => []}
+    ]
+
+    Enum.each(filters, fn filter ->
+      assert {:ok, validated_filter} = Protocol.validate_filter(filter)
+      refute Protocol.matches?(event, validated_filter)
+    end)
+
+    assert {:ok, unrestricted_filter} = Protocol.validate_filter(%{})
+    assert Protocol.matches?(event, unrestricted_filter)
+  end
+
   test "rejects unbounded relay filters" do
     assert {:error, :invalid_filter} = Protocol.validate_filters([%{"limit" => 100_000_000}])
     assert {:error, :invalid_filter} = Protocol.validate_filters([%{"unknown" => ["value"]}])

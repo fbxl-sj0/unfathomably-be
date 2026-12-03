@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: invalidation_test.exs
+# Purpose: Exercise HTTP and command-backed media-cache invalidation.
+# Responsibilities: Mock external effects without replacing the runtime clock.
+# This file intentionally does NOT invoke a real proxy-purge command.
+
 defmodule Pleroma.Web.MediaProxy.InvalidationTest do
   use Pleroma.DataCase
 
@@ -54,7 +59,7 @@ defmodule Pleroma.Web.MediaProxy.InvalidationTest do
       image_url = "http://example.com/media/example.jpg"
       Pleroma.Web.MediaProxy.put_in_banned_urls(image_url)
 
-      with_mocks [{System, [], [cmd: fn _, _ -> {"ok", 0} end]}] do
+      with_mocks [{System, [:passthrough], [cmd: fn _, _ -> {"ok", 0} end]}] do
         assert capture_log(fn ->
                  assert Pleroma.Web.MediaProxy.in_banned_urls(image_url)
                  assert Invalidation.purge([image_url]) == {:ok, [image_url]}
@@ -64,3 +69,5 @@ defmodule Pleroma.Web.MediaProxy.InvalidationTest do
     end
   end
 end
+
+# end of invalidation_test.exs

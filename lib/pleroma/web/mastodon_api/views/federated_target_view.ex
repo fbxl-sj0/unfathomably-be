@@ -1,6 +1,8 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: federated_target_view.ex, group/source API projections and capability hints.
+# Capability hints do not authorize posting or fetch remote collections.
 
 defmodule Pleroma.Web.MastodonAPI.FederatedTargetView do
   use Pleroma.Web, :view
@@ -22,6 +24,7 @@ defmodule Pleroma.Web.MastodonAPI.FederatedTargetView do
       opts
       |> preload_interaction_scores(target_users)
       |> preload_relationships(target_users)
+      |> preload_group_memberships(for {:group, group} <- targets, do: group)
 
     Enum.map(targets, fn
       {:group, %User{} = group} ->
@@ -44,6 +47,7 @@ defmodule Pleroma.Web.MastodonAPI.FederatedTargetView do
       opts
       |> preload_interaction_scores(groups)
       |> preload_relationships(groups)
+      |> preload_group_memberships(groups)
 
     Enum.map(groups, &render("group.json", Map.put(opts, :group, &1)))
   end
@@ -88,6 +92,9 @@ defmodule Pleroma.Web.MastodonAPI.FederatedTargetView do
       owner: %{id: owner_account_id(owner_account, group)},
       owner_account: owner_account,
       posting_restricted_to_mods: group.posting_restricted_to_mods,
+      vote_settings:
+        Pleroma.GroupVoteSettings.get(group)
+        |> Map.take([:post_upvotes, :post_downvotes, :comment_upvotes, :comment_downvotes]),
       relationship: relationship,
       slug: to_string(group.id),
       source: %{
@@ -123,13 +130,14 @@ defmodule Pleroma.Web.MastodonAPI.FederatedTargetView do
       target_kind_label: group_target_kind_label(group, nostr),
       interaction_score: contact_interaction_score(group, opts),
       capabilities: FederatedTarget.group_capabilities(group),
+      native_capabilities: group_native_capabilities(group),
       federation: federation,
       nostr: nostr
     }
   end
 
   def render("group_relationships.json", %{groups: groups} = opts) do
-    opts = preload_relationships(opts, groups)
+    opts = opts |> preload_relationships(groups) |> preload_group_memberships(groups)
     Enum.map(groups, &render("group_relationship.json", Map.put(opts, :group, &1)))
   end
 
@@ -154,10 +162,12 @@ defmodule Pleroma.Web.MastodonAPI.FederatedTargetView do
   end
 
   def render("group_relationship.json", %{user: user, group: %User{} = group} = opts) do
+    opts = preload_group_memberships(opts, [group])
+
     if group.local && group.actor_type == "Group" do
-      render_local_group_relationship(user, group)
+      render_local_group_relationship(user, group, opts)
     else
-      render_remote_group_relationship(user, group, opts[:relationships])
+      render_remote_group_relationship(user, group, opts)
     end
   end
 
@@ -213,6 +223,12 @@ defmodule Pleroma.Web.MastodonAPI.FederatedTargetView do
       emojis: account[:emojis] || [],
       header: account[:header],
       header_static: account[:header_static],
+      last_refreshed_at:
+        case source.last_refreshed_at do
+          %NaiveDateTime{} = timestamp -> NaiveDateTime.to_iso8601(timestamp) <> "Z"
+          %DateTime{} = timestamp -> DateTime.to_iso8601(timestamp)
+          _ -> nil
+        end,
       note: account[:note] || "",
       relationship: relationship,
       platform: platform.platform,
@@ -258,18 +274,18 @@ defmodule Pleroma.Web.MastodonAPI.FederatedTargetView do
     }
   end
 
-  defp render_local_group_relationship(user, group) do
-    relationship = GroupMembership.relationship(user, group)
+  defp render_local_group_relationship(user, group, opts) do
+    relationship = membership_snapshot(user, group, opts).relationship
     federation = FederationStatus.for_user(group)
 
     %{
       id: to_string(group.id),
       blocked_by: Map.get(relationship, :blocked_by, false),
       can_follow: relationship_allowed?(relationship, federation),
-      can_post: can_post_to_group?(user, group, relationship, federation),
+      can_post: can_post_to_group?(user, group, relationship, federation, opts),
       federation_blocked: FederationStatus.defederated?(federation),
-      moderation_message: relationship_message(relationship, federation, group, user),
-      moderation_status: relationship_status(relationship, federation, group, user),
+      moderation_message: relationship_message(relationship, federation, group, user, opts),
+      moderation_status: relationship_status(relationship, federation, group, user, opts),
       member: Map.get(relationship, :member, false),
       muting: false,
       notifying: false,
@@ -279,12 +295,12 @@ defmodule Pleroma.Web.MastodonAPI.FederatedTargetView do
     }
   end
 
-  defp render_remote_group_relationship(user, group, relationships) do
+  defp render_remote_group_relationship(user, group, opts) do
     relationship =
       AccountView.render("relationship.json", %{
         user: user,
         target: group,
-        relationships: relationships
+        relationships: opts[:relationships]
       })
 
     federation = FederationStatus.for_user(group)
@@ -293,16 +309,16 @@ defmodule Pleroma.Web.MastodonAPI.FederatedTargetView do
       id: to_string(group.id),
       blocked_by: Map.get(relationship, :blocked_by, false),
       can_follow: relationship_allowed?(relationship, federation),
-      can_post: can_post_to_group?(user, group, relationship, federation),
+      can_post: can_post_to_group?(user, group, relationship, federation, opts),
       federation_blocked: FederationStatus.defederated?(federation),
-      moderation_message: relationship_message(relationship, federation, group, user),
-      moderation_status: relationship_status(relationship, federation, group, user),
+      moderation_message: relationship_message(relationship, federation, group, user, opts),
+      moderation_status: relationship_status(relationship, federation, group, user, opts),
       member: Map.get(relationship, :following, false),
       muting: Map.get(relationship, :muting, false),
       notifying: Map.get(relationship, :notifying),
       pending_requests: false,
       requested: Map.get(relationship, :requested, false),
-      role: GroupMembership.role(group, user)
+      role: membership_snapshot(user, group, opts).relationship.role
     }
   end
 
@@ -311,22 +327,22 @@ defmodule Pleroma.Web.MastodonAPI.FederatedTargetView do
       not FederationStatus.defederated?(federation)
   end
 
-  defp can_post_to_group?(user, group, relationship, federation) do
+  defp can_post_to_group?(user, group, relationship, federation, opts \\ %{}) do
     relationship_allowed?(relationship, federation) and
       (not group.posting_restricted_to_mods or
-         (match?(%User{}, user) and GroupMembership.manager?(user, group)))
+         manager?(user, group, opts))
   end
 
-  defp relationship_status(relationship, federation, group, user) do
+  defp relationship_status(relationship, federation, group, user, opts \\ %{}) do
     cond do
       relationship_blocked_by?(relationship) -> "blocked_by_group"
       FederationStatus.defederated?(federation) -> "federation_blocked"
-      group.posting_restricted_to_mods and not manager?(user, group) -> "moderator_only"
+      group.posting_restricted_to_mods and not manager?(user, group, opts) -> "moderator_only"
       true -> "ok"
     end
   end
 
-  defp relationship_message(relationship, federation, group, user) do
+  defp relationship_message(relationship, federation, group, user, opts \\ %{}) do
     cond do
       relationship_blocked_by?(relationship) ->
         "You are blocked from this group and cannot follow or post there."
@@ -334,7 +350,7 @@ defmodule Pleroma.Web.MastodonAPI.FederatedTargetView do
       FederationStatus.defederated?(federation) ->
         FederationStatus.message(federation)
 
-      group.posting_restricted_to_mods and not manager?(user, group) ->
+      group.posting_restricted_to_mods and not manager?(user, group, opts) ->
         "Only group moderators can post here."
 
       true ->
@@ -342,8 +358,10 @@ defmodule Pleroma.Web.MastodonAPI.FederatedTargetView do
     end
   end
 
-  defp manager?(%User{} = user, %User{} = group), do: GroupMembership.manager?(user, group)
-  defp manager?(_user, _group), do: false
+  defp manager?(%User{} = user, %User{} = group, opts),
+    do: membership_snapshot(user, group, opts).manager
+
+  defp manager?(_user, _group, _opts), do: false
 
   defp relationship_blocked_by?(relationship) when is_map(relationship) do
     Map.get(relationship, :blocked_by) == true
@@ -354,11 +372,26 @@ defmodule Pleroma.Web.MastodonAPI.FederatedTargetView do
   defp group_member_count(group, %{refresh_counts: false}), do: group.follower_count || 0
   defp group_member_count(group, _opts), do: FederatedTarget.group_member_count(group)
 
-  defp group_member_count(_group, _opts, %{members_count: count})
+  # Group cards are another projection of the actor's followers. Apply the
+  # account privacy rule before consulting cached or protocol-specific counts.
+  defp group_member_count(%User{id: id} = group, %{for: %User{id: id}} = opts, nostr),
+    do: visible_group_member_count(group, opts, nostr)
+
+  defp group_member_count(
+         %User{hide_followers: true, hide_followers_count: true},
+         _opts,
+         _nostr
+       ),
+       do: 0
+
+  defp group_member_count(group, opts, nostr),
+    do: visible_group_member_count(group, opts, nostr)
+
+  defp visible_group_member_count(_group, _opts, %{members_count: count})
        when is_integer(count) and count >= 0,
        do: count
 
-  defp group_member_count(group, opts, _nostr), do: group_member_count(group, opts)
+  defp visible_group_member_count(group, opts, _nostr), do: group_member_count(group, opts)
 
   defp group_moderator_count(group, %{refresh_counts: false}), do: group.moderator_count || 0
   defp group_moderator_count(group, _opts), do: FederatedTarget.group_moderator_count(group)
@@ -389,6 +422,43 @@ defmodule Pleroma.Web.MastodonAPI.FederatedTargetView do
 
   defp owner_account_id(%{id: id}, _group), do: to_string(id)
   defp owner_account_id(_owner_account, group), do: to_string(group.id)
+
+  # Advertised collections describe a workflow, not an instance software name.
+  # The ordinary posting checks remain authoritative when a topic is submitted.
+  defp group_native_capabilities(%User{
+         local: false,
+         actor_type: "Group",
+         actor_extensions: extensions
+       })
+       when is_map(extensions) do
+    board_topics = native_collection_uri?(extensions["boardTopics"])
+
+    open_board =
+      case extensions["featureState"] do
+        %{"board" => state} -> state in ["sm:Open", "http://smithereen.software/ns#Open"]
+        _ -> false
+      end
+
+    %{board_topics: board_topics, create_board_topics: board_topics and open_board}
+  end
+
+  defp group_native_capabilities(_group),
+    do: %{board_topics: false, create_board_topics: false}
+
+  defp native_collection_uri?(uri) when is_binary(uri) and byte_size(uri) in 1..2_048 do
+    case URI.parse(uri) do
+      %URI{scheme: scheme, host: host, userinfo: nil}
+      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+        true
+
+      _ ->
+        false
+    end
+  rescue
+    URI.Error -> false
+  end
+
+  defp native_collection_uri?(_uri), do: false
 
   defp group_platform(_group, %{kind: "mirror_group"}) do
     %{
@@ -451,6 +521,36 @@ defmodule Pleroma.Web.MastodonAPI.FederatedTargetView do
     end)
   end
 
+  # This immutable context belongs to one viewer and one bounded render. It is
+  # not a cross-request membership cache and cannot authorize another account.
+  defp preload_group_memberships(opts, groups) do
+    user = opts[:for] || opts[:user]
+    account_id = if user, do: user.id
+
+    covered =
+      case opts[:group_membership_context] do
+        %{account_id: ^account_id, entries: entries} ->
+          Enum.all?(groups, &Map.has_key?(entries, &1.id))
+
+        _ ->
+          false
+      end
+
+    if covered,
+      do: opts,
+      else:
+        Map.put(
+          opts,
+          :group_membership_context,
+          GroupMembership.relationship_context(user, groups)
+        )
+  end
+
+  defp membership_snapshot(%User{id: account_id}, %User{id: group_id}, opts) do
+    %{account_id: ^account_id, entries: entries} = opts[:group_membership_context]
+    Map.fetch!(entries, group_id)
+  end
+
   # Target search is also used outside Worlds. Add this optional hint only when
   # the backend can classify the actor structurally, rather than asking each
   # client to infer a native object family from an instance domain or label.
@@ -464,3 +564,5 @@ defmodule Pleroma.Web.MastodonAPI.FederatedTargetView do
     end
   end
 end
+
+# end of federated_target_view.ex

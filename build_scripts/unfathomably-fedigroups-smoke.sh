@@ -65,7 +65,7 @@ cleanup() {
         exit "$status"
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$FEDIGROUPS_CONTAINER" \
         "$GTS_PROXY_CONTAINER" \
         "$GTS_CONTAINER" \
@@ -221,7 +221,7 @@ write_be_secret
 write_proxy_configs
 
 log "Creating Docker network"
-docker rm -f \
+docker rm -f -v \
     "$FEDIGROUPS_CONTAINER" \
     "$GTS_PROXY_CONTAINER" \
     "$GTS_CONTAINER" \

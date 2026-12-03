@@ -12,6 +12,7 @@
 #   - extract native DIDs and handles from bridge actor identifiers
 #   - recognize FEP-fffd canonical at:// links on bridged posts
 #   - prefer the native AT projection for posts, replies, likes, and reposts
+#   - reconcile optional quote IRIs without rejecting the enclosing post
 #   - prevent retired bridge endpoints from remaining runtime dependencies
 #
 # This file intentionally does NOT trust an ActivityPub bridge to sign for an
@@ -34,6 +35,10 @@ defmodule Pleroma.ATProto.BridgyCompat do
   @did_pattern ~r/\Adid:(plc|web):[A-Za-z0-9._:%-]+\z/
   @handle_pattern ~r/\A(?=.{1,253}\z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}\z/
   @target_activity_types ~w[Add Announce Block Dislike EmojiReact Like Remove]
+  @quote_reference_fields ~w[quoteUrl quoteUri quoteURL _misskey_quote]
+  @quote_link_rel "https://misskey-hub.net/ns#_misskey_quote"
+  # Match the optional quote boundary used by ActivityPub CommonFixes.
+  @maximum_quote_uri_bytes 2_048
 
   @spec handle_incoming(map(), (map() -> term())) :: term()
   def handle_incoming(data, fallback) when is_map(data) and is_function(fallback, 1) do
@@ -45,17 +50,21 @@ defmodule Pleroma.ATProto.BridgyCompat do
         {:error, reason}
 
       :not_applicable ->
-        if legacy_envelope?(data) do
-          {:reject, :native_atproto_required}
-        else
-          with {:ok, rewritten} <- rewrite_references(data) do
-            fallback.(rewritten)
-          end
-        end
+        handle_non_native_activity(data, fallback)
     end
   end
 
   def handle_incoming(data, fallback) when is_function(fallback, 1), do: fallback.(data)
+
+  defp handle_non_native_activity(data, fallback) do
+    if legacy_envelope?(data) do
+      {:reject, :native_atproto_required}
+    else
+      with {:ok, rewritten} <- rewrite_references(data) do
+        fallback.(rewritten)
+      end
+    end
+  end
 
   @doc """
   Resolves a configured Bluesky bridge actor as its native AT identity.
@@ -186,22 +195,7 @@ defmodule Pleroma.ATProto.BridgyCompat do
   def fetch_native_object(reference) do
     with uri when is_binary(uri) <- canonical_uri(reference) do
       if ATProto.enabled?() do
-        case native_object(uri) do
-          %Object{} = object ->
-            {:ok, object}
-
-          nil ->
-            case Bridge.resolve_uri(uri) do
-              {:ok, %Activity{} = activity} ->
-                case Object.normalize(activity, fetch: false) do
-                  %Object{} = object -> {:ok, object}
-                  nil -> {:error, :native_atproto_projection_failed}
-                end
-
-              _ ->
-                {:error, :native_atproto_not_found}
-            end
-        end
+        cached_or_native_object(uri)
       else
         {:error, :native_atproto_disabled}
       end
@@ -212,6 +206,28 @@ defmodule Pleroma.ATProto.BridgyCompat do
     _ -> {:error, :native_atproto_lookup_failed}
   catch
     :exit, _reason -> {:error, :native_atproto_lookup_failed}
+  end
+
+  defp cached_or_native_object(uri) do
+    case native_object(uri) do
+      %Object{} = object -> {:ok, object}
+      nil -> resolve_native_object(uri)
+    end
+  end
+
+  defp resolve_native_object(uri) do
+    case Bridge.resolve_reference(uri) do
+      {:ok, %Activity{} = activity} -> native_activity_object(activity)
+      {:error, :not_found} -> {:error, :native_atproto_not_found}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp native_activity_object(activity) do
+    case Object.normalize(activity, fetch: false) do
+      %Object{} = object -> {:ok, object}
+      nil -> {:error, :native_atproto_projection_failed}
+    end
   end
 
   defp direct_native_activity(%{"type" => type, "object" => object})
@@ -230,14 +246,19 @@ defmodule Pleroma.ATProto.BridgyCompat do
         {:ok, activity}
 
       nil ->
-        if ATProto.enabled?() do
-          case Bridge.resolve_uri(uri) do
-            {:ok, %Activity{} = activity} -> {:ok, activity}
-            _ -> {:error, :native_atproto_not_found}
-          end
-        else
-          {:error, :native_atproto_disabled}
-        end
+        resolve_native_activity(uri)
+    end
+  end
+
+  defp resolve_native_activity(uri) do
+    if ATProto.enabled?() do
+      case Bridge.resolve_reference(uri) do
+        {:ok, %Activity{} = activity} -> {:ok, activity}
+        {:error, :not_found} -> {:error, :native_atproto_not_found}
+        {:error, _reason} = error -> error
+      end
+    else
+      {:error, :native_atproto_disabled}
     end
   end
 
@@ -259,15 +280,10 @@ defmodule Pleroma.ATProto.BridgyCompat do
     end
   end
 
-  defp rewrite_references(%{"type" => "Create", "object" => %{} = object} = data) do
-    with {:ok, object} <-
-           rewrite_object_fields(object, [
-             "inReplyTo",
-             "quoteUrl",
-             "quoteUri",
-             "_misskey_quote"
-           ]) do
-      {:ok, Map.put(data, "object", object)}
+  defp rewrite_references(%{"type" => type, "object" => %{} = object} = data)
+       when type in ["Create", "Update"] do
+    with {:ok, object} <- rewrite_object_fields(object, ["inReplyTo"]) do
+      {:ok, Map.put(data, "object", rewrite_optional_quotes(object))}
     end
   end
 
@@ -288,27 +304,119 @@ defmodule Pleroma.ATProto.BridgyCompat do
 
   defp rewrite_object_fields(object, fields) do
     Enum.reduce_while(fields, {:ok, object}, fn field, {:ok, acc} ->
-      case Map.fetch(acc, field) do
-        {:ok, value} ->
-          case rewrite_reference(value) do
-            {:ok, rewritten} -> {:cont, {:ok, Map.put(acc, field, rewritten)}}
-            {:error, _reason} = error -> {:halt, error}
-          end
-
-        :error ->
-          {:cont, {:ok, acc}}
+      case rewrite_object_field(acc, field) do
+        {:ok, rewritten} -> {:cont, {:ok, rewritten}}
+        {:error, _reason} = error -> {:halt, error}
       end
     end)
   end
 
-  defp rewrite_reference(references) when is_list(references) do
-    Enum.reduce_while(references, {:ok, []}, fn reference, {:ok, acc} ->
-      case rewrite_reference(reference) do
-        {:ok, rewritten} -> {:cont, {:ok, [rewritten | acc]}}
-        {:error, _reason} = error -> {:halt, error}
+  defp rewrite_object_field(object, field) do
+    case Map.fetch(object, field) do
+      {:ok, value} ->
+        with {:ok, rewritten} <- rewrite_reference(value) do
+          {:ok, Map.put(object, field, rewritten)}
+        end
+
+      :error ->
+        {:ok, object}
+    end
+  end
+
+  # Quotes are optional; replies and interaction targets are not. A failed
+  # native lookup must leave the original optional value for CommonFixes to
+  # validate or drop, rather than preventing the main post from being stored.
+  # Do not synthesize nil: an explicit null has quote-withdrawal semantics.
+  defp rewrite_optional_quotes(object) do
+    case Enum.find(@quote_reference_fields, &Map.has_key?(object, &1)) do
+      nil -> rewrite_quote_link_tag(object)
+      field -> Map.update!(object, field, &rewrite_optional_quote_reference/1)
+    end
+  end
+
+  # CommonFixes selects the first quote Link only when no direct quote field
+  # is present. Resolve the same target, not every incidental link or alias.
+  defp rewrite_quote_link_tag(%{"tag" => tags} = object) when is_list(tags) do
+    case Enum.find_index(tags, &quote_link_tag?/1) do
+      nil ->
+        object
+
+      index ->
+        tags =
+          List.update_at(tags, index, fn tag ->
+            Map.update!(tag, "href", &rewrite_optional_quote_reference/1)
+          end)
+
+        Map.put(object, "tag", tags)
+    end
+  end
+
+  defp rewrite_quote_link_tag(object), do: object
+
+  defp quote_link_tag?(%{"type" => "Link", "href" => _href, "mediaType" => media_type} = tag)
+       when media_type in ["application/activity+json", "application/ld+json"] do
+    @quote_link_rel in List.wrap(tag["rel"])
+  end
+
+  defp quote_link_tag?(_tag), do: false
+
+  defp rewrite_optional_quote_reference(reference) do
+    case quote_reference_scalar(reference) do
+      value when is_binary(value) and byte_size(value) <= @maximum_quote_uri_bytes ->
+        if String.valid?(value),
+          do: optional_quote_result(rewrite_reference(normalize_quote_iri(value)), reference),
+          else: reference
+
+      _value ->
+        reference
+    end
+  end
+
+  # JSON-LD expansion represents an IRI as @id, while older contexts can use
+  # @value. Read only scalar keys; never traverse nested untrusted payloads.
+  defp quote_reference_scalar(%{} = reference) do
+    Enum.find_value(["@id", "@value", "id"], fn key ->
+      case Map.get(reference, key) do
+        value when is_binary(value) -> value
+        _value -> nil
       end
     end)
-    |> case do
+  end
+
+  defp quote_reference_scalar(reference), do: reference
+
+  # Fedify's URL wrapper can percent-encode the complete opaque AT suffix.
+  # Decode only this optional quote context, once, and accept the result only
+  # if the ordinary native post validator recognizes it. Actor IDs, generic
+  # object IDs and mandatory references retain their existing interpretation.
+  defp normalize_quote_iri("at://" <> suffix = reference) do
+    candidate = "at://" <> URI.decode(suffix)
+
+    if String.valid?(candidate) and
+         match?({:ok, _did, @post_collection, _rkey}, Store.split_uri(candidate)) do
+      candidate
+    else
+      reference
+    end
+  rescue
+    ArgumentError -> reference
+  end
+
+  defp normalize_quote_iri(reference), do: reference
+
+  defp optional_quote_result({:ok, rewritten}, _reference), do: rewritten
+  defp optional_quote_result({:error, _reason}, reference), do: reference
+
+  defp rewrite_reference(references) when is_list(references) do
+    result =
+      Enum.reduce_while(references, {:ok, []}, fn reference, {:ok, acc} ->
+        case rewrite_reference(reference) do
+          {:ok, rewritten} -> {:cont, {:ok, [rewritten | acc]}}
+          {:error, _reason} = error -> {:halt, error}
+        end
+      end)
+
+    case result do
       {:ok, rewritten} -> {:ok, Enum.reverse(rewritten)}
       error -> error
     end
@@ -317,25 +425,30 @@ defmodule Pleroma.ATProto.BridgyCompat do
   defp rewrite_reference(reference) do
     case canonical_uri(reference) do
       uri when is_binary(uri) ->
-        case canonical_object_id(uri) do
-          object_id when is_binary(object_id) ->
-            {:ok, object_id}
-
-          nil ->
-            case fetch_native_object(uri) do
-              {:ok, %Object{data: %{"id" => object_id}}} when is_binary(object_id) ->
-                {:ok, object_id}
-
-              {:error, reason} ->
-                {:error, reason}
-
-              _ ->
-                {:error, :native_atproto_not_found}
-            end
-        end
+        rewrite_canonical_reference(uri)
 
       nil ->
         {:ok, reference}
+    end
+  end
+
+  defp rewrite_canonical_reference(uri) do
+    case canonical_object_id(uri) do
+      object_id when is_binary(object_id) -> {:ok, object_id}
+      nil -> resolve_native_reference(uri)
+    end
+  end
+
+  defp resolve_native_reference(uri) do
+    case fetch_native_object(uri) do
+      {:ok, %Object{data: %{"id" => object_id}}} when is_binary(object_id) ->
+        {:ok, object_id}
+
+      {:error, reason} ->
+        {:error, reason}
+
+      _ ->
+        {:error, :native_atproto_not_found}
     end
   end
 
@@ -420,20 +533,18 @@ defmodule Pleroma.ATProto.BridgyCompat do
   defp did_from_string(value) do
     value = String.trim(value)
 
-    cond do
-      valid_did?(value) ->
-        String.downcase(value)
-
-      true ->
-        with %URI{host: host, path: path} <- URI.parse(value),
-             true <- bridge_host?(host),
-             ["ap", encoded_did] <- String.split(path || "", "/", trim: true),
-             did <- encoded_did |> URI.decode() |> String.downcase(),
-             true <- valid_did?(did) do
-          did
-        else
-          _ -> nil
-        end
+    if valid_did?(value) do
+      String.downcase(value)
+    else
+      with %URI{host: host, path: path} <- URI.parse(value),
+           true <- bridge_host?(host),
+           ["ap", encoded_did] <- String.split(path || "", "/", trim: true),
+           did <- encoded_did |> URI.decode() |> String.downcase(),
+           true <- valid_did?(did) do
+        did
+      else
+        _ -> nil
+      end
     end
   rescue
     _ -> nil
@@ -455,10 +566,7 @@ defmodule Pleroma.ATProto.BridgyCompat do
     with %URI{scheme: "https", host: "bsky.app", path: path} <- URI.parse(value),
          ["profile", identifier | _rest] <- String.split(path || "", "/", trim: true),
          identifier <- URI.decode(identifier) do
-      cond do
-        valid_did?(identifier) -> String.downcase(identifier)
-        true -> valid_handle(identifier)
-      end
+      if valid_did?(identifier), do: String.downcase(identifier), else: valid_handle(identifier)
     else
       _ -> nil
     end
@@ -480,11 +588,15 @@ defmodule Pleroma.ATProto.BridgyCompat do
   defp bridge_host?(host) when is_binary(host) do
     normalized = host |> String.downcase() |> String.trim_trailing(".")
 
-    Config.get([ATProto, :bridge_hosts], @default_bridge_hosts)
+    hosts = Config.get([ATProto, :bridge_hosts], @default_bridge_hosts)
+
+    hosts
     |> List.wrap()
     |> Kernel.++(@default_bridge_hosts)
     |> Enum.filter(&is_binary/1)
-    |> Enum.map(&(String.downcase(&1) |> String.trim_trailing(".")))
+    |> Enum.map(fn candidate ->
+      candidate |> String.downcase() |> String.trim_trailing(".")
+    end)
     |> Enum.any?(&(normalized == &1))
   end
 

@@ -24,6 +24,7 @@ defmodule Pleroma.Nostr.Community do
   alias Pleroma.Nostr.Bridge
   alias Pleroma.Nostr.Entity
   alias Pleroma.Nostr.Identity
+  alias Pleroma.Nostr.PrivateMessages
   alias Pleroma.Nostr.Protocol
   alias Pleroma.Nostr.Store
   alias Pleroma.Repo
@@ -209,6 +210,11 @@ defmodule Pleroma.Nostr.Community do
 
   def authorize(event, relay_url, source) do
     cond do
+      event["kind"] in [1_059, 21_059] and source in [:client, :relay] ->
+        if PrivateMessages.receivable?(event),
+          do: :ok,
+          else: {:error, "restricted", "private recipient is unavailable"}
+
       event["kind"] in @metadata_kinds ->
         authorize_metadata(event, relay_url, source)
 

@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: authentication_plug.ex
+# Purpose: authenticate passwords against the current persisted account.
+# Responsibilities: password verification and supported hash upgrades.
+# This file does not grant endpoint scopes or implement account lifecycle policy.
+
 defmodule Pleroma.Web.Plugs.AuthenticationPlug do
   @moduledoc "Password authentication plug."
 
@@ -19,20 +24,22 @@ defmodule Pleroma.Web.Plugs.AuthenticationPlug do
   def call(
         %{
           assigns: %{
-            auth_user: %{password_hash: password_hash} = auth_user,
+            auth_user: %{password_hash: _} = auth_user,
             auth_credentials: %{password: password}
           }
         } = conn,
         _
       ) do
-    if checkpw(password, password_hash) do
-      {:ok, auth_user} = maybe_update_password(auth_user, password)
-
+    # Username discovery can be cached. Password changes and staff-role changes
+    # on another HA node must take effect before these credentials are accepted.
+    with %User{password_hash: password_hash} = current <- AuthHelper.current_user(auth_user),
+         true <- checkpw(password, password_hash),
+         {:ok, current} <- maybe_update_password(current, password) do
       conn
-      |> assign(:user, auth_user)
+      |> assign(:user, current)
       |> AuthHelper.skip_oauth()
     else
-      conn
+      _ -> conn
     end
   end
 
@@ -71,3 +78,5 @@ defmodule Pleroma.Web.Plugs.AuthenticationPlug do
     User.reset_password(user, %{password: password, password_confirmation: password})
   end
 end
+
+# end of authentication_plug.ex

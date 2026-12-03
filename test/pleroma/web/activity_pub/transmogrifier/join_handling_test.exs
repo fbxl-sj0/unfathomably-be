@@ -122,7 +122,7 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.JoinHandlingTest do
              )
     end
 
-    test "it leaves incoming joins for closed local groups pending" do
+    test "it leaves incoming joins for unlisted closed local groups pending" do
       owner = insert(:user)
       remote_user = insert(:user, local: false, ap_id: "https://narwhal.city/users/72")
 
@@ -130,8 +130,11 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.JoinHandlingTest do
         FederatedTarget.create_local_group(owner, %{
           "display_name" => "Closed Federation Audit",
           "name" => "closed_federation_audit",
-          "group_visibility" => "members_only"
+          "group_visibility" => "members_only",
+          "indexable" => false
         })
+
+      refute group.is_indexable
 
       join_data = %{
         "@context" => "https://www.w3.org/ns/activitystreams",

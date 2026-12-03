@@ -2,6 +2,8 @@
 # Copyright Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: scheduled_activity_controller.ex
+# Owns scoped scheduling HTTP actions, not worker operations or publication.
 defmodule Pleroma.Web.MastodonAPI.ScheduledActivityController do
   use Pleroma.Web, :controller
 
@@ -47,8 +49,8 @@ defmodule Pleroma.Web.MastodonAPI.ScheduledActivityController do
 
   @doc "DELETE /api/v1/scheduled_statuses/:id"
   def delete(%{assigns: %{scheduled_activity: scheduled_activity}} = conn, _params) do
-    with {:ok, scheduled_activity} <- ScheduledActivity.delete(scheduled_activity) do
-      render(conn, "show.json", scheduled_activity: scheduled_activity)
+    with {:ok, _scheduled_activity} <- ScheduledActivity.delete(scheduled_activity) do
+      json(conn, %{})
     end
   end
 
@@ -59,3 +61,5 @@ defmodule Pleroma.Web.MastodonAPI.ScheduledActivityController do
     end
   end
 end
+
+# end of scheduled_activity_controller.ex

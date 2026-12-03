@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "suites": [
+    {
+      "id": "native-document-discovery",
+      "type": "cases",
+      "cases": [
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test 403 permission refusal never performs a relay signer retry",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test Accept negotiation does not reset the physical request limit",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test Accept negotiation retries the final URL rather than a redirect prefix",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test HTML alternate uses its final page as the relative base",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test HTTP Link handles a quoted comma and a relative ActivityPub target",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test JSON returns the actual requested document and wire URL",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test a Link anchor cannot substitute the context of an unrelated resource",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test a caller deadline closes the real blocked client socket",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test a confirmed signature retry stays at its final target",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test a private HTML alternate is refused before its adapter runs",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test a private HTTP Link alternate is refused before its adapter runs",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test a private redirect is refused before its adapter runs",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test a redirect alternate cycle cannot restart a discovery budget",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test a twenty first mixed transition stops before the extra wire request",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test all response bodies share an aggregate byte budget",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test an alternate cannot authorize a forged object identifier",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test both confirmed signer attempts share one native caller deadline",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test caller disappearance closes the real blocked client socket",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test every redirect and alternate signature verifies its actual query target",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test generic 401 permission refusal never performs a relay signer retry",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test malformed Link syntax retains safe bounded content negotiation",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test native object fetching resolves an alternate but still checks its identity",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test native queued fetching cancels deterministic document loops",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test relative redirects work when the adapter omits its response URL",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test relay signer fallback cannot reopen a visited redirect cycle",
+        "Elixir.Pleroma.HTTP.ActivityPubDocumentTest:test twenty mixed redirect and alternate transitions succeed",
+        "Elixir.Pleroma.HTTP.DocumentBudgetTest:test TLS replay cannot revisit an unrelated earlier document",
+        "Elixir.Pleroma.HTTP.DocumentBudgetTest:test TLS retry may replay its exact prefix without resetting hop capacity",
+        "Elixir.Pleroma.HTTP.DocumentBudgetTest:test a budget cannot be used by a different process",
+        "Elixir.Pleroma.HTTP.DocumentBudgetTest:test a completed operation retires its private ETS budget",
+        "Elixir.Pleroma.HTTP.DocumentBudgetTest:test a timed out operation loses both its worker and ETS state",
+        "Elixir.Pleroma.HTTP.DocumentBudgetTest:test bytes accumulate across all responses including empty bodies",
+        "Elixir.Pleroma.HTTP.DocumentBudgetTest:test caller termination retires the lookup worker and private budget",
+        "Elixir.Pleroma.HTTP.DocumentBudgetTest:test concurrent operations cannot share their visited sets",
+        "Elixir.Pleroma.HTTP.DocumentBudgetTest:test credential and malformed targets fail before starting a document",
+        "Elixir.Pleroma.HTTP.DocumentBudgetTest:test deterministic budget exhaustion remains terminal through wrapped errors",
+        "Elixir.Pleroma.HTTP.DocumentBudgetTest:test fragments cannot disguise a visited document",
+        "Elixir.Pleroma.HTTP.DocumentBudgetTest:test invalid budget limits never execute their callback",
+        "Elixir.Pleroma.HTTP.DocumentBudgetTest:test same target retries still consume physical request capacity",
+        "Elixir.Pleroma.HTTP.DocumentBudgetTest:test twenty transitions are allowed but the twenty first is refused"
+      ],
+      "files": [
+        "test/pleroma/http/document_budget_test.exs",
+        "test/pleroma/http/activitypub_document_test.exs"
+      ]
+    }
+  ]
+}

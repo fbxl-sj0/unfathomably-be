@@ -2,9 +2,16 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably timeline markers
+# File: marker_test.exs
+# Purpose: Verify stored cursors and read-marker updates.
+# Responsibilities: Exercise client and automatic writes against the database.
+# Does not fetch timelines or open streaming connections.
+
 defmodule Pleroma.MarkerTest do
   use Pleroma.DataCase, async: true
   alias Pleroma.Marker
+  alias Pleroma.Repo
 
   import Pleroma.Factory
 
@@ -47,6 +54,19 @@ defmodule Pleroma.MarkerTest do
   end
 
   describe "upsert/2" do
+    test "older client and automatic writes cannot rewind a notification marker" do
+      user = insert(:user)
+      insert(:marker, user: user, timeline: "notifications", last_read_id: "100")
+
+      assert {:ok, %{"notifications" => %Marker{last_read_id: "100"}}} =
+               Marker.upsert(user, %{"notifications" => %{"last_read_id" => "9"}})
+
+      assert {:ok, %{marker: %Marker{last_read_id: "100"}}} =
+               Ecto.Multi.new()
+               |> Marker.multi_set_last_read_id(user, "notifications")
+               |> Repo.transaction()
+    end
+
     test "creates a marker" do
       user = insert(:user)
 
@@ -78,3 +98,5 @@ defmodule Pleroma.MarkerTest do
     end
   end
 end
+
+# end of marker_test.exs

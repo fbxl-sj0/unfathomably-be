@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: authorization_test.exs
+# Purpose: Exercise authorization-code scopes, expiry and PKCE exchange binding.
+# Responsibilities: Keep the registered and exchanged callback URI consistent.
+# This file intentionally does NOT perform browser redirects or production login.
+
 defmodule Pleroma.Web.OAuth.AuthorizationTest do
   use Pleroma.DataCase, async: true
   alias Pleroma.Web.OAuth.App
@@ -14,7 +19,7 @@ defmodule Pleroma.Web.OAuth.AuthorizationTest do
         App.register_changeset(%App{}, %{
           client_name: "client",
           scopes: ["read", "write"],
-          redirect_uris: "url"
+          redirect_uris: "https://client.example/callback"
         })
       )
 
@@ -48,20 +53,20 @@ defmodule Pleroma.Web.OAuth.AuthorizationTest do
 
     {:ok, auth} =
       Authorization.create_authorization(app, user, ["read"], %{
-        redirect_uri: "url",
+        redirect_uri: "https://client.example/callback",
         code_challenge: challenge,
         code_challenge_method: "S256"
       })
 
     assert :ok ==
              Authorization.validate_exchange(auth, %{
-               "redirect_uri" => "url",
+               "redirect_uri" => "https://client.example/callback",
                "code_verifier" => verifier
              })
 
     assert {:error, :invalid_code_verifier} ==
              Authorization.validate_exchange(auth, %{
-               "redirect_uri" => "url",
+               "redirect_uri" => "https://client.example/callback",
                "code_verifier" => String.duplicate("b", 43)
              })
 
@@ -121,3 +126,5 @@ defmodule Pleroma.Web.OAuth.AuthorizationTest do
     assert auth != invalid
   end
 end
+
+# end of authorization_test.exs

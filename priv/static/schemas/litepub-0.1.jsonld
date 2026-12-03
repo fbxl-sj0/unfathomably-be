@@ -20,6 +20,7 @@
             "discoverable": "toot:discoverable",
             "manuallyApprovesFollowers": "as:manuallyApprovesFollowers",
             "capabilities": "litepub:capabilities",
+            "acceptsJoins": "litepub:acceptsJoins",
             "ostatus": "http://ostatus.org#",
             "schema": "http://schema.org#",
             "toot": "http://joinmastodon.org/ns#",
@@ -52,6 +53,22 @@
             },
             "QuoteRequest": "https://w3id.org/fep/044f#QuoteRequest",
             "QuoteAuthorization": "https://w3id.org/fep/044f#QuoteAuthorization",
+            "FeaturedCollection": "https://w3id.org/fep/7aa9#FeaturedCollection",
+            "FeaturedItem": "https://w3id.org/fep/7aa9#FeaturedItem",
+            "FeatureRequest": "https://w3id.org/fep/7aa9#FeatureRequest",
+            "FeatureAuthorization": "https://w3id.org/fep/7aa9#FeatureAuthorization",
+            "topic": {
+                "@id": "https://w3id.org/fep/7aa9#topic",
+                "@type": "@id"
+            },
+            "featuredObject": {
+                "@id": "https://w3id.org/fep/7aa9#featuredObject",
+                "@type": "@id"
+            },
+            "featureAuthorization": {
+                "@id": "https://w3id.org/fep/7aa9#featureAuthorization",
+                "@type": "@id"
+            },
             "interactionPolicy": {
                 "@id": "gts:interactionPolicy",
                 "@type": "@id"
@@ -61,7 +78,7 @@
                 "@type": "@id"
             },
             "canFeature": {
-                "@id": "gts:canFeature",
+                "@id": "https://w3id.org/fep/7aa9#canFeature",
                 "@type": "@id"
             },
             "canLike": {
@@ -107,6 +124,18 @@
             },
             "vcard": "http://www.w3.org/2006/vcard/ns#",
             "sm": "http://smithereen.software/ns#",
+            "PhotoAlbum": "sm:PhotoAlbum",
+            "BoardTopic": "sm:BoardTopic",
+            "TopicCreationRequest": "sm:TopicCreationRequest",
+            "viewPrivacy": "sm:viewPrivacy",
+            "commentPrivacy": "sm:commentPrivacy",
+            "allowedTo": "sm:allowedTo",
+            "except": "sm:except",
+            "displayOrder": "sm:displayOrder",
+            "comments": {
+                "@id": "sm:comments",
+                "@type": "@id"
+            },
             "nonAnonymous": "sm:nonAnonymous",
             "formerRepresentations": "litepub:formerRepresentations",
             "votersCount": "toot:votersCount",
@@ -122,6 +151,20 @@
             "participationMessage": {
                 "@id": "mz:participationMessage",
                 "@type": "sc:Text"
+            },
+            "commentsPolicy": "https://joinpeertube.org/ns#commentsPolicy",
+            "broader": {
+                "@id": "http://www.w3.org/2004/02/skos/core#broader",
+                "@type": "@id"
+            },
+            "displayEndTime": "https://w3id.org/fep/8a8e/displayEndTime",
+            "inScheme": {
+                "@id": "http://www.w3.org/2004/02/skos/core#inScheme",
+                "@type": "@id"
+            },
+            "narrower": {
+                "@id": "http://www.w3.org/2004/02/skos/core#narrower",
+                "@type": "@id"
             },
             "streetAddress": "sc:streetAddress",
             "postalCode": "sc:postalCode",

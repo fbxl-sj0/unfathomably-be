@@ -2,6 +2,11 @@
 # Copyright (C) 2017-2026 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: schedule_reachability_worker.ex
+# Purpose: Schedule recovery probes and discard dormant delivery jobs.
+# Responsibilities: Select due hosts and preserve pending reachability work.
+# Network probes are owned by ReachabilityWorker.
+
 defmodule Pleroma.Workers.Cron.ScheduleReachabilityWorker do
   @moduledoc """
   Schedules reachability checks and trims stale delivery work.
@@ -39,14 +44,15 @@ defmodule Pleroma.Workers.Cron.ScheduleReachabilityWorker do
   end
 
   def schedule_reachability_checks do
-    hosts =
-      Instances.get_consistently_unreachable()
-      |> Enum.map(&elem(&1, 0))
+    hosts = Instance.scheduled_reachability_hosts()
 
     existing_hosts =
       Oban.Job
       |> where([job], job.worker == "Pleroma.Workers.ReachabilityWorker")
-      |> where([job], job.state in ["available", "executing", "scheduled", "retryable"])
+      |> where(
+        [job],
+        job.state in ["available", "executing", "scheduled", "retryable", "suspended"]
+      )
       |> where([job], job.args["domain"] in ^hosts)
       |> select([job], job.args["domain"])
       |> Repo.all()
@@ -95,3 +101,5 @@ defmodule Pleroma.Workers.Cron.ScheduleReachabilityWorker do
     Oban.insert_all(jobs)
   end
 end
+
+# end of schedule_reachability_worker.ex

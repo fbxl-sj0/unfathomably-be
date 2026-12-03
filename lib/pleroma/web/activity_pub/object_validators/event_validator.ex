@@ -1,12 +1,15 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: event_validator.ex. Normalizes and validates federated Event metadata.
+# Does not authorize attendance, fetch venues or render calendar downloads.
 
 defmodule Pleroma.Web.ActivityPub.ObjectValidators.EventValidator do
   use Ecto.Schema
 
   alias Pleroma.Object.Containment
   alias Pleroma.User
+  alias Pleroma.Web.ActivityPub.ObjectValidators.AttachmentValidator
   alias Pleroma.Web.ActivityPub.ObjectValidators.CommonFixes
   alias Pleroma.Web.ActivityPub.ObjectValidators.CommonValidations
   alias Pleroma.Web.ActivityPub.Transmogrifier
@@ -52,6 +55,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.EventValidator do
     |> CommonFixes.fix_object_defaults()
     |> CommonFixes.fix_likes()
     |> fix_featured_image()
+    |> fix_event_attachments()
     |> fix_event_metadata()
     |> fix_location()
     |> Transmogrifier.fix_emoji()
@@ -137,6 +141,26 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.EventValidator do
   end
 
   defp featured_image_attachment(_image), do: nil
+
+  # Attachments enrich an Event but do not define its validity. Keep each
+  # attachment the local renderer understands and discard unfamiliar or
+  # malformed entries instead of losing the entire event to one optional field.
+  defp fix_event_attachments(%{"attachment" => attachments} = data) do
+    attachments =
+      attachments
+      |> List.wrap()
+      |> Enum.filter(&valid_event_attachment?/1)
+
+    Map.put(data, "attachment", attachments)
+  end
+
+  defp fix_event_attachments(data), do: data
+
+  defp valid_event_attachment?(%{} = attachment) do
+    AttachmentValidator.cast_and_validate(attachment).valid?
+  end
+
+  defp valid_event_attachment?(_attachment), do: false
 
   defp attachment_url(%{} = attachment) do
     http_url(attachment["url"] || attachment["href"] || attachment["id"])
@@ -305,7 +329,8 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.EventValidator do
   defp validate_data(data_cng) do
     data_cng
     |> validate_inclusion(:type, ["Event"])
-    |> validate_inclusion(:joinMode, ~w[free restricted invite])
+    # Mobilizon's external mode means registration is handled by the source.
+    |> validate_inclusion(:joinMode, ~w[free restricted invite external])
     |> validate_length(:eventStatus, max: 100)
     |> validate_length(:eventAttendanceMode, max: 200)
     |> validate_length(:category, max: 200)
@@ -314,11 +339,29 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.EventValidator do
     |> validate_number(:maximumAttendeeCapacity, greater_than_or_equal_to: 0)
     |> validate_number(:remainingAttendeeCapacity, greater_than_or_equal_to: 0)
     |> validate_number(:participantCount, greater_than_or_equal_to: 0)
+    |> validate_event_times()
     |> validate_required([:id, :actor, :attributedTo, :type, :context])
     |> CommonValidations.validate_any_presence([:cc, :to])
     |> validate_event_attribution()
     |> CommonValidations.validate_actor_presence()
     |> CommonValidations.validate_host_match()
+  end
+
+  # Compare normalized instants, not lexical wire strings: different offsets
+  # can describe the same instant. Missing optional endpoints remain compatible.
+  defp validate_event_times(changeset) do
+    with start_time when is_binary(start_time) <- get_field(changeset, :startTime),
+         end_time when is_binary(end_time) <- get_field(changeset, :endTime),
+         {:ok, start_time, _} <- DateTime.from_iso8601(start_time),
+         {:ok, end_time, _} <- DateTime.from_iso8601(end_time) do
+      if DateTime.compare(end_time, start_time) == :lt do
+        add_error(changeset, :endTime, "cannot precede startTime")
+      else
+        changeset
+      end
+    else
+      _ -> changeset
+    end
   end
 
   defp validate_event_attribution(changeset) do
@@ -348,3 +391,5 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.EventValidator do
 
   defp valid_group_attribution?(_actor, _attributed_to), do: false
 end
+
+# end of event_validator.ex

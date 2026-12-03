@@ -2,6 +2,12 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably ActivityPub reaction validation tests
+# File: emoji_react_handling_test.exs
+# Purpose: Validate Unicode and custom reactions at the incoming activity boundary.
+# Responsibilities: Valid reactions, malformed wire values and bounded shortcodes.
+# Does not publish production reactions or test frontend input widgets.
+
 defmodule Pleroma.Web.ActivityPub.ObjectValidators.EmojiReactHandlingTest do
   use Pleroma.DataCase, async: true
 
@@ -78,6 +84,20 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.EmojiReactHandlingTest do
 
       refute cng.valid?
       assert {:content, {"can't be blank", [validation: :required]}} in cng.errors
+    end
+
+    test "it rejects empty and malformed reaction content without raising", %{
+      valid_emoji_react: valid_emoji_react
+    } do
+      # JSON null, non-string values and snac's empty-selection marker must
+      # stop at validation rather than reaching reaction persistence.
+      for content <- [nil, "", " ", "\t\n", "%", 42, false, [], %{}] do
+        reaction = Map.put(valid_emoji_react, "content", content)
+
+        assert {:error, changeset} = ObjectValidator.validate(reaction, [])
+        refute changeset.valid?
+        assert Keyword.has_key?(changeset.errors, :content)
+      end
     end
 
     test "it rejects reaction names beyond the shared storage bound", %{
@@ -170,3 +190,5 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.EmojiReactHandlingTest do
     end
   end
 end
+
+# end of emoji_react_handling_test.exs

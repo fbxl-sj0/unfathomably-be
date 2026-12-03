@@ -11,6 +11,7 @@
 #   - implement the W3C eddsa-jcs-2022 verification algorithm
 #   - bound untrusted JSON before canonicalization
 #   - return original verified statements for client presentation
+#   - enforce proof validity dates during verification and cached presentation
 #
 # This file intentionally does not authorize account migration, merge users,
 # generate proofs, resolve arbitrary DID documents, or verify other suites.
@@ -34,6 +35,9 @@ defmodule Pleroma.Web.ActivityPub.IdentityProof do
   @maximum_statement_bytes 16_384
   @maximum_uri_bytes 2_048
   @ed25519_signature_bytes 64
+  @maximum_timestamp_bytes 64
+  # Allow small creation-clock differences, not an extension of signed expiry.
+  @clock_skew_seconds 300
 
   @type verification_error :: :invalid_identity_proof
 
@@ -49,13 +53,12 @@ defmodule Pleroma.Web.ActivityPub.IdentityProof do
         {:halt, proofs}
       else
         case verify(attachment, actor_id) do
-          {:ok, statement} -> {:cont, [statement | proofs]}
+          {:ok, statement} -> {:cont, append_distinct_statement(proofs, statement)}
           {:error, :invalid_identity_proof} -> {:cont, proofs}
         end
       end
     end)
     |> Enum.reverse()
-    |> Enum.uniq_by(& &1["subject"])
   end
 
   def extract(_actor), do: []
@@ -84,7 +87,7 @@ defmodule Pleroma.Web.ActivityPub.IdentityProof do
     with true <- byte_size(actor_id) <= @maximum_uri_bytes,
          true <- byte_size(subject) <= @maximum_uri_bytes,
          true <- bounded_statement?(statement),
-         {:ok, _created_at, _offset} <- DateTime.from_iso8601(created),
+         true <- current_proof?(proof),
          {:ok, public_key} <- Keys.ed25519_public_key_from_did_key(subject),
          {:ok, signature} <-
            Keys.decode_multibase_base58btc(proof_value, @ed25519_signature_bytes),
@@ -122,6 +125,65 @@ defmodule Pleroma.Web.ActivityPub.IdentityProof do
   end
 
   def storable?(_statement), do: false
+
+  @doc """
+  Filters previously verified statements for current client presentation.
+
+  Cached statements can expire between actor refreshes. This performs bounded
+  structural and time checks without modifying the original signed maps or
+  repeating cryptography on every profile render. It is not a verification
+  entry point for untrusted statements.
+  """
+  @spec current(term()) :: [map()]
+  def current(statements) do
+    statements
+    |> List.wrap()
+    |> Enum.take(@maximum_proofs)
+    |> Enum.filter(&(storable?(&1) and current_proof?(&1["proof"])))
+  end
+
+  defp append_distinct_statement(proofs, statement) do
+    if Enum.any?(proofs, &(&1["subject"] == statement["subject"])),
+      do: proofs,
+      else: [statement | proofs]
+  end
+
+  defp current_proof?(%{"created" => created} = proof) do
+    now = DateTime.utc_now()
+
+    with {:ok, created_at, _offset} <- proof_timestamp(created),
+         true <-
+           DateTime.compare(created_at, DateTime.add(now, @clock_skew_seconds, :second)) != :gt,
+         :ok <- validate_expiry(proof, created_at, now) do
+      true
+    else
+      _ -> false
+    end
+  end
+
+  defp current_proof?(_proof), do: false
+
+  defp validate_expiry(proof, created_at, now) do
+    case Map.fetch(proof, "expires") do
+      :error ->
+        :ok
+
+      {:ok, expires} ->
+        with {:ok, expires_at, _offset} <- proof_timestamp(expires),
+             true <- DateTime.compare(expires_at, created_at) == :gt,
+             true <- DateTime.compare(expires_at, now) == :gt do
+          :ok
+        else
+          _ -> {:error, :invalid_identity_proof}
+        end
+    end
+  end
+
+  defp proof_timestamp(value)
+       when is_binary(value) and byte_size(value) <= @maximum_timestamp_bytes,
+       do: DateTime.from_iso8601(value)
+
+  defp proof_timestamp(_value), do: {:error, :invalid_timestamp}
 
   defp signature_data(statement, proof) do
     unsecured_document = Map.delete(statement, "proof")

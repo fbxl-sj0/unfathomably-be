@@ -49,16 +49,16 @@ defmodule Pleroma.WorldParticipation do
           ^@public
         )
       )
-      |> where([object], fragment("unfathomably_native_discoverable(?)", object.data))
-      |> where([object], fragment("unfathomably_native_feed_eligible(?)", object.data))
+      |> where([object], fragment("unfathomably_native_discoverable_v2(?)", object.data))
+      |> where([object], fragment("unfathomably_native_feed_eligible_v2(?)", object.data))
       |> where(
         [object],
-        not is_nil(fragment("unfathomably_native_family(?)", object.data))
+        not is_nil(fragment("unfathomably_native_family_v2(?)", object.data))
       )
-      |> group_by([object], fragment("unfathomably_native_family(?)", object.data))
+      |> group_by([object], fragment("unfathomably_native_family_v2(?)", object.data))
       |> select(
         [object],
-        {fragment("unfathomably_native_family(?)", object.data), count(object.id)}
+        {fragment("unfathomably_native_family_v2(?)", object.data), count(object.id)}
       )
       |> Repo.all()
       |> Map.new()

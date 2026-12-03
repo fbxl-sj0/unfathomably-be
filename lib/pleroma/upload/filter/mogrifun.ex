@@ -40,13 +40,17 @@ defmodule Pleroma.Upload.Filter.Mogrifun do
 
   def filter(%Pleroma.Upload{tempfile: file, content_type: "image" <> _}) do
     try do
-      Filter.Mogrify.do_filter(file, [Enum.random(@filters)])
-      {:ok, :filtered}
+      case Filter.Mogrify.do_filter(file, [Enum.random(@filters)]) do
+        :ok -> {:ok, :filtered}
+        {:error, _} = error -> error
+      end
     rescue
-      e in ErlangError ->
+      e in [ErlangError, ArgumentError, FunctionClauseError] ->
         {:error, "#{__MODULE__}: #{inspect(e)}"}
     end
   end
 
   def filter(_), do: {:ok, :noop}
 end
+
+# end of mogrifun.ex

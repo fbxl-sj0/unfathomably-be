@@ -1,3 +1,8 @@
+# Unfathomably account search queries
+# File: search.ex
+# Purpose: resolve and rank eligible account search results.
+# Responsibilities: visibility filters, search ranking and database pagination.
+# HTTP continuation headers and frontend presentation are owned elsewhere.
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -13,6 +18,7 @@ defmodule Pleroma.User.Search do
   alias Pleroma.Pagination
   alias Pleroma.Repo
   alias Pleroma.User
+  alias Pleroma.User.SearchRanking
   alias Pleroma.Web.FederatedTarget
 
   import Ecto.Query
@@ -21,6 +27,13 @@ defmodule Pleroma.User.Search do
   @domain_disallowed_chars ~r/[!"#$%&'()*+,\/:;<=>?@\[\]\\^_`{|}~\s]+/u
 
   def search(query_string, opts \\ []) do
+    case search_page(query_string, opts) do
+      {:ok, results, _token} -> results
+      {:error, reason} -> raise ArgumentError, "Account search ranking unavailable: #{reason}"
+    end
+  end
+
+  def search_page(query_string, opts \\ []) do
     resolve = Keyword.get(opts, :resolve, false)
     following = Keyword.get(opts, :following, false)
     result_limit = Keyword.get(opts, :limit, @limit)
@@ -31,37 +44,32 @@ defmodule Pleroma.User.Search do
 
     query_string = format_query(query_string)
 
-    # If this returns anything, it should bounce to the top
-    maybe_resolved = maybe_resolve(resolve, for_user, query_string)
+    discover = fn ->
+      maybe_resolved = maybe_resolve(resolve, for_user, query_string)
+      fasp_user_ids = maybe_search_fasp(query_string, for_user, following, offset, result_limit)
 
-    fasp_user_ids =
-      maybe_search_fasp(query_string, for_user, following, offset, result_limit)
+      remote_nostr_user_ids =
+        maybe_search_remote_nostr(query_string, for_user, following, offset, result_limit)
 
-    remote_nostr_user_ids =
-      maybe_search_remote_nostr(
-        query_string,
-        for_user,
-        following,
-        offset,
-        result_limit
-      )
-
-    top_user_ids =
       query_string
       |> maybe_search_nostr(result_limit)
       |> Kernel.++(remote_nostr_user_ids)
       |> Kernel.++(fasp_user_ids)
       |> maybe_add_resolved(maybe_resolved)
-      |> maybe_add_ap_id_match(query_string)
-      |> maybe_add_uri_match(query_string)
+      |> add_stored_actor_matches(query_string)
       |> Enum.uniq()
+    end
 
-    results =
-      query_string
-      |> search_query(for_user, following, top_user_ids, capabilities)
-      |> Pagination.fetch_paginated(%{"offset" => offset, "limit" => result_limit}, :offset)
+    with {:ok, top_user_ids, token} <- SearchRanking.get(query_string, opts, discover) do
+      # Cached hints are not an audience grant. Reapply current visibility,
+      # blocks, activity state and requested capabilities on every page.
+      results =
+        query_string
+        |> search_query(for_user, following, top_user_ids, capabilities)
+        |> Pagination.fetch_paginated(%{"offset" => offset, "limit" => result_limit}, :offset)
 
-    results
+      {:ok, results, token}
+    end
   end
 
   defp maybe_search_fasp(query, %User{}, false, 0, limit)
@@ -215,6 +223,30 @@ defmodule Pleroma.User.Search do
 
   defp maybe_add_resolved(list, _), do: list
 
+  defp add_stored_actor_matches(list, query) do
+    case [] |> maybe_add_ap_id_match(query) |> maybe_add_uri_match(query) do
+      [] -> maybe_add_profile_match(list, query)
+      ids -> ids ++ list
+    end
+  end
+
+  # A profile page can use a different URL from its ActivityPub actor ID.
+  # Use the URL's own origin and a recognized profile path as a stored-account
+  # hint. The SQL search still applies visibility checks to the hinted ID.
+  defp maybe_add_profile_match(list, query) do
+    with {:ok, %URI{scheme: scheme, host: host, port: port, path: path, userinfo: nil}} <-
+           URI.new(query),
+         true <- scheme in ["http", "https"] and is_binary(host) and is_binary(path),
+         true <- port == URI.default_port(scheme),
+         [_, name] <- Regex.run(~r{^/(?:@|users/)([a-zA-Z0-9_.-]+)/?$}, path),
+         {:ok, domain} <- encode_domain(host),
+         %User{id: id} <- User.get_by_nickname(name <> "@" <> domain) do
+      [id | list]
+    else
+      _ -> list
+    end
+  end
+
   defp maybe_add_ap_id_match(list, query) do
     if user = User.get_cached_by_ap_id(query) do
       [user.id | list]
@@ -239,7 +271,8 @@ defmodule Pleroma.User.Search do
     # Strip the beginning @ off if there is a query
     query_string = String.trim_leading(query_string, "@")
 
-    with [name, domain] <- String.split(query_string, "@"),
+    with false <- String.starts_with?(query_string, ["http://", "https://"]),
+         [name, domain] <- String.split(query_string, "@"),
          {:ok, encoded_domain} <- encode_domain(domain) do
       name <> "@" <> encoded_domain
     else
@@ -266,11 +299,14 @@ defmodule Pleroma.User.Search do
   end
 
   defp search_query(query_string, for_user, following, top_user_ids, capabilities) do
+    top_user_ids = prioritize_exact_account(query_string, top_user_ids)
+
     for_user
     |> base_query(following)
     |> filter_blocked_user(for_user)
     |> filter_invisible_users()
     |> filter_internal_users()
+    |> filter_unnamed_users()
     |> filter_blocked_domains(for_user)
     |> filter_unreachable_users()
     |> fts_search(query_string, top_user_ids)
@@ -282,6 +318,25 @@ defmodule Pleroma.User.Search do
     |> maybe_restrict_accepting_chat_messages(capabilities)
     |> filter_deactivated_users()
   end
+
+  defp prioritize_exact_account(query_string, top_user_ids)
+       when is_binary(query_string) and is_list(top_user_ids) do
+    exact_query = query_string |> String.trim() |> String.trim_leading("@")
+
+    case exact_query do
+      "" ->
+        top_user_ids
+
+      _ ->
+        # This is a rank hint. Remote resolution belongs to the explicit resolver.
+        case User.get_by_nickname(exact_query) || User.ActorAlias.get_fresh_user(exact_query) do
+          %Pleroma.User{id: user_id} -> Enum.uniq([user_id | top_user_ids])
+          _ -> top_user_ids
+        end
+    end
+  end
+
+  defp prioritize_exact_account(_query_string, top_user_ids), do: top_user_ids
 
   defp fts_search(query, query_string, top_user_ids) do
     query_string = to_tsquery(query_string)
@@ -305,12 +360,20 @@ defmodule Pleroma.User.Search do
   end
 
   defp to_tsquery(query_string) do
+    # Plain name searches require every prefix. Mixed queries still share text
+    # with the status and hashtag searches, where a term can target another tab.
+    joiner = if plain_account_phrase?(query_string), do: " & ", else: " | "
+
     String.trim_trailing(query_string, "@" <> local_domain())
     |> String.replace(~r/[!-\/|@|[-`|{-~|:-?]+/, " ")
     |> String.trim()
     |> String.split()
     |> Enum.map(&(&1 <> ":*"))
-    |> Enum.join(" | ")
+    |> Enum.join(joiner)
+  end
+
+  defp plain_account_phrase?(query) do
+    Regex.match?(~r/\A[\p{L}\p{M}\p{N}_]+(?:\s+[\p{L}\p{M}\p{N}_]+)+\z/u, query)
   end
 
   # Considers nickname match, localized nickname match, name match; preferences nickname match
@@ -338,6 +401,12 @@ defmodule Pleroma.User.Search do
 
   defp base_query(%User{} = user, true), do: User.get_friends_query(user)
   defp base_query(_user, _following), do: User
+
+  # AccountView needs a nickname to build a fully qualified handle. Cached
+  # pointers can have no handle while a remote actor is still being resolved.
+  defp filter_unnamed_users(query) do
+    from(q in query, where: not is_nil(q.nickname) and q.nickname != "")
+  end
 
   defp filter_invisible_users(query) do
     from(q in query, where: q.invisible == false)
@@ -372,7 +441,10 @@ defmodule Pleroma.User.Search do
     if domains == [] do
       query
     else
-      from(q in query, where: fragment("ap_id_host(?)", q.ap_id) not in ^domains)
+      from(q in query,
+        where: fragment("ap_id_host(?)", q.ap_id) not in ^domains,
+        where: fragment("COALESCE(split_part(lower(?), '@', 2), '')", q.nickname) not in ^domains
+      )
     end
   end
 
@@ -494,9 +566,13 @@ defmodule Pleroma.User.Search do
           u.last_status_at,
           u.last_active_at
         ),
-      desc: u.search_rank
+      desc: u.search_rank,
+      # Equal ranks need a stable final order for offset-based continuation.
+      desc: u.id
     )
   end
 
-  defp order_by_search_rank(query, _), do: order_by(query, desc: :search_rank)
+  defp order_by_search_rank(query, _), do: order_by(query, desc: :search_rank, desc: :id)
 end
+
+# end of search.ex

@@ -14,6 +14,7 @@ defmodule Pleroma.Web.MastodonAPI.FederatedGroupTimelineController do
   alias Pleroma.Repo
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.ActivityPub
+  alias Pleroma.Web.ActivityPub.Visibility
   alias Pleroma.Web.ControllerHelper
   alias Pleroma.Web.FederatedTarget
   alias Pleroma.Web.MastodonAPI.StatusView
@@ -126,14 +127,23 @@ defmodule Pleroma.Web.MastodonAPI.FederatedGroupTimelineController do
         group
         |> fetch_group_activities(activity_params)
         |> maybe_backfill_remote_group(group, activity_params)
-        |> unique_group_activities()
+
+      link_activities =
+        if pinned_timeline?(activity_params) do
+          # The status view drops hidden pins, so pagination must not publish their IDs.
+          Enum.filter(page_activities, &Visibility.visible_for_user?(&1, user))
+        else
+          page_activities
+        end
 
       activities =
-        maybe_include_nostr_thread_parents(page_activities, group, activity_params)
+        page_activities
+        |> unique_group_activities()
+        |> maybe_include_nostr_thread_parents(group, activity_params)
 
       conn
       |> put_view(StatusView)
-      |> add_link_headers(page_activities)
+      |> add_link_headers(link_activities)
       |> render("index.json",
         activities: activities,
         for: user,
@@ -199,12 +209,21 @@ defmodule Pleroma.Web.MastodonAPI.FederatedGroupTimelineController do
   defp group_activity_recipients(_group), do: []
 
   defp fetch_group_activities(%User{} = group, activity_params) do
+    chronological? = Identity.nostr_group?(group) and not pinned_timeline?(activity_params)
+
+    # Generic since_id filtering compares ingestion IDs before pagination.
+    # Chronological Nostr bounds must instead be applied to publication time.
+    query_params =
+      if chronological?,
+        do: Map.drop(activity_params, [:max_id, :min_id, :since_id]),
+        else: activity_params
+
     query =
       group
       |> group_activity_recipients()
-      |> ActivityPub.fetch_activities_query(activity_params)
+      |> ActivityPub.fetch_activities_query(query_params)
 
-    if Identity.nostr_group?(group) and not pinned_timeline?(activity_params) do
+    if chronological? do
       fetch_nostr_group_activities(query, activity_params)
     else
       Pagination.fetch_paginated(query, activity_params)
@@ -221,12 +240,15 @@ defmodule Pleroma.Web.MastodonAPI.FederatedGroupTimelineController do
       |> Map.drop([:max_id, :min_id, :since_id])
       |> Map.put(:skip_order, true)
 
-    query
-    |> where([activity], fragment("?->>'type'", activity.data) == "Create")
-    |> exclude(:order_by)
-    |> apply_nostr_group_cursor(:max_id, activity_params, :older)
-    |> apply_nostr_group_cursor(:min_id, activity_params, :newer)
-    |> apply_nostr_group_cursor(:since_id, activity_params, :newer)
+    authorized_query =
+      query
+      |> where([activity], fragment("?->>'type'", activity.data) == "Create")
+      |> exclude(:order_by)
+
+    authorized_query
+    |> apply_nostr_group_cursor(authorized_query, :max_id, activity_params, :older)
+    |> apply_nostr_group_cursor(authorized_query, :min_id, activity_params, :newer)
+    |> apply_nostr_group_cursor(authorized_query, :since_id, activity_params, :newer)
     |> order_by(
       [activity, object: object],
       desc:
@@ -331,33 +353,66 @@ defmodule Pleroma.Web.MastodonAPI.FederatedGroupTimelineController do
     |> unique_group_activities()
   end
 
-  defp apply_nostr_group_cursor(query, key, params, direction) do
-    with id when is_binary(id) and id != "" <- Map.get(params, key),
-         %Activity{} = activity <- activity_with_object(id),
-         {:ok, published} <- activity_published_at(activity) do
-      restrict_nostr_group_cursor(query, activity.id, published, direction)
-    else
-      _ -> query
+  defp apply_nostr_group_cursor(query, authorized_query, key, params, direction) do
+    case Map.fetch(params, key) do
+      :error ->
+        query
+
+      {:ok, id} when is_binary(id) and id != "" ->
+        case nostr_group_cursor_anchor(authorized_query, id, params[:blocking_user]) do
+          {cursor_id, published} ->
+            restrict_nostr_group_cursor(query, cursor_id, published, direction)
+
+          nil ->
+            where(query, false)
+        end
+
+      {:ok, _invalid} ->
+        where(query, false)
     end
   end
 
-  defp activity_with_object(id) do
-    Activity.get_by_id_with_object(id)
-  end
+  # Anchors must belong to the original filtered group query, not a global
+  # activity lookup or an already cursor-restricted slice. The latter would
+  # incorrectly reject valid intersections of min_id and since_id bounds.
+  # Select the same SQL timestamp expression used by ordering, including its
+  # ingestion-time fallback, rather than maintaining a separate parser.
+  defp nostr_group_cursor_anchor(query, id, viewer) do
+    anchor =
+      query
+      |> exclude(:order_by)
+      |> exclude(:preload)
+      |> exclude(:select)
+      |> exclude(:limit)
+      |> exclude(:offset)
+      |> where([activity], activity.id == ^id)
+      |> select([activity, object: object], {
+        activity,
+        object,
+        type(
+          fragment(
+            "COALESCE(NULLIF(?->>'published', '')::timestamptz, ?)",
+            object.data,
+            activity.inserted_at
+          ),
+          :utc_datetime_usec
+        )
+      })
+      |> Repo.one()
 
-  defp activity_published_at(%Activity{object: %{data: %{"published" => published}}})
-       when is_binary(published) do
-    case DateTime.from_iso8601(published) do
-      {:ok, datetime, _offset} -> {:ok, datetime}
-      _ -> {:error, :invalid_published_at}
+    case anchor do
+      {%Activity{} = activity, object, published} ->
+        activity = %{activity | object: object}
+
+        if Visibility.visible_for_user?(activity, viewer) and
+             Visibility.visible_for_user?(object, viewer) do
+          {activity.id, published}
+        end
+
+      nil ->
+        nil
     end
   end
-
-  defp activity_published_at(%Activity{inserted_at: %NaiveDateTime{} = inserted_at}) do
-    DateTime.from_naive(inserted_at, "Etc/UTC")
-  end
-
-  defp activity_published_at(_activity), do: {:error, :missing_published_at}
 
   defp restrict_nostr_group_cursor(query, cursor_id, published, :older) do
     where(

@@ -2,6 +2,9 @@
 # Copyright Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: status_controller.ex. Authorizes Mastodon status and bookmark actions.
+# Responsibilities: Request validation, current visibility and response context.
+# Federation validation and wire delivery belong to the ActivityPub pipeline.
 defmodule Pleroma.Web.MastodonAPI.StatusController do
   use Pleroma.Web, :controller
 
@@ -19,6 +22,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusController do
   alias Pleroma.ScheduledActivity
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.ActivityPub
+  alias Pleroma.Web.ActivityPub.ActorExtensions
   alias Pleroma.Web.ActivityPub.Visibility
   alias Pleroma.Web.CommonAPI
   alias Pleroma.Web.MastodonAPI.AccountView
@@ -326,7 +330,13 @@ defmodule Pleroma.Web.MastodonAPI.StatusController do
   def delete(%{assigns: %{user: user}} = conn, %{id: id}) do
     with %Activity{} = activity <- Activity.get_by_id_with_object(id),
          {:ok, %Activity{}} <- CommonAPI.delete(id, user) do
-      try_render(conn, "show.json",
+      # Authorization has succeeded before the retained pre-delete object is
+      # rendered. Staff can delete an inactive author's post without granting
+      # ordinary status readers access to that author or to deleted content.
+      template =
+        if user.is_admin or user.is_moderator, do: "staff_snapshot.json", else: "show.json"
+
+      try_render(conn, template,
         activity: activity,
         for: user,
         with_direct_conversation_id: true,
@@ -625,7 +635,8 @@ defmodule Pleroma.Web.MastodonAPI.StatusController do
 
   @doc "GET /api/v1/statuses/:id/context"
   def context(%{assigns: %{user: user}} = conn, %{id: id}) do
-    with %Activity{} = activity <- Activity.get_by_id_with_object(id) do
+    with %Activity{} = activity <- Activity.get_by_id_with_object(id),
+         true <- Visibility.visible_for_user?(activity, user) do
       conn =
         case Object.normalize(activity, fetch: false) do
           %Object{} = object ->
@@ -670,6 +681,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusController do
       )
     else
       nil -> {:error, :not_found}
+      false -> {:error, :not_found}
     end
   end
 
@@ -682,7 +694,8 @@ defmodule Pleroma.Web.MastodonAPI.StatusController do
 
   @doc "GET /api/v1/statuses/:id/context/ancestors"
   def context_ancestors(%{assigns: %{user: user}} = conn, %{id: id} = params) do
-    with %Activity{} = activity <- Activity.get_by_id(id) do
+    with %Activity{} = activity <- Activity.get_by_id_with_object(id),
+         true <- Visibility.visible_for_user?(activity, user) do
       activities =
         activity.data["context"]
         |> ActivityPub.fetch_activities_for_context_collection(
@@ -699,12 +712,14 @@ defmodule Pleroma.Web.MastodonAPI.StatusController do
       )
     else
       nil -> {:error, :not_found}
+      false -> {:error, :not_found}
     end
   end
 
   @doc "GET /api/v1/statuses/:id/context/descendants"
   def context_descendants(%{assigns: %{user: user}} = conn, %{id: id} = params) do
-    with %Activity{} = activity <- Activity.get_by_id(id) do
+    with %Activity{} = activity <- Activity.get_by_id_with_object(id),
+         true <- Visibility.visible_for_user?(activity, user) do
       activities =
         activity.data["context"]
         |> ActivityPub.fetch_activities_for_context_collection(
@@ -721,6 +736,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusController do
       )
     else
       nil -> {:error, :not_found}
+      false -> {:error, :not_found}
     end
   end
 
@@ -748,16 +764,19 @@ defmodule Pleroma.Web.MastodonAPI.StatusController do
            {:authentication,
             !is_nil(user) ||
               Pleroma.Config.get([Pleroma.Language.Translation, :allow_unauthenticated])},
-         %Activity{object: object} <- Activity.get_by_id_with_object(status_id),
+         %Activity{object: object} = activity <- Activity.get_by_id_with_object(status_id),
          {:visibility, visibility} when visibility in ["public", "unlisted"] <-
            {:visibility, Visibility.get_visibility(object)},
+         {:visible, true} <- {:visible, Visibility.visible_for_user?(activity, user)},
+         {:profile_web_visibility, true} <-
+           {:profile_web_visibility, unauthenticated_profile_allows?(object, visibility, user)},
          {:allow_remote, true} <-
            {:allow_remote,
             Object.local?(object) ||
               Pleroma.Config.get([Pleroma.Language.Translation, :allow_remote])},
          {:language, language} when is_binary(language) <-
            {:language,
-            Map.get(params, :lang) || Map.get(params, :target_language) || user.language},
+            Map.get(params, :lang) || Map.get(params, :target_language) || (user && user.language)},
          {:ok, result} <-
            Translation.translate(
              object.data["content"],
@@ -765,10 +784,14 @@ defmodule Pleroma.Web.MastodonAPI.StatusController do
              language
            ) do
       result =
-        Map.put(
-          result,
+        result
+        |> Map.put(
           :spoiler_text,
           translate_spoiler_text(object.data["summary"], object.data["language"], language)
+        )
+        |> Map.put(
+          :poll,
+          translate_poll(object.data, object.data["language"], language, object.id)
         )
 
       render(conn, "translation.json", result)
@@ -779,14 +802,23 @@ defmodule Pleroma.Web.MastodonAPI.StatusController do
       {:allow_remote, false} ->
         render_error(conn, :bad_request, "You can't translate remote posts")
 
-      {:language, nil} ->
+      {:language, _invalid} ->
         render_error(conn, :bad_request, "Language not specified")
 
       {:visibility, _} ->
         render_error(conn, :not_found, "Record not found")
 
+      {:visible, false} ->
+        render_error(conn, :not_found, "Record not found")
+
+      {:profile_web_visibility, false} ->
+        render_error(conn, :not_found, "Record not found")
+
       {:error, :not_found} ->
         render_error(conn, :not_found, "Translation service not configured")
+
+      {:error, :invalid_request} ->
+        render_error(conn, :bad_request, "Invalid translation request")
 
       {:error, :unsupported_language} ->
         render_error(conn, :bad_request, "Target language is not supported")
@@ -805,6 +837,23 @@ defmodule Pleroma.Web.MastodonAPI.StatusController do
     end
   end
 
+  defp unauthenticated_profile_allows?(_object, _visibility, %User{}), do: true
+
+  defp unauthenticated_profile_allows?(%Object{data: %{"actor" => actor}}, visibility, nil)
+       when is_binary(actor) do
+    with %User{actor_extensions: extensions} <- User.get_cached_by_ap_id(actor) do
+      case ActorExtensions.unauthenticated_web_visibility(extensions) do
+        %{public: false} when visibility == "public" -> false
+        %{unlisted: false} when visibility == "unlisted" -> false
+        _ -> true
+      end
+    else
+      _ -> false
+    end
+  end
+
+  defp unauthenticated_profile_allows?(_object, _visibility, nil), do: false
+
   defp translate_spoiler_text(summary, source_language, target_language)
        when is_binary(summary) and summary != "" do
     case Translation.translate(summary, source_language, target_language) do
@@ -814,6 +863,31 @@ defmodule Pleroma.Web.MastodonAPI.StatusController do
   end
 
   defp translate_spoiler_text(_summary, _source_language, _target_language), do: ""
+
+  defp translate_poll(data, source_language, target_language, status_id) do
+    options = data["oneOf"] || data["anyOf"]
+
+    if is_list(options) and options != [] do
+      %{
+        id: to_string(status_id),
+        options:
+          Enum.map(options, fn option ->
+            title = if is_map(option), do: option["name"], else: nil
+            %{title: translate_poll_option(title, source_language, target_language)}
+          end)
+      }
+    end
+  end
+
+  defp translate_poll_option(title, source_language, target_language)
+       when is_binary(title) and title != "" do
+    case Translation.translate(title, source_language, target_language) do
+      {:ok, %{content: content}} when is_binary(content) -> content
+      _ -> title
+    end
+  end
+
+  defp translate_poll_option(title, _source_language, _target_language), do: title || ""
 
   @doc "GET /api/v1/favourites"
   def favourites(%{assigns: %{user: %User{} = user}} = conn, params) do
@@ -832,6 +906,7 @@ defmodule Pleroma.Web.MastodonAPI.StatusController do
   def bookmarks(%{assigns: %{user: user}} = conn, params) do
     user = User.get_cached_by_id(user.id)
     folder_id = Map.get(params, :folder_id)
+    following = User.following(user)
 
     bookmarks =
       user.id
@@ -841,8 +916,20 @@ defmodule Pleroma.Web.MastodonAPI.StatusController do
     activities =
       bookmarks
       |> Enum.map(fn b -> Map.put(b.activity, :bookmark, Map.delete(b, :activity)) end)
+      |> Enum.filter(fn activity ->
+        # A bookmark records interest, not an enduring grant of access. Check
+        # the current object too: its old Create envelope can remain public.
+        with %Object{} = object <- Object.normalize(activity, fetch: false) do
+          Visibility.visible_for_user?(activity, user, following) and
+            Visibility.visible_for_user?(object, user, following)
+        else
+          _ -> false
+        end
+      end)
 
     conn
+    # Advance through the fetched bookmarks, including now-hidden entries,
+    # so a filtered page cannot trap clients on the same inaccessible rows.
     |> add_link_headers(bookmarks)
     |> render("index.json",
       activities: activities,
@@ -851,3 +938,5 @@ defmodule Pleroma.Web.MastodonAPI.StatusController do
     )
   end
 end
+
+# end of status_controller.ex

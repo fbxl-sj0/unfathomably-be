@@ -26,10 +26,17 @@ defmodule Pleroma.Workers.ActorOutboxBackfillWorker do
     ]
 
   alias Pleroma.Config
+  alias Pleroma.FollowingRelationship
   alias Pleroma.Object.Fetcher
   alias Pleroma.User
   alias Pleroma.Web.LocalOrigin
   alias Pleroma.Workers.RemoteFetcherWorker
+
+  # Inspect only a small wrapper chain. Inline data can exclude control events,
+  # but never authorizes ingestion or replaces the contained remote fetch.
+  @maximum_inline_wrapper_depth 8
+  @outbox_control_types ~w(Accept Reject TentativeAccept TentativeReject Follow Undo Like Dislike EmojiReact Delete Block Flag Read View Tombstone)
+  @outbox_wrapper_types ~w(Announce Create Update Add)
 
   @default_max_items 20
   @maximum_max_items 100
@@ -72,7 +79,7 @@ defmodule Pleroma.Workers.ActorOutboxBackfillWorker do
          %User{local: true} = follower <- User.get_cached_by_ap_id(follower_id),
          %User{local: false, outbox_address: ^outbox} = actor <-
            User.get_cached_by_ap_id(actor_id),
-         true <- User.following?(follower, actor),
+         true <- accepted_follow?(follower, actor),
          true <- safe_same_origin_url?(outbox, actor.ap_id),
          {:ok, root} <- Fetcher.fetch_and_contain_remote_collection_from_id(outbox),
          {:ok, page} <- first_page(root, outbox),
@@ -89,11 +96,20 @@ defmodule Pleroma.Workers.ActorOutboxBackfillWorker do
 
   def perform(%Job{}), do: {:cancel, :bad_request}
 
+  defp accepted_follow?(follower, actor) do
+    # A pending request is not authority to import followers-only history.
+    match?(
+      %FollowingRelationship{state: :follow_accept},
+      FollowingRelationship.get(follower, actor)
+    )
+  end
+
   @doc false
   def collection_item_ids(data, actor_id, limit)
       when is_map(data) and is_binary(actor_id) and is_integer(limit) and limit > 0 do
     (data["orderedItems"] || data["items"] || [])
     |> List.wrap()
+    |> Enum.filter(&post_history_item?(&1, @maximum_inline_wrapper_depth))
     |> Enum.map(&reference_id/1)
     |> Enum.filter(&safe_same_origin_url?(&1, actor_id))
     |> Enum.uniq()
@@ -124,18 +140,51 @@ defmodule Pleroma.Workers.ActorOutboxBackfillWorker do
   end
 
   defp enqueue_items(ids) do
+    interval = item_interval_seconds()
+
     ids
     |> Enum.with_index()
-    |> Enum.reduce_while(:ok, fn {id, index}, :ok ->
-      args = %{"op" => "fetch_remote", "id" => id, "source" => "follow_outbox"}
-      schedule_in = index * item_interval_seconds()
-
-      case args |> RemoteFetcherWorker.new(schedule_in: schedule_in) |> Oban.insert() do
-        {:ok, _job} -> {:cont, :ok}
-        {:error, reason} -> {:halt, {:error, {:enqueue_failed, reason}}}
-      end
+    |> Enum.map(fn {id, index} ->
+      args = %{"id" => id, "source" => "follow_outbox"}
+      {"fetch_remote", args, schedule_in: index * interval}
     end)
+    |> RemoteFetcherWorker.enqueue_many()
+    |> case do
+      {:ok, _jobs} -> :ok
+      {:error, reason} -> {:error, {:enqueue_failed, reason}}
+    end
   end
+
+  # Following an outbox imports recent posts, not historical moderation or
+  # interaction envelopes. In particular, Discourse advertises inline
+  # Announce -> Undo -> Like chains whose deleted targets cannot be fetched.
+  # Exclude these and explicit null wrapper objects before the item budget.
+  # Retain opaque references, absent compact fields, and unknown object types so
+  # specialized platforms still use normal fetch validation.
+  defp post_history_item?(%{"type" => type} = item, remaining) when remaining > 0 do
+    types = type |> List.wrap() |> Enum.map(&activity_type_name/1)
+
+    cond do
+      Enum.any?(types, &(&1 in @outbox_control_types)) ->
+        false
+
+      Enum.any?(types, &(&1 in @outbox_wrapper_types)) ->
+        case Map.fetch(item, "object") do
+          {:ok, nil} -> false
+          {:ok, object} -> post_history_item?(object, remaining - 1)
+          :error -> true
+        end
+
+      true ->
+        true
+    end
+  end
+
+  defp post_history_item?(_item, _remaining), do: true
+
+  defp activity_type_name("https://www.w3.org/ns/activitystreams#" <> type), do: type
+  defp activity_type_name("as:" <> type), do: type
+  defp activity_type_name(type), do: type
 
   defp reference_id(id) when is_binary(id), do: id
   defp reference_id(%{"id" => id}) when is_binary(id), do: id

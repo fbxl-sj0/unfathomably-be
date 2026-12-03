@@ -1,3 +1,9 @@
+# Project: Unfathomably ActivityPub processing
+# File: side_effects_test.exs
+# Purpose: Verify local effects of validated federation activities.
+# Responsibilities: Relationship, object, notification and stream regressions.
+# These isolated tests do not publish production activities.
+#
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -17,6 +23,7 @@ defmodule Pleroma.Web.ActivityPub.SideEffectsTest do
   alias Pleroma.Web.ActivityPub.ActivityPub
   alias Pleroma.Web.ActivityPub.Builder
   alias Pleroma.Web.ActivityPub.SideEffects
+  alias Pleroma.Web.ActivityPub.Utils
   alias Pleroma.Web.CommonAPI
 
   import Mock
@@ -113,6 +120,39 @@ defmodule Pleroma.Web.ActivityPub.SideEffectsTest do
       assert User.following?(blocked, user)
       assert User.blocks?(user, blocked)
     end
+  end
+
+  test "blocking still rejects pending requests when reverse unfollow is disabled" do
+    clear_config([:activitypub, :unfollow_blocked], false)
+    user = insert(:user)
+    blocked = insert(:user)
+    User.follow(user, blocked, :follow_pending)
+    User.follow(blocked, user, :follow_pending)
+    assert User.get_follow_state(user, blocked) == :follow_pending
+    assert User.get_follow_state(blocked, user) == :follow_pending
+
+    assert {:ok, _} = User.block(user, blocked)
+    assert User.get_follow_state(user, blocked) == nil
+    assert User.get_follow_state(blocked, user) == nil
+    assert User.blocks?(user, blocked)
+  end
+
+  test "blocking clears stored outgoing follows without overriding reverse-unfollow policy" do
+    clear_config([:activitypub, :unfollow_blocked], false)
+    blocker = insert(:user)
+    blocked = insert(:user, local: false)
+    CommonAPI.follow(blocker, blocked)
+    CommonAPI.follow(blocked, blocker)
+    CommonAPI.accept_follow_request(blocker, blocked)
+    assert User.get_follow_state(blocker, blocked) == :follow_accept
+    assert User.get_follow_state(blocked, blocker) == :follow_accept
+
+    assert {:ok, _block} = CommonAPI.block(blocker, blocked)
+    assert User.blocks?(blocker, blocked)
+    refute User.following?(blocker, blocked)
+    refute User.get_follow_state(blocker, blocked)
+    assert User.following?(blocked, blocker)
+    assert %{data: %{"state" => "reject"}} = Utils.fetch_latest_follow(blocker, blocked)
   end
 
   describe "update users" do
@@ -985,3 +1025,5 @@ defmodule Pleroma.Web.ActivityPub.SideEffectsTest do
     end
   end
 end
+
+# end of side_effects_test.exs

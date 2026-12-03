@@ -229,6 +229,13 @@ defmodule Pleroma.Web.ActivityPub.UtilsTest do
 
       assert context["litepub"] == "http://litepub.social/ns#"
       assert context["sc"] == "http://schema.org#"
+      assert context["PhotoAlbum"] == "sm:PhotoAlbum"
+      assert context["BoardTopic"] == "sm:BoardTopic"
+      assert context["TopicCreationRequest"] == "sm:TopicCreationRequest"
+      assert context["viewPrivacy"] == "sm:viewPrivacy"
+      assert context["commentPrivacy"] == "sm:commentPrivacy"
+      assert context["allowedTo"] == "sm:allowedTo"
+      assert context["except"] == "sm:except"
 
       refute "http://localhost:4001/schemas/litepub-0.1.jsonld" in Utils.make_json_ld_header()[
                "@context"

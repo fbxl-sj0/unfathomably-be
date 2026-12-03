@@ -35,6 +35,21 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AudioImageVideoAttachmentTest
     assert [%{mediaType: "video/mp4"}] = video.attachment
   end
 
+  test "accepts an in-progress PeerTube attachment without a media type" do
+    assert {:ok, video} =
+             valid_video(%{
+               "attachment" => [
+                 %{
+                   "type" => "Link",
+                   "href" => "https://video.example/videos/processing.mp4"
+                 }
+               ]
+             })
+             |> AudioImageVideoValidator.cast_and_apply()
+
+    assert [%{mediaType: "application/octet-stream"}] = video.attachment
+  end
+
   test "rejects a media object with no safe media representation without crashing" do
     assert {:error, _changeset} =
              valid_video(%{

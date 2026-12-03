@@ -48,13 +48,16 @@
 	initial_connection_window_size => 65535..16#7fffffff,
 	initial_stream_window_size => 0..16#7fffffff,
 	max_connection_window_size => 0..16#7fffffff,
-	max_concurrent_streams => non_neg_integer() | infinity,
-	max_decode_table_size => non_neg_integer(),
-	max_encode_table_size => non_neg_integer(),
+	max_concurrent_streams => 0..16#ffffffff | infinity,
+	max_decode_table_size => 0..16#ffffffff,
+	max_encode_table_size => 0..16#ffffffff,
 	max_fragmented_header_block_size => 16384..16#7fffffff,
 	max_frame_size_received => 16384..16777215,
 	max_frame_size_sent => 16384..16777215 | infinity,
+	max_header_list_size => 0..16#ffffffff | infinity,
 	max_headers => non_neg_integer(),
+	max_local_lingering_streams => pos_integer(),
+	max_remote_lingering_streams => pos_integer(),
 	max_stream_window_size => 0..16#7fffffff,
 	message_tag => any(),
 	preface_timeout => timeout(),
@@ -107,6 +110,11 @@
 
 -type stream() :: #stream{}.
 
+-type linger_gens() :: {
+	#{cow_http2:streamid() => true},
+	#{cow_http2:streamid() => true}
+}.
+
 -type continued_frame() ::
 	{headers, cow_http2:streamid(), cow_http:fin(), cow_http2:head_fin(), binary()} |
 	{push_promise, cow_http2:streamid(), cow_http2:head_fin(), cow_http2:streamid(), binary()}.
@@ -120,7 +128,8 @@
 
 	%% Connection-wide frame processing state.
 	state = settings :: settings | normal
-		| {continuation, request | response | trailers | push_promise, continued_frame()},
+		| {continuation, request | response | trailers | push_promise | linger,
+			continued_frame()},
 
 	%% Timer for the connection preface.
 	preface_timer = undefined :: undefined | reference(),
@@ -162,13 +171,13 @@
 
 	%% HTTP/2 streams that have recently been reset locally.
 	%% We are expected to keep receiving additional frames after
-	%% sending an RST_STREAM.
-	local_lingering_streams = [] :: [cow_http2:streamid()],
+	%% sending an RST_STREAM. {Current, Previous}.
+	local_lingering_streams = {#{}, #{}} :: linger_gens(),
 
 	%% HTTP/2 streams that have recently been reset remotely.
 	%% We keep a few of these around in order to reject subsequent
-	%% frames on these streams.
-	remote_lingering_streams = [] :: [cow_http2:streamid()],
+	%% frames on these streams. {Current, Previous}.
+	remote_lingering_streams = {#{}, #{}} :: linger_gens(),
 
 	%% HPACK decoding and encoding state.
 	decode_state = cow_hpack:init() :: cow_hpack:state(),
@@ -190,27 +199,39 @@
 -spec init(client | server, opts()) -> {ok, iodata(), http2_machine()}.
 init(client, Opts) ->
 	NextSettings = settings_init(Opts),
-	client_preface(#http2_machine{
+	client_preface(init_encode_max_size(#http2_machine{
 		mode=client,
 		opts=Opts,
 		preface_timer=start_timer(preface_timeout, Opts),
 		settings_timer=start_timer(settings_timeout, Opts),
 		next_settings=NextSettings,
 		local_streamid=1
-	});
+	}));
 init(server, Opts) ->
 	NextSettings = settings_init(Opts),
-	common_preface(#http2_machine{
+	common_preface(init_encode_max_size(#http2_machine{
 		mode=server,
 		opts=Opts,
 		preface_timer=start_timer(preface_timeout, Opts),
 		settings_timer=start_timer(settings_timeout, Opts),
 		next_settings=NextSettings,
 		local_streamid=2
-	}).
+	})).
 
-%% @todo In Cowlib 3.0 we should always include MessageTag in the message.
-%% It can be set to 'undefined' if the option is missing.
+%% A max_encode_table_size below the protocol default of 4096 applies
+%% now. The current HPACK size stays 4096 so the first header block
+%% announces the reduction. A larger value waits for the peer.
+init_encode_max_size(State=#http2_machine{opts=Opts, encode_state=EncodeState}) ->
+	case maps:get(max_encode_table_size, Opts, 4096) of
+		Max when Max < 4096 ->
+			State#http2_machine{encode_state=
+				cow_hpack:set_max_size(Max, EncodeState)};
+		_ ->
+			State
+	end.
+
+%% @todo Cowlib 3.0: always include MessageTag in the timer message
+%% (use 'undefined' if the option is missing).
 start_timer(Name, Opts=#{message_tag := MessageTag}) ->
 	case maps:get(Name, Opts, 5000) of
 		infinity -> undefined;
@@ -255,8 +276,11 @@ settings_init(Opts) ->
 		initial_window_size, 65535),
 	S3 = setting_from_opt(S2, Opts, max_frame_size_received,
 		max_frame_size, 16384),
-	%% @todo max_header_list_size
-	setting_from_opt(S3, Opts, enable_connect_protocol,
+	%% We use a default of 32768 even though the protocol
+	%% default is infinity.
+	S4 = setting_from_opt(S3, Opts, max_header_list_size,
+		max_header_list_size, infinity, 32768),
+	setting_from_opt(S4, Opts, enable_connect_protocol,
 		enable_connect_protocol, false).
 
 setting_from_opt(Settings, Opts, OptName, SettingName, Default) ->
@@ -349,6 +373,7 @@ init_upgrade_stream(Method, State=#http2_machine{mode=server, remote_streamid=0,
 	| {ok, {goaway, cow_http2:streamid(), cow_http2:error(), binary()}, State}
 	| {send, [{cow_http2:streamid(), cow_http:fin(),
 		[{data, iodata()} | #sendfile{} | {trailers, cow_http:headers()}]}], State}
+	| {window_changed, pos_integer(), State}
 	| {error, {stream_error, cow_http2:streamid(), cow_http2:error(), atom()}, State}
 	| {error, {connection_error, cow_http2:error(), atom()}, State}
 	when State::http2_machine().
@@ -358,7 +383,7 @@ init_upgrade_stream(Method, State=#http2_machine{mode=server, remote_streamid=0,
 -define(LOG_FRAME(Frame, State),
 	begin
 		Frame2 = case Frame of
-			{data,_,_,_} -> setelement(4, Frame, {'BINARY-DATA', byte_size(element(4, Frame))});
+			{data,_,_,_,_} -> setelement(4, Frame, {'BINARY-DATA', byte_size(element(4, Frame))});
 			{continuation,_,_,_} -> setelement(4, Frame, {'BINARY-DATA', byte_size(element(4, Frame))});
 			_ -> Frame
 		end,
@@ -411,37 +436,47 @@ maybe_discard_result(FrameResult={ok, Result, State=#http2_machine{mode=Mode,
 		when element(1, Result) =/= goaway ->
 	case element(2, Result) of
 		StreamID when StreamID > MaxID, not ?IS_LOCAL(Mode, StreamID) ->
-			{ok, State};
+			%% DATA already reduced the connection window.
+			case Result of
+				{data, _, _, _, Flow} when Flow > 0 ->
+					{window_changed, Flow, State};
+				_ ->
+					{ok, State}
+			end;
 		_StreamID ->
-			FrameResult
+			case Result of
+				{data, StreamID, IsFin, Data, _} ->
+					{ok, {data, StreamID, IsFin, Data}, State};
+				_ ->
+					FrameResult
+			end
 	end;
 maybe_discard_result(FrameResult) ->
 	FrameResult.
 
 %% DATA frame.
 
-data_frame({data, StreamID, _, _}, State=#http2_machine{mode=Mode,
+data_frame({data, StreamID, _, _, _}, State=#http2_machine{mode=Mode,
 		local_streamid=LocalStreamID, remote_streamid=RemoteStreamID})
 		when (?IS_LOCAL(Mode, StreamID) andalso (StreamID >= LocalStreamID))
 		orelse ((not ?IS_LOCAL(Mode, StreamID)) andalso (StreamID > RemoteStreamID)) ->
 	{error, {connection_error, protocol_error,
 		'DATA frame received on a stream in idle state. (RFC7540 5.1)'},
 		State};
-data_frame({data, _, _, Data}, State=#http2_machine{remote_window=ConnWindow})
-		when byte_size(Data) > ConnWindow ->
+data_frame({data, _, _, _, Flow}, State=#http2_machine{remote_window=ConnWindow})
+		when Flow > ConnWindow ->
 	{error, {connection_error, flow_control_error,
 		'DATA frame overflowed the connection flow control window. (RFC7540 6.9, RFC7540 6.9.1)'},
 		State};
-data_frame(Frame={data, StreamID, _, Data}, State0=#http2_machine{
+data_frame(Frame={data, StreamID, _, _, Flow}, State0=#http2_machine{
 		remote_window=ConnWindow, local_lingering_streams=Lingering}) ->
-	DataLen = byte_size(Data),
-	State = State0#http2_machine{remote_window=ConnWindow - DataLen},
+	State = State0#http2_machine{remote_window=ConnWindow - Flow},
 	case stream_get(StreamID, State) of
-		#stream{remote_window=StreamWindow} when StreamWindow < DataLen ->
+		#stream{remote_window=StreamWindow} when StreamWindow < Flow ->
 			stream_reset(StreamID, State, flow_control_error,
 				'DATA frame overflowed the stream flow control window. (RFC7540 6.9, RFC7540 6.9.1)');
 		Stream = #stream{remote=nofin} ->
-			data_frame(Frame, State, Stream, DataLen);
+			data_frame(Frame, State, Stream);
 		#stream{remote=idle} ->
 			stream_reset(StreamID, State, protocol_error,
 				'DATA frame received before a HEADERS frame. (RFC7540 8.1, RFC7540 8.1.2.6)');
@@ -452,7 +487,12 @@ data_frame(Frame={data, StreamID, _, Data}, State0=#http2_machine{
 			%% After we send an RST_STREAM frame and terminate a stream,
 			%% the remote endpoint might still be sending us some more
 			%% frames until it can process this RST_STREAM.
-			case lists:member(StreamID, Lingering) of
+			case linger_member(StreamID, Lingering) of
+				%% The window was reduced above. The caller applies
+				%% its normal window heuristics.
+				true when Flow > 0 ->
+					{window_changed, Flow, State};
+				%% Empty DATA did not change the window.
 				true ->
 					{ok, State};
 				false ->
@@ -462,11 +502,12 @@ data_frame(Frame={data, StreamID, _, Data}, State0=#http2_machine{
 			end
 	end.
 
-data_frame(Frame={data, _, IsFin, _}, State0, Stream0=#stream{id=StreamID,
-		remote_window=StreamWindow, remote_read_size=StreamRead}, DataLen) ->
+%% Padding is part of the flow-control length. (RFC9113 6.9.1)
+data_frame(Frame={data, _, IsFin, Data, Flow}, State0, Stream0=#stream{id=StreamID,
+		remote_window=StreamWindow, remote_read_size=StreamRead}) ->
 	Stream = Stream0#stream{remote=IsFin,
-		remote_window=StreamWindow - DataLen,
-		remote_read_size=StreamRead + DataLen},
+		remote_window=StreamWindow - Flow,
+		remote_read_size=StreamRead + byte_size(Data)},
 	State = stream_store(Stream, State0),
 	case is_body_size_valid(Stream) of
 		true ->
@@ -555,9 +596,11 @@ server_headers_frame(Frame=#headers{id=StreamID, fin=IsFin, head=IsHeadFin}, Sta
 			{error, {connection_error, protocol_error,
 				'Trailing HEADERS frame received without the END_STREAM flag set. (RFC7540 8.1, RFC7540 8.1.2.6)'},
 				State};
+		undefined ->
+			linger_headers(Frame, State);
 		_ ->
 			{error, {connection_error, stream_closed,
-				'HEADERS frame received on a stream in closed or half-closed state. (RFC7540 5.1)'},
+				'HEADERS frame received on a half-closed (remote) stream. (RFC7540 5.1)'},
 				State}
 	end.
 
@@ -586,9 +629,11 @@ client_headers_frame(Frame=#headers{id=StreamID, fin=IsFin, head=IsHeadFin},
 			{error, {connection_error, protocol_error,
 				'Trailing HEADERS frame received without the END_STREAM flag set. (RFC7540 8.1, RFC7540 8.1.2.6)'},
 				State};
+		undefined ->
+			linger_headers(Frame, State);
 		_ ->
 			{error, {connection_error, stream_closed,
-				'HEADERS frame received on a stream in closed or half-closed state. (RFC7540 5.1)'},
+				'HEADERS frame received on a half-closed (remote) stream. (RFC7540 5.1)'},
 				State}
 	end;
 %% Reject HEADERS frames received on idle streams.
@@ -597,16 +642,48 @@ client_headers_frame(_, State) ->
 		'HEADERS frame received on an idle stream. (RFC7540 5.1.1)'},
 		State}.
 
+linger_headers(Frame, State=#http2_machine{local_lingering_streams=Lingering}) ->
+	case linger_member(Frame#headers.id, Lingering) of
+		true -> linger_headers1(Frame, State);
+		false ->
+			{error, {connection_error, stream_closed,
+				'HEADERS frame received on a stream in closed state. (RFC7540 5.1)'},
+				State}
+	end.
+
+%% A stream that was reset. The header block must still be decoded
+%% so the HPACK table stays aligned with the peer, and the fields
+%% themselves are dropped. (RFC7540 5.1, RFC7540 6.2)
+linger_headers1(#headers{head=head_nofin}=Frame, State) ->
+	{ok, State#http2_machine{state={continuation, linger, Frame}}};
+linger_headers1(Frame=#headers{head=head_fin}, State) ->
+	headers_decode(Frame, State, linger, undefined).
+
 headers_decode(Frame=#headers{head=head_fin, data=HeaderData},
 		State=#http2_machine{opts=Opts, decode_state=DecodeState0},
 		Type, Stream) ->
 	try cow_hpack:decode(HeaderData, DecodeState0, Opts) of
-		{Headers, DecodeState} when Type =:= request ->
-			headers_enforce_concurrency_limit(Frame,
-				State#http2_machine{decode_state=DecodeState}, Type, Stream, Headers);
+		{_, DecodeState} when Type =:= linger ->
+			{ok, State#http2_machine{decode_state=DecodeState}};
 		{Headers, DecodeState} ->
-			headers_process(Frame,
-				State#http2_machine{decode_state=DecodeState}, Type, Stream, Headers)
+			State1 = State#http2_machine{decode_state=DecodeState},
+			%% The whole block is decoded so the HPACK table
+			%% stays aligned with the peer. The limit applies
+			%% to the finished list because a failure during
+			%% decode is a connection error. (RFC9113 4.3)
+			%% This is safe because large binaries are
+			%% referenced rather than copied at this point.
+			case header_list_within_limit(Headers, State1) of
+				true when Type =:= request ->
+					headers_enforce_concurrency_limit(Frame, State1,
+						Type, Stream, Headers);
+				true ->
+					headers_process(Frame, State1, Type, Stream, Headers);
+				false ->
+					{error, {stream_error, Frame#headers.id, enhance_your_calm,
+						'The header list size is larger than the configured limit. (RFC9113 6.5.2)'},
+						header_list_reject(Type, Frame, State1)}
+			end
 	catch
 		error:max_headers ->
 			{error, {connection_error, enhance_your_calm,
@@ -637,10 +714,285 @@ headers_enforce_concurrency_limit(Frame=#headers{id=StreamID},
 		true ->
 			headers_process(Frame, State, Type, Stream, Headers);
 		false ->
-			{error, {stream_error, StreamID, refused_stream,
-				'Maximum number of concurrent streams has been reached. (RFC7540 5.1.2)'},
-				State}
+			stream_reset(StreamID,
+				State#http2_machine{remote_streamid=StreamID},
+				refused_stream,
+				'Maximum number of concurrent streams has been reached. (RFC7540 5.1.2)')
 	end.
+
+header_list_within_limit(Headers, #http2_machine{
+		local_settings=Local, next_settings=Next}) ->
+	case header_list_size_limit(Next, Local) of
+		infinity ->
+			true;
+		Limit ->
+			header_list_size(Headers, Limit, 0)
+	end.
+
+header_list_size_limit(#{max_header_list_size := Limit}, _) ->
+	Limit;
+header_list_size_limit(_, #{max_header_list_size := Limit}) ->
+	Limit;
+header_list_size_limit(_, _) ->
+	infinity.
+
+header_list_size([], _, _) ->
+	true;
+header_list_size([{Name, Value}|Tail], Limit, Size) ->
+	Size1 = Size + byte_size(Name) + byte_size(Value) + 32,
+	case Size1 > Limit of
+		true ->
+			false;
+		false ->
+			header_list_size(Tail, Limit, Size1)
+	end.
+
+%% The promised response may already be in flight. Close the id
+%% so those frames are ignored. (RFC7540 5.1, RFC7540 6.6)
+header_list_reject(push_promise, #headers{id=PromisedStreamID}, State) ->
+	stream_linger(PromisedStreamID,
+		State#http2_machine{remote_streamid=PromisedStreamID});
+%% The stream is already open. Drop it so later frames are ignored
+%% and it does not keep a concurrency slot.
+header_list_reject(Type, #headers{id=StreamID},
+		State=#http2_machine{streams=Streams0})
+		when Type =:= response; Type =:= trailers ->
+	Streams = maps:remove(StreamID, Streams0),
+	stream_linger(StreamID, retarget_continuation(
+		State#http2_machine{streams=Streams}, StreamID));
+%% The request never became a stream.
+header_list_reject(request, #headers{id=StreamID}, State) ->
+	stream_linger(StreamID,
+		State#http2_machine{remote_streamid=StreamID}).
+
+-ifdef(TEST).
+
+header_list_size_indexed_test() ->
+	%% Eight copies are within 32768. Nine are not. Counting the
+	%% shared value once would accept nine.
+	ValueA = binary:copy(<<$a>>, 4000),
+	ValueB = binary:copy(<<$b>>, 4000),
+	Headers = [
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":path">>, <<"/">>}
+	],
+	{Block8, Enc1} = cow_hpack:encode(
+		Headers ++ lists:duplicate(8, {<<"user-agent">>, ValueA}),
+		cow_hpack:init(), #{huffman => false}),
+	{Block9, Enc2} = cow_hpack:encode(
+		Headers ++ lists:duplicate(9, {<<"user-agent">>, ValueB}),
+		Enc1, #{huffman => false}),
+	{ok, _, S00} = init(server, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S0} = frame({settings, #{}}, S00),
+	Decode0 = S0#http2_machine.decode_state,
+	{ok, {headers, 1, fin, _, _, _}, S1}
+		= frame({headers, 1, fin, head_fin, iolist_to_binary(Block8)}, S0),
+	true = S1#http2_machine.decode_state =/= Decode0,
+	{error, {stream_error, 3, enhance_your_calm, _}, S2}
+		= frame({headers, 3, fin, head_fin, iolist_to_binary(Block9)}, S1),
+	%% The rejected block was decoded: the dynamic table now has
+	%% the "b" value, not the "a" value from the previous request.
+	{Follow, _} = cow_hpack:encode(
+		Headers ++ [{<<"user-agent">>, ValueB}],
+		Enc2, #{huffman => false}),
+	{ok, {headers, 5, fin, [{<<"user-agent">>, Referenced}], _, _}, _}
+		= frame({headers, 5, fin, head_fin, iolist_to_binary(Follow)}, S2),
+	4000 = byte_size(Referenced),
+	$b = binary:first(Referenced),
+	ok.
+
+header_list_size_before_and_after_ack_test() ->
+	Value = binary:copy(<<$a>>, 4000),
+	Headers = [
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":path">>, <<"/">>}
+	],
+	{Block0, _} = cow_hpack:encode(
+		Headers ++ lists:duplicate(9, {<<"user-agent">>, Value}),
+		cow_hpack:init(), #{huffman => false}),
+	Block = iolist_to_binary(Block0),
+	{ok, _, S00} = init(server, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S0} = frame({settings, #{}}, S00),
+	{error, {stream_error, 1, enhance_your_calm, _}, _}
+		= frame({headers, 1, fin, head_fin, Block}, S0),
+	{ok, S1} = frame(settings_ack, S0),
+	{error, {stream_error, 1, enhance_your_calm, _}, _}
+		= frame({headers, 1, fin, head_fin, Block}, S1),
+	ok.
+
+header_list_size_zero_test() ->
+	{Block0, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":path">>, <<"/">>}
+	]),
+	Block = iolist_to_binary(Block0),
+	{ok, _, S00} = init(server, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity,
+		max_header_list_size => 0
+	}),
+	{ok, S0} = frame({settings, #{}}, S00),
+	{error, {stream_error, 1, enhance_your_calm, _}, _}
+		= frame({headers, 1, fin, head_fin, Block}, S0),
+	ok.
+
+header_list_size_response_test() ->
+	%% :status 200 is 42 octets. user-agent adds 42 + ValueSize.
+	At = 32768 - (42 + 42),
+	32768 = 42 + 42 + At,
+	{AtBlock, _} = cow_hpack:encode([
+		{<<":status">>, <<"200">>},
+		{<<"user-agent">>, binary:copy(<<$a>>, At)}
+	], cow_hpack:init(), #{huffman => false}),
+	{OverBlock, _} = cow_hpack:encode([
+		{<<":status">>, <<"200">>},
+		{<<"user-agent">>, binary:copy(<<$a>>, At + 1)}
+	], cow_hpack:init(), #{huffman => false}),
+	{Small, _} = cow_hpack:encode([{<<":status">>, <<"200">>}]),
+	{ok, _, C00} = init(client, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, C0} = frame({settings, #{}}, C00),
+	{ok, 1, C1} = init_stream(<<"GET">>, C0),
+	{ok, {headers, 1, fin, _, _, _}, _}
+		= frame({headers, 1, fin, head_fin, iolist_to_binary(AtBlock)}, C1),
+	{ok, _, C20} = init(client, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, C2} = frame({settings, #{}}, C20),
+	{ok, C2a} = frame({settings, #{max_concurrent_streams => 1}}, C2),
+	{ok, 1, C3} = init_stream(<<"GET">>, C2a),
+	true = is_remote_concurrency_limit_reached(C3),
+	{error, {stream_error, 1, enhance_your_calm, _}, C4}
+		= frame({headers, 1, fin, head_fin, iolist_to_binary(OverBlock)}, C3),
+	%% The stream is gone. Later frames on that id are ignored.
+	false = is_remote_concurrency_limit_reached(C4),
+	{window_changed, 1, C4a} = frame({data, 1, fin, <<"x">>, 1}, C4),
+	{ok, C4b} = frame({headers, 1, fin, head_fin, iolist_to_binary(Small)}, C4a),
+	{ok, 3, C5} = init_stream(<<"GET">>, C4b),
+	{ok, {headers, 3, fin, _, _, _}, _}
+		= frame({headers, 3, fin, head_fin, iolist_to_binary(Small)}, C5),
+	ok.
+
+header_list_size_push_promise_test() ->
+	Value = binary:copy(<<$a>>, 4000),
+	Headers = [
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":path">>, <<"/">>}
+	],
+	{Over0, _} = cow_hpack:encode(
+		Headers ++ lists:duplicate(9, {<<"user-agent">>, Value}),
+		cow_hpack:init(), #{huffman => false}),
+	Over = iolist_to_binary(Over0),
+	{Min0, _} = cow_hpack:encode(Headers),
+	Min = iolist_to_binary(Min0),
+	{ok, _, C00} = init(client, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, C0} = frame({settings, #{}}, C00),
+	{ok, 1, C1} = init_stream(<<"GET">>, C0),
+	{error, {stream_error, 2, enhance_your_calm, _}, C2}
+		= frame({push_promise, 1, head_fin, 2, Over}, C1),
+	2 = get_last_streamid(C2),
+	{Small0, _} = cow_hpack:encode([{<<":status">>, <<"200">>}]),
+	Small = iolist_to_binary(Small0),
+	%% The promised response may already be in flight.
+	{ok, C3} = frame({headers, 2, fin, head_fin, Small}, C2),
+	{window_changed, 2, C4} = frame({data, 2, fin, <<"hi">>, 2}, C3),
+	{ok, {push_promise, 1, 4, _, _}, C5}
+		= frame({push_promise, 1, head_fin, 4, Min}, C4),
+	{ok, {headers, 1, fin, _, _, _}, _}
+		= frame({headers, 1, fin, head_fin, Small}, C5),
+	ok.
+
+header_list_size_continuation_test() ->
+	Value = binary:copy(<<$a>>, 4000),
+	Headers = [
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":path">>, <<"/">>}
+	],
+	{Block0, _} = cow_hpack:encode(
+		Headers ++ lists:duplicate(9, {<<"user-agent">>, Value}),
+		cow_hpack:init(), #{huffman => false}),
+	<<First:1/binary, Rest/binary>> = iolist_to_binary(Block0),
+	{Min0, _} = cow_hpack:encode(Headers),
+	Min = iolist_to_binary(Min0),
+	{ok, _, S00} = init(server, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S0} = frame({settings, #{}}, S00),
+	{ok, S1} = frame({headers, 1, fin, head_nofin, First}, S0),
+	{error, {stream_error, 1, enhance_your_calm, _}, S2}
+		= frame({continuation, 1, head_fin, Rest}, S1),
+	{ok, {headers, 3, fin, _, _, _}, _}
+		= frame({headers, 3, fin, head_fin, Min}, S2),
+	ok.
+
+header_list_size_linger_test() ->
+	Value = binary:copy(<<$a>>, 4000),
+	Headers = [
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":path">>, <<"/">>}
+	],
+	{Block0, _} = cow_hpack:encode(
+		Headers ++ lists:duplicate(9, {<<"user-agent">>, Value}),
+		cow_hpack:init(), #{huffman => false}),
+	Block = iolist_to_binary(Block0),
+	{ok, _, S00} = init(server, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S0} = frame({settings, #{}}, S00),
+	S1 = stream_linger(1, S0#http2_machine{remote_streamid=1}),
+	Decode = S1#http2_machine.decode_state,
+	{ok, S2} = frame({headers, 1, fin, head_fin, Block}, S1),
+	true = S2#http2_machine.decode_state =/= Decode,
+	ok.
+
+%% Nine copies exceed the default limit. The id is closed
+%% even though the request never became a stream.
+header_list_size_request_lingers_test() ->
+	Value = binary:copy(<<$a>>, 4000),
+	Headers = [
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":path">>, <<"/">>}
+	],
+	{Block0, _} = cow_hpack:encode(
+		Headers ++ lists:duplicate(9, {<<"user-agent">>, Value}),
+		cow_hpack:init(), #{huffman => false}),
+	Block = iolist_to_binary(Block0),
+	{ok, _, S00} = init(server, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S0} = frame({settings, #{}}, S00),
+	{error, {stream_error, 1, enhance_your_calm, _}, S1}
+		= frame({headers, 1, fin, head_fin, Block}, S0),
+	1 = S1#http2_machine.remote_streamid,
+	false = is_map_key(1, S1#http2_machine.streams),
+	true = is_lingering_stream(1, S1),
+	{window_changed, 2, S2} = frame({data, 1, nofin, <<"hi">>, 2}, S1),
+	65533 = S2#http2_machine.remote_window,
+	ok.
+
+-endif.
 
 headers_process(Frame=#headers{id=StreamID, fin=IsFin},
 		State=#http2_machine{local_settings=LocalSettings},
@@ -663,7 +1015,9 @@ headers_process(Frame=#headers{id=StreamID, fin=IsFin},
 	end.
 
 headers_malformed(#headers{id=StreamID}, State, HumanReadable) ->
-	{error, {stream_error, StreamID, protocol_error, HumanReadable}, State}.
+	stream_reset(StreamID,
+		State#http2_machine{remote_streamid=StreamID},
+		protocol_error, HumanReadable).
 
 format_error(connect_invalid_pseudo_header) ->
 	'CONNECT requests only use the :method and :authority pseudo-headers. (RFC7540 8.3)';
@@ -722,6 +1076,285 @@ format_error(invalid_header_value) ->
 format_error(Reason) ->
 	cow_http:format_semantic_error(Reason).
 
+-ifdef(TEST).
+
+refused_request_lingers_test() ->
+	{Req0, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":path">>, <<"/">>}
+	]),
+	Req = iolist_to_binary(Req0),
+	{ok, _, S00} = init(server, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity,
+		max_concurrent_streams => 1
+	}),
+	{ok, S0} = frame({settings, #{}}, S00),
+	%% Stream 1 stays open, so stream 5 is refused.
+	%% Stream 3 was skipped.
+	{ok, {headers, 1, nofin, _, _, _}, S1}
+		= frame({headers, 1, nofin, head_fin, Req}, S0),
+	{error, {stream_error, 5, refused_stream, _}, S2}
+		= frame({headers, 5, nofin, head_fin, Req}, S1),
+	5 = S2#http2_machine.remote_streamid,
+	true = is_map_key(1, S2#http2_machine.streams),
+	false = is_map_key(5, S2#http2_machine.streams),
+	true = is_lingering_stream(5, S2),
+	%% Empty DATA does not ask for a window update.
+	{ok, S2a} = frame({data, 5, nofin, <<>>, 0}, S2),
+	65535 = S2a#http2_machine.remote_window,
+	%% Payload is counted and reported. The window stays reduced.
+	{window_changed, 2, S2b} = frame({data, 5, nofin, <<"hi">>, 2}, S2a),
+	{window_changed, 2, S2c} = frame({data, 5, nofin, <<"hi">>, 2}, S2b),
+	65531 = S2c#http2_machine.remote_window,
+	%% A later header block on that id is decoded and dropped.
+	{Later0, _} = cow_hpack:encode([{<<"user-agent">>, <<"later">>}]),
+	Decode = S2c#http2_machine.decode_state,
+	{ok, S4} = frame({headers, 5, fin, head_fin,
+		iolist_to_binary(Later0)}, S2c),
+	true = S4#http2_machine.decode_state =/= Decode,
+	%% WINDOW_UPDATE is ignored.
+	{ok, S4} = frame({window_update, 5, 1}, S4),
+	%% A skipped id is not lingered.
+	{error, {connection_error, stream_closed, _}, _}
+		= frame({data, 3, nofin, <<"hi">>, 2}, S4),
+	ok.
+
+malformed_request_lingers_test() ->
+	{Block0, _} = cow_hpack:encode([{<<":method">>, <<"GET">>}]),
+	Block = iolist_to_binary(Block0),
+	{ok, _, S00} = init(server, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S0} = frame({settings, #{}}, S00),
+	{error, {stream_error, 1, protocol_error, _}, S1}
+		= frame({headers, 1, fin, head_fin, Block}, S0),
+	1 = S1#http2_machine.remote_streamid,
+	false = is_map_key(1, S1#http2_machine.streams),
+	true = is_lingering_stream(1, S1),
+	{window_changed, 2, S2} = frame({data, 1, nofin, <<"hi">>, 2}, S1),
+	65533 = S2#http2_machine.remote_window,
+	ok.
+
+rejected_request_continuation_lingers_test() ->
+	{Block0, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<"user-agent">>, <<"x">>}
+	]),
+	<<First:1/binary, Rest/binary>> = iolist_to_binary(Block0),
+	{ok, _, S00} = init(server, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S0} = frame({settings, #{}}, S00),
+	%% The id stays idle while the header block is open.
+	{ok, S1} = frame({headers, 1, fin, head_nofin, First}, S0),
+	0 = S1#http2_machine.remote_streamid,
+	{error, {stream_error, 1, protocol_error, _}, S2}
+		= frame({continuation, 1, head_fin, Rest}, S1),
+	1 = S2#http2_machine.remote_streamid,
+	false = is_map_key(1, S2#http2_machine.streams),
+	true = is_lingering_stream(1, S2),
+	{window_changed, 2, S3} = frame({data, 1, nofin, <<"hi">>, 2}, S2),
+	65533 = S3#http2_machine.remote_window,
+	ok.
+
+%% Resetting a stored stream reports later DATA. Empty DATA does
+%% not. A missing id does not clear a linger that is already there.
+reset_stream_window_test() ->
+	{Req0, _} = cow_hpack:encode([
+		{<<":method">>, <<"POST">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":path">>, <<"/">>}
+	]),
+	Req = iolist_to_binary(Req0),
+	{ok, _, S00} = init(server, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S0} = frame({settings, #{}}, S00),
+	{ok, {headers, 1, nofin, _, _, _}, S1}
+		= frame({headers, 1, nofin, head_fin, Req}, S0),
+	true = is_map_key(1, S1#http2_machine.streams),
+	{ok, S2} = reset_stream(1, S1),
+	false = is_map_key(1, S2#http2_machine.streams),
+	true = is_lingering_stream(1, S2),
+	{ok, S2a} = frame({data, 1, nofin, <<>>, 0}, S2),
+	65535 = S2a#http2_machine.remote_window,
+	{window_changed, 2, S2b} = frame({data, 1, nofin, <<"hi">>, 2}, S2a),
+	65533 = S2b#http2_machine.remote_window,
+	{error, not_found} = reset_stream(1, S2b),
+	{window_changed, 2, _} = frame({data, 1, nofin, <<"hi">>, 2}, S2b),
+	ok.
+
+%% The whole connection window can be consumed after a reset.
+%% One byte more is a connection error.
+reset_stream_window_bounds_test() ->
+	{Req0, _} = cow_hpack:encode([
+		{<<":method">>, <<"POST">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":path">>, <<"/">>}
+	]),
+	Req = iolist_to_binary(Req0),
+	{ok, _, S00} = init(server, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S0} = frame({settings, #{}}, S00),
+	{ok, {headers, 1, nofin, _, _, _}, S1}
+		= frame({headers, 1, nofin, head_fin, Req}, S0),
+	{ok, S2} = reset_stream(1, S1),
+	Full = binary:copy(<<$a>>, 65535),
+	{window_changed, 65535, S3} = frame({data, 1, nofin, Full, byte_size(Full)}, S2),
+	0 = S3#http2_machine.remote_window,
+	Over = binary:copy(<<$a>>, 65536),
+	{error, {connection_error, flow_control_error, _}, S4}
+		= frame({data, 1, nofin, Over, byte_size(Over)}, S2),
+	65535 = S4#http2_machine.remote_window,
+	ok.
+
+%% DATA for a stream above the GOAWAY id is discarded after the
+%% connection window was reduced. Empty DATA did not change it.
+goaway_discarded_data_window_test() ->
+	{Req0, _} = cow_hpack:encode([
+		{<<":method">>, <<"POST">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":path">>, <<"/">>}
+	]),
+	Req = iolist_to_binary(Req0),
+	{ok, _, S00} = init(server, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S0} = frame({settings, #{}}, S00),
+	{ok, {headers, 1, fin, _, _, _}, S1}
+		= frame({headers, 1, fin, head_fin, Req}, S0),
+	{1, S2} = set_last_streamid(S1),
+	{ok, S3} = frame({headers, 3, nofin, head_fin, Req}, S2),
+	3 = S3#http2_machine.remote_streamid,
+	true = is_map_key(3, S3#http2_machine.streams),
+	{ok, S3a} = frame({data, 3, nofin, <<>>, 0}, S3),
+	65535 = S3a#http2_machine.remote_window,
+	{window_changed, 2, S4} = frame({data, 3, nofin, <<"hi">>, 2}, S3a),
+	65533 = S4#http2_machine.remote_window,
+	ok.
+
+%% Pad Length 0 counts as one octet. A padding-only frame counts
+%% its whole payload. The body is the data without padding.
+data_padding_open_stream_window_test() ->
+	{Req0, _} = cow_hpack:encode([
+		{<<":method">>, <<"POST">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":path">>, <<"/">>}
+	]),
+	Req = iolist_to_binary(Req0),
+	{ok, _, S00} = init(server, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S0} = frame({settings, #{}}, S00),
+	{ok, {headers, 1, nofin, _, _, _}, S1}
+		= frame({headers, 1, nofin, head_fin, Req}, S0),
+	%% Pad length 0 and <<"hi">>.
+	{ok, {data, 1, nofin, <<"hi">>}, S2}
+		= frame({data, 1, nofin, <<"hi">>, 3}, S1),
+	65532 = S2#http2_machine.remote_window,
+	#stream{remote_window=65532, remote_read_size=2}
+		= maps:get(1, S2#http2_machine.streams),
+	%% Pad length 7 and no data.
+	{ok, {data, 1, nofin, <<>>}, S3}
+		= frame({data, 1, nofin, <<>>, 8}, S2),
+	65524 = S3#http2_machine.remote_window,
+	#stream{remote_window=65524, remote_read_size=2}
+		= maps:get(1, S3#http2_machine.streams),
+	ok.
+
+%% A stream window of 8 accepts a flow of 8. A flow of 9 is a
+%% stream error after the connection window was reduced.
+data_padding_stream_window_bounds_test() ->
+	{Req0, _} = cow_hpack:encode([
+		{<<":method">>, <<"POST">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":path">>, <<"/">>}
+	]),
+	Req = iolist_to_binary(Req0),
+	{ok, _, S00} = init(server, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity,
+		initial_stream_window_size => 8
+	}),
+	{ok, S0} = frame({settings, #{}}, S00),
+	{ok, S0a} = frame(settings_ack, S0),
+	{ok, {headers, 1, nofin, _, _, _}, S1}
+		= frame({headers, 1, nofin, head_fin, Req}, S0a),
+	#stream{remote_window=8} = maps:get(1, S1#http2_machine.streams),
+	%% Pad length octet and 7 data octets.
+	{ok, {data, 1, nofin, <<"1234567">>}, S2}
+		= frame({data, 1, nofin, <<"1234567">>, 8}, S1),
+	65527 = S2#http2_machine.remote_window,
+	#stream{remote_window=0, remote_read_size=7}
+		= maps:get(1, S2#http2_machine.streams),
+	%% Pad length octet and 8 data octets.
+	{error, {stream_error, 1, flow_control_error, _}, S3}
+		= frame({data, 1, nofin, <<"12345678">>, 9}, S1),
+	65526 = S3#http2_machine.remote_window,
+	ok.
+
+%% Padding on a reset stream is reported in full. A flow of 0 is not.
+data_padding_linger_window_test() ->
+	{Req0, _} = cow_hpack:encode([
+		{<<":method">>, <<"POST">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":path">>, <<"/">>}
+	]),
+	Req = iolist_to_binary(Req0),
+	{ok, _, S00} = init(server, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S0} = frame({settings, #{}}, S00),
+	{ok, {headers, 1, nofin, _, _, _}, S1}
+		= frame({headers, 1, nofin, head_fin, Req}, S0),
+	{ok, S2} = reset_stream(1, S1),
+	{ok, S2a} = frame({data, 1, nofin, <<>>, 0}, S2),
+	65535 = S2a#http2_machine.remote_window,
+	%% Pad length 0 and no data.
+	{window_changed, 1, S2b} = frame({data, 1, nofin, <<>>, 1}, S2a),
+	65534 = S2b#http2_machine.remote_window,
+	%% Pad length 255 and no data.
+	{window_changed, 256, S3} = frame({data, 1, nofin, <<>>, 256}, S2b),
+	65278 = S3#http2_machine.remote_window,
+	ok.
+
+%% DATA discarded after GOAWAY still reports the flow length.
+data_padding_goaway_window_test() ->
+	{Req0, _} = cow_hpack:encode([
+		{<<":method">>, <<"POST">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":path">>, <<"/">>}
+	]),
+	Req = iolist_to_binary(Req0),
+	{ok, _, S00} = init(server, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S0} = frame({settings, #{}}, S00),
+	{ok, {headers, 1, fin, _, _, _}, S1}
+		= frame({headers, 1, fin, head_fin, Req}, S0),
+	{1, S2} = set_last_streamid(S1),
+	{ok, S3} = frame({headers, 3, nofin, head_fin, Req}, S2),
+	%% Pad length 255 and no data.
+	{window_changed, 256, S4} = frame({data, 3, nofin, <<>>, 256}, S3),
+	65279 = S4#http2_machine.remote_window,
+	%% Pad length 255 and two data octets.
+	{window_changed, 258, S5} = frame({data, 3, nofin, <<"hi">>, 258}, S4),
+	65021 = S5#http2_machine.remote_window,
+	ok.
+
+-endif.
+
 headers_frame(#headers{id=StreamID, fin=IsFin}, State0=#http2_machine{
 		local_settings=#{initial_window_size := RemoteWindow},
 		remote_settings=#{initial_window_size := LocalWindow}},
@@ -775,10 +1408,11 @@ rst_stream_frame({rst_stream, StreamID, _}, State=#http2_machine{mode=Mode,
 		'RST_STREAM frame received on a stream in idle state. (RFC7540 5.1)'},
 		State};
 rst_stream_frame({rst_stream, StreamID, Reason}, State=#http2_machine{
-		streams=Streams0, remote_lingering_streams=Lingering0}) ->
+		opts=Opts, streams=Streams0, remote_lingering_streams=Lingering0}) ->
 	Streams = maps:remove(StreamID, Streams0),
-	%% We only keep up to 10 streams in this state. @todo Make it configurable?
-	Lingering = [StreamID|lists:sublist(Lingering0, 10 - 1)],
+	%% Two generations of at most max_remote_lingering_streams.
+	Max = maps:get(max_remote_lingering_streams, Opts, 10),
+	Lingering = linger_add(StreamID, Lingering0, Max),
 	{ok, {rst_stream, StreamID, Reason},
 		State#http2_machine{streams=Streams, remote_lingering_streams=Lingering}}.
 
@@ -811,6 +1445,31 @@ settings_frame(_F, State) ->
 	{error, {connection_error, protocol_error,
 		'The preface must begin with a SETTINGS frame. (RFC7540 3.5)'},
 		State}.
+
+-ifdef(TEST).
+
+%% {Mode, Opts, Header block}.
+%% :status 200 is static index 8. A lower cap prefixes a size update.
+init_encode_max_size_test_() ->
+	Tests = [
+		{server, #{max_encode_table_size => 0}, <<16#20, 16#88>>},
+		{client, #{max_encode_table_size => 0}, <<16#20, 16#88>>},
+		{server, #{max_encode_table_size => 4095}, <<16#3f, 16#e0, 16#1f, 16#88>>},
+		{client, #{max_encode_table_size => 4095}, <<16#3f, 16#e0, 16#1f, 16#88>>},
+		{server, #{}, <<16#88>>},
+		{server, #{max_encode_table_size => 4096}, <<16#88>>},
+		{server, #{max_encode_table_size => 4097}, <<16#88>>}
+	],
+	[{iolist_to_binary(io_lib:format("~0p ~0p", [Mode, Opts])), fun() ->
+		{ok, _, #http2_machine{encode_state=Enc}} = init(Mode, Opts#{
+			preface_timeout => infinity,
+			settings_timeout => infinity
+		}),
+		{Block, _} = cow_hpack:encode([{<<":status">>, <<"200">>}], Enc),
+		Expected = iolist_to_binary(Block)
+	end} || {Mode, Opts, Expected} <- Tests].
+
+-endif.
 
 %% When SETTINGS_INITIAL_WINDOW_SIZE changes we need to update
 %% the local stream windows for all active streams and perhaps
@@ -870,6 +1529,11 @@ push_promise_frame(_, State=#http2_machine{local_settings=#{enable_push := false
 	{error, {connection_error, protocol_error,
 		'PUSH_PROMISE frame received despite SETTINGS_ENABLE_PUSH set to 0. (RFC7540 6.6)'},
 		State};
+push_promise_frame(#push_promise{promised_id=PromisedStreamID}, State)
+		when not ?IS_SERVER_LOCAL(PromisedStreamID) ->
+	{error, {connection_error, protocol_error,
+		'PUSH_PROMISE promised an invalid stream id. (RFC7540 5.1.1, RFC7540 6.6)'},
+		State};
 push_promise_frame(#push_promise{promised_id=PromisedStreamID},
 		State=#http2_machine{remote_streamid=RemoteStreamID})
 		when PromisedStreamID =< RemoteStreamID ->
@@ -881,10 +1545,16 @@ push_promise_frame(#push_promise{id=StreamID}, State)
 	{error, {connection_error, protocol_error,
 		'PUSH_PROMISE frame received on a server-initiated stream. (RFC7540 6.6)'},
 		State};
+push_promise_frame(#push_promise{id=StreamID},
+		State=#http2_machine{local_streamid=LocalStreamID})
+		when StreamID >= LocalStreamID ->
+	{error, {connection_error, protocol_error,
+		'PUSH_PROMISE frame received on a stream in idle state. (RFC7540 5.1)'},
+		State};
 push_promise_frame(Frame=#push_promise{id=StreamID, head=IsHeadFin,
 		promised_id=PromisedStreamID, data=HeaderData}, State) ->
 	case stream_get(StreamID, State) of
-		Stream=#stream{remote=idle} ->
+		Stream=#stream{remote=Remote} when Remote =/= fin ->
 			case IsHeadFin of
 				head_fin ->
 					headers_decode(#headers{id=PromisedStreamID,
@@ -893,15 +1563,12 @@ push_promise_frame(Frame=#push_promise{id=StreamID, head=IsHeadFin,
 				head_nofin ->
 					{ok, State#http2_machine{state={continuation, push_promise, Frame}}}
 			end;
+		undefined ->
+			linger_push_promise(Frame, State);
+		%% Half-closed (remote): the response has already ended.
 		_ ->
-%% @todo Check if the stream is lingering. If it is, decode the frame
-%% and do what? That's the big question and why it's not implemented yet.
-%   However, an endpoint that
-%   has sent RST_STREAM on the associated stream MUST handle PUSH_PROMISE
-%   frames that might have been created before the RST_STREAM frame is
-%   received and processed. (RFC7540 6.6)
-			{error, {connection_error, stream_closed,
-				'PUSH_PROMISE frame received on a stream in closed or half-closed state. (RFC7540 5.1, RFC7540 6.6)'},
+			{error, {connection_error, protocol_error,
+				'PUSH_PROMISE frame received on a half-closed (remote) stream. (RFC7540 6.6)'},
 				State}
 	end.
 
@@ -921,14 +1588,200 @@ push_promise_frame(#headers{id=PromisedStreamID},
 		State0#http2_machine{remote_streamid=PromisedStreamID}),
 	{ok, {push_promise, StreamID, PromisedStreamID, Headers, PseudoHeaders}, State}.
 
+linger_push_promise(Frame=#push_promise{id=StreamID},
+		State=#http2_machine{local_lingering_streams=Lingering}) ->
+	case linger_member(StreamID, Lingering) of
+		true ->
+			linger_push_promise1(Frame, State);
+		false ->
+			{error, {connection_error, protocol_error,
+				'PUSH_PROMISE frame received on a stream in closed state. (RFC7540 5.1, RFC7540 6.6)'},
+				State}
+	end.
+
+%% RFC7540 6.6. A PUSH_PROMISE that was in flight when we
+%% reset the parent must not tear the connection down.
+linger_push_promise1(#push_promise{head=head_nofin}=Frame, State) ->
+	{ok, State#http2_machine{state={continuation, linger, Frame}}};
+linger_push_promise1(#push_promise{head=head_fin, promised_id=PromisedStreamID,
+		data=HeaderData}, State) ->
+	linger_push_promise_decode(HeaderData, PromisedStreamID, State).
+
+linger_push_promise_decode(HeaderData, PromisedStreamID, State0) ->
+	case headers_decode(#headers{id=PromisedStreamID, fin=fin, head=head_fin,
+			data=HeaderData}, State0, linger, undefined) of
+		{ok, State} when ?IS_SERVER_LOCAL(PromisedStreamID) ->
+			{error, {stream_error, PromisedStreamID, cancel,
+				'PUSH_PROMISE received on a stream that was reset. (RFC7540 6.6)'},
+				stream_linger(PromisedStreamID,
+					State#http2_machine{remote_streamid=PromisedStreamID})};
+		Error ->
+			Error
+	end.
+
+-ifdef(TEST).
+
+push_promise_idle_parent_test() ->
+	{ok, _, S00} = init(client, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S0} = frame({settings, #{}}, S00),
+	{error, {connection_error, protocol_error, _}, S0}
+		= frame({push_promise, 1, head_fin, 2, <<>>}, S0),
+	{ok, _, S10} = init(client, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S11} = frame({settings, #{}}, S10),
+	{ok, 1, S1} = init_stream(<<"GET">>, S11),
+	%% 3 is the next id. 5 is further above it. Both are idle.
+	{error, {connection_error, protocol_error, _}, S1}
+		= frame({push_promise, 3, head_fin, 2, <<>>}, S1),
+	{error, {connection_error, protocol_error, _}, S1}
+		= frame({push_promise, 5, head_fin, 2, <<>>}, S1),
+	ok.
+
+push_promise_idle_parent_invalid_id_test() ->
+	{ok, _, S00} = init(client, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S01} = frame({settings, #{}}, S00),
+	{ok, 1, S1} = init_stream(<<"GET">>, S01),
+	{error, {connection_error, protocol_error, _}, S1}
+		= frame({push_promise, 5, head_fin, 0, <<>>}, S1),
+	{error, {connection_error, protocol_error, _}, S1}
+		= frame({push_promise, 4, head_fin, 2, <<>>}, S1),
+	ok.
+
+push_promise_closed_parent_test() ->
+	State = #http2_machine{mode=client, state=normal, local_streamid=3},
+	{error, {connection_error, protocol_error, _}, State}
+		= frame({push_promise, 1, head_fin, 2, <<>>}, State),
+	ok.
+
+push_promise_open_parent_test() ->
+	{Block0, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"https">>},
+		{<<":path">>, <<"/">>}
+	]),
+	Block = iolist_to_binary(Block0),
+	{ok, _, S00} = init(client, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S01} = frame({settings, #{}}, S00),
+	{ok, 1, S0} = init_stream(<<"GET">>, S01),
+	#http2_machine{streams=Streams0} = S0,
+	Parent0 = maps:get(1, Streams0),
+	Open = S0#http2_machine{streams=Streams0#{1 => Parent0#stream{remote=nofin}}},
+	{ok, {push_promise, 1, 2, _, #{method := <<"GET">>}}, _}
+		= frame({push_promise, 1, head_fin, 2, Block}, Open),
+	{ok, #http2_machine{state={continuation, push_promise, _}}}
+		= frame({push_promise, 1, head_nofin, 2, <<>>}, Open),
+	HalfLocal = S0#http2_machine{streams=Streams0#{1 =>
+		Parent0#stream{local=fin, remote=nofin}}},
+	{ok, {push_promise, 1, 2, _, #{method := <<"GET">>}}, _}
+		= frame({push_promise, 1, head_fin, 2, Block}, HalfLocal),
+	ok.
+
+push_promise_continuation_parent_test() ->
+	{Block0, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"https">>},
+		{<<":path">>, <<"/">>}
+	]),
+	Block = iolist_to_binary(Block0),
+	<<First:1/binary, Rest/binary>> = Block,
+	{ok, _, S00} = init(client, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S01} = frame({settings, #{}}, S00),
+	{ok, 1, S0} = init_stream(<<"GET">>, S01),
+	{ok, S1} = frame({push_promise, 1, head_nofin, 2, First}, S0),
+	{ok, {push_promise, 1, 2, _, #{method := <<"GET">>}}, _}
+		= frame({continuation, 1, head_fin, Rest}, S1),
+	#http2_machine{streams=Streams0} = S0,
+	Parent0 = maps:get(1, Streams0),
+	Open = S0#http2_machine{streams=Streams0#{1 => Parent0#stream{remote=nofin}}},
+	{ok, S2} = frame({push_promise, 1, head_nofin, 2, First}, Open),
+	{ok, {push_promise, 1, 2, _, #{method := <<"GET">>}}, _}
+		= frame({continuation, 1, head_fin, Rest}, S2),
+	HalfLocal = S0#http2_machine{streams=Streams0#{1 =>
+		Parent0#stream{local=fin, remote=nofin}}},
+	{ok, S3} = frame({push_promise, 1, head_nofin, 2, First}, HalfLocal),
+	{ok, {push_promise, 1, 2, _, #{method := <<"GET">>}}, _}
+		= frame({continuation, 1, head_fin, Rest}, S3),
+	ok.
+
+push_promise_half_closed_remote_parent_test() ->
+	{ok, _, S00} = init(client, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S01} = frame({settings, #{}}, S00),
+	{ok, 1, S0} = init_stream(<<"GET">>, S01),
+	#http2_machine{streams=Streams0} = S0,
+	Parent0 = maps:get(1, Streams0),
+	S1 = S0#http2_machine{streams=Streams0#{1 => Parent0#stream{remote=fin}}},
+	{error, {connection_error, protocol_error, _}, S1}
+		= frame({push_promise, 1, head_fin, 2, <<>>}, S1),
+	ok.
+
+push_promise_odd_promised_id_test() ->
+	{Block0, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"https">>},
+		{<<":path">>, <<"/">>}
+	]),
+	Block = iolist_to_binary(Block0),
+	{ok, _, S00} = init(client, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S01} = frame({settings, #{}}, S00),
+	{ok, 1, S0} = init_stream(<<"GET">>, S01),
+	{ok, 3, S1} = init_stream(<<"POST">>, S0),
+	{ok, idle, empty} = get_stream_local_state(3, S1),
+	{error, {connection_error, protocol_error, _}, S1}
+		= frame({push_promise, 1, head_fin, 3, Block}, S1),
+	{ok, idle, empty} = get_stream_local_state(3, S1),
+	%% 1 is open. 5 has not been opened. Both are client ids.
+	{error, {connection_error, protocol_error, _}, S1}
+		= frame({push_promise, 1, head_fin, 1, Block}, S1),
+	{error, {connection_error, protocol_error, _}, S1}
+		= frame({push_promise, 1, head_nofin, 5, <<>>}, S1),
+	#http2_machine{streams=Streams1} = S1,
+	Parent1 = maps:get(1, Streams1),
+	S2 = S1#http2_machine{streams=Streams1#{1 => Parent1#stream{remote=nofin}}},
+	{error, {connection_error, protocol_error, _}, S2}
+		= frame({push_promise, 1, head_fin, 3, Block}, S2),
+	{ok, idle, empty} = get_stream_local_state(3, S2),
+	ok.
+
+push_promise_lingering_parent_test() ->
+	{ok, _, S00} = init(client, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S01} = frame({settings, #{}}, S00),
+	{ok, 1, S0} = init_stream(<<"GET">>, S01),
+	{ok, S1} = reset_stream(1, S0),
+	{error, {stream_error, 2, cancel, _}, _}
+		= frame({push_promise, 1, head_fin, 2, <<>>}, S1),
+	ok.
+
+-endif.
+
 %% PING frame.
 
 ping_frame({ping, _}, State) ->
 	{ok, State}.
 
 %% Ack for a previously sent PING frame.
-%%
-%% @todo Might want to check contents but probably a waste of time.
 
 ping_ack_frame({ping_ack, _}, State) ->
 	{ok, State}.
@@ -967,7 +1820,7 @@ window_update_frame({window_update, StreamID, Increment},
 		undefined ->
 			%% WINDOW_UPDATE frames may be received for a short period of time
 			%% after a stream is closed. They must be ignored.
-			case lists:member(StreamID, Lingering) of
+			case linger_member(StreamID, Lingering) of
 				false -> {ok, State0};
 				true -> stream_reset(StreamID, State0, stream_closed,
 					'WINDOW_UPDATE frame received after the stream was reset. (RFC7540 5.1)')
@@ -990,6 +1843,26 @@ unexpected_continuation_frame(#continuation{}, State) ->
 		State}.
 
 continuation_frame(#continuation{id=StreamID, head=head_fin, data=HeaderFragment1},
+		State=#http2_machine{state={continuation, linger, #push_promise{
+			id=StreamID, promised_id=PromisedStreamID, data=HeaderFragment0}}}) ->
+	case continuation_frame_append(HeaderFragment0, HeaderFragment1, State) of
+		{ok, HeaderData} ->
+			linger_push_promise_decode(HeaderData, PromisedStreamID,
+				State#http2_machine{state=normal});
+		Error ->
+			Error
+	end;
+continuation_frame(#continuation{id=StreamID, head=head_fin, data=HeaderFragment1},
+		State=#http2_machine{state={continuation, linger,
+			Frame=#headers{id=StreamID, data=HeaderFragment0}}}) ->
+	case continuation_frame_append(HeaderFragment0, HeaderFragment1, State) of
+		{ok, HeaderData} ->
+			headers_decode(Frame#headers{head=head_fin, data=HeaderData},
+				State#http2_machine{state=normal}, linger, undefined);
+		Error ->
+			Error
+	end;
+continuation_frame(#continuation{id=StreamID, head=head_fin, data=HeaderFragment1},
 		State=#http2_machine{state={continuation, Type,
 			Frame=#headers{id=StreamID, data=HeaderFragment0}}}) ->
 	case continuation_frame_append(HeaderFragment0, HeaderFragment1, State) of
@@ -1004,9 +1877,11 @@ continuation_frame(#continuation{id=StreamID, head=head_fin, data=HeaderFragment
 			id=StreamID, promised_id=PromisedStreamID, data=HeaderFragment0}}}) ->
 	case continuation_frame_append(HeaderFragment0, HeaderFragment1, State) of
 		{ok, HeaderData} ->
+			%% StreamID is the parent. The headers id is the promised stream.
 			headers_decode(#headers{id=PromisedStreamID, fin=fin,
 				head=head_fin, data=HeaderData},
-				State#http2_machine{state=normal}, Type, undefined);
+				State#http2_machine{state=normal}, Type,
+				stream_get(StreamID, State));
 		Error ->
 			Error
 	end;
@@ -1445,10 +2320,19 @@ update_window(StreamID, Size, State)
 reset_stream(StreamID, State=#http2_machine{streams=Streams0}) ->
 	case maps:take(StreamID, Streams0) of
 		{_, Streams} ->
-			{ok, stream_linger(StreamID, State#http2_machine{streams=Streams})};
+			{ok, stream_linger(StreamID, retarget_continuation(
+				State#http2_machine{streams=Streams}, StreamID))};
 		error ->
 			{error, not_found}
 	end.
+
+%% The stream was just removed. If its header block is still
+%% open, mark the continuation as linger.
+retarget_continuation(State=#http2_machine{state={continuation, _, Frame}}, StreamID)
+		when element(2, Frame) =:= StreamID ->
+	State#http2_machine{state={continuation, linger, Frame}};
+retarget_continuation(State, _) ->
+	State.
 
 %% Retrieve the buffer size for all streams.
 
@@ -1585,10 +2469,7 @@ count_local_streams(#http2_machine{mode=Mode, streams=Streams}) ->
 -spec is_lingering_stream(cow_http2:streamid(), http2_machine()) -> boolean().
 is_lingering_stream(StreamID, #http2_machine{
 		local_lingering_streams=Local, remote_lingering_streams=Remote}) ->
-	case lists:member(StreamID, Local) of
-		true -> true;
-		false -> lists:member(StreamID, Remote)
-	end.
+	linger_member(StreamID, Local) orelse linger_member(StreamID, Remote).
 
 %% Stream-related functions.
 
@@ -1608,7 +2489,174 @@ stream_reset(StreamID, State, Reason, HumanReadable) ->
 	{error, {stream_error, StreamID, Reason, HumanReadable},
 		stream_linger(StreamID, State)}.
 
-stream_linger(StreamID, State=#http2_machine{local_lingering_streams=Lingering0}) ->
-	%% We only keep up to 100 streams in this state. @todo Make it configurable?
-	Lingering = [StreamID|lists:sublist(Lingering0, 100 - 1)],
+stream_linger(StreamID, State=#http2_machine{opts=Opts,
+		local_lingering_streams=Lingering0}) ->
+	%% Two generations of at most max_local_lingering_streams.
+	Max = maps:get(max_local_lingering_streams, Opts, 100),
+	Lingering = linger_add(StreamID, Lingering0, Max),
 	State#http2_machine{local_lingering_streams=Lingering}.
+
+%% The current generation holds at most Max ids. The next id
+%% starts a new generation and keeps the full one as previous.
+%% A repeated id is treated like a new one.
+linger_add(StreamID, {Current, Previous}, Max) when map_size(Current) < Max ->
+	{Current#{StreamID => true}, Previous};
+linger_add(StreamID, {Current, _}, _) ->
+	{#{StreamID => true}, Current}.
+
+linger_member(StreamID, {Current, Previous}) ->
+	is_map_key(StreamID, Current) orelse is_map_key(StreamID, Previous).
+
+-ifdef(TEST).
+
+linger_machine(Mode) ->
+	{ok, _, S0} = init(Mode, #{
+		preface_timeout => infinity,
+		settings_timeout => infinity
+	}),
+	{ok, S} = frame({settings, #{}}, S0),
+	%% Keep every id used below out of the idle range.
+	S#http2_machine{local_streamid=100000, remote_streamid=100000}.
+
+linger_locals(Ids, State) ->
+	lists:foldl(fun(Id, Acc) -> stream_linger(Id, Acc) end, State, Ids).
+
+linger_remotes(Ids, State) ->
+	lists:foldl(fun(Id, Acc) ->
+		{ok, {rst_stream, Id, cancel}, Acc1}
+			= frame({rst_stream, Id, cancel}, Acc),
+		Acc1
+	end, State, Ids).
+
+local_linger_generations_test() ->
+	Max = 100,
+	S0 = linger_machine(server),
+	%% Filling the current generation does not rotate.
+	S1 = linger_locals(lists:seq(1, Max), S0),
+	{Current1, Previous1} = S1#http2_machine.local_lingering_streams,
+	Max = map_size(Current1),
+	0 = map_size(Previous1),
+	%% One past the bound keeps the full generation as previous.
+	S2 = stream_linger(Max + 1, S1),
+	{Current2, Previous2} = S2#http2_machine.local_lingering_streams,
+	1 = map_size(Current2),
+	Max = map_size(Previous2),
+	true = is_lingering_stream(1, S2),
+	true = is_lingering_stream(Max, S2),
+	true = is_lingering_stream(Max + 1, S2),
+	{ok, _} = frame({data, 1, fin, <<>>, 0}, S2),
+	{ok, _} = frame({data, Max + 1, fin, <<>>, 0}, S2),
+	%% Below the bound, repeating an id from the previous generation
+	%% writes it into the current one as well.
+	S2b = stream_linger(1, S2),
+	{Current2b, Previous2} = S2b#http2_machine.local_lingering_streams,
+	2 = map_size(Current2b),
+	true = is_map_key(1, Current2b),
+	true = is_map_key(1, Previous2),
+	%% The next full generation drops the first.
+	S3 = linger_locals(lists:seq(Max + 2, Max * 2), S2),
+	S4 = stream_linger(Max * 2 + 1, S3),
+	false = is_lingering_stream(1, S4),
+	true = is_lingering_stream(Max + 1, S4),
+	true = is_lingering_stream(Max * 2, S4),
+	true = is_lingering_stream(Max * 2 + 1, S4),
+	{error, {connection_error, stream_closed, _}, _}
+		= frame({data, 1, fin, <<>>, 0}, S4),
+	{ok, _} = frame({data, Max + 1, fin, <<>>, 0}, S4),
+	{ok, _} = frame({data, Max * 2 + 1, fin, <<>>, 0}, S4),
+	%% Repeating an id at the bound rotates. The repeated id stays.
+	%% An id that was only in the previous generation is dropped.
+	S5 = stream_linger(1, S3),
+	false = is_lingering_stream(2, S5),
+	true = is_lingering_stream(1, S5),
+	true = is_lingering_stream(Max + 1, S5),
+	{error, {connection_error, stream_closed, _}, _}
+		= frame({data, 2, fin, <<>>, 0}, S5),
+	{ok, _} = frame({data, 1, fin, <<>>, 0}, S5),
+	%% Repeating an id already in the full current generation rotates too.
+	%% That id stays. The previous generation is dropped.
+	S6 = stream_linger(Max + 1, S3),
+	false = is_lingering_stream(1, S6),
+	true = is_lingering_stream(Max + 1, S6),
+	true = is_lingering_stream(Max * 2, S6),
+	{error, {connection_error, stream_closed, _}, _}
+		= frame({data, 1, fin, <<>>, 0}, S6),
+	{ok, _} = frame({data, Max + 1, fin, <<>>, 0}, S6),
+	%% A header block on a lingered stream is decoded. One on a
+	%% forgotten stream is rejected and does not touch HPACK state.
+	{Block0, _} = cow_hpack:encode(
+		[{<<"user-agent">>, <<"linger-test">>}], cow_hpack:init()),
+	Block = iolist_to_binary(Block0),
+	Decode = S4#http2_machine.decode_state,
+	{error, {connection_error, stream_closed, _}, S7}
+		= frame({headers, 1, fin, head_fin, Block}, S4),
+	Decode = S7#http2_machine.decode_state,
+	{ok, S8} = frame({headers, Max + 1, fin, head_fin, Block}, S4),
+	true = S8#http2_machine.decode_state =/= Decode,
+	{ok, S9} = frame({headers, Max * 2 + 1, fin, head_fin, Block}, S4),
+	true = S9#http2_machine.decode_state =/= Decode,
+	ok.
+
+remote_linger_generations_test() ->
+	Max = 10,
+	S0 = linger_machine(server),
+	S1 = linger_remotes(lists:seq(1, Max), S0),
+	{Current1, Previous1} = S1#http2_machine.remote_lingering_streams,
+	Max = map_size(Current1),
+	0 = map_size(Previous1),
+	S2 = linger_remotes([Max + 1], S1),
+	true = is_lingering_stream(1, S2),
+	true = is_lingering_stream(Max + 1, S2),
+	{error, {stream_error, 1, stream_closed, _}, _}
+		= frame({window_update, 1, 1}, S2),
+	%% Below the bound, repeating an id writes it into the current generation.
+	S2b = linger_remotes([1], S2),
+	{Current2b, Previous2b} = S2b#http2_machine.remote_lingering_streams,
+	2 = map_size(Current2b),
+	true = is_map_key(1, Current2b),
+	true = is_map_key(1, Previous2b),
+	S3 = linger_remotes(lists:seq(Max + 2, Max * 2), S2),
+	S4 = linger_remotes([Max * 2 + 1], S3),
+	false = is_lingering_stream(1, S4),
+	Kept = Max + 1,
+	Newest = Max * 2 + 1,
+	true = is_lingering_stream(Kept, S4),
+	true = is_lingering_stream(Newest, S4),
+	{ok, _} = frame({window_update, 1, 1}, S4),
+	{error, {stream_error, Kept, stream_closed, _}, _}
+		= frame({window_update, Kept, 1}, S4),
+	{error, {stream_error, Newest, stream_closed, _}, _}
+		= frame({window_update, Newest, 1}, S4),
+	%% Repeating an id at the bound rotates. That id stays.
+	%% An id that was only in the previous generation is dropped.
+	S5 = linger_remotes([1], S3),
+	false = is_lingering_stream(2, S5),
+	true = is_lingering_stream(1, S5),
+	true = is_lingering_stream(Kept, S5),
+	{ok, _} = frame({window_update, 2, 1}, S5),
+	{error, {stream_error, 1, stream_closed, _}, _}
+		= frame({window_update, 1, 1}, S5),
+	%% Repeating an id already in the full current generation rotates too.
+	S6 = linger_remotes([Kept], S3),
+	false = is_lingering_stream(1, S6),
+	true = is_lingering_stream(Kept, S6),
+	true = is_lingering_stream(Max * 2, S6),
+	{ok, _} = frame({window_update, 1, 1}, S6),
+	{error, {stream_error, Kept, stream_closed, _}, _}
+		= frame({window_update, Kept, 1}, S6),
+	%% A PUSH_PROMISE for a parent this side reset is still accepted
+	%% while that parent lingers, including from the previous generation.
+	C0 = linger_machine(client),
+	First = 1,
+	Prev = 1 + 100 * 2,
+	Current = 1 + 100 * 4,
+	C1 = linger_locals(lists:seq(First, Current, 2), C0),
+	{error, {connection_error, protocol_error, _}, _}
+		= frame({push_promise, First, head_fin, 100002, <<>>}, C1),
+	{error, {stream_error, 100002, cancel, _}, _}
+		= frame({push_promise, Prev, head_fin, 100002, <<>>}, C1),
+	{error, {stream_error, 100004, cancel, _}, _}
+		= frame({push_promise, Current, head_fin, 100004, <<>>}, C1),
+	ok.
+
+-endif.

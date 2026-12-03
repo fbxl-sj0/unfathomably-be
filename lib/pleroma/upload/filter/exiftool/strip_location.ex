@@ -4,29 +4,55 @@
 
 defmodule Pleroma.Upload.Filter.Exiftool.StripLocation do
   @moduledoc """
-  Strips GPS related EXIF tags and overwrites the file in place.
+  Strips GPS tags through a private copy and atomically commits success.
   Also strips or replaces filesystem metadata e.g., timestamps.
   """
   @behaviour Pleroma.Upload.Filter
 
-  # Formats not compatible with exiftool at this time
-  def filter(%Pleroma.Upload{content_type: "image/heic"}), do: {:ok, :noop}
-  def filter(%Pleroma.Upload{content_type: "image/webp"}), do: {:ok, :noop}
+  alias Pleroma.Helpers.MediaTransform
+
+  # The legacy filter skipped these containers even though uploads may carry GPS data.
+  @exif_stripper_content_types [
+    "image/avif",
+    "image/avif-sequence",
+    "image/heic",
+    "image/heic-sequence",
+    "image/heif",
+    "image/heif-sequence",
+    "image/webp"
+  ]
+
+  def filter(%Pleroma.Upload{tempfile: file, content_type: type})
+      when type in @exif_stripper_content_types and is_binary(file) and file != "" do
+    case ExifStripper.GpsStripper.strip_gps_data(file, file) do
+      :ok -> {:ok, :filtered}
+      :noop -> {:ok, :noop}
+      {:error, _} = error -> error
+    end
+  end
+
+  def filter(%Pleroma.Upload{content_type: type}) when type in @exif_stripper_content_types,
+    do: {:error, :invalid_tempfile}
+
   def filter(%Pleroma.Upload{content_type: "image/svg" <> _}), do: {:ok, :noop}
 
   def filter(%Pleroma.Upload{tempfile: file, content_type: "image" <> _}) do
-    try do
-      case System.cmd("exiftool", ["-overwrite_original", "-gps:all=", "-png:all=", file],
-             parallelism: true
-           ) do
-        {_response, 0} -> {:ok, :filtered}
-        {error, 1} -> {:error, error}
-      end
-    rescue
-      e in ErlangError ->
-        {:error, "#{__MODULE__}: #{inspect(e)}"}
+    # Failure aborts the upload. Privacy stripping must not silently retain GPS
+    # data just because the protected result is larger or the codec failed.
+    case MediaTransform.run(file, :exiftool, [
+           "-config",
+           "",
+           "-overwrite_original",
+           "-gps:all=",
+           "-png:all=",
+           "--"
+         ]) do
+      :ok -> {:ok, :filtered}
+      {:error, _} = error -> error
     end
   end
 
   def filter(_), do: {:ok, :noop}
 end
+
+# end of strip_location.ex

@@ -2,6 +2,10 @@
 # Copyright Ãƒâ€šÃ‚Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably incoming ActivityPub qualification
+# File: like_handling_test.exs
+# Purpose: Verify ordinary and group-wrapped reactions with origin verification.
+# Does not weaken object-fetch authorization or contact production peers.
 defmodule Pleroma.Web.ActivityPub.Transmogrifier.LikeHandlingTest do
   use Pleroma.DataCase, async: false
 
@@ -89,6 +93,19 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.LikeHandlingTest do
       "cc" => [group.ap_id],
       "type" => "Like"
     }
+
+    # A group forwards another actor's reaction. The origin still needs to
+    # corroborate that activity before the group envelope can be trusted.
+    like_id = like["id"]
+
+    Tesla.Mock.mock(fn %{method: :get, url: ^like_id} ->
+      %Tesla.Env{
+        status: 200,
+        url: like_id,
+        headers: HttpRequestMock.activitypub_object_headers(),
+        body: Jason.encode!(like)
+      }
+    end)
 
     announce = %{
       "id" => "https://lemmy.example/activities/announce/like/1",
@@ -364,3 +381,5 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.LikeHandlingTest do
     assert activity_data["content"] == star
   end
 end
+
+# end of like_handling_test.exs

@@ -10,6 +10,7 @@
 #   - require the normal write:statuses OAuth scope
 #   - share the ordinary status-post rate limit
 #   - expose bounded metadata candidates through the normal search controls
+#   - render private and public saved-workspace pages with bounded cursors
 #   - render successful objects with the existing status view
 #
 # This file intentionally does not define ActivityPub vocabularies or accept
@@ -21,10 +22,10 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectController do
   require Logger
 
   alias Pleroma.User
+  alias Pleroma.Web.ActivityPub.BookCatalogue
   alias Pleroma.Web.ActivityPub.ManyfoldModelPreview
   alias Pleroma.Web.ActivityPub.Marketplace
   alias Pleroma.Web.ActivityPub.NativeCatalog
-  alias Pleroma.Web.ActivityPub.NativeModelActor
   alias Pleroma.Web.ActivityPub.NativeObject
   alias Pleroma.Web.ActivityPub.NativeObjectLifecycle
   alias Pleroma.Web.ActivityPub.NativeObjectResolver
@@ -34,6 +35,14 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectController do
   alias Pleroma.Web.Plugs.OAuthScopesPlug
   alias Pleroma.Web.Plugs.RateLimiter
   alias Pleroma.WorldObjectState
+
+  # Public route previews remain anonymous, like ordinary status reads. A
+  # token with unrelated scopes must not inherit its owner's private geometry.
+  plug(
+    OAuthScopesPlug,
+    %{scopes: ["read:statuses"], fallback: :proceed_unauthenticated}
+    when action == :route_preview
+  )
 
   plug(
     OAuthScopesPlug,
@@ -98,15 +107,20 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectController do
   def resolve(%{assigns: %{user: user}} = conn, %{"q" => query}) do
     case NativeObjectResolver.resolve(user, query) do
       {:ok, {:status, activity}} ->
-        status =
-          StatusView.render("show.json",
-            activity: activity,
-            for: user,
-            as: :activity,
-            with_direct_conversation_id: true
-          )
+        case StatusView.render("show.json",
+               activity: activity,
+               for: user,
+               as: :activity,
+               with_direct_conversation_id: true
+             ) do
+          %{} = status ->
+            json(conn, %{result_type: "status", status: status})
 
-        json(conn, %{result_type: "status", status: status})
+          nil ->
+            conn
+            |> put_status(:not_found)
+            |> json(%{error: "No public native object was found at that URL"})
+        end
 
       {:ok, {:resource, resource}} ->
         json(conn, %{result_type: "resource", resource: resource})
@@ -117,9 +131,7 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectController do
         |> json(%{error: "Enter a complete HTTP(S) object URL"})
 
       {:error, :not_found} ->
-        conn
-        |> put_status(:not_found)
-        |> json(%{error: "No public native object was found at that URL"})
+        json(conn, %{result_type: "not_found"})
     end
   end
 
@@ -165,16 +177,8 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectController do
 
   @doc "POST /api/v1/discovery/native-objects"
   def create(%{assigns: %{user: user}} = conn, params) do
-    with {:ok, activity} <- NativeObject.create(user, params),
-         {:ok, activity} <- NativeModelActor.maybe_provision(user, params, activity) do
-      conn
-      |> put_view(StatusView)
-      |> render("show.json",
-        activity: activity,
-        for: user,
-        as: :activity,
-        with_direct_conversation_id: true
-      )
+    with {:ok, activity} <- NativeObject.create(user, params) do
+      render_native_object(conn, activity, user)
     else
       {:error, reason} ->
         conn
@@ -187,20 +191,22 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectController do
   def update(%{assigns: %{user: user}} = conn, %{"id" => id} = params) do
     case NativeObject.update(user, id, Map.delete(params, "id")) do
       {:ok, activity} ->
-        conn
-        |> put_view(StatusView)
-        |> render("show.json",
-          activity: activity,
-          for: user,
-          as: :activity,
-          with_direct_conversation_id: true
-        )
+        render_native_object(conn, activity, user)
 
       {:error, :not_found} ->
         conn |> put_status(:not_found) |> json(%{error: "Native object not found"})
 
       {:error, :forbidden} ->
         conn |> put_status(:forbidden) |> json(%{error: "You cannot edit this native object"})
+
+      {:error, {:stale_native_edit, revision}} ->
+        conn
+        |> put_status(:conflict)
+        |> json(%{
+          error:
+            "This item changed in another window. Your draft was not saved. Review the latest item before retrying.",
+          current_updated_at: revision
+        })
 
       {:error, reason} ->
         conn
@@ -270,7 +276,11 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectController do
 
   @doc "GET /api/v1/discovery/native-objects/states"
   def workspace_states(%{assigns: %{user: user}} = conn, params) do
-    json(conn, %{states: Enum.map(WorldObjectState.list(user, params), &render_workspace_state/1)})
+    workspace_page_response(
+      conn,
+      WorldObjectState.list_page(user, params),
+      &render_workspace_state/1
+    )
   end
 
   @doc "GET /api/v1/discovery/native-objects/states/account/:id"
@@ -279,10 +289,11 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectController do
 
     with %User{} = user <- User.get_cached_by_nickname_or_id(id, for: reading_user),
          :visible <- User.visible_for(user, reading_user) do
-      json(conn, %{
-        states:
-          Enum.map(WorldObjectState.list_public(user, params), &render_public_workspace_state/1)
-      })
+      workspace_page_response(
+        conn,
+        WorldObjectState.list_public_page(user, params),
+        &render_public_workspace_state/1
+      )
     else
       _error -> conn |> put_status(:not_found) |> json(%{error: "Account not found"})
     end
@@ -330,6 +341,43 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectController do
     |> json(%{
       error: "This item changed in another window. The latest state has been loaded; try again."
     })
+  end
+
+  defp workspace_page_response(conn, {:ok, page}, render_entry) do
+    json(conn, %{
+      states: Enum.map(page.states, render_entry),
+      has_more: page.has_more,
+      next_cursor: page.next_cursor
+    })
+  end
+
+  defp workspace_page_response(conn, {:error, :invalid_cursor}, _render_entry) do
+    conn
+    |> put_status(:bad_request)
+    |> json(%{error: "Invalid pagination cursor"})
+  end
+
+  # A bibliography resource is not a social status. Return its stable record
+  # identity directly, without inventing a status or refetching after creation.
+  defp render_native_object(conn, activity, user) do
+    object = Pleroma.Object.normalize(activity, fetch: false)
+
+    if object && BookCatalogue.catalogue_object?(object.data) do
+      json(conn, BookCatalogue.response(activity, object))
+    else
+      # A cached target may become private, deleted or inactive after it was
+      # resolved. Preserve the shared renderer's unavailable result as a client
+      # error, not a successful null body that breaks status consumers.
+      case StatusView.render("show.json", %{
+             activity: activity,
+             for: user,
+             as: :activity,
+             with_direct_conversation_id: true
+           }) do
+        %{} = status -> json(conn, status)
+        nil -> {:error, :not_found}
+      end
+    end
   end
 
   defp public_error(reason) when is_binary(reason), do: reason

@@ -23,11 +23,16 @@ defmodule Pleroma.Gun.ConnTest do
     end)
   end
 
-  test "uses SSL_CERT_FILE for HTTPS connection CA verification when provided" do
-    System.put_env("SSL_CERT_FILE", "/tmp/unfathomably-smoke-ca.pem")
+  @tag :tmp_dir
+  test "uses SSL_CERT_FILE for HTTPS connection CA verification when provided", %{tmp_dir: dir} do
+    bundle = Path.join(dir, "trust.pem")
+    [certificate | _] = :certifi.cacerts()
+    File.write!(bundle, :public_key.pem_encode([{:Certificate, certificate, :not_encrypted}]))
+    System.put_env("SSL_CERT_FILE", bundle)
 
     expect(Pleroma.GunMock, :open, fn _host, _port, opts ->
-      assert get_in(opts, [:tls_opts, :cacertfile]) == "/tmp/unfathomably-smoke-ca.pem"
+      assert opts.tls_opts[:cacerts] == [certificate]
+      assert opts.tls_opts[:verify] == :verify_peer
       {:error, :stop}
     end)
 

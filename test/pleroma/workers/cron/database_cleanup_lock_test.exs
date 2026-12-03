@@ -5,7 +5,30 @@
 defmodule Pleroma.Workers.Cron.DatabaseCleanupLockTest do
   use ExUnit.Case, async: false
 
+  import Mock
+
   alias Pleroma.Workers.Cron.DatabaseCleanupLock
+  alias Pleroma.Workers.Cron.DatabaseMaintenance
+
+  setup_with_mocks [{DatabaseMaintenance, [], [ready?: fn -> true end]}] do
+    :ok
+  end
+
+  test "external maintenance yields without running the batch or retaining the lock" do
+    :meck.expect(DatabaseMaintenance, :ready?, fn -> false end)
+    assert :busy = DatabaseCleanupLock.run(fn -> flunk("cleanup ran during repacking") end)
+
+    :meck.expect(DatabaseMaintenance, :ready?, fn -> true end)
+    assert {:acquired, :resumed} = DatabaseCleanupLock.run(fn -> :resumed end)
+  end
+
+  test "a failed batch releases the runtime lock" do
+    assert_raise RuntimeError, "batch failed", fn ->
+      DatabaseCleanupLock.run(fn -> raise "batch failed" end)
+    end
+
+    assert {:acquired, :resumed} = DatabaseCleanupLock.run(fn -> :resumed end)
+  end
 
   test "returns busy instead of waiting while another cleanup owns the lock" do
     parent = self()

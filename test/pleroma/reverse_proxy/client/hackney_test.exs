@@ -12,6 +12,11 @@ defmodule Pleroma.ReverseProxy.Client.HackneyTest do
   setup do
     :ok = :meck.new(:hackney, [:passthrough, :no_link])
 
+    :meck.expect(:hackney, :close, fn ref ->
+      send(self(), {:closed_redirect, ref})
+      :ok
+    end)
+
     on_exit(fn ->
       :meck.validate(:hackney)
       :meck.unload(:hackney)
@@ -28,11 +33,13 @@ defmodule Pleroma.ReverseProxy.Client.HackneyTest do
           {:ok, 302, [{"location", "/middle"}], :start}
 
         :get, "https://example.test/middle", [], "", opts ->
+          assert_received {:closed_redirect, :start}
           assert opts[:follow_redirect] == false
 
           {:ok, 301, [{"Location", "/final"}], :middle}
 
         :get, "https://example.test/final", [], "", opts ->
+          assert_received {:closed_redirect, :middle}
           assert opts[:follow_redirect] == false
 
           {:ok, 200, [{"content-type", "text/plain"}], :final}
@@ -40,7 +47,7 @@ defmodule Pleroma.ReverseProxy.Client.HackneyTest do
 
       log =
         capture_log([level: :debug], fn ->
-          assert {:ok, 200, [{"content-type", "text/plain"}], :final} =
+          assert {:ok, 200, [{"content-type", "text/plain"}], %{ref: :final}} =
                    Hackney.request(:get, "https://example.test/start", [], "",
                      follow_redirect: true
                    )
@@ -48,6 +55,7 @@ defmodule Pleroma.ReverseProxy.Client.HackneyTest do
 
       assert log =~ "handling redirect https://example.test/start -> https://example.test/middle"
       assert log =~ "handling redirect https://example.test/middle -> https://example.test/final"
+      refute_received {:closed_redirect, :final}
     end
 
     test "returns the final redirect response when the redirect limit is reached" do
@@ -60,14 +68,31 @@ defmodule Pleroma.ReverseProxy.Client.HackneyTest do
 
       log =
         capture_log([level: :debug], fn ->
-          assert {:ok, 302, [{"Location", "/loop"}], :loop} =
+          assert {:ok, 302, [{"Location", "/loop"}], %{ref: :loop}} =
                    Hackney.request(:get, "https://example.test/loop", [], "",
                      follow_redirect: true
                    )
         end)
 
       assert :counters.get(counter, 1) == 7
+
+      assert Enum.count(:meck.history(:hackney), fn
+               {_pid, {:hackney, :close, [:loop]}, :ok} -> true
+               _ -> false
+             end) == 6
+
       assert log =~ "redirect limit was reached"
+    end
+
+    test "keeps a redirect without a location open for the caller" do
+      :meck.expect(:hackney, :request, fn :get, _url, [], "", _opts ->
+        {:ok, 302, [], :unfollowed}
+      end)
+
+      assert {:ok, 302, [], %{ref: :unfollowed}} =
+               Hackney.request(:get, "https://example.test/start", [], "", follow_redirect: true)
+
+      refute_received {:closed_redirect, :unfollowed}
     end
   end
 end

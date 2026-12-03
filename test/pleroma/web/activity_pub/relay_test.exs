@@ -160,5 +160,28 @@ defmodule Pleroma.Web.ActivityPub.RelayTest do
       assert activity.data["actor"] == service_actor.ap_id
       refute called(Pleroma.Web.Federator.publish(activity))
     end
+
+    test "concurrent publication reuses one relay announce" do
+      clear_config([:instance, :federating], false)
+      note = insert(:note_activity)
+
+      results =
+        1..4
+        |> Task.async_stream(fn _ -> Relay.publish(note) end,
+          max_concurrency: 4,
+          ordered: false,
+          timeout: 10_000
+        )
+        |> Enum.map(fn {:ok, result} -> result end)
+
+      assert Enum.all?(results, &match?({:ok, %Activity{}}, &1))
+
+      announce_ids =
+        results
+        |> Enum.map(fn {:ok, activity} -> activity.id end)
+        |> Enum.uniq()
+
+      assert length(announce_ids) == 1
+    end
   end
 end

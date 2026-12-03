@@ -1,6 +1,9 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: config_operation.ex
+# Purpose: Describe authorized administrator configuration operations.
+# Does not perform persistence, runtime loading or secret redaction.
 
 defmodule Pleroma.Web.ApiSpec.Admin.ConfigOperation do
   alias OpenApiSpex.Operation
@@ -46,11 +49,13 @@ defmodule Pleroma.Web.ApiSpec.Admin.ConfigOperation do
       requestBody:
         request_body("Parameters", %Schema{
           type: :object,
+          required: [:configs],
           properties: %{
             configs: %Schema{
               type: :array,
               items: %Schema{
                 type: :object,
+                required: [:group, :key],
                 properties: %{
                   group: %Schema{type: :string},
                   key: %Schema{type: :string},
@@ -143,3 +148,5 @@ defmodule Pleroma.Web.ApiSpec.Admin.ConfigOperation do
     }
   end
 end
+
+# end of config_operation.ex

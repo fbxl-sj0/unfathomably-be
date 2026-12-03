@@ -24,6 +24,7 @@ defmodule Pleroma.Web.ActivityPub.Forwarder do
   alias Pleroma.Web.ActivityPub.ForwardedActivityVerifier
   alias Pleroma.Web.ActivityPub.Publisher
   alias Pleroma.Web.ActivityPub.Utils
+  alias Pleroma.Web.ActivityPub.Visibility
 
   @forwarded_types ["Delete", "Update"]
 
@@ -58,6 +59,70 @@ defmodule Pleroma.Web.ActivityPub.Forwarder do
   end
 
   def maybe_forward(_data, _activity), do: :ok
+
+  @doc "Queues an original, proven stamp Delete for the published local quote's followers."
+  def maybe_forward_quote_revocation(data, %Activity{} = activity, %Object{} = quote) do
+    # Do not rewrite a signed document to remove grant relationships. Only
+    # already-minimized wire objects can be forwarded without leaking them.
+    minimal_object? =
+      case data["object"] do
+        id when is_binary(id) ->
+          true
+
+        %{"id" => id, "type" => "Tombstone"} = object when is_binary(id) ->
+          Map.keys(object) |> Enum.all?(&(&1 in ["id", "type"]))
+
+        _ ->
+          false
+      end
+
+    with true <- minimal_object?,
+         true <- data["bcc"] in [nil, []],
+         true <- ForwardedActivityVerifier.forwardable?(data),
+         true <- Visibility.is_public?(quote) and not Visibility.is_local_public?(quote),
+         %User{local: true, is_active: true} = quoter <-
+           User.get_cached_by_ap_id(quote.data["actor"]),
+         true <- published_quote?(quote, quoter) do
+      origin_host = uri_host(data["actor"])
+      json = Jason.encode!(data)
+
+      quoter
+      |> User.get_external_followers()
+      |> Enum.map(&Publisher.determine_inbox(activity, &1))
+      |> Enum.filter(&(is_binary(&1) and &1 != "" and uri_host(&1) != origin_host))
+      |> Enum.uniq()
+      |> Enum.reduce_while(:ok, fn inbox, :ok ->
+        case Pleroma.Web.Federator.Publisher.enqueue_one(
+               Publisher,
+               %{
+                 actor_id: quoter.id,
+                 id: data["id"],
+                 inbox: inbox,
+                 json: json,
+                 unreachable_since: nil
+               },
+               priority: 1
+             ) do
+          {:ok, %Oban.Job{}} -> {:cont, :ok}
+          {:error, reason} -> {:halt, {:error, {:forward_enqueue_failed, reason}}}
+          result -> {:halt, {:error, {:invalid_forward_enqueue_result, result}}}
+        end
+      end)
+    else
+      _ -> :ok
+    end
+  end
+
+  def maybe_forward_quote_revocation(_data, _activity, _quote), do: :ok
+
+  defp published_quote?(quote, quoter) do
+    from(activity in Activity,
+      where: activity.actor == ^quoter.ap_id,
+      where: fragment("?->>'type'", activity.data) == "Create",
+      where: fragment("associated_object_id(?)", activity.data) == ^quote.data["id"]
+    )
+    |> Repo.exists?()
+  end
 
   @doc false
   @spec delivery_plan(map(), Activity.t()) :: [%{actor: User.t(), inbox: String.t()}]

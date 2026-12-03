@@ -1,3 +1,8 @@
+# Unfathomably: user.ex
+# Purpose: Manage users through the operator CLI.
+# Responsibilities: Account creation, role changes, and explicit maintenance commands.
+# This file does not contain HTTP authentication or password-reset delivery.
+
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -22,6 +27,7 @@ defmodule Mix.Tasks.Pleroma.User do
           name: :string,
           bio: :string,
           password: :string,
+          password_stdin: :boolean,
           moderator: :boolean,
           admin: :boolean,
           assume_yes: :boolean
@@ -34,14 +40,7 @@ defmodule Mix.Tasks.Pleroma.User do
     name = Keyword.get(options, :name, nickname)
     bio = Keyword.get(options, :bio, "")
 
-    {password, generated_password?} =
-      case Keyword.get(options, :password) do
-        nil ->
-          {:crypto.strong_rand_bytes(16) |> Base.encode64(), true}
-
-        password ->
-          {password, false}
-      end
+    {password, generated_password?} = user_password(options)
 
     moderator? = Keyword.get(options, :moderator, false)
     admin? = Keyword.get(options, :admin, false)
@@ -51,7 +50,7 @@ defmodule Mix.Tasks.Pleroma.User do
     A user will be created with the following information:
       - nickname: #{nickname}
       - email: #{email}
-      - password: #{if(generated_password?, do: "[generated; a reset link will be created]", else: password)}
+      - password: #{if(generated_password?, do: "[generated; a reset link will be created]", else: "[provided; not displayed]")}
       - name: #{name}
       - bio: #{bio}
       - moderator: #{if(moderator?, do: "true", else: "false")}
@@ -492,4 +491,26 @@ defmodule Mix.Tasks.Pleroma.User do
     shell_info("Confirmation status of #{user.nickname}: #{user.is_confirmed}")
     user
   end
+
+  defp user_password(options) do
+    password = Keyword.get(options, :password)
+
+    if Keyword.get(options, :password_stdin, false) do
+      if Keyword.has_key?(options, :password) do
+        Mix.raise("--password and --password-stdin cannot be used together")
+      end
+
+      case Pleroma.CLI.Secret.read_line() do
+        {:ok, secret} -> {secret, false}
+        {:error, reason} -> Mix.raise("Unable to read a password from stdin (#{reason})")
+      end
+    else
+      case password do
+        nil -> {:crypto.strong_rand_bytes(16) |> Base.encode64(), true}
+        secret -> {secret, false}
+      end
+    end
+  end
 end
+
+# end of user.ex

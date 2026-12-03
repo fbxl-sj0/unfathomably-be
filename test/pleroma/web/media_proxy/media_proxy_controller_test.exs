@@ -2,6 +2,12 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably media proxy
+# File: media_proxy_controller_test.exs
+# Purpose: Exercise the signed media and preview routes.
+# Responsibilities: Check response types, redirects and preview cache behavior.
+# Does not fetch attachments from live remote servers.
+
 defmodule Pleroma.Web.MediaProxy.MediaProxyControllerTest do
   use Pleroma.Web.ConnCase
 
@@ -304,7 +310,117 @@ defmodule Pleroma.Web.MediaProxy.MediaProxyControllerTest do
       assert redirected_to(response, 301) == media_proxy_url
     end
 
-    test "with `static` param and non-GIF image preview requested, " <>
+    test "keeps an animated WebP on the signed proxy and makes a still on request", %{conn: conn} do
+      assert_dependencies_installed()
+      clear_config([:media_preview_proxy, :min_content_length], 0)
+
+      source = "https://google.fn/animated.webp"
+      preview = MediaProxy.encode_preview_url(source)
+      media_proxy_url = MediaProxy.encode_url(source)
+      animation = File.read!("test/fixtures/animated.webp")
+
+      Tesla.Mock.mock(fn
+        %{method: "HEAD", url: ^media_proxy_url} ->
+          %Tesla.Env{status: 200, body: "", headers: [{"content-type", "image/webp"}]}
+
+        %{method: :get, url: ^media_proxy_url} ->
+          %Tesla.Env{status: 200, body: animation}
+
+        %{method: "HEAD", url: ^source} ->
+          %Tesla.Env{status: 200, body: "", headers: [{"content-type", "image/webp"}]}
+
+        %{method: :get, url: ^source} ->
+          %Tesla.Env{status: 200, body: animation}
+      end)
+
+      assert redirected_to(get(conn, preview), 301) == media_proxy_url
+      assert redirected_to(get(conn, preview <> "?size=480"), 301) == media_proxy_url
+      still = get(conn, preview <> "?static=true")
+      assert still.status == 200
+      assert get_resp_header(still, "content-type") == ["image/jpeg"]
+      assert <<0xFF, 0xD8, 0xFF, _::binary>> = still.resp_body
+      assert length(:binary.matches(still.resp_body, <<0xFF, 0xD8, 0xFF>>)) == 1
+    end
+
+    test "serves distinct allowlisted image sizes and redirects aliases", %{conn: conn} do
+      assert_dependencies_installed()
+      clear_config([:media_preview_proxy, :image_sizes], [320, 480])
+
+      source = "https://google.fn/sized-fixture.png"
+      preview = MediaProxy.encode_preview_url(source)
+      png = File.read!("test/fixtures/image.png")
+
+      Tesla.Mock.mock(fn
+        %{method: "HEAD", url: ^source} ->
+          %Tesla.Env{status: 200, headers: [{"content-type", "image/png"}]}
+
+        %{method: :get, url: ^source} ->
+          %Tesla.Env{status: 200, body: png}
+      end)
+
+      assert redirected_to(get(conn, preview <> "?size=0320")) == preview
+
+      for size <- [320, 480, 320] do
+        response = get(conn, preview <> "?size=#{size}")
+        assert response.status == 200
+        assert get_resp_header(response, "content-type") == ["image/png"]
+
+        assert <<137, "PNG", 13, 10, 26, 10, 13::32, "IHDR", ^size::32, _::binary>> =
+                 response.resp_body
+      end
+    end
+
+    test "negotiates AVIF separately from JPEG and respects a zero quality value", %{conn: conn} do
+      assert_dependencies_installed()
+      clear_config([:media_preview_proxy, :avif], true)
+      clear_config([:media_preview_proxy, :image_sizes], [480])
+
+      source = "https://google.fn/avif-preview-fixture.jpg"
+      resized = MediaProxy.encode_preview_url(source, size: 480)
+      fallback_source = source <> "?fallback=1"
+      jpeg = File.read!("test/fixtures/DSCN0010.jpg")
+      avif = <<16::32, "ftyp", "avif", 0::32>>
+
+      Tesla.Mock.mock(fn
+        %{method: "HEAD", url: url} when url in [source, fallback_source] ->
+          %Tesla.Env{status: 200, headers: [{"content-type", "image/jpeg"}]}
+
+        %{method: :get, url: url} when url in [source, fallback_source] ->
+          %Tesla.Env{status: 200, body: jpeg}
+      end)
+
+      with_mock Pleroma.Helpers.MediaTransform,
+        avif_preview: fn path, 480, options ->
+          assert File.read!(path) == jpeg
+          assert options[:timeout] > 0
+          {:ok, avif}
+        end do
+        accepted = conn |> put_req_header("accept", "image/avif") |> get(resized)
+        declined = conn |> put_req_header("accept", "image/avif;q=0") |> get(resized)
+
+        assert get_resp_header(accepted, "content-type") == ["image/avif"]
+        assert accepted.resp_body == avif
+        assert get_resp_header(declined, "content-type") == ["image/jpeg"]
+        assert "Accept" in get_resp_header(accepted, "vary")
+        assert "Accept" in get_resp_header(declined, "vary")
+        assert_called_exactly(Pleroma.Helpers.MediaTransform.avif_preview(:_, 480, :_), 1)
+      end
+
+      with_mock Pleroma.Helpers.MediaTransform,
+        avif_preview: fn _path, 480, _options -> {:error, :timeout} end do
+        fallback =
+          conn
+          |> put_req_header("accept", "image/avif")
+          |> get(MediaProxy.encode_preview_url(fallback_source, size: 480))
+
+        assert fallback.status == 200
+        assert get_resp_header(fallback, "content-type") == ["image/jpeg"]
+        assert "Accept" in get_resp_header(fallback, "vary")
+        assert_called_exactly(Pleroma.Helpers.MediaTransform.avif_preview(:_, 480, :_), 1)
+      end
+    end
+
+    test "with `static` param and JPEG image preview requested, " <>
            "redirects to media preview proxy URI without `static` param",
          %{
            conn: conn,
@@ -396,6 +512,32 @@ defmodule Pleroma.Web.MediaProxy.MediaProxyControllerTest do
       assert response.resp_body != ""
     end
 
+    test "thumbnails a PNG whose HEAD response has a generic content type", %{
+      conn: conn,
+      url: url,
+      media_proxy_url: media_proxy_url
+    } do
+      assert_dependencies_installed()
+
+      Tesla.Mock.mock(fn
+        %{method: "HEAD", url: ^media_proxy_url} ->
+          %Tesla.Env{
+            status: 200,
+            body: "",
+            headers: [{"content-type", "application/octet-stream; charset=binary"}]
+          }
+
+        %{method: :get, url: ^media_proxy_url} ->
+          %Tesla.Env{status: 200, body: File.read!("test/fixtures/image.png")}
+      end)
+
+      response = get(conn, url)
+
+      assert response.status == 200
+      assert Conn.get_resp_header(response, "content-type") == ["image/png"]
+      assert response.resp_body != ""
+    end
+
     test "thumbnails JPEG images into JPEG", %{
       conn: conn,
       url: url,
@@ -438,3 +580,5 @@ defmodule Pleroma.Web.MediaProxy.MediaProxyControllerTest do
     end
   end
 end
+
+# end of media_proxy_controller_test.exs

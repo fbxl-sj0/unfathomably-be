@@ -37,7 +37,6 @@ defmodule Pleroma.Web.ActivityPub.FediBuzzConnector do
   require Logger
 
   @default_url "https://fedi.buzz/api/v1/streaming/public"
-  @finch_name Pleroma.FediBuzzFinch
   @minute_ms 60_000
 
   def start_link(_opts) do
@@ -48,7 +47,6 @@ defmodule Pleroma.Web.ActivityPub.FediBuzzConnector do
   def init(_state) do
     state = %{
       enabled: enabled?(),
-      finch: nil,
       task: nil,
       retry_ms: config_integer(:reconnect_min_ms, 1_000),
       actors: MapSet.new(),
@@ -59,26 +57,11 @@ defmodule Pleroma.Web.ActivityPub.FediBuzzConnector do
 
     if state.enabled do
       Process.flag(:trap_exit, true)
-
-      case Finch.start_link(name: @finch_name, pools: %{default: [size: 1]}) do
-        {:ok, finch} ->
-          send(self(), :refresh_subscriptions)
-          send(self(), :connect)
-          {:ok, %{state | finch: finch}}
-
-        {:error, {:already_started, finch}} ->
-          Process.link(finch)
-          send(self(), :refresh_subscriptions)
-          send(self(), :connect)
-          {:ok, %{state | finch: finch}}
-
-        {:error, reason} ->
-          Logger.warning("FediBuzz connector could not start its HTTP pool: #{inspect(reason)}")
-          {:ok, %{state | enabled: false}}
-      end
-    else
-      {:ok, state}
+      send(self(), :refresh_subscriptions)
+      send(self(), :connect)
     end
+
+    {:ok, state}
   end
 
   @impl GenServer
@@ -129,12 +112,41 @@ defmodule Pleroma.Web.ActivityPub.FediBuzzConnector do
   def terminate(_reason, _state), do: :ok
 
   defp stream(parent) do
-    request =
-      Finch.build(:get, connector_url(), [
-        {"accept", "text/event-stream"},
-        {"user-agent", Pleroma.Application.user_agent()}
-      ])
+    headers = [
+      {"accept", "text/event-stream"},
+      {"user-agent", Pleroma.Application.user_agent()}
+    ]
 
+    options = [recv_timeout: config_integer(:receive_timeout_ms, 90_000)]
+
+    stream_result =
+      case Pleroma.HTTP.get(
+             connector_url(),
+             headers,
+             Keyword.put(options, :stream, true)
+           ) do
+        {:ok, %{status: 200, body: body} = response} ->
+          try do
+            consume_chunks(body, parent)
+
+            {:ok, response}
+          rescue
+            error -> {:error, {:stream_failed, error}}
+          end
+
+        result ->
+          result
+      end
+
+    case stream_result do
+      {:ok, %{status: 200}} -> {:error, :stream_closed}
+      {:ok, %{status: status}} -> {:error, {:http_status, status}}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc false
+  def consume_chunks(chunks, parent) when is_pid(parent) do
     initial = %{
       parent: parent,
       status: nil,
@@ -146,13 +158,11 @@ defmodule Pleroma.Web.ActivityPub.FediBuzzConnector do
       dropping: false
     }
 
-    options = [receive_timeout: config_integer(:receive_timeout_ms, 90_000)]
+    initial = stream_message({:status, 200}, initial)
 
-    case Finch.stream(request, @finch_name, initial, &stream_message/2, options) do
-      {:ok, %{status: 200}} -> {:error, :stream_closed}
-      {:ok, %{status: status}} -> {:error, {:http_status, status}}
-      {:error, reason} -> {:error, reason}
-    end
+    Enum.reduce(chunks, initial, fn data, state ->
+      stream_message({:data, data}, state)
+    end)
   end
 
   defp stream_message({:status, 200}, state) do
@@ -161,7 +171,6 @@ defmodule Pleroma.Web.ActivityPub.FediBuzzConnector do
   end
 
   defp stream_message({:status, status}, state), do: %{state | status: status}
-  defp stream_message({:headers, _headers}, state), do: state
 
   defp stream_message({:data, chunk}, %{status: 200} = state) when is_binary(chunk) do
     parse_chunk(chunk, state)
@@ -240,15 +249,12 @@ defmodule Pleroma.Web.ActivityPub.FediBuzzConnector do
     with true <- solicited?(status, state),
          {:ok, url} <- status_url(status),
          {:ok, state} <- reserve_window_slot(state) do
-      %{
-        "op" => "fetch_remote",
+      RemoteFetcherWorker.enqueue("fetch_remote", %{
         "id" => url,
         "depth" => 0,
         "force" => true,
         "source" => "fedibuzz"
-      }
-      |> RemoteFetcherWorker.new()
-      |> Oban.insert()
+      })
 
       state
     else

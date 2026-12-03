@@ -1,3 +1,8 @@
+# Project: Geospatial, Unfathomably fork
+# File: map_quest.ex
+# Purpose: Resolve provider locations without logging private lookup URLs.
+# Responsibilities: Provider search data and query-private diagnostics.
+# Does not implement the HTTP transport or application event workflows.
 # This file is derived from Mobilizon:
 # SPDX-License-Identifier: AGPL-3.0-only
 # Upstream: https://framagit.org/framasoft/mobilizon/-/blob/main/lib/service/geospatial/map_quest.ex
@@ -69,7 +74,7 @@ defmodule Geospatial.Providers.MapQuest do
     url =
       "https://#{prefix}.mapquestapi.com/geocoding/v1/address?key=#{api_key}&location=#{URI.encode(q)}&maxResults=#{limit}"
 
-    Logger.debug("Asking MapQuest for addresses with #{url}")
+    Geospatial.ProviderLog.request(__MODULE__, :request)
 
     with {:ok, %{status: 200, body: body}} <- HTTP.get(url),
          %{"results" => results, "info" => %{"statuscode" => 0}} <- body do
@@ -123,3 +128,5 @@ defmodule Geospatial.Providers.MapQuest do
     Application.get_env(:geospatial, __MODULE__) |> get_in([:api_key])
   end
 end
+
+# end of map_quest.ex

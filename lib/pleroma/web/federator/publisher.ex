@@ -142,8 +142,13 @@ defmodule Pleroma.Web.Federator.Publisher do
       |> List.wrap()
       |> Enum.flat_map(&expand_bcc_recipient(&1, user_id))
 
-    [to, cc, bcc]
+    # Blind-to is ordinary ActivityStreams addressing. Only bcc can contain
+    # a native list owned by the sender.
+    bto = List.wrap(data["bto"])
+
+    [to, cc, bto, bcc]
     |> Enum.concat()
+    |> Enum.uniq()
     |> Enum.map(&User.get_cached_by_ap_id/1)
     |> Enum.filter(fn user -> user && !user.local end)
   end

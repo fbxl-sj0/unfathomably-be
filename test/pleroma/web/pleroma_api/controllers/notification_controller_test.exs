@@ -1,3 +1,8 @@
+# Project: Unfathomably BE
+# File: notification_controller_test.exs
+# Purpose: Exercise the read acknowledgement endpoint and its input contract.
+# Stream delivery is verified separately in the notification domain tests.
+#
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -49,13 +54,33 @@ defmodule Pleroma.Web.PleromaAPI.NotificationControllerTest do
       response =
         conn
         |> put_req_header("content-type", "application/json")
-        |> post("/api/v1/pleroma/notifications/read", %{max_id: notification2.id})
+        |> post("/api/v1/pleroma/notifications/read", %{max_id: to_string(notification2.id)})
         |> json_response_and_validate_schema(:ok)
 
       assert response == "ok"
       assert Repo.get(Notification, notification1.id).seen
       assert Repo.get(Notification, notification2.id).seen
       refute Repo.get(Notification, notification3.id).seen
+    end
+
+    test "rejects competing read modes and invalid cursor bounds", %{user: user, conn: conn} do
+      sender = insert(:user)
+      {:ok, _activity} = CommonAPI.post(sender, %{status: "hi @#{user.nickname}"})
+      Pleroma.Tests.ObanHelpers.perform_all()
+      [notification] = Notification.for_user(user)
+
+      for params <- [
+            %{id: notification.id, max_id: notification.id},
+            %{id: -1},
+            %{max_id: 9_223_372_036_854_775_808}
+          ] do
+        conn
+        |> put_req_header("content-type", "application/json")
+        |> post("/api/v1/pleroma/notifications/read", params)
+        |> json_response_and_validate_schema(:bad_request)
+
+        refute Repo.get!(Notification, notification.id).seen
+      end
     end
 
     test "it returns error when notification not found", %{conn: conn} do
@@ -84,3 +109,5 @@ defmodule Pleroma.Web.PleromaAPI.NotificationControllerTest do
     end
   end
 end
+
+# end of notification_controller_test.exs

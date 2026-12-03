@@ -22,6 +22,8 @@ defmodule Pleroma.ReverseProxyImagePrefetchTest do
     expect(ClientMock, :request, fn :get, ^url, _, _, _ ->
       {:ok, status, headers, :image_stream}
     end)
+
+    expect(ClientMock, :close, fn :image_stream -> :ok end)
   end
 
   defp image_chunk(data) do
@@ -36,7 +38,6 @@ defmodule Pleroma.ReverseProxyImagePrefetchTest do
 
   defp image_failure do
     expect(ClientMock, :stream_body, fn :image_stream -> {:error, :recv_chunk_timeout} end)
-    expect(ClientMock, :close, fn :image_stream -> :ok end)
   end
 
   defp assert_placeholder(conn) do
@@ -86,7 +87,6 @@ defmodule Pleroma.ReverseProxyImagePrefetchTest do
     image_request(url, [{"content-type", "image/png"}, {"content-length", "10"}])
     image_chunk("short")
     image_done()
-    expect(ClientMock, :close, fn :image_stream -> :ok end)
 
     assert_placeholder(ReverseProxy.call(conn, url, image_fallback_on_failure: true))
   end
@@ -96,7 +96,6 @@ defmodule Pleroma.ReverseProxyImagePrefetchTest do
     image_request(url, [{"content-type", "image/png"}, {"content-length", "1"}])
     image_chunk("too long")
     image_done()
-    expect(ClientMock, :close, fn :image_stream -> :ok end)
 
     assert_placeholder(ReverseProxy.call(conn, url, image_fallback_on_failure: true))
   end
@@ -120,6 +119,28 @@ defmodule Pleroma.ReverseProxyImagePrefetchTest do
     assert conn.resp_body == "abcdef"
     assert Conn.get_resp_header(conn, "content-type") == ["image/png"]
     assert Conn.get_resp_header(conn, "etag") == ["complete"]
+  end
+
+  test "a binary/octet-stream image is served with its detected image type", %{conn: conn} do
+    url = "https://prefetch.example/octet-stream.png"
+
+    png =
+      Base.decode64!(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/gz0AAAAASUVORK5CYII="
+      )
+
+    image_request(url, [
+      {"content-type", "binary/octet-stream"},
+      {"content-length", Integer.to_string(byte_size(png))}
+    ])
+
+    image_chunk(png)
+    image_done()
+
+    conn = ReverseProxy.call(conn, url, image_fallback_on_failure: true, sniff_content_type: true)
+    assert conn.status == 200
+    assert conn.resp_body == png
+    assert Conn.get_resp_header(conn, "content-type") == ["image/png"]
   end
 
   test "an image without content length is completed without retaining empty chunks", %{
@@ -158,7 +179,6 @@ defmodule Pleroma.ReverseProxyImagePrefetchTest do
     url = "https://prefetch.example/limited.png"
     image_request(url)
     image_chunk("12345")
-    expect(ClientMock, :close, fn :image_stream -> :ok end)
 
     assert_placeholder(
       ReverseProxy.call(conn, url, image_fallback_on_failure: true, max_body_length: 4)

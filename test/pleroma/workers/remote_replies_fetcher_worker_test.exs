@@ -23,6 +23,16 @@ defmodule Pleroma.Workers.RemoteRepliesFetcherWorkerTest do
   @reply_2 "https://remote.example/objects/reply-2"
 
   setup do
+    cooldown_key = {Pleroma.HTTP.RemoteCooldown, :origins}
+    previous_cooldown = :persistent_term.get(cooldown_key, :missing)
+    :persistent_term.erase(cooldown_key)
+
+    on_exit(fn ->
+      if previous_cooldown == :missing,
+        do: :persistent_term.erase(cooldown_key),
+        else: :persistent_term.put(cooldown_key, previous_cooldown)
+    end)
+
     clear_config([:instance, :federating], true)
 
     clear_config([:activitypub, :remote_replies_collection_refresh],
@@ -297,6 +307,8 @@ defmodule Pleroma.Workers.RemoteRepliesFetcherWorkerTest do
     Enum.each(terminal_responses, fn {status, reason} ->
       # Each response is an independent probe, not a retry during the preceding
       # 429 response's production cooldown.
+      :persistent_term.erase({Pleroma.HTTP.RemoteCooldown, :origins})
+
       Cachex.del(
         :object_cache,
         {:remote_object_rate_limit, @collection_id,

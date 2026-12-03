@@ -91,7 +91,7 @@ cleanup_castling_smoke() {
         cleanup "$status"
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$CASTLING_FE_CONTAINER" \
         "$CASTLING_CONTEXT_CONTAINER" \
         "$CASTLING_DB_CONTAINER" >/dev/null 2>&1 || true
@@ -213,7 +213,8 @@ prepare_castling_context_mirror() {
         'https://w3id.org/security/v1'
     download_castling_context \
         "$CASTLING_CONTEXT_DIR/fep-844e.jsonld" \
-        'https://w3id.org/fep/844e'
+        'https://w3id.org/fep/844e' \
+        'https://codeberg.org/fediverse/fep/raw/commit/d63606b33c763b6ba2713f08ad719c813af34bcc/fep/844e/fep-844e.jsonld'
     download_castling_context \
         "$CASTLING_CONTEXT_DIR/cid-v1.jsonld" \
         'https://www.w3.org/ns/cid/v1' \
@@ -607,10 +608,27 @@ statuses =
   end)
 
 delivery_ok = Enum.all?(statuses, &(&1 in 200..299))
-IO.puts(Jason.encode!(%{activity_id: activity.data[\"id\"], deliveries: length(results), delivery_ok: delivery_ok, statuses: statuses}))
+IO.puts(\"CASTLING_REDELIVERY_JSON:\" <> Jason.encode!(%{activity_id: activity.data[\"id\"], deliveries: length(results), delivery_ok: delivery_ok, statuses: statuses}))
 "
 
-    castling_be_rpc "$code" | tail -n 1
+    castling_be_rpc "$code" | python3 -c '
+import json
+import sys
+
+marker = "CASTLING_REDELIVERY_JSON:"
+reports = []
+
+for line in sys.stdin:
+    if marker in line:
+        report = line.split(marker, 1)[1].strip()
+        json.loads(report)
+        reports.append(report)
+
+if not reports:
+    raise SystemExit("Castling redelivery RPC did not return its marked JSON report")
+
+print(reports[-1])
+'
 }
 
 castling_inbox_request_count() {
@@ -1222,7 +1240,7 @@ run_castling_smoke() {
     write_castling_browser_driver
 
     log "Creating isolated Castling.club federation network"
-    docker rm -f \
+    docker rm -f -v \
         "$GTS_PROXY_CONTAINER" \
         "$GTS_CONTAINER" \
         "$CASTLING_DB_CONTAINER" \

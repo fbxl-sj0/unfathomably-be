@@ -2,12 +2,19 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: fetcher_test.exs, Unfathomably remote-object regression coverage.
+# Exercises fetch identity, containment, signing and local object lifecycle.
+# Does not contact production peers or substitute mocks for wire qualification.
+
 defmodule Pleroma.Object.FetcherTest do
   use Pleroma.DataCase
 
   @moduletag capture_log: true
 
   alias Pleroma.Activity
+  alias Pleroma.Constants
+  alias Pleroma.HTTP.DocumentBudget
+  alias Pleroma.HTTP.RemoteDocument, as: HTTP
   alias Pleroma.Instances
   alias Pleroma.Object
   alias Pleroma.Object.Fetcher
@@ -43,7 +50,7 @@ defmodule Pleroma.Object.FetcherTest do
         }
 
       env ->
-        apply(HttpRequestMock, :request, [env])
+        HttpRequestMock.request(env)
     end)
 
     :ok
@@ -195,7 +202,7 @@ defmodule Pleroma.Object.FetcherTest do
 
       mock(fn
         %{method: :get, url: ^id} -> {:error, :econnrefused}
-        env -> apply(HttpRequestMock, :request, [env])
+        env -> HttpRequestMock.request(env)
       end)
 
       with_mock Instances, [:passthrough],
@@ -205,12 +212,29 @@ defmodule Pleroma.Object.FetcherTest do
       end
     end
 
+    test "does not mark a host unreachable for remote object HTTP 5xx responses" do
+      id = "https://fetch-health.example/objects/gateway-error"
+
+      mock(fn
+        %{method: :get, url: ^id} -> %Tesla.Env{status: 502}
+        env -> HttpRequestMock.request(env)
+      end)
+
+      with_mock Instances, [:passthrough],
+        record_failure: fn ^id, {:http, 502}, [source: "object_fetch"] ->
+          {:ok, :recorded}
+        end do
+        assert {:error, {:http, 502}} = Fetcher.fetch_and_contain_remote_object_from_id(id)
+        refute called(Instances.record_failure(id, {:http, 502}, source: "object_fetch"))
+      end
+    end
+
     test "logs transient object fetch failures below warning level" do
       id = "https://fetch-health.example/objects/2"
 
       mock(fn
         %{method: :get, url: ^id} -> {:error, :recv_response_timeout}
-        env -> apply(HttpRequestMock, :request, [env])
+        env -> HttpRequestMock.request(env)
       end)
 
       log =
@@ -236,7 +260,7 @@ defmodule Pleroma.Object.FetcherTest do
           %Tesla.Env{status: 500}
 
         env ->
-          apply(HttpRequestMock, :request, [env])
+          HttpRequestMock.request(env)
       end)
 
       assert {:error, {:http, 500}} = Fetcher.fetch_object_from_id(id)
@@ -269,7 +293,7 @@ defmodule Pleroma.Object.FetcherTest do
           }
 
         env ->
-          apply(HttpRequestMock, :request, [env])
+          HttpRequestMock.request(env)
       end)
 
       assert {:error, "Object containment failed."} = Fetcher.fetch_object_from_id(id)
@@ -304,7 +328,7 @@ defmodule Pleroma.Object.FetcherTest do
           }
 
         env ->
-          apply(HttpRequestMock, :request, [env])
+          HttpRequestMock.request(env)
       end)
 
       assert {:ok, fetched_object} = Fetcher.fetch_object_from_id(like_id)
@@ -315,6 +339,47 @@ defmodule Pleroma.Object.FetcherTest do
 
       assert object.data["likes"] == [actor.ap_id]
       assert object.data["like_count"] == 1
+    end
+
+    test "it creates a local activity identity for a directly fetched custom status" do
+      actor = insert(:user, ap_id: "https://bonfire.example/pub/person/alice", local: false)
+      id = "https://bonfire.example/pub/objects/economic-event"
+
+      event = %{
+        "@context" => [
+          "https://www.w3.org/ns/activitystreams",
+          %{"ValueFlows" => "https://w3id.org/valueflows#"}
+        ],
+        "id" => id,
+        "type" => "ValueFlows:EconomicEvent",
+        "actor" => actor.ap_id,
+        "attributedTo" => actor.ap_id,
+        "action" => "produce",
+        "summary" => "A native economic event"
+      }
+
+      mock(fn
+        %{method: :get, url: ^id} ->
+          %Tesla.Env{
+            status: 200,
+            headers: HttpRequestMock.activitypub_object_headers(),
+            body: Jason.encode!(event)
+          }
+
+        env ->
+          HttpRequestMock.request(env)
+      end)
+
+      assert {:ok, %Object{} = stored} = Fetcher.fetch_object_from_id(id)
+      assert stored.data["id"] == id
+      assert stored.data["type"] == event["type"]
+
+      assert %Activity{local: false, data: %{"id" => activity_id, "type" => "Create"}} =
+               Activity.get_create_by_object_ap_id(id)
+
+      assert String.starts_with?(activity_id, Pleroma.Web.Endpoint.url() <> "/activities/")
+      refute Pleroma.Web.ActivityPub.Visibility.is_public?(stored)
+      assert {:ok, ^stored} = Fetcher.fetch_object_from_id(id)
     end
 
     test "it fetches an object" do
@@ -351,48 +416,85 @@ defmodule Pleroma.Object.FetcherTest do
 
     test "it rejects a redirected response that impersonates the requested origin" do
       id = "https://trusted-fetch.example/objects/1"
+      final_url = "https://redirect-attacker.example/objects/1"
 
-      mock(fn
-        %{method: :get, url: ^id} ->
-          %Tesla.Env{
-            url: "https://redirect-attacker.example/objects/1",
-            status: 200,
-            headers: HttpRequestMock.activitypub_object_headers(),
-            body:
-              Jason.encode!(%{
-                "id" => id,
-                "type" => "Note",
-                "attributedTo" => "https://trusted-fetch.example/users/alice",
-                "content" => "not authoritative"
-              })
-          }
-      end)
+      with_mock HTTP, [:passthrough],
+        get: fn ^id, _headers, opts ->
+          assert opts[:public_only]
+          assert :ok = DocumentBudget.follow(opts[:document_budget], final_url)
 
-      assert {:error, _} = Fetcher.fetch_and_contain_remote_object_from_id(id)
+          {:ok,
+           %Tesla.Env{
+             url: final_url,
+             status: 200,
+             headers: HttpRequestMock.activitypub_object_headers(),
+             body:
+               Jason.encode!(%{
+                 "id" => id,
+                 "type" => "Note",
+                 "attributedTo" => "https://trusted-fetch.example/users/alice",
+                 "content" => "not authoritative"
+               })
+           }}
+        end do
+        assert {:error, :final_response_origin_mismatch} =
+                 Fetcher.fetch_and_contain_remote_object_from_id(id)
+      end
     end
 
     test "it accepts a same-origin redirect to the canonical object URL" do
       requested_id = "https://canonical-fetch.example/@alice/posts/1"
       canonical_id = "https://canonical-fetch.example/objects/1"
 
-      mock(fn
-        %{method: :get, url: ^requested_id} ->
-          %Tesla.Env{
-            url: canonical_id,
-            status: 200,
-            headers: HttpRequestMock.activitypub_object_headers(),
-            body:
-              Jason.encode!(%{
-                "id" => canonical_id,
-                "type" => "Note",
-                "attributedTo" => "https://canonical-fetch.example/users/alice",
-                "content" => "authoritative redirect"
-              })
-          }
-      end)
+      with_mock HTTP, [:passthrough],
+        get: fn ^requested_id, _headers, opts ->
+          assert opts[:public_only]
+          assert :ok = DocumentBudget.follow(opts[:document_budget], canonical_id)
 
-      assert {:ok, %{"id" => ^canonical_id}} =
-               Fetcher.fetch_and_contain_remote_object_from_id(requested_id)
+          {:ok,
+           %Tesla.Env{
+             url: canonical_id,
+             status: 200,
+             headers: HttpRequestMock.activitypub_object_headers(),
+             body:
+               Jason.encode!(%{
+                 "id" => canonical_id,
+                 "type" => "Note",
+                 "attributedTo" => "https://canonical-fetch.example/users/alice",
+                 "content" => "authoritative redirect"
+               })
+           }}
+        end do
+        assert {:ok, %{"id" => ^canonical_id}} =
+                 Fetcher.fetch_and_contain_remote_object_from_id(requested_id)
+      end
+    end
+
+    test "it accepts Unicode and punycode spellings of the same redirect host" do
+      requested_id = "https://bücher.example/@alice/posts/1"
+      canonical_id = "https://xn--bcher-kva.example/objects/1"
+
+      with_mock HTTP, [:passthrough],
+        get: fn ^requested_id, _headers, opts ->
+          assert opts[:public_only]
+          assert :ok = DocumentBudget.follow(opts[:document_budget], canonical_id)
+
+          {:ok,
+           %Tesla.Env{
+             status: 200,
+             headers: HttpRequestMock.activitypub_object_headers(),
+             body:
+               Jason.encode!(%{
+                 "id" => canonical_id,
+                 "type" => "Note",
+                 "attributedTo" => "https://xn--bcher-kva.example/users/alice",
+                 "content" => "IDNA-equivalent redirect"
+               })
+           }}
+        end do
+        assert {:ok, %{"id" => ^canonical_id}} =
+                 Fetcher.fetch_and_contain_remote_object_from_id(requested_id)
+      end
     end
 
     test "it rejects an unadvertised canonical identifier without a redirect" do
@@ -526,7 +628,7 @@ defmodule Pleroma.Object.FetcherTest do
         "content" => "An old post discovered while loading a thread.",
         "summary" => "",
         "to" => [local_user.ap_id],
-        "cc" => [Pleroma.Constants.as_public()],
+        "cc" => [Constants.as_public()],
         "tag" => [
           %{
             "type" => "Mention",
@@ -545,7 +647,7 @@ defmodule Pleroma.Object.FetcherTest do
           }
 
         env ->
-          apply(HttpRequestMock, :request, [env])
+          HttpRequestMock.request(env)
       end)
 
       assert {:ok, %Object{}} = Fetcher.fetch_object_from_id(object_id)
@@ -656,29 +758,51 @@ defmodule Pleroma.Object.FetcherTest do
       assert called(Pleroma.Signature.sign(:_, :_))
     end
 
-    test_with_mock "it includes query strings and non-default ports in signed fetches",
-                   Pleroma.Signature,
-                   [:passthrough],
-                   sign: fn _user, headers ->
-                     send(self(), {:signed_fetch_headers, headers})
-                     "signature"
-                   end do
+    test "it includes query strings and non-default ports in signed fetches" do
       clear_config([:activitypub, :sign_object_fetches], true)
+      test_pid = self()
 
-      mock(fn
-        %{method: :get, url: "https://mastodon.example.org:8443/objects/123?x=1"} ->
+      with_mock Pleroma.Signature, [:passthrough],
+        sign: fn _user, headers ->
+          send(test_pid, {:signed_fetch_headers, headers})
+          "signature"
+        end do
+        mock(fn
+          %{method: :get, url: "https://mastodon.example.org:8443/objects/123?x=1"} ->
+            %Tesla.Env{status: 404}
+        end)
+
+        Fetcher.fetch_and_contain_remote_object_from_id(
+          "https://mastodon.example.org:8443/objects/123?x=1"
+        )
+
+        assert_receive {:signed_fetch_headers,
+                        %{
+                          "(request-target)": "get /objects/123?x=1",
+                          host: "mastodon.example.org:8443"
+                        }}
+      end
+    end
+
+    test "it preserves an explicitly empty query in signed fetches" do
+      clear_config([:activitypub, :sign_object_fetches], true)
+      test_pid = self()
+
+      with_mock Pleroma.Signature, [:passthrough],
+        sign: fn _user, headers ->
+          send(test_pid, {:signed_fetch_headers, headers})
+          "signature"
+        end do
+        mock(fn %{method: :get, url: "https://mastodon.example.org/objects/123?"} ->
           %Tesla.Env{status: 404}
-      end)
+        end)
 
-      Fetcher.fetch_and_contain_remote_object_from_id(
-        "https://mastodon.example.org:8443/objects/123?x=1"
-      )
+        Fetcher.fetch_and_contain_remote_object_from_id(
+          "https://mastodon.example.org/objects/123?"
+        )
 
-      assert_receive {:signed_fetch_headers,
-                      %{
-                        "(request-target)": "get /objects/123?x=1",
-                        host: "mastodon.example.org:8443"
-                      }}
+        assert_receive {:signed_fetch_headers, %{"(request-target)": "get /objects/123?"}}
+      end
     end
 
     test_with_mock "it doesn't sign fetches when not configured to do so",
@@ -706,7 +830,7 @@ defmodule Pleroma.Object.FetcherTest do
         "bcc" => [],
         "bto" => [],
         "cc" => [],
-        "to" => [Pleroma.Constants.as_public()],
+        "to" => [Constants.as_public()],
         "summary" => "",
         "published" => "2023-05-08 23:43:20Z",
         "updated" => "2023-05-09 23:43:20Z"
@@ -723,7 +847,7 @@ defmodule Pleroma.Object.FetcherTest do
         "bcc" => [],
         "bto" => [],
         "cc" => [],
-        "to" => [Pleroma.Constants.as_public()],
+        "to" => [Constants.as_public()],
         "summary" => "",
         "published" => "2023-05-08 23:43:20Z",
         "updated" => "2023-05-09 23:43:25Z",
@@ -738,7 +862,7 @@ defmodule Pleroma.Object.FetcherTest do
               "bcc" => [],
               "bto" => [],
               "cc" => [],
-              "to" => [Pleroma.Constants.as_public()],
+              "to" => [Constants.as_public()],
               "summary" => "",
               "published" => "2023-05-08 23:43:20Z",
               "updated" => "2023-05-09 23:43:21Z"
@@ -790,10 +914,62 @@ defmodule Pleroma.Object.FetcherTest do
           }
 
         env ->
-          apply(HttpRequestMock, :request, [env])
+          HttpRequestMock.request(env)
       end)
 
       %{object1: local_object1, object2: local_object2}
+    end
+
+    test "refetch rejects an object response that changes its author", %{object1: object1} do
+      object_id = object1["id"]
+      replacement_actor = "https://mastodon.social/users/attacker"
+      {:ok, stored_object} = Object.create(object1)
+
+      remote_object =
+        object1
+        |> Map.put("actor", replacement_actor)
+        |> Map.put("attributedTo", replacement_actor)
+
+      mock(fn
+        %{method: :get, url: ^object_id} ->
+          %Tesla.Env{
+            status: 200,
+            headers: HttpRequestMock.activitypub_object_headers(),
+            body: Jason.encode!(remote_object)
+          }
+
+        env ->
+          HttpRequestMock.request(env)
+      end)
+
+      assert {:error, {:actor, false}} = Fetcher.refetch_object(stored_object)
+      assert Object.get_by_ap_id(object_id).data == object1
+    end
+
+    test "refetch rejects an advertised alias that changes the stored object id",
+         %{object1: object1} do
+      object_id = object1["id"]
+      {:ok, stored_object} = Object.create(object1)
+
+      remote_object =
+        object1
+        |> Map.put("id", object_id <> "/canonical")
+        |> Map.put("url", object_id)
+
+      mock(fn
+        %{method: :get, url: ^object_id} ->
+          %Tesla.Env{
+            status: 200,
+            headers: HttpRequestMock.activitypub_object_headers(),
+            body: Jason.encode!(remote_object)
+          }
+
+        env ->
+          HttpRequestMock.request(env)
+      end)
+
+      assert {:error, {:id, false}} = Fetcher.refetch_object(stored_object)
+      assert Object.get_by_ap_id(object_id).data == object1
     end
 
     test "it keeps formerRepresentations if remote does not have this attr", %{object1: object1} do
@@ -811,7 +987,7 @@ defmodule Pleroma.Object.FetcherTest do
                 "bcc" => [],
                 "bto" => [],
                 "cc" => [],
-                "to" => [Pleroma.Constants.as_public()],
+                "to" => [Constants.as_public()],
                 "summary" => "",
                 "published" => "2023-05-08 23:43:20Z"
               }
@@ -1002,7 +1178,7 @@ defmodule Pleroma.Object.FetcherTest do
           }
 
         env ->
-          apply(HttpRequestMock, :request, [env])
+          HttpRequestMock.request(env)
       end)
 
       %{object2: object2}
@@ -1020,3 +1196,5 @@ defmodule Pleroma.Object.FetcherTest do
     end
   end
 end
+
+# end of fetcher_test.exs

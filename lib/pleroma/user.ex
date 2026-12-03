@@ -1,3 +1,9 @@
+# Project: Unfathomably account state
+# File: user.ex
+# Purpose: Maintain actors, account records and their local relationships.
+# Responsibilities: Account validation, identity state, cached records and counters.
+# HTTP controllers and protocol transport do not belong in this module.
+#
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -7,6 +13,10 @@
 defmodule Pleroma.User do
   use Ecto.Schema
 
+  # User structs can appear in error reports. Keep inspection useful for
+  # identifying an account without exposing credentials or private settings.
+  @derive {Inspect, only: [:id, :nickname, :ap_id, :local, :is_active]}
+
   import Ecto.Changeset
   import Ecto.Query
   import Ecto, only: [assoc: 2]
@@ -15,15 +25,20 @@ defmodule Pleroma.User do
   alias Ecto.Multi
   alias Pleroma.Activity
   alias Pleroma.ATProto.BridgyCompat
+  alias Pleroma.CacheLock
+  alias Pleroma.CacheReplication
   alias Pleroma.Config
   alias Pleroma.Conversation.Participation
   alias Pleroma.Delivery
   alias Pleroma.EctoType.ActivityPub.ObjectValidators
+  alias Pleroma.Emails.Mailer
   alias Pleroma.Emoji
+  alias Pleroma.Federation
   alias Pleroma.FollowingRelationship
   alias Pleroma.Formatter
   alias Pleroma.Hashtag
   alias Pleroma.HTML
+  alias Pleroma.Instances
   alias Pleroma.Keys
   alias Pleroma.MFA
   alias Pleroma.Nostr.MostrCompat
@@ -38,6 +53,8 @@ defmodule Pleroma.User do
   alias Pleroma.Web.ActivityPub.ActorExtensions
   alias Pleroma.Web.ActivityPub.Builder
   alias Pleroma.Web.ActivityPub.IdentityProof
+  alias Pleroma.Web.ActivityPub.IndexedId
+  alias Pleroma.Web.ActivityPub.JSONSafety
   alias Pleroma.Web.ActivityPub.Pipeline
   alias Pleroma.Web.ActivityPub.Utils
   alias Pleroma.Web.CommonAPI
@@ -50,6 +67,7 @@ defmodule Pleroma.User do
   alias Pleroma.Workers.DeleteWorker
 
   require Logger
+  require Pleroma.Constants
 
   @type t :: %__MODULE__{}
   @type account_status ::
@@ -96,7 +114,6 @@ defmodule Pleroma.User do
     ]
   ]
 
-  @cachex Pleroma.Config.get([:cachex, :provider], Cachex)
   @default_following_cache_ttl :timer.minutes(15)
 
   schema "users" do
@@ -105,10 +122,10 @@ defmodule Pleroma.User do
     field(:email, :string)
     field(:name, :string)
     field(:nickname, :string)
-    field(:password_hash, :string)
+    field(:password_hash, :string, redact: true)
     field(:password, :string, virtual: true)
     field(:password_confirmation, :string, virtual: true)
-    field(:keys, :string)
+    field(:keys, :string, redact: true)
     field(:public_key, :string)
     field(:public_key_history, {:array, :string}, default: [])
     field(:ap_id, :string)
@@ -121,6 +138,7 @@ defmodule Pleroma.User do
     field(:search_type, :integer, virtual: true)
     field(:tags, {:array, :string}, default: [])
     field(:last_refreshed_at, :naive_datetime_usec)
+    field(:last_actor_refresh_failure_at, :naive_datetime_usec)
     field(:last_digest_emailed_at, :naive_datetime)
     field(:banner, :map, default: %{})
     field(:background, :map, default: %{})
@@ -291,55 +309,326 @@ defmodule Pleroma.User do
   end
 
   def cached_blocked_users_ap_ids(user) do
-    @cachex.fetch!(:user_cache, "blocked_users_ap_ids:#{user.ap_id}", fn _ ->
-      blocked_users_ap_ids(user)
+    cached_relationship_projection(user, :user_cache, "blocked_users_ap_ids:#{user.ap_id}", fn ->
+      {blocked_users_ap_ids(user), []}
     end)
   end
 
   def cached_muted_users_ap_ids(user) do
-    @cachex.fetch!(:user_cache, "muted_users_ap_ids:#{user.ap_id}", fn _ ->
-      relationships = UserRelationship.active_target_ap_ids_with_expirations(user, :mute)
-      ap_ids = Enum.map(relationships, &elem(&1, 0))
-
-      case Enum.flat_map(relationships, fn
-             {_ap_id, %DateTime{} = expires_at} -> [expires_at]
-             _relationship -> []
-           end) do
-        [] ->
-          ap_ids
-
-        expirations ->
-          now = DateTime.utc_now()
-
-          cache_lifetime =
-            expirations
-            |> Enum.map(&DateTime.diff(&1, now, :millisecond))
-            |> Enum.min()
-            |> max(1)
-
-          {:commit, ap_ids, expire: cache_lifetime}
-      end
+    cached_relationship_projection(user, :user_cache, "muted_users_ap_ids:#{user.ap_id}", fn ->
+      muted_cache_projection(user)
     end)
   end
+
+  defp muted_cache_projection(user) do
+    now = DateTime.utc_now()
+
+    relationships =
+      user
+      |> UserRelationship.active_target_ap_ids_with_expirations(:mute)
+      |> Enum.filter(fn
+        {_ap_id, nil} -> true
+        {_ap_id, %DateTime{} = expires_at} -> DateTime.compare(expires_at, now) == :gt
+      end)
+
+    ap_ids = Enum.map(relationships, &elem(&1, 0))
+
+    case Enum.flat_map(relationships, fn
+           {_ap_id, %DateTime{} = expires_at} -> [expires_at]
+           _relationship -> []
+         end) do
+      [] ->
+        {ap_ids, []}
+
+      expirations ->
+        cache_lifetime =
+          expirations
+          |> Enum.map(&DateTime.diff(&1, DateTime.utc_now(), :millisecond))
+          |> Enum.min()
+          |> max(1)
+
+        {ap_ids, expire: cache_lifetime}
+    end
+  end
+
+  defp cached_relationship_projection(user, cache, key, loader) do
+    if Repo.in_transaction?() do
+      # A Cachex fetch courier owns a different process/connection. Apart from
+      # publishing dirty projections, calling it here can wait on our own SQL
+      # transaction. Transaction-local policy reads must use the caller's Repo.
+      {targets, _projection, _options} = load_relationship_projection(cache, loader)
+      targets
+    else
+      case read_relationship_projection(cache, key) do
+        {:hit, targets} ->
+          targets
+
+        {:error, _reason} ->
+          {targets, _projection, _options} = load_relationship_projection(cache, loader)
+          targets
+
+        :miss ->
+          with_relationship_projection_lock(user, cache, key, fn ->
+            # Another reader may have filled it while we waited. Both the final
+            # query and put stay inside the same exclusion as invalidation.
+            case read_relationship_projection(cache, key) do
+              {:hit, targets} ->
+                targets
+
+              _ ->
+                {targets, projection, options} = load_relationship_projection(cache, loader)
+
+                case cache_provider().put(cache, key, projection, options) do
+                  {:error, reason} -> log_user_cache_failure(:write, key, reason)
+                  _ -> :ok
+                end
+
+                targets
+            end
+          end)
+      end
+    end
+  end
+
+  # The loaded runtime selects the adapter. A compile-time test mock cannot
+  # be inherited by independent QA nodes that deliberately use real SQL/cache.
+  defp cache_provider, do: Pleroma.Config.get([:cachex, :provider], Cachex)
+
+  defp read_relationship_projection(cache, key) do
+    case cache_provider().get(cache, key) do
+      {:ok, projection} ->
+        case relationship_projection_targets(cache, projection) do
+          {:ok, targets} ->
+            {:hit, targets}
+
+          :miss ->
+            # Address-only following entries belong to the preceding cache
+            # format. Rebuild them without treating a normal upgrade as damage.
+            legacy_following = cache == :following_cache and is_list(projection)
+
+            if not is_nil(projection) and not legacy_following,
+              do: log_user_cache_failure(:read, key, :invalid_entry)
+
+            :miss
+        end
+
+      {:error, reason} = error ->
+        log_user_cache_failure(:read, key, reason)
+        error
+    end
+  end
+
+  defp load_relationship_projection(cache, loader) do
+    {projection, options} = loader.()
+    {:ok, targets} = relationship_projection_targets(cache, projection)
+    {targets, projection, options}
+  end
+
+  defp relationship_projection_targets(
+         :following_cache,
+         %{addresses: addresses, actor_ap_ids: actor_ap_ids}
+       )
+       when is_list(addresses) and is_list(actor_ap_ids),
+       do: {:ok, addresses}
+
+  defp relationship_projection_targets(cache, targets)
+       when cache != :following_cache and is_list(targets),
+       do: {:ok, targets}
+
+  defp relationship_projection_targets(_cache, _projection), do: :miss
+
+  defp with_relationship_projection_lock(user, cache, key, callback) do
+    owner_lock = fn -> CacheLock.with_key({:user_cache, user.id}, callback) end
+
+    if cache == :following_cache or
+         (cache == :user_cache and relationship_policy_cache_key?(key)) do
+      # Lock order is target-membership barrier, then account ID. A cascade
+      # cleanup must also wait for refills whose keys were not warm when its
+      # bounded cache scan began. Warm reads do not take this barrier.
+      CacheLock.with_key({:relationship_target_cache, :membership}, owner_lock)
+    else
+      owner_lock.()
+    end
+  end
+
+  @doc "Evicts a source's cached policy after a successful relationship mutation."
+  def invalidate_relationship_cache(%User{} = source, type) when type in [:block, :mute] do
+    id = source.id
+    key = "#{if type == :block, do: "blocked", else: "muted"}_users_ap_ids:#{source.ap_id}"
+
+    Repo.after_commit_cache({:relationship_policy_cache, id, type}, fn ->
+      result =
+        CacheLock.with_key({:user_cache, id}, fn -> delete_user_cache(:user_cache, key) end)
+
+      replicate_user_cache(user_cache_identity(source), result)
+    end)
+  end
+
+  def invalidate_relationship_cache(_source, _type), do: :ok
+
+  @relationship_policy_cache_query Cachex.Query.build(
+                                     output: {:key, :value},
+                                     where: {:is_list, :value}
+                                   )
+
+  @following_projection_cache_query Cachex.Query.build(output: {:key, :value})
+
+  @doc "Evicts warm relationship projections depending on an actor's AP URI."
+  def invalidate_relationship_target_cache(actor_id) when is_binary(actor_id) do
+    result =
+      Repo.after_commit_cache({:relationship_target_cache, actor_id}, fn ->
+        local_result = invalidate_relationship_target_cache_locally(actor_id)
+        peer_result = CacheReplication.evict_relationship_target(actor_id)
+        if match?({:error, _}, local_result), do: local_result, else: peer_result
+      end)
+
+    if result == {:ok, :deferred}, do: :ok, else: result
+  end
+
+  @doc false
+  def invalidate_relationship_target_cache_locally(actor_id) when is_binary(actor_id) do
+    CacheLock.with_key({:relationship_target_cache, :membership}, fn ->
+      invalidate_relationship_target_cache_now(actor_id)
+    end)
+  end
+
+  defp invalidate_relationship_target_cache_now(actor_id) do
+    # FK cascades bypass block/mute API callbacks. Stream only warm projections
+    # in bounded pages rather than loading every affected account or clearing
+    # unrelated profile caches. Soft purges never call this physical-delete path.
+    with :ok <-
+           invalidate_warm_relationship_projections(
+             :user_cache,
+             @relationship_policy_cache_query,
+             actor_id
+           ),
+         :ok <-
+           invalidate_warm_relationship_projections(
+             :following_cache,
+             @following_projection_cache_query,
+             actor_id
+           ) do
+      :ok
+    end
+  end
+
+  defp invalidate_warm_relationship_projections(cache, query, actor_id) do
+    # Fifty keys per cache page keeps a large warm-cache sweep bounded in memory.
+    case cache_provider().stream(cache, query, buffer: 50) do
+      {:ok, entries} ->
+        Enum.reduce_while(entries, :ok, fn entry, :ok ->
+          if cache == :following_cache,
+            do: invalidate_following_target_entry(entry, actor_id),
+            else: invalidate_relationship_target_entry(entry, actor_id)
+        end)
+
+      {:error, :no_cache} ->
+        :ok
+
+      error ->
+        error
+    end
+  end
+
+  defp invalidate_relationship_target_entry({key, targets}, actor_id) do
+    if relationship_policy_cache_key?(key) and actor_id in targets do
+      [_prefix, source_ap_id] = String.split(key, ":", parts: 2)
+
+      deletion =
+        delete_relationship_projection(:user_cache, key, source_ap_id)
+
+      case deletion do
+        {:ok, _deleted} -> {:cont, :ok}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    else
+      {:cont, :ok}
+    end
+  end
+
+  defp invalidate_following_target_entry(
+         {"following_addresses:" <> source_ap_id = key, projection},
+         actor_id
+       ) do
+    if following_projection_depends_on?(projection, actor_id) do
+      case delete_relationship_projection(:following_cache, key, source_ap_id) do
+        {:ok, _deleted} -> {:cont, :ok}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    else
+      {:cont, :ok}
+    end
+  end
+
+  defp invalidate_following_target_entry(_entry, _actor_id), do: {:cont, :ok}
+
+  defp following_projection_depends_on?(
+         %{addresses: addresses, actor_ap_ids: actor_ap_ids},
+         actor_id
+       )
+       when is_list(addresses) and is_list(actor_ap_ids),
+       do: actor_id in actor_ap_ids
+
+  # Legacy address lists and damaged entries cannot prove their dependencies.
+  # Retire them conservatively during a target sweep; normal reads migrate them.
+  defp following_projection_depends_on?(_projection, _actor_id), do: true
+
+  defp delete_relationship_projection(cache, key, source_ap_id) do
+    case get_by_ap_id(source_ap_id) do
+      %User{id: id} ->
+        CacheLock.with_key({:user_cache, id}, fn -> delete_user_cache(cache, key) end)
+
+      nil ->
+        delete_user_cache(cache, key)
+    end
+  end
+
+  defp relationship_policy_cache_key?("blocked_users_ap_ids:" <> _actor), do: true
+  defp relationship_policy_cache_key?("muted_users_ap_ids:" <> _actor), do: true
+  defp relationship_policy_cache_key?("friends_ap_ids:" <> _actor), do: true
+  defp relationship_policy_cache_key?(_key), do: false
 
   defdelegate following_count(user), to: FollowingRelationship
 
   @doc """
   Returns followed actor collection addresses with a short-lived cache.
 
-  Follow changes invalidate the user cache immediately. The bounded lifetime
+  Follow changes invalidate this cache after their owning SQL commit. The bounded lifetime
   also lets instance reachability changes remove dormant remote actors without
   rebuilding the same large address set for every timeline and notification
   request.
   """
   def following(user) do
-    @cachex.fetch!(:following_cache, following_cache_key(user), fn _ ->
-      {:commit, FollowingRelationship.following(user), expire: following_cache_ttl()}
+    cached_relationship_projection(user, :following_cache, following_cache_key(user), fn ->
+      projection =
+        case get_by_id(user.id) do
+          %User{} = current ->
+            if Repo.in_transaction?() do
+              # Private SQL reads are never published, so they do not need the
+              # additional dependency query used to protect a shared cache fill.
+              %{addresses: FollowingRelationship.following(current), actor_ap_ids: []}
+            else
+              FollowingRelationship.following_cache_projection(current)
+            end
+
+          nil ->
+            %{addresses: [], actor_ap_ids: []}
+        end
+
+      {projection, expire: following_cache_ttl()}
     end)
   end
 
   def invalidate_following_cache(%__MODULE__{} = user) do
-    Cachex.del(:following_cache, following_cache_key(user))
+    id = user.id
+    key = following_cache_key(user)
+
+    Repo.after_commit_cache({:following_cache, id, key}, fn ->
+      result =
+        CacheLock.with_key({:user_cache, id}, fn -> delete_user_cache(:following_cache, key) end)
+
+      replicate_user_cache(user_cache_identity(user), result)
+    end)
   end
 
   defp following_cache_key(user), do: "following_addresses:#{user.ap_id}"
@@ -427,6 +716,47 @@ defmodule Pleroma.User do
       status
     end
   end
+
+  @doc """
+  Check a publication author's stored activation state, not profile preferences.
+
+  Unknown actors retain their cached content while identity hydration catches
+  up. This lookup never fetches an actor over the network. An account owner or
+  a native activation-state moderator can still inspect a disabled author's
+  publications; foreign role claims do not grant that privilege.
+  """
+  @spec publication_author_visible?(String.t(), User.t() | nil) :: boolean()
+  def publication_author_visible?(ap_id, for_user \\ nil) do
+    publication_author_visible?(ap_id, for_user, %{})
+  end
+
+  @doc "Apply the author policy with exact actor results already loaded for the page."
+  def publication_author_visible?(ap_id, for_user, authors)
+      when is_binary(ap_id) and ap_id != "" do
+    if JSONSafety.text?(ap_id) do
+      case Map.get_lazy(authors, ap_id, fn -> get_cached_by_ap_id(ap_id) end) do
+        %User{ap_id: ^ap_id, is_active: false} = author ->
+          publication_owner?(author, for_user) or
+            privileged?(for_user, :users_manage_activation_state)
+
+        %User{ap_id: ^ap_id} ->
+          true
+
+        nil ->
+          true
+
+        _ ->
+          false
+      end
+    else
+      false
+    end
+  end
+
+  def publication_author_visible?(_ap_id, _for_user, _authors), do: false
+
+  defp publication_owner?(%User{id: id}, %User{id: id}) when not is_nil(id), do: true
+  defp publication_owner?(_author, _for_user), do: false
 
   @spec privileged?(User.t(), atom()) :: boolean()
   def privileged?(%User{is_admin: false, is_moderator: false}, _), do: false
@@ -530,14 +860,32 @@ defmodule Pleroma.User do
     end
   end
 
-  defp fix_follower_address(%{follower_address: _, following_address: _} = params), do: params
+  # A peer may advertise followers without advertising a following collection.
+  # Preserve its supplied URI so casting and column-limit validation see it.
+  defp fix_follower_address(%{follower_address: _} = params), do: params
 
   defp fix_follower_address(%{nickname: nickname} = params),
     do: Map.put(params, :follower_address, ap_followers(%User{nickname: nickname}))
 
   defp fix_follower_address(params), do: params
 
+  # Identity byte budgets and SQL column character limits are independent.
+  # Preserve the four legacy varchar(255) limits without silently changing
+  # an actor URI. Unindexed text endpoints retain a generous request-line cap.
+  @remote_column_fields [:ap_id, :follower_address, :following_address, :featured_address]
+  @remote_column_max_characters 255
+  @remote_endpoint_fields [:inbox, :shared_inbox, :outbox_address, :attributed_to_address, :uri]
+  @remote_endpoint_max_bytes 8_192
+
   def remote_user_changeset(struct \\ %User{local: false}, params) do
+    original_text = Map.take(params, [:name, :bio])
+
+    params =
+      case Map.get(params, :bio) do
+        bio when is_binary(bio) -> Map.put(params, :bio, Pleroma.HTML.filter_tags(bio))
+        _ -> params
+      end
+
     bio_limit = Config.get([:instance, :user_bio_length], 5000)
     name_limit = Config.get([:instance, :user_name_length], 100)
     location_limit = Config.get([:instance, :user_location_length], 50)
@@ -606,12 +954,23 @@ defmodule Pleroma.User do
         :pinned_objects,
         :birthday,
         :show_birthday,
-        :location
+        :location,
+        :language
       ]
     )
     |> cast(params, [:name], empty_values: [])
     |> validate_required([:ap_id])
     |> validate_required([:name], trim: false)
+    # PostgreSQL counts code points, not graphemes, in varchar limits.
+    # Combining characters must not pass validation only to fail at insertion.
+    # Keep index-byte validation separate, especially for citext nicknames.
+    |> validate_change(:ap_id, &IndexedId.validate_field/2)
+    |> validate_change(:nickname, &IndexedId.validate_field/2)
+    |> validate_change(:follower_address, &IndexedId.validate_field/2)
+    |> validate_change(:following_address, &IndexedId.validate_field/2)
+    |> validate_change(:featured_address, &IndexedId.validate_field/2)
+    |> validate_remote_column_lengths()
+    |> validate_remote_endpoint_lengths()
     |> unique_constraint(:ap_id, name: :users_ap_id_index)
     |> unique_constraint(:nickname)
     |> validate_format(:nickname, @email_regex)
@@ -627,7 +986,37 @@ defmodule Pleroma.User do
     |> maybe_update_image_description(:avatar, avatar_description)
     |> maybe_update_image_description(:banner, header_description)
     |> maybe_preserve_previous_public_key(struct)
+    |> validate_remote_storage(original_text)
     |> validate_non_local()
+  end
+
+  defp validate_remote_column_lengths(changeset) do
+    Enum.reduce(@remote_column_fields, changeset, fn field, changeset ->
+      validate_length(changeset, field, max: @remote_column_max_characters, count: :codepoints)
+    end)
+  end
+
+  defp validate_remote_endpoint_lengths(changeset) do
+    Enum.reduce(@remote_endpoint_fields, changeset, fn field, changeset ->
+      validate_length(changeset, field, max: @remote_endpoint_max_bytes, count: :bytes)
+    end)
+  end
+
+  defp validate_remote_storage(changeset, original_text) do
+    # Name/bio truncation is display policy, not a way to accept malformed
+    # input. Check their original text as well as the final persisted changes.
+    changeset =
+      Enum.reduce(original_text, changeset, fn {field, value}, changeset ->
+        if JSONSafety.storable?(value),
+          do: changeset,
+          else: add_error(changeset, field, "contains invalid PostgreSQL text")
+      end)
+
+    Enum.reduce(Map.keys(changeset.changes), changeset, fn field, changeset ->
+      if Keyword.has_key?(changeset.errors, field),
+        do: changeset,
+        else: validate_change(changeset, field, &JSONSafety.validate_field/2)
+    end)
   end
 
   defp validate_actor_type_values(:actor_types, actor_types) do
@@ -662,40 +1051,40 @@ defmodule Pleroma.User do
     Map.update(params, :fields, [], &Enum.take(&1, fields_limit))
   end
 
-  defp maybe_preserve_previous_public_key(changeset, %User{public_key: old_public_key})
+  defp maybe_preserve_previous_public_key(changeset, %User{public_key: old_public_key} = user)
        when is_binary(old_public_key) do
-    case get_change(changeset, :public_key) do
-      new_public_key when is_binary(new_public_key) and new_public_key != old_public_key ->
-        put_change(
-          changeset,
-          :public_key_history,
-          add_public_key_history_entry(
-            get_field(changeset, :public_key_history) || [],
-            old_public_key
-          )
-        )
+    new_public_key = get_field(changeset, :public_key)
 
-      _ ->
-        changeset
+    next_user = %{
+      user
+      | public_key: new_public_key,
+        actor_extensions: get_field(changeset, :actor_extensions)
+    }
+
+    old_entry = Pleroma.Keys.public_key_history_entry(user)
+    new_entry = Pleroma.Keys.public_key_history_entry(next_user)
+
+    # Key names can rotate without changing the PEM. Preserve the former
+    # binding in either case, but never turn invalid old material into history.
+    if is_binary(new_public_key) and is_binary(old_entry) and old_entry != new_entry do
+      put_change(
+        changeset,
+        :public_key_history,
+        add_public_key_history_entry(get_field(changeset, :public_key_history) || [], old_entry)
+      )
+    else
+      changeset
     end
   end
 
   defp maybe_preserve_previous_public_key(changeset, _user), do: changeset
 
-  defp add_public_key_history_entry(history, public_key_pem) do
-    if valid_public_key_pem?(public_key_pem) do
-      history
-      |> List.wrap()
-      |> Enum.reject(&(&1 == public_key_pem))
-      |> then(&[public_key_pem | &1])
-      |> Enum.take(5)
-    else
-      history
-    end
-  end
-
-  defp valid_public_key_pem?(public_key_pem) do
-    match?({:ok, _}, decode_public_key(public_key_pem))
+  defp add_public_key_history_entry(history, entry) do
+    history
+    |> List.wrap()
+    |> Enum.reject(&(&1 == entry))
+    |> then(&[entry | &1])
+    |> Enum.take(5)
   end
 
   defp validate_non_local(cng) do
@@ -753,7 +1142,8 @@ defmodule Pleroma.User do
         :accepts_email_list,
         :birthday,
         :show_birthday,
-        :location
+        :location,
+        :language
       ]
     )
     |> validate_min_age()
@@ -777,7 +1167,7 @@ defmodule Pleroma.User do
     |> put_change_if_present(:background, &put_upload(&1, :background))
     |> put_change_if_present(
       :pleroma_settings_store,
-      &{:ok, Map.merge(struct.pleroma_settings_store, &1)}
+      &{:ok, Map.merge(struct.pleroma_settings_store || %{}, &1)}
     )
     |> maybe_update_image_description(:avatar, avatar_description)
     |> maybe_update_image_description(:banner, header_description)
@@ -790,29 +1180,26 @@ defmodule Pleroma.User do
 
       raw_fields =
         raw_fields
-        |> Enum.filter(fn %{"name" => n} -> n != "" end)
-        |> Enum.map(fn field ->
-          previous =
-            old_fields
-            |> Enum.find(fn %{"value" => value} -> field["value"] == value end)
+        |> Enum.filter(fn %{"name" => name} -> name != "" end)
+        |> Enum.map(&preserve_field_verification(&1, old_fields))
 
-          if previous && Map.has_key?(previous, "verified_at") do
-            field
-            |> Map.put("verified_at", previous["verified_at"])
-          else
-            field
-          end
-        end)
-
-      fields =
-        raw_fields
-        |> Enum.map(fn f -> Map.update!(f, "value", &parse_fields(&1)) end)
+      fields = Enum.map(raw_fields, fn field -> Map.update!(field, "value", &parse_fields/1) end)
 
       changeset
       |> put_change(:raw_fields, raw_fields)
       |> put_change(:fields, fields)
     else
       changeset
+    end
+  end
+
+  defp preserve_field_verification(field, old_fields) do
+    previous = Enum.find(old_fields, fn %{"value" => value} -> field["value"] == value end)
+
+    if previous && Map.has_key?(previous, "verified_at") do
+      Map.put(field, "verified_at", previous["verified_at"])
+    else
+      field
     end
   end
 
@@ -853,6 +1240,9 @@ defmodule Pleroma.User do
         Ecto.Changeset.validate_change(changeset, map_field, fn map_field, _value ->
           [{map_field, "file is too large"}]
         end)
+
+      {:error, :invalid_image_type} ->
+        Ecto.Changeset.add_error(changeset, map_field, "file is not an image")
 
       _ ->
         changeset
@@ -934,7 +1324,7 @@ defmodule Pleroma.User do
   end
 
   def reset_password(%User{id: user_id} = user, struct, params) do
-    oauth_tokens = OAuth.Token.Query.get_by_user(user_id) |> Repo.all()
+    oauth_tokens = Repo.all(OAuth.Token.Query.get_by_user(user_id))
 
     multi =
       Multi.new()
@@ -988,6 +1378,9 @@ defmodule Pleroma.User do
     ])
     |> validate_required([:name, :nickname])
     |> unique_constraint(:nickname)
+    # LDAP must handle the same database identity constraints as password
+    # signup, including case variants and collisions committed after casting.
+    |> unique_constraint(:email)
     |> validate_not_restricted_nickname(:nickname)
     |> validate_format(:nickname, local_nickname_regex())
     |> put_ap_id()
@@ -1067,7 +1460,8 @@ defmodule Pleroma.User do
   def validate_not_restricted_nickname(changeset, field) do
     validate_change(changeset, field, fn _, value ->
       valid? =
-        Config.get([User, :restricted_nicknames])
+        [User, :restricted_nicknames]
+        |> Config.get()
         |> Enum.all?(fn restricted_nickname ->
           String.downcase(value) != String.downcase(restricted_nickname)
         end)
@@ -1079,7 +1473,8 @@ defmodule Pleroma.User do
   def validate_email_not_in_blacklisted_domain(changeset, field) do
     validate_change(changeset, field, fn _, value ->
       valid? =
-        Config.get([User, :email_blacklist])
+        [User, :email_blacklist]
+        |> Config.get()
         |> Enum.all?(fn blacklisted_domain ->
           blacklisted_domain_downcase = String.downcase(blacklisted_domain)
 
@@ -1163,7 +1558,8 @@ defmodule Pleroma.User do
     candidates = Config.get([:instance, :autofollowed_nicknames])
 
     autofollowed_users =
-      User.Query.build(%{nickname: candidates, local: true, is_active: true})
+      %{nickname: candidates, local: true, is_active: true}
+      |> User.Query.build()
       |> Repo.all()
 
     follow_all(user, autofollowed_users)
@@ -1172,7 +1568,8 @@ defmodule Pleroma.User do
   defp autofollowing_users(user) do
     candidates = Config.get([:instance, :autofollowing_nicknames])
 
-    User.Query.build(%{nickname: candidates, local: true, deactivated: false})
+    %{nickname: candidates, local: true, deactivated: false}
+    |> User.Query.build()
     |> Repo.all()
     |> Enum.each(&follow(&1, user, :follow_accept))
 
@@ -1215,7 +1612,7 @@ defmodule Pleroma.User do
   defp send_user_approval_email(%User{email: email} = user) when is_binary(email) do
     user
     |> Pleroma.Emails.UserEmail.approval_pending_email()
-    |> Pleroma.Emails.Mailer.deliver_async()
+    |> Mailer.deliver_async()
 
     {:ok, :enqueued}
   end
@@ -1230,7 +1627,7 @@ defmodule Pleroma.User do
     |> Enum.each(fn superuser ->
       superuser
       |> Pleroma.Emails.AdminEmail.new_unapproved_registration(user)
-      |> Pleroma.Emails.Mailer.deliver_async()
+      |> Mailer.deliver_async()
     end)
 
     {:ok, :enqueued}
@@ -1282,7 +1679,7 @@ defmodule Pleroma.User do
   def send_confirmation_email(%User{} = user) do
     user
     |> Pleroma.Emails.UserEmail.account_confirmation_email()
-    |> Pleroma.Emails.Mailer.deliver_async()
+    |> Mailer.deliver_async()
 
     user
   end
@@ -1294,7 +1691,7 @@ defmodule Pleroma.User do
          false <- Config.get([:instance, :account_approval_required], false) do
       user
       |> Pleroma.Emails.UserEmail.successful_registration_email()
-      |> Pleroma.Emails.Mailer.deliver_async()
+      |> Mailer.deliver_async()
 
       {:ok, :enqueued}
     else
@@ -1314,6 +1711,46 @@ defmodule Pleroma.User do
   end
 
   def needs_update?(_), do: true
+
+  # Remember a failed background refresh on the actor because Oban prunes
+  # terminal jobs before the cooldown ends. Automatic refresh can probe again
+  # after six hours, shorter than the usual day between successful refreshes.
+  @actor_refresh_failure_cooldown_seconds 6 * 60 * 60
+
+  @doc false
+  def automatic_actor_refresh_deferred?(%User{
+        local: false,
+        last_actor_refresh_failure_at: %NaiveDateTime{} = failed_at,
+        last_refreshed_at: refreshed_at
+      }) do
+    (is_nil(refreshed_at) or NaiveDateTime.compare(refreshed_at, failed_at) == :lt) and
+      NaiveDateTime.diff(NaiveDateTime.utc_now(), failed_at) <
+        @actor_refresh_failure_cooldown_seconds
+  end
+
+  def automatic_actor_refresh_deferred?(_), do: false
+
+  @doc false
+  def record_actor_refresh_failure(%User{local: false} = user, %DateTime{} = cycle_started_at) do
+    started_at = DateTime.to_naive(cycle_started_at)
+    failed_at = NaiveDateTime.utc_now()
+
+    # A successful refresh or another terminal job may have changed the row
+    # since this job started. Compare both timestamps in the write so an older
+    # worker cannot overwrite a newer result or keep moving its deadline.
+    query =
+      from(u in User,
+        where: u.id == ^user.id and u.ap_id == ^user.ap_id and not u.local,
+        where: is_nil(u.last_refreshed_at) or u.last_refreshed_at < ^started_at,
+        where:
+          is_nil(u.last_actor_refresh_failure_at) or u.last_actor_refresh_failure_at < ^started_at
+      )
+
+    case Repo.update_all(query, set: [last_actor_refresh_failure_at: failed_at]) do
+      {1, _} -> invalidate_cache(user)
+      {0, _} -> :ok
+    end
+  end
 
   @spec maybe_direct_follow(User.t(), User.t()) :: {:ok, User.t()} | {:error, String.t()}
 
@@ -1419,29 +1856,33 @@ defmodule Pleroma.User do
   end
 
   def get_by_ap_id(ap_id) do
-    Repo.get_by(User, ap_id: ap_id)
+    if JSONSafety.text?(ap_id), do: Repo.get_by(User, ap_id: ap_id)
   end
 
   def get_by_uri(uri) do
-    Repo.get_by(User, uri: uri)
+    if JSONSafety.text?(uri), do: Repo.get_by(User, uri: uri)
   end
 
-  def get_all_by_ap_id(ap_ids) do
-    from(u in __MODULE__,
-      where: u.ap_id in ^ap_ids
+  def get_all_by_ap_id(ap_ids) when is_list(ap_ids) do
+    ap_ids = Enum.filter(ap_ids, &JSONSafety.text?/1)
+
+    Repo.all(
+      from(u in __MODULE__,
+        where: u.ap_id in ^ap_ids
+      )
     )
-    |> Repo.all()
   end
+
+  def get_all_by_ap_id(_ap_ids), do: []
 
   def get_all_by_ids(ids) do
-    from(u in __MODULE__, where: u.id in ^ids)
-    |> Repo.all()
+    Repo.all(from(u in __MODULE__, where: u.id in ^ids))
   end
 
   # This is mostly an SPC migration fix. This guesses the user nickname by taking the last part
   # of the ap_id and the domain and tries to get that user
   def get_by_guessed_nickname(ap_id) when is_binary(ap_id) do
-    domain = Pleroma.Instances.host(ap_id)
+    domain = Instances.host(ap_id)
     name = List.last(String.split(ap_id, "/"))
 
     if is_binary(domain) and is_binary(name) and name != "" do
@@ -1455,10 +1896,52 @@ defmodule Pleroma.User do
   def set_cache({:error, err}), do: {:error, err}
 
   def set_cache(%User{} = user) do
-    @cachex.put(:user_cache, "ap_id:#{user.ap_id}", user)
-    @cachex.put(:user_cache, "nickname:#{user.nickname}", user)
-    @cachex.put(:user_cache, "friends_ap_ids:#{user.ap_id}", get_user_friends_ap_ids(user))
+    identity = user_cache_identity(user)
+
+    # A successful inner save is not an outer commit. Capture only identity
+    # fields, then reload the persisted row under the same lock as cold readers.
+    # Older callers cannot publish their snapshot over a later update or delete.
+    Repo.after_commit_cache({:user_cache, user.id}, fn ->
+      result =
+        CacheLock.with_key({:user_cache, identity.id}, fn ->
+          eviction = invalidate_user_cache_now(identity)
+
+          case get_by_id(identity.id) do
+            %User{} = current ->
+              current_eviction = invalidate_user_cache_now(current)
+              publication = publish_user_cache(current)
+              cache_effect_result([eviction, current_eviction, publication])
+
+            nil ->
+              eviction
+          end
+        end)
+
+      replicate_user_cache(identity, result)
+    end)
+
     {:ok, user}
+  end
+
+  defp user_cache_identity(user) do
+    %{id: user.id, ap_id: user.ap_id, nickname: user.nickname}
+  end
+
+  defp publish_user_cache(user) do
+    entries = [
+      {"ap_id:#{user.ap_id}", user},
+      {"nickname:#{user.nickname}", user},
+      {"id:#{user.id}", user.ap_id}
+    ]
+
+    # Relationship projections are lazy. Publishing friends here while holding
+    # only the account lock would bypass the physical-target deletion barrier,
+    # and it also adds an unrelated query to every ordinary profile refresh.
+
+    Enum.reduce(entries, {:ok, true}, fn {key, value}, result ->
+      write_result = put_user_cache(key, value)
+      if match?({:error, _}, result), do: result, else: write_result
+    end)
   end
 
   def update_and_set_cache(struct, params) do
@@ -1468,83 +1951,314 @@ defmodule Pleroma.User do
   end
 
   def update_and_set_cache(changeset) do
-    with {:ok, user} <- Repo.update(changeset, stale_error_field: :id) do
+    # A caller can hold an older actor while another update changes its profile
+    # or counters. RETURNING fills untouched persisted fields from the row, not
+    # the caller's snapshot. Shared cache publication still waits for the outer
+    # commit; a returning row alone does not authorize an early cache effect.
+    with {:ok, user} <- Repo.update(changeset, stale_error_field: :id, returning: true),
+         %User{} = user <- cache_update_user(user, changeset) do
       if get_change(changeset, :raw_fields) do
         BackgroundWorker.enqueue("verify_fields_links", %{"user_id" => user.id})
       end
 
+      if changeset.data.ap_id != user.ap_id or changeset.data.nickname != user.nickname do
+        invalidate_cache(changeset.data)
+      end
+
+      if Enum.any?([:ap_id, :follower_address], &Map.has_key?(changeset.changes, &1)) do
+        # Other accounts cache this actor's collection address. Own-profile
+        # eviction is insufficient, including when its canonical URI changes.
+        [changeset.data.ap_id, user.ap_id]
+        |> Enum.filter(&(is_binary(&1) and byte_size(&1) > 0))
+        |> Enum.uniq()
+        |> Enum.each(&invalidate_relationship_target_cache/1)
+      end
+
       set_cache(user)
+    else
+      nil ->
+        invalidate_cache(changeset.data)
+
+        {:error,
+         changeset
+         |> add_error(:id, "is stale", stale: true)
+         |> Map.put(:action, :update)}
+
+      {:error, _reason} = error ->
+        error
     end
   end
 
+  # Ecto skips SQL for an unchanged changeset, so RETURNING alone cannot supply
+  # a fresh row. Reload that case instead of forcing a redundant database write.
+  defp cache_update_user(user, %{changes: changes}) when map_size(changes) == 0 do
+    Repo.reload(user)
+  end
+
+  defp cache_update_user(user, _changeset), do: user
+
   def get_user_friends_ap_ids(user) do
-    from(u in User.get_friends_query(user), select: u.ap_id)
-    |> Repo.all()
+    Repo.all(from(u in User.get_friends_query(user), select: u.ap_id))
   end
 
   @spec get_cached_user_friends_ap_ids(User.t()) :: [String.t()]
   def get_cached_user_friends_ap_ids(user) do
-    @cachex.fetch!(:user_cache, "friends_ap_ids:#{user.ap_id}", fn _ ->
-      get_user_friends_ap_ids(user)
+    cached_relationship_projection(user, :user_cache, "friends_ap_ids:#{user.ap_id}", fn ->
+      {get_user_friends_ap_ids(user), []}
     end)
   end
 
   def invalidate_cache(user) do
-    @cachex.del(:user_cache, "ap_id:#{user.ap_id}")
-    @cachex.del(:user_cache, "nickname:#{user.nickname}")
-    @cachex.del(:user_cache, "id:#{user.id}")
-    @cachex.del(:user_cache, "friends_ap_ids:#{user.ap_id}")
-    @cachex.del(:user_cache, "following_addresses:#{user.ap_id}")
-    @cachex.del(:user_cache, "blocked_users_ap_ids:#{user.ap_id}")
-    @cachex.del(:user_cache, "muted_users_ap_ids:#{user.ap_id}")
-    @cachex.del(:user_cache, "visible_follower_count:#{user.id}")
-    @cachex.del(:user_cache, "visible_following_count:#{user.id}")
+    identity = user_cache_identity(user)
+
+    # Keep eviction identities separate from the refresh key. A rename may need
+    # to evict the old nickname even when a later save coalesces its refresh.
+    Repo.after_commit_cache({:user_cache_invalidate, identity}, fn ->
+      result = invalidate_cache_locally(identity)
+      replicate_user_cache(identity, result)
+    end)
+  end
+
+  @doc false
+  def invalidate_cache_locally(%{id: id} = identity) do
+    CacheLock.with_key({:user_cache, id}, fn -> invalidate_user_cache_now(identity) end)
+  end
+
+  # Never wait for another node while retaining a local cache lock. Simultaneous
+  # updates on both nodes would otherwise wait on each other's locked receiver.
+  defp replicate_user_cache(identity, local_result) do
+    peer_result = CacheReplication.evict_user(identity)
+    if match?({:error, _}, peer_result), do: peer_result, else: local_result
+  end
+
+  defp invalidate_user_cache_now(user) do
+    previous =
+      case cache_provider().get(:user_cache, "ap_id:#{user.ap_id}") do
+        {:ok, %User{} = cached} -> [cached]
+        _ -> []
+      end
+
+    identities = [user | previous]
+
+    user_eviction =
+      identities
+      |> Enum.flat_map(&user_cache_keys/1)
+      |> Enum.uniq()
+      |> Enum.reduce({:ok, false}, fn key, result ->
+        deletion = delete_user_cache(:user_cache, key)
+        if match?({:error, _}, result), do: result, else: deletion
+      end)
+
+    following_evictions =
+      identities
+      |> Enum.map(&following_cache_key/1)
+      |> Enum.uniq()
+      |> Enum.map(&delete_user_cache(:following_cache, &1))
+
+    cache_effect_result([user_eviction | following_evictions])
+  end
+
+  defp cache_effect_result(results) do
+    Enum.find(results, &match?({:error, _}, &1)) || List.last(results)
+  end
+
+  defp delete_user_cache(cache, key) do
+    case cache_provider().del(cache, key) do
+      {:error, reason} = error ->
+        log_user_cache_failure(:delete, key, reason)
+        error
+
+      result ->
+        result
+    end
+  end
+
+  defp user_cache_keys(user) do
+    [
+      "ap_id:#{user.ap_id}",
+      "nickname:#{user.nickname}",
+      "id:#{user.id}",
+      "friends_ap_ids:#{user.ap_id}",
+      "following_addresses:#{user.ap_id}",
+      "blocked_users_ap_ids:#{user.ap_id}",
+      "muted_users_ap_ids:#{user.ap_id}",
+      "visible_follower_count:#{user.id}",
+      "visible_following_count:#{user.id}"
+    ]
   end
 
   @spec get_cached_by_ap_id(String.t()) :: User.t() | nil
   def get_cached_by_ap_id(ap_id) when is_binary(ap_id) do
-    key = "ap_id:#{ap_id}"
-
-    with {:ok, nil} <- @cachex.get(:user_cache, key),
-         user when not is_nil(user) <- get_by_ap_id(ap_id),
-         {:ok, true} <- @cachex.put(:user_cache, key, user) do
-      user
-    else
-      {:ok, user} -> user
-      nil -> nil
-    end
+    if JSONSafety.text?(ap_id), do: get_cached_storable_actor(ap_id)
   end
 
   def get_cached_by_ap_id(_), do: nil
 
+  defp get_cached_storable_actor(ap_id) do
+    key = "ap_id:#{ap_id}"
+
+    if Repo.in_transaction?() do
+      get_by_ap_id(ap_id)
+    else
+      case cache_provider().get(:user_cache, key) do
+        {:ok, %User{ap_id: ^ap_id} = user} ->
+          user
+
+        {:ok, nil} ->
+          load_cached_actor(ap_id, key)
+
+        {:ok, _invalid} ->
+          log_user_cache_failure(:read, key, :invalid_entry)
+          cache_provider().del(:user_cache, key)
+          load_cached_actor(ap_id, key)
+
+        {:error, reason} ->
+          log_user_cache_failure(:read, key, reason)
+          get_by_ap_id(ap_id)
+      end
+    end
+  end
+
+  defp load_cached_actor(ap_id, key) do
+    case get_by_ap_id(ap_id) do
+      %User{} = loaded ->
+        CacheLock.with_key({:user_cache, loaded.id}, fn ->
+          case get_by_ap_id(ap_id) do
+            %User{id: id} = current when id == loaded.id ->
+              cache_loaded_actor(current, key)
+
+            other ->
+              other
+          end
+        end)
+
+      nil ->
+        nil
+    end
+  end
+
+  defp cache_loaded_actor(user, key) do
+    put_user_cache(key, user)
+    user
+  end
+
+  defp put_user_cache(key, value) do
+    case cache_provider().put(:user_cache, key, value) do
+      {:error, reason} = error ->
+        log_user_cache_failure(:write, key, reason)
+        error
+
+      result ->
+        result
+    end
+  end
+
+  defp log_user_cache_failure(_operation, _key, :no_cache), do: :ok
+
+  defp log_user_cache_failure(operation, key, reason) do
+    # Cache entries can contain private profile fields. Log the failed operation,
+    # not the malformed value or an unbounded exception representation.
+    Logger.warning(
+      "User cache #{operation} failed for " <>
+        inspect(key, printable_limit: 200) <>
+        ": " <> inspect(reason, limit: 4, printable_limit: 200) <> "; using database result"
+    )
+  end
+
+  def get_cached_by_id(nil), do: nil
+
   def get_cached_by_id(id) do
     key = "id:#{id}"
 
-    ap_id =
-      @cachex.fetch!(:user_cache, key, fn _ ->
-        user = get_by_id(id)
+    if Repo.in_transaction?() do
+      get_by_id(id)
+    else
+      case cache_provider().get(:user_cache, key) do
+        {:ok, ap_id} when is_binary(ap_id) ->
+          case get_cached_by_ap_id(ap_id) do
+            %User{id: ^id} = user -> user
+            _ -> load_cached_actor_id(id, key)
+          end
 
-        if user do
-          @cachex.put(:user_cache, "ap_id:#{user.ap_id}", user)
-          {:commit, user.ap_id}
-        else
-          {:ignore, ""}
-        end
-      end)
+        {:ok, _missing_or_invalid} ->
+          load_cached_actor_id(id, key)
 
-    get_cached_by_ap_id(ap_id)
+        {:error, reason} ->
+          log_user_cache_failure(:read, key, reason)
+          get_by_id(id)
+      end
+    end
   end
 
-  def get_cached_by_nickname(nickname) do
-    key = "nickname:#{nickname}"
+  defp load_cached_actor_id(id, key) do
+    CacheLock.with_key({:user_cache, id}, fn ->
+      case get_by_id(id) do
+        %User{} = user ->
+          cache_loaded_actor(user, "ap_id:#{user.ap_id}")
+          put_user_cache(key, user.ap_id)
+          user
 
-    @cachex.fetch!(:user_cache, key, fn _ ->
-      case get_or_fetch_by_nickname(nickname) do
-        {:ok, user} -> {:commit, user}
-        {:error, _error} -> {:ignore, nil}
+        nil ->
+          cache_provider().del(:user_cache, key)
+          nil
       end
     end)
   end
+
+  def get_cached_by_nickname(nickname) when is_binary(nickname) do
+    nickname = String.replace_prefix(nickname, "@", "")
+    key = "nickname:#{nickname}"
+
+    if Repo.in_transaction?() do
+      nickname_cache_result(get_or_fetch_by_nickname(nickname))
+    else
+      case cache_provider().get(:user_cache, key) do
+        {:ok, %User{nickname: ^nickname} = cached} ->
+          case get_cached_by_ap_id(cached.ap_id) do
+            %User{nickname: ^nickname} = current -> current
+            _ -> load_cached_nickname(nickname)
+          end
+
+        {:ok, _missing_or_alias} ->
+          load_cached_nickname(nickname)
+
+        {:error, reason} ->
+          log_user_cache_failure(:read, key, reason)
+          nickname_cache_result(get_or_fetch_by_nickname(nickname))
+      end
+    end
+  end
+
+  def get_cached_by_nickname(_nickname), do: nil
+
+  defp load_cached_nickname(nickname) do
+    # WebFinger/remote actor discovery stays outside the cache lock. Cachex's
+    # asynchronous fetch courier would commit its snapshot after this lock was
+    # released, reopening the invalidation race. Store the canonical key here.
+    case get_or_fetch_by_nickname(nickname) do
+      {:ok, %User{} = loaded} ->
+        CacheLock.with_key({:user_cache, loaded.id}, fn ->
+          current =
+            get_by_nickname(nickname) ||
+              if loaded.nickname != nickname, do: get_by_id(loaded.id)
+
+          case current do
+            %User{id: id} = user when id == loaded.id ->
+              cache_loaded_actor(user, "ap_id:#{user.ap_id}")
+              cache_loaded_actor(user, "nickname:#{user.nickname}")
+
+            other ->
+              other
+          end
+        end)
+
+      _error ->
+        nil
+    end
+  end
+
+  defp nickname_cache_result({:ok, %User{} = user}), do: user
+  defp nickname_cache_result(_result), do: nil
 
   def get_cached_by_nickname_or_id(nickname_or_id, opts \\ []) do
     restrict_to_local = Config.get([:instance, :limit_to_local_content])
@@ -1565,12 +2279,24 @@ defmodule Pleroma.User do
   end
 
   @spec get_by_nickname(String.t()) :: User.t() | nil
-  def get_by_nickname(nickname) do
+  def get_by_nickname(nickname) when is_binary(nickname) do
+    nickname = String.replace_prefix(nickname, "@", "")
+
     Repo.get_by(User, nickname: nickname) ||
-      if Regex.match?(~r(@#{Pleroma.Web.Endpoint.host()})i, nickname) do
-        Repo.get_by(User, nickname: local_nickname(nickname))
+      case String.split(nickname, "@", parts: 2) do
+        [local, host] ->
+          # Compare the entire literal host. A suffix or regex metacharacter in
+          # a remote handle must never turn its lookup into a local identity.
+          if String.downcase(host) == String.downcase(Pleroma.Web.Endpoint.host()) do
+            Repo.get_by(User, nickname: local, local: true)
+          end
+
+        _ ->
+          nil
       end
   end
+
+  def get_by_nickname(_nickname), do: nil
 
   def get_by_email(email), do: Repo.get_by(User, email: email)
 
@@ -1581,7 +2307,7 @@ defmodule Pleroma.User do
   def fetch_by_nickname(nickname) do
     case resolve_legacy_native_actor(nickname) do
       :not_applicable ->
-        if Pleroma.Federation.enabled?() do
+        if Federation.enabled?() do
           ActivityPub.make_user_from_nickname(nickname)
         else
           {:error, :federation_disabled}
@@ -1608,28 +2334,33 @@ defmodule Pleroma.User do
   defp get_or_fetch_activitypub_by_nickname(nickname) do
     case String.split(nickname, "@", parts: 2) do
       [nick, domain] when nick != "" and domain != "" ->
-        case get_by_nickname(nickname) || Pleroma.User.ActorAlias.get_fresh_user(nickname) do
-          %User{} = user ->
-            {:ok, user}
-
-          _ ->
-            if Pleroma.Federation.enabled?() do
-              case ActivityPub.make_user_from_nickname(nickname) do
-                {:ok, %User{} = user} -> {:ok, user}
-                _ -> {:error, "not found " <> nickname}
-              end
-            else
-              {:error, :federation_disabled}
-            end
-        end
+        get_known_or_fetch_remote_nickname(nickname)
 
       _ ->
-        case get_by_nickname(nickname) do
-          %User{} = user -> {:ok, user}
-          _ -> {:error, "not found " <> nickname}
-        end
+        activitypub_nickname_result(get_by_nickname(nickname), nickname)
     end
   end
+
+  defp get_known_or_fetch_remote_nickname(nickname) do
+    case get_by_nickname(nickname) || Pleroma.User.ActorAlias.get_fresh_user(nickname) do
+      %User{} = user -> {:ok, user}
+      _ -> fetch_activitypub_nickname(nickname)
+    end
+  end
+
+  defp fetch_activitypub_nickname(nickname) do
+    if Federation.enabled?() do
+      nickname
+      |> ActivityPub.make_user_from_nickname()
+      |> activitypub_nickname_result(nickname)
+    else
+      {:error, :federation_disabled}
+    end
+  end
+
+  defp activitypub_nickname_result(%User{} = user, _nickname), do: {:ok, user}
+  defp activitypub_nickname_result({:ok, %User{} = user}, _nickname), do: {:ok, user}
+  defp activitypub_nickname_result(_result, nickname), do: {:error, "not found " <> nickname}
 
   @spec get_followers_query(User.t(), pos_integer() | nil) :: Ecto.Query.t()
   def get_followers_query(%User{} = user, nil) do
@@ -1704,11 +2435,13 @@ defmodule Pleroma.User do
   @spec get_familiar_followers_query(User.t(), User.t(), pos_integer() | nil) :: Ecto.Query.t()
   def get_familiar_followers_query(%User{} = user, %User{} = current_user, nil) do
     friends =
-      get_friends_query(current_user)
+      current_user
+      |> get_friends_query()
       |> where([u], not u.hide_follows)
       |> select([u], u.id)
 
-    User.Query.build(%{is_active: true})
+    %{is_active: true}
+    |> User.Query.build()
     |> where([u], u.id not in ^[user.id, current_user.id])
     |> join(:inner, [u], r in FollowingRelationship,
       as: :followers_relationships,
@@ -1763,29 +2496,68 @@ defmodule Pleroma.User do
     end
   end
 
-  def update_note_count(%User{} = user, note_count \\ nil) do
-    note_count =
-      note_count ||
-        from(
-          a in Object,
-          where: fragment("?->>'actor' = ? and ?->>'type' = 'Note'", a.data, ^user.ap_id, a.data),
-          select: count(a.id)
-        )
+  def update_note_count(user, note_count \\ nil)
+
+  def update_note_count(%User{id: nil}, _note_count), do: {:error, :not_found}
+
+  def update_note_count(%User{} = user, note_count) do
+    # Atomic Create/Delete counter updates take this same row lock. Lock before
+    # counting so a concurrent increment cannot be overwritten by a recount.
+    Repo.transaction(fn ->
+      current =
+        User
+        |> where([u], u.id == ^user.id)
+        |> lock("FOR UPDATE")
         |> Repo.one()
 
-    user
-    |> cast(%{note_count: note_count}, [:note_count])
-    |> update_and_set_cache()
+      case current do
+        %User{} ->
+          persist_note_count(current, note_count)
+
+        nil ->
+          Repo.rollback(:not_found)
+      end
+    end)
+  end
+
+  defp persist_note_count(user, note_count) do
+    changeset =
+      cast(user, %{note_count: note_count || count_public_statuses(user)}, [:note_count])
+
+    case update_and_set_cache(changeset) do
+      {:ok, updated} -> updated
+      {:error, reason} -> Repo.rollback(reason)
+    end
+  end
+
+  defp count_public_statuses(user) do
+    types = Pleroma.Constants.status_object_types()
+    public = Pleroma.Constants.as_public()
+
+    # The normal counter counts public statuses, not private notes, catalogue
+    # records or boosts. Postgrex encodes the native URI as JSONB; pre-encoding
+    # it would compare against a quoted URI. Containment accepts scalars too.
+    query =
+      from(o in Object,
+        where: fragment("?->>'actor' = ?", o.data, ^user.ap_id),
+        where: fragment("?->>'type' = ANY(?::text[])", o.data, ^types),
+        where:
+          fragment("(?->'to') @> ?::jsonb", o.data, ^public) or
+            fragment("(?->'cc') @> ?::jsonb", o.data, ^public),
+        select: count(o.id)
+      )
+
+    Repo.one(query)
   end
 
   @spec maybe_fetch_follow_information(User.t()) :: User.t()
   def maybe_fetch_follow_information(user) do
-    with {:ok, user} <- fetch_follow_information(user) do
-      user
-    else
-      e ->
-        ActivityPub.log_follow_information_refresh_error(user.ap_id, e)
+    case Pleroma.Workers.RemoteFollowInformationWorker.schedule(user.ap_id) do
+      {:ok, _job} ->
+        user
 
+      {:error, reason} ->
+        ActivityPub.log_follow_information_refresh_error(user.ap_id, {:schedule, reason})
         user
     end
   end
@@ -1815,9 +2587,7 @@ defmodule Pleroma.User do
     if user.local or !Config.get([:instance, :external_user_synchronization]) do
       follower_count = FollowingRelationship.follower_count(user)
 
-      user
-      |> follow_information_changeset(%{follower_count: follower_count})
-      |> update_and_set_cache
+      update_follow_counter(user, :follower_count, follower_count)
     else
       {:ok, maybe_fetch_follow_information(user)}
     end
@@ -1835,9 +2605,47 @@ defmodule Pleroma.User do
   def update_following_count(%User{local: true} = user) do
     following_count = FollowingRelationship.following_count(user)
 
-    user
-    |> follow_information_changeset(%{following_count: following_count})
-    |> update_and_set_cache()
+    update_follow_counter(user, :following_count, following_count)
+  end
+
+  defp update_follow_counter(user, field, count) do
+    # A caller can reuse its profile after several relationship mutations.
+    # Compare against SQL, not that snapshot, while leaving already-correct
+    # rows and their timestamps untouched. RETURNING supplies the current
+    # profile when a write is necessary; the no-write path reloads it as well.
+    changeset = follow_information_changeset(user, %{field => count})
+
+    query =
+      from(current in User,
+        where: current.id == ^user.id,
+        where: is_nil(field(current, ^field)) or field(current, ^field) != ^count,
+        select: current
+      )
+
+    updated_at = NaiveDateTime.utc_now() |> NaiveDateTime.truncate(:second)
+
+    current =
+      case Repo.update_all(query, set: [{field, count}, {:updated_at, updated_at}]) do
+        {1, [%User{} = current]} -> current
+        {0, []} -> get_by_id(user.id)
+      end
+
+    case current do
+      %User{} = current ->
+        if user.ap_id != current.ap_id or user.nickname != current.nickname do
+          invalidate_cache(user)
+        end
+
+        set_cache(current)
+
+      nil ->
+        invalidate_cache(user)
+
+        {:error,
+         changeset
+         |> add_error(:id, "is stale", stale: true)
+         |> Map.put(:action, :update)}
+    end
   end
 
   @spec get_users_from_set([String.t()], keyword()) :: [User.t()]
@@ -1846,7 +2654,8 @@ defmodule Pleroma.User do
     criteria = %{ap_id: ap_ids, is_active: true}
     criteria = if local_only, do: Map.put(criteria, :local, true), else: criteria
 
-    User.Query.build(criteria)
+    criteria
+    |> User.Query.build()
     |> Repo.all()
   end
 
@@ -1866,44 +2675,44 @@ defmodule Pleroma.User do
     notifications? = Map.get(params, :notifications, true)
     duration = Map.get(params, :duration, 0)
 
-    expires_at =
-      if duration > 0 do
-        DateTime.utc_now()
-        |> DateTime.add(duration)
-      else
-        nil
+    with {:ok, expires_at} <- Pleroma.Workers.MuteExpireWorker.expiration_at(duration) do
+      UserRelationship.mute_transaction(muter, mutee, fn ->
+        with {:ok, user_mute} <- UserRelationship.create_mute(muter, mutee, expires_at),
+             {:ok, user_notification_mute} <-
+               put_notification_mute(muter, mutee, notifications?, expires_at),
+             {:ok, _job} <-
+               Pleroma.Workers.MuteExpireWorker.schedule_user(muter.id, mutee.id, expires_at) do
+          Enum.filter([user_mute, user_notification_mute], & &1)
+        else
+          {:error, reason} -> Repo.rollback(reason)
+        end
+      end)
+    else
+      {:error, :invalid_duration} -> {:error, "Invalid mute duration"}
+    end
+  end
+
+  defp put_notification_mute(muter, mutee, notifications?, expires_at) do
+    if notifications? do
+      UserRelationship.create_notification_mute(muter, mutee, expires_at)
+    else
+      case UserRelationship.delete_notification_mute(muter, mutee) do
+        {:ok, _previous} -> {:ok, nil}
+        error -> error
       end
-
-    with {:ok, user_mute} <- UserRelationship.create_mute(muter, mutee, expires_at),
-         {:ok, user_notification_mute} <-
-           (notifications? &&
-              UserRelationship.create_notification_mute(
-                muter,
-                mutee,
-                expires_at
-              )) ||
-             {:ok, nil} do
-      if duration > 0 do
-        Pleroma.Workers.MuteExpireWorker.enqueue(
-          "unmute_user",
-          %{"muter_id" => muter.id, "mutee_id" => mutee.id},
-          scheduled_at: expires_at
-        )
-      end
-
-      @cachex.del(:user_cache, "muted_users_ap_ids:#{muter.ap_id}")
-
-      {:ok, Enum.filter([user_mute, user_notification_mute], & &1)}
     end
   end
 
   def unmute(%User{} = muter, %User{} = mutee) do
-    with {:ok, user_mute} <- UserRelationship.delete_mute(muter, mutee),
-         {:ok, user_notification_mute} <-
-           UserRelationship.delete_notification_mute(muter, mutee) do
-      @cachex.del(:user_cache, "muted_users_ap_ids:#{muter.ap_id}")
-      {:ok, [user_mute, user_notification_mute]}
-    end
+    UserRelationship.mute_transaction(muter, mutee, fn ->
+      with {:ok, user_mute} <- UserRelationship.delete_mute(muter, mutee),
+           {:ok, user_notification_mute} <-
+             UserRelationship.delete_notification_mute(muter, mutee) do
+        [user_mute, user_notification_mute]
+      else
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
   end
 
   def unmute(muter_id, mutee_id) do
@@ -1949,41 +2758,69 @@ defmodule Pleroma.User do
   end
 
   def block(%User{} = blocker, %User{} = blocked) do
-    # sever any follow relationships to prevent leaks per activitypub (Pleroma issue #213)
-    blocker =
-      if following?(blocker, blocked) do
-        {:ok, blocker, _} = unfollow(blocker, blocked)
-        blocker
-      else
-        blocker
-      end
-
-    # clear any requested follows from both sides as well
-    blocked =
-      case CommonAPI.reject_follow_request(blocked, blocker) do
-        {:ok, %User{} = updated_blocked} -> updated_blocked
-        nil -> blocked
-      end
-
-    blocker =
-      case CommonAPI.reject_follow_request(blocker, blocked) do
-        {:ok, %User{} = updated_blocker} -> updated_blocker
-        nil -> blocker
-      end
-
-    unsubscribe(blocked, blocker)
-
-    unfollowing_blocked = Config.get([:activitypub, :unfollow_blocked], true)
-    if unfollowing_blocked && following?(blocked, blocker), do: unfollow(blocked, blocker)
-
-    {:ok, blocker} = update_follower_count(blocker)
-    {:ok, blocker, _} = Participation.mark_all_as_read(blocker, blocked)
-    add_to_block(blocker, blocked)
+    # Follow cleanup and block storage form one moderation decision. A failed
+    # final insert must not leave a successful-looking, partially applied block.
+    # The enclosing ActivityPub transaction may also own this transaction.
+    try do
+      UserRelationship.block_transaction(blocker, blocked, fn ->
+        block_relationships(blocker, blocked)
+      end)
+    after
+      # Refresh both identities after the owning commit. Nested rollback drops
+      # these cache effects along with the counter and relationship changes.
+      invalidate_cache(blocker)
+      invalidate_cache(blocked)
+    end
   end
 
   # helper to handle the block given only an actor's AP id
   def block(%User{} = blocker, %{ap_id: ap_id}) do
-    block(blocker, get_cached_by_ap_id(ap_id))
+    case get_cached_by_ap_id(ap_id) do
+      %User{} = blocked -> block(blocker, blocked)
+      nil -> {:error, :block_user_not_found}
+    end
+  end
+
+  defp unfollow_on_block(follower, followed, reject_accepted?) do
+    if reject_accepted? and following?(follower, followed) do
+      with {:ok, follower, _} <- unfollow(follower, followed), do: {:ok, follower}
+    else
+      {:ok, follower}
+    end
+  end
+
+  defp block_relationships(blocker, blocked) do
+    unfollowing_blocked = Config.get([:activitypub, :unfollow_blocked], true)
+
+    with {:ok, blocker} <- unfollow_on_block(blocker, blocked, true),
+         {:ok, blocked} <- reject_follow_on_block(blocked, blocker, unfollowing_blocked),
+         {:ok, blocker} <- reject_follow_on_block(blocker, blocked, true),
+         {:ok, _} <- unsubscribe(blocked, blocker),
+         {:ok, _} <- unfollow_on_block(blocked, blocker, unfollowing_blocked),
+         {:ok, blocker} <- update_follower_count(blocker),
+         {:ok, blocker, _} <- Participation.mark_all_as_read(blocker, blocked),
+         {:ok, relationship} <- add_to_block(blocker, blocked) do
+      relationship
+    else
+      {:error, reason} -> Repo.rollback(reason)
+    end
+  end
+
+  defp reject_follow_on_block(follower, followed, reject_accepted?) do
+    # Outgoing Follow envelopes must be cleared even after their relationship
+    # row was removed. Accepted reverse follows obey the configured policy;
+    # pending requests are always rejected in both directions.
+    state = get_follow_state(follower, followed)
+
+    if state == :follow_pending or (reject_accepted? and state == :follow_accept) do
+      case CommonAPI.reject_follow_request(follower, followed) do
+        {:ok, %User{} = updated} -> {:ok, updated}
+        nil -> {:ok, follower}
+        {:error, _} = error -> error
+      end
+    else
+      {:ok, follower}
+    end
   end
 
   def unblock(%User{} = blocker, %User{} = blocked) do
@@ -1992,13 +2829,17 @@ defmodule Pleroma.User do
 
   # helper to handle the block given only an actor's AP id
   def unblock(%User{} = blocker, %{ap_id: ap_id}) do
-    unblock(blocker, get_cached_by_ap_id(ap_id))
+    case get_cached_by_ap_id(ap_id) do
+      %User{} = blocked -> unblock(blocker, blocked)
+      nil -> {:error, :block_user_not_found}
+    end
   end
 
   def endorse(%User{} = endorser, %User{} = target) do
     with max_endorsed_users <- Pleroma.Config.get([:instance, :max_endorsed_users], 0),
          endorsed_users <-
-           User.endorsed_users_relation(endorser)
+           endorser
+           |> User.endorsed_users_relation()
            |> Repo.aggregate(:count, :id) do
       cond do
         endorsed_users >= max_endorsed_users ->
@@ -2055,11 +2896,35 @@ defmodule Pleroma.User do
 
   def blocks_user?(_, _), do: false
 
-  def blocks_domain?(%User{} = user, %User{} = target) do
-    domain_blocks = Pleroma.Web.ActivityPub.MRF.subdomains_regex(user.domain_blocks)
-    host = Pleroma.Instances.host(target.ap_id)
+  def blocks_domain?(%User{domain_blocks: []}, _target), do: false
 
-    is_binary(host) and Pleroma.Web.ActivityPub.MRF.subdomain_match?(domain_blocks, host)
+  def blocks_domain?(%User{} = user, %User{} = target) do
+    domain_blocks = Pleroma.Web.ActivityPub.MRF.subdomains_regex(List.wrap(user.domain_blocks))
+    actor_host = is_binary(target.ap_id) && Instances.host(target.ap_id)
+
+    # The stored handle has already passed actor identity validation. Blocking
+    # its domain must also work when the actor is hosted on a different service.
+    handle_host =
+      case String.split(target.nickname || "", "@", parts: 2) do
+        [_name, host] ->
+          host
+          |> String.split(~r{[/?#]}, parts: 2)
+          |> hd()
+          |> Instances.host()
+
+        _ ->
+          nil
+      end
+
+    Enum.any?([actor_host, handle_host], fn host ->
+      is_binary(host) and Pleroma.Web.ActivityPub.MRF.subdomain_match?(domain_blocks, host)
+    end)
+  end
+
+  def blocks_domain?(%User{} = user, actor) when is_binary(actor) do
+    # Stream filtering must not fetch a remote profile on the delivery path.
+    target = get_cached_by_ap_id(actor) || %User{ap_id: actor}
+    blocks_domain?(user, target)
   end
 
   def blocks_domain?(_, _), do: false
@@ -2150,6 +3015,8 @@ defmodule Pleroma.User do
     with {:ok, user} <- set_activation_status(user, status) do
       if not status do
         Pleroma.Web.Streamer.close_streams_by_user(user)
+        # Closing streams alone leaves bearer and refresh credentials usable.
+        global_sign_out(user)
       end
 
       user
@@ -2177,11 +3044,7 @@ defmodule Pleroma.User do
   def set_remote_deactivated(%User{} = user), do: {:ok, user}
 
   def approve(users) when is_list(users) do
-    Repo.transaction(fn ->
-      Enum.map(users, fn user ->
-        with {:ok, user} <- approve(user), do: user
-      end)
-    end)
+    Repo.transaction(fn -> Enum.map(users, &bulk_user_result(approve(&1))) end)
   end
 
   def approve(%User{is_approved: false} = user) do
@@ -2201,11 +3064,7 @@ defmodule Pleroma.User do
   def reject(%User{} = _user), do: {:error, "User is approved"}
 
   def confirm(users) when is_list(users) do
-    Repo.transaction(fn ->
-      Enum.map(users, fn user ->
-        with {:ok, user} <- confirm(user), do: user
-      end)
-    end)
+    Repo.transaction(fn -> Enum.map(users, &bulk_user_result(confirm(&1))) end)
   end
 
   def confirm(%User{is_confirmed: false} = user) do
@@ -2220,9 +3079,7 @@ defmodule Pleroma.User do
 
   def set_suggestion(users, is_suggested) when is_list(users) do
     Repo.transaction(fn ->
-      Enum.map(users, fn user ->
-        with {:ok, user} <- set_suggestion(user, is_suggested), do: user
-      end)
+      Enum.map(users, &bulk_user_result(set_suggestion(&1, is_suggested)))
     end)
   end
 
@@ -2233,6 +3090,10 @@ defmodule Pleroma.User do
     |> change(is_suggested: is_suggested)
     |> update_and_set_cache()
   end
+
+  # Preserve the existing bulk API's per-user success and error result shapes.
+  defp bulk_user_result({:ok, user}), do: user
+  defp bulk_user_result(result), do: result
 
   def update_notification_settings(%User{} = user, settings) do
     user
@@ -2258,6 +3119,11 @@ defmodule Pleroma.User do
       last_digest_emailed_at: nil,
       banner: %{},
       background: %{},
+      birthday: nil,
+      show_birthday: false,
+      location: nil,
+      identity_proofs: [],
+      actor_extensions: %{},
       note_count: 0,
       follower_count: 0,
       following_count: 0,
@@ -2303,17 +3169,23 @@ defmodule Pleroma.User do
   end
 
   def delete(%User{} = user) do
-    # Purge the user immediately
-    purge(user)
-    # Revoke credentials and close their streams before slow cleanup is queued.
-    global_sign_out(user)
-    DeleteWorker.enqueue("delete_user", %{"user_id" => user.id})
+    # A failed immediate purge must not become a successful deletion job enqueue.
+    with {:ok, _purged_user} <- purge(user) do
+      # Revoke credentials and close their streams before slow cleanup is queued.
+      global_sign_out(user)
+      DeleteWorker.enqueue("delete_user", %{"user_id" => user.id, "actor_id" => user.ap_id})
+    end
   end
 
   # *Actually* delete the user from the DB
   defp delete_from_db(%User{} = user) do
-    invalidate_cache(user)
-    Repo.delete(user)
+    with {:ok, deleted_user} <- Repo.delete(user) do
+      invalidate_cache(user)
+
+      with :ok <- invalidate_relationship_target_cache(user.ap_id) do
+        {:ok, deleted_user}
+      end
+    end
   end
 
   # If the user never finalized their account, it's safe to delete them.
@@ -2327,36 +3199,32 @@ defmodule Pleroma.User do
 
   def perform(:force_password_reset, user), do: force_password_reset(user)
 
-  @spec perform(atom(), User.t()) :: {:ok, User.t()}
+  @spec perform(atom(), User.t()) :: {:ok, User.t()} | {:error, term()}
   def perform(:delete, %User{} = user) do
     # Purge the user again, in case perform/2 is called directly
-    purge(user)
+    with {:ok, purged_user} <- purge(user) do
+      # Workers can run without delete/1 first. Revoke local sessions before slow
+      # cleanup, including when cleanup fails and Oban must retry the job.
+      if user.local, do: global_sign_out(user)
 
-    # Remove all relationships
-    user
-    |> get_followers()
-    |> Enum.each(fn follower ->
-      ActivityPub.unfollow(follower, user)
-      unfollow(follower, user)
-    end)
+      with :ok <- User.RelationshipCleanup.run(purged_user),
+           :ok <- delete_user_activities(user) do
+        delete_notifications_from_user_activities(user)
+        delete_outgoing_pending_follow_requests(user)
 
-    user
-    |> get_friends()
-    |> Enum.each(fn followed ->
-      ActivityPub.unfollow(user, followed)
-      unfollow(user, followed)
-    end)
-
-    delete_user_activities(user)
-    delete_notifications_from_user_activities(user)
-    delete_outgoing_pending_follow_requests(user)
-
-    maybe_delete_from_db(user)
+        maybe_delete_from_db(user)
+      end
+    end
   end
 
   def perform(:verify_fields_links, user) do
     profile_urls =
-      [user.ap_id, user.uri, "#{Endpoint.url()}/@#{user.nickname}"]
+      [
+        user.ap_id,
+        user.uri,
+        "#{Endpoint.url()}/@#{user.nickname}",
+        "#{Endpoint.url()}/#{user.nickname}"
+      ]
       |> Enum.filter(&(is_binary(&1) and &1 != ""))
       |> Enum.uniq()
 
@@ -2438,10 +3306,26 @@ defmodule Pleroma.User do
     ap_id
     |> Activity.Queries.by_actor()
     |> Repo.chunk_stream(50, :batches)
-    |> Stream.each(fn activities ->
-      Enum.each(activities, fn activity -> delete_activity(activity, user) end)
+    |> Enum.reduce_while(:ok, fn activities, :ok ->
+      case delete_activity_batch(activities, user) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
     end)
-    |> Stream.run()
+  end
+
+  defp delete_activity_batch(activities, user) do
+    # Keep the existing bounded batches, but let Oban retry incomplete cleanup.
+    # A refused remote Delete must not be bypassed or hidden by returning success
+    # while its object remains visible.
+    Enum.reduce_while(activities, :ok, fn activity, :ok ->
+      case delete_activity(activity, user) do
+        :ok -> {:cont, :ok}
+        {:ok, _activity, _meta} -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, {:user_activity_delete, activity.id, reason}}}
+        other -> {:halt, {:error, {:user_activity_delete, activity.id, other}}}
+      end
+    end)
   end
 
   defp delete_activity(%{data: %{"type" => "Create", "object" => object}} = activity, user) do
@@ -2460,16 +3344,19 @@ defmodule Pleroma.User do
       e ->
         Logger.error("Could not delete #{object} created by #{activity.data["ap_id"]}")
         Logger.error("Error: #{inspect(e)}")
+
+        {:error, e}
     end
   end
 
   defp delete_activity(%{data: %{"type" => type}} = activity, user)
        when type in ["Like", "Announce"] do
-    {:ok, undo, _} = Builder.undo(user, activity)
-    Pipeline.common_pipeline(undo, local: user.local)
+    with {:ok, undo, _} <- Builder.undo(user, activity) do
+      Pipeline.common_pipeline(undo, local: user.local)
+    end
   end
 
-  defp delete_activity(_activity, _user), do: "Doing nothing"
+  defp delete_activity(_activity, _user), do: :ok
 
   defp delete_outgoing_pending_follow_requests(user) do
     user
@@ -2486,7 +3373,7 @@ defmodule Pleroma.User do
   def fetch_by_ap_id(ap_id) do
     case resolve_legacy_native_actor(ap_id) do
       :not_applicable ->
-        if Pleroma.Federation.enabled?() do
+        if Federation.enabled?() do
           ActivityPub.make_user_from_ap_id(ap_id)
         else
           {:error, :federation_disabled}
@@ -2519,14 +3406,15 @@ defmodule Pleroma.User do
     maybe_fetched_user =
       case cached_user do
         nil ->
-          if Pleroma.Federation.enabled?() do
+          if Federation.enabled?() do
             ActivityPub.make_user_from_ap_id(ap_id)
           else
             {:error, :federation_disabled}
           end
 
         %User{} = user ->
-          if Pleroma.Federation.enabled?() and needs_update?(user) do
+          if Federation.enabled?() and needs_update?(user) and
+               not automatic_actor_refresh_deferred?(user) do
             Pleroma.Workers.UserRefreshWorker.enqueue("refresh", %{"ap_id" => ap_id})
           end
 
@@ -2539,6 +3427,12 @@ defmodule Pleroma.User do
 
       {%User{} = user, _} ->
         {:ok, user}
+
+      {nil, {:error, _} = error} ->
+        # A cache miss is not evidence that a remote actor does not exist.
+        # Preserve DNS, authentication and destination errors for the caller's
+        # retry/refusal policy rather than converting every failure to a 404.
+        error
 
       _ ->
         {:error, :not_found}
@@ -2553,36 +3447,55 @@ defmodule Pleroma.User do
   def get_or_create_service_actor_by_ap_id(uri, nickname) do
     {_, user} =
       if valid_service_actor_uri?(uri) do
-        case get_cached_by_ap_id(uri) do
-          nil ->
-            case create_service_actor(uri, nickname) do
-              {:ok, user} ->
-                {:ok, user}
-
-              {:error, %{errors: errors}} ->
-                case repair_service_actor_by_nickname(uri, nickname) do
-                  {:ok, user} ->
-                    {:ok, user}
-
-                  _ ->
-                    Logger.error("Cannot create service actor: #{uri}/.\n#{inspect(errors)}")
-                    {:error, nil}
-                end
-            end
-
-          %User{invisible: invisible, actor_type: actor_type} = user
-          when invisible != true or actor_type != "Application" ->
-            set_service_actor_attributes(user)
-
-          user ->
-            {:ok, user}
-        end
+        get_or_create_service_actor(uri, nickname)
       else
         Logger.debug("Cannot create service actor: #{uri}/.\ninvalid service actor URI")
         {:error, nil}
       end
 
     user
+  end
+
+  defp get_or_create_service_actor(uri, nickname) do
+    case get_cached_by_ap_id(uri) do
+      nil ->
+        create_or_repair_service_actor(uri, nickname)
+
+      %User{invisible: invisible, actor_type: actor_type} = user
+      when invisible != true or actor_type != "Application" ->
+        set_service_actor_attributes(user)
+
+      user ->
+        {:ok, user}
+    end
+  end
+
+  defp create_or_repair_service_actor(uri, nickname) do
+    case create_service_actor(uri, nickname) do
+      {:ok, user} ->
+        {:ok, user}
+
+      {:error, :identity_conflict} ->
+        Logger.error(
+          "Cannot create service actor: URI already belongs to another account: #{uri}"
+        )
+
+        {:error, nil}
+
+      {:error, %{errors: errors}} ->
+        repair_service_actor_result(uri, nickname, errors)
+    end
+  end
+
+  defp repair_service_actor_result(uri, nickname, errors) do
+    case repair_service_actor_by_nickname(uri, nickname) do
+      {:ok, user} ->
+        {:ok, user}
+
+      _ ->
+        Logger.error("Cannot create service actor: #{uri}/.\n#{inspect(errors)}")
+        {:error, nil}
+    end
   end
 
   defp valid_service_actor_uri?(uri) when is_binary(uri) do
@@ -2600,8 +3513,10 @@ defmodule Pleroma.User do
   @spec repair_service_actor_by_nickname(String.t(), String.t()) ::
           {:ok, User.t()} | {:error, any()}
   defp repair_service_actor_by_nickname(uri, nickname) do
-    case get_cached_by_nickname(nickname) do
-      %User{} = user ->
+    case Repo.get_by(User, nickname: nickname) do
+      # Nickname recovery is for our hidden internal actors, not a claim on
+      # a visible account or a remotely owned identity with the same handle.
+      %User{local: true, invisible: true} = user ->
         user
         |> change(%{
           invisible: true,
@@ -2625,22 +3540,53 @@ defmodule Pleroma.User do
   end
 
   @spec create_service_actor(String.t(), String.t()) ::
-          {:ok, User.t()} | {:error, Ecto.Changeset.t()}
+          {:ok, User.t()} | {:error, Ecto.Changeset.t() | :identity_conflict}
   defp create_service_actor(uri, nickname) do
-    %User{
-      invisible: true,
-      local: true,
-      actor_type: "Application",
-      ap_id: uri,
-      nickname: nickname,
-      follower_address: uri <> "/followers"
-    }
-    |> change
-    |> put_private_key()
-    |> unique_constraint(:ap_id, name: :users_ap_id_index)
-    |> unique_constraint(:nickname)
-    |> Repo.insert()
-    |> set_cache()
+    # Uniqueness races are normal here: several signing workers can observe
+    # the same cache miss. DO NOTHING avoids a database error, while a fresh
+    # lookup returns the actual winner rather than the unpersisted candidate.
+    # Keep savepoint protection for other constraints inside caller transactions.
+    options = [on_conflict: :nothing]
+
+    options =
+      if Repo.in_transaction?(), do: Keyword.put(options, :mode, :savepoint), else: options
+
+    changeset =
+      %User{
+        invisible: true,
+        local: true,
+        actor_type: "Application",
+        ap_id: uri,
+        nickname: nickname,
+        follower_address: uri <> "/followers"
+      }
+      |> change
+      |> put_private_key()
+      |> unique_constraint(:ap_id, name: :users_ap_id_index)
+      |> unique_constraint(:nickname)
+
+    case Repo.insert(changeset, options) do
+      {:ok, _candidate} -> reload_inserted_service_actor(uri, changeset)
+      error -> error
+    end
+  end
+
+  defp reload_inserted_service_actor(uri, changeset) do
+    case Repo.get_by(User, ap_id: uri) do
+      %User{local: true, invisible: true, actor_type: "Application"} = user ->
+        set_cache(user)
+
+      %User{local: true, invisible: true} = user ->
+        set_service_actor_attributes(user)
+
+      nil ->
+        # A stale hidden nickname may still belong to our internal actor.
+        # Let the existing local-only repair retain its identity and keys.
+        {:error, add_error(changeset, :nickname, "has already been taken")}
+
+      _other_identity ->
+        {:error, :identity_conflict}
+    end
   end
 
   def public_key(user) do
@@ -2655,19 +3601,14 @@ defmodule Pleroma.User do
 
   def public_keys(_), do: []
 
-  def historical_public_keys(%{public_key_history: public_key_history})
+  def historical_public_keys(%{public_key_history: public_key_history} = user)
       when is_list(public_key_history) do
-    Enum.flat_map(public_key_history, &Pleroma.Keys.public_keys_from_pem/1)
+    public_key_history
+    |> Enum.take(5)
+    |> Enum.flat_map(&Pleroma.Keys.public_key_history_keys(&1, Map.get(user, :ap_id)))
   end
 
   def historical_public_keys(_), do: []
-
-  defp decode_public_key(public_key_pem) when is_binary(public_key_pem) do
-    case Pleroma.Keys.public_keys_from_pem(public_key_pem) do
-      [public_key | _] -> {:ok, public_key}
-      [] -> {:error, :invalid_public_key}
-    end
-  end
 
   def get_or_fetch_public_key_for_ap_id(ap_id) do
     with {:ok, %User{} = user} <- get_or_fetch_by_ap_id(ap_id),
@@ -2881,13 +3822,14 @@ defmodule Pleroma.User do
 
   @spec all_superusers() :: [User.t()]
   def all_superusers do
-    User.Query.build(%{super_users: true, local: true, is_active: true})
+    %{super_users: true, local: true, is_active: true}
+    |> User.Query.build()
     |> Repo.all()
   end
 
   @spec all_users_with_privilege(atom()) :: [User.t()]
   def all_users_with_privilege(privilege) do
-    User.Query.build(%{is_privileged: privilege}) |> Repo.all()
+    Repo.all(User.Query.build(%{is_privileged: privilege}))
   end
 
   def muting_reblogs?(%User{} = user, %User{} = target) do
@@ -2915,13 +3857,14 @@ defmodule Pleroma.User do
     now = NaiveDateTime.truncate(NaiveDateTime.utc_now(), :second)
     # Subqueries are not supported in `where` clauses, join gets too complicated.
     has_read_notifications =
-      from(n in Pleroma.Notification,
-        where: n.seen == true,
-        group_by: n.id,
-        having: max(n.updated_at) > datetime_add(^now, ^negative_inactivity_threshold, "day"),
-        select: n.user_id
+      Repo.all(
+        from(n in Pleroma.Notification,
+          where: n.seen == true,
+          group_by: n.id,
+          having: max(n.updated_at) > datetime_add(^now, ^negative_inactivity_threshold, "day"),
+          select: n.user_id
+        )
       )
-      |> Pleroma.Repo.all()
 
     from(u in Pleroma.User,
       left_join: a in Pleroma.Activity,
@@ -2996,12 +3939,13 @@ defmodule Pleroma.User do
   end
 
   def get_ap_ids_by_nicknames(nicknames) do
-    from(u in User,
-      where: u.nickname in ^nicknames,
-      order_by: fragment("array_position(?, ?)", ^nicknames, u.nickname),
-      select: u.ap_id
+    Repo.all(
+      from(u in User,
+        where: u.nickname in ^nicknames,
+        order_by: fragment("array_position(?, ?)", ^nicknames, u.nickname),
+        select: u.ap_id
+      )
     )
-    |> Repo.all()
   end
 
   defp put_password_hash(
@@ -3021,11 +3965,12 @@ defmodule Pleroma.User do
   def get_delivered_users_by_object_id("pleroma:fake_object_id"), do: []
 
   def get_delivered_users_by_object_id(object_id) do
-    from(u in User,
-      inner_join: delivery in assoc(u, :deliveries),
-      where: delivery.object_id == ^object_id
+    Repo.all(
+      from(u in User,
+        inner_join: delivery in assoc(u, :deliveries),
+        where: delivery.object_id == ^object_id
+      )
     )
-    |> Repo.all()
   end
 
   @doc """
@@ -3037,22 +3982,23 @@ defmodule Pleroma.User do
   """
   def get_remote_interactors_by_object_ap_id(object_ap_id) when is_binary(object_ap_id) do
     direct_interactors =
-      from(activity in Activity,
-        inner_join: user in User,
-        on: user.ap_id == activity.actor,
-        where: user.local == false and user.is_active == true,
-        where:
-          fragment("?->>'type'", activity.data) in [
-            "Announce",
-            "Dislike",
-            "EmojiReact",
-            "Like"
-          ],
-        where: fragment("associated_object_id(?)", activity.data) == ^object_ap_id,
-        distinct: true,
-        select: user
+      Repo.all(
+        from(activity in Activity,
+          inner_join: user in User,
+          on: user.ap_id == activity.actor,
+          where: user.local == false and user.is_active == true,
+          where:
+            fragment("?->>'type'", activity.data) in [
+              "Announce",
+              "Dislike",
+              "EmojiReact",
+              "Like"
+            ],
+          where: fragment("associated_object_id(?)", activity.data) == ^object_ap_id,
+          distinct: true,
+          select: user
+        )
       )
-      |> Repo.all()
 
     # Keep the object-reference predicates aligned with the live indexes. The
     # quote indexes store JSONB values, while inReplyTo has a text-expression
@@ -3074,17 +4020,18 @@ defmodule Pleroma.User do
       )
 
     create_interactors =
-      from(activity in Activity,
-        inner_join: user in User,
-        on: user.ap_id == activity.actor,
-        where: user.local == false and user.is_active == true,
-        where: fragment("?->>'type'", activity.data) == "Create",
-        where:
-          fragment("associated_object_id(?)", activity.data) in subquery(referenced_object_ids),
-        distinct: true,
-        select: user
+      Repo.all(
+        from(activity in Activity,
+          inner_join: user in User,
+          on: user.ap_id == activity.actor,
+          where: user.local == false and user.is_active == true,
+          where: fragment("?->>'type'", activity.data) == "Create",
+          where:
+            fragment("associated_object_id(?)", activity.data) in subquery(referenced_object_ids),
+          distinct: true,
+          select: user
+        )
       )
-      |> Repo.all()
 
     Enum.uniq_by(direct_interactors ++ create_interactors, & &1.id)
   end
@@ -3095,21 +4042,22 @@ defmodule Pleroma.User do
   Returns local actors whose posts quote the supplied ActivityPub object.
   """
   def get_local_quoters_by_object_ap_id(object_ap_id) when is_binary(object_ap_id) do
-    from(activity in Activity,
-      inner_join: user in User,
-      on: user.ap_id == activity.actor,
-      inner_join: object in Object,
-      on: fragment("(?)->>'id' = associated_object_id(?)", object.data, activity.data),
-      where: user.local == true and user.is_active == true,
-      where: fragment("?->>'type'", activity.data) == "Create",
-      where:
-        fragment("?->>'quoteUrl'", object.data) == ^object_ap_id or
-          fragment("?->>'quoteUri'", object.data) == ^object_ap_id or
-          fragment("?->>'_misskey_quote'", object.data) == ^object_ap_id,
-      distinct: true,
-      select: user
+    Repo.all(
+      from(activity in Activity,
+        inner_join: user in User,
+        on: user.ap_id == activity.actor,
+        inner_join: object in Object,
+        on: fragment("(?)->>'id' = associated_object_id(?)", object.data, activity.data),
+        where: user.local == true and user.is_active == true,
+        where: fragment("?->>'type'", activity.data) == "Create",
+        where:
+          fragment("?->>'quoteUrl'", object.data) == ^object_ap_id or
+            fragment("?->>'quoteUri'", object.data) == ^object_ap_id or
+            fragment("?->>'_misskey_quote'", object.data) == ^object_ap_id,
+        distinct: true,
+        select: user
+      )
     )
-    |> Repo.all()
   end
 
   def get_local_quoters_by_object_ap_id(_object_ap_id), do: []
@@ -3221,8 +4169,25 @@ defmodule Pleroma.User do
 
   @doc "Signs user out of all applications"
   def global_sign_out(user) do
-    OAuth.Authorization.delete_user_authorizations(user)
-    OAuth.Token.delete_user_tokens(user)
+    Repo.transaction(fn ->
+      # OAuth linking commits under this same owner lock. Retain linked provider
+      # credentials for legitimate remote cleanup, but revoke both unclaimed
+      # browser callbacks and private completion tickets from in-flight exchanges.
+      Repo.one(
+        from(owner in User, where: owner.id == ^user.id, select: owner.id, lock: "FOR UPDATE")
+      )
+
+      Pleroma.ATProto.OAuthRequest
+      |> where(user_id: ^user.id)
+      |> Repo.delete_all()
+
+      OAuth.Authorization.delete_user_authorizations(user)
+      OAuth.Token.delete_user_tokens(user)
+    end)
+    |> case do
+      {:ok, result} -> result
+      {:error, reason} -> {:error, reason}
+    end
   end
 
   def mascot_update(user, url) do
@@ -3258,28 +4223,31 @@ defmodule Pleroma.User do
   @spec add_pinned_object_id(User.t(), String.t()) :: {:ok, User.t()} | {:error, term()}
   def add_pinned_object_id(%User{} = user, object_id) do
     update_pinned_objects(user, fn current_user ->
-      if !current_user.pinned_objects[object_id] do
-        pinned_at = NaiveDateTime.utc_now() |> NaiveDateTime.to_iso8601()
-
-        params = %{
-          pinned_objects: Map.put(current_user.pinned_objects, object_id, pinned_at)
-        }
-
-        current_user
-        |> cast(params, [:pinned_objects])
-        |> validate_change(:pinned_objects, fn :pinned_objects, pinned_objects ->
-          max_pinned_statuses = Config.get([:instance, :max_pinned_statuses], 0)
-
-          if Enum.count(pinned_objects) <= max_pinned_statuses do
-            []
-          else
-            [pinned_objects: "You have already pinned the maximum number of statuses"]
-          end
-        end)
-      else
+      if current_user.pinned_objects[object_id] do
         change(current_user)
+      else
+        pinned_object_changeset(current_user, object_id)
       end
     end)
+  end
+
+  defp pinned_object_changeset(current_user, object_id) do
+    pinned_at = NaiveDateTime.utc_now() |> NaiveDateTime.to_iso8601()
+    params = %{pinned_objects: Map.put(current_user.pinned_objects, object_id, pinned_at)}
+
+    current_user
+    |> cast(params, [:pinned_objects])
+    |> validate_change(:pinned_objects, &validate_pinned_object_limit/2)
+  end
+
+  defp validate_pinned_object_limit(:pinned_objects, pinned_objects) do
+    max_pinned_statuses = Config.get([:instance, :max_pinned_statuses], 0)
+
+    if Enum.count(pinned_objects) <= max_pinned_statuses do
+      []
+    else
+      [pinned_objects: "You have already pinned the maximum number of statuses"]
+    end
   end
 
   @spec remove_pinned_object_id(User.t(), String.t()) :: {:ok, t()} | {:error, term()}
@@ -3295,30 +4263,31 @@ defmodule Pleroma.User do
 
   defp update_pinned_objects(%User{id: user_id}, changeset_fun) do
     result =
-      Repo.transaction(fn ->
-        current_user =
-          User
-          |> where([user], user.id == ^user_id)
-          |> lock("FOR UPDATE")
-          |> Repo.one()
-
-        case current_user do
-          %User{} = current_user ->
-            changeset = changeset_fun.(current_user)
-
-            case Repo.update(changeset, stale_error_field: :id) do
-              {:ok, updated_user} -> updated_user
-              {:error, changeset} -> Repo.rollback(changeset)
-            end
-
-          nil ->
-            Repo.rollback(:user_not_found)
-        end
-      end)
+      Repo.transaction(fn -> update_pinned_objects_in_transaction(user_id, changeset_fun) end)
 
     case result do
       {:ok, updated_user} -> set_cache(updated_user)
       {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp update_pinned_objects_in_transaction(user_id, changeset_fun) do
+    current_user =
+      User
+      |> where([user], user.id == ^user_id)
+      |> lock("FOR UPDATE")
+      |> Repo.one()
+
+    case current_user do
+      %User{} = current_user -> persist_pinned_object_changeset(changeset_fun.(current_user))
+      nil -> Repo.rollback(:user_not_found)
+    end
+  end
+
+  defp persist_pinned_object_changeset(changeset) do
+    case Repo.update(changeset, stale_error_field: :id) do
+      {:ok, updated_user} -> updated_user
+      {:error, changeset} -> Repo.rollback(changeset)
     end
   end
 
@@ -3347,8 +4316,29 @@ defmodule Pleroma.User do
   end
 
   def block_domain(user, domain_blocked) do
-    set_domain_blocks(user, Enum.uniq([domain_blocked | user.domain_blocks]))
+    if local_domain_block?(domain_blocked) do
+      {:error, :local_domain}
+    else
+      set_domain_blocks(user, Enum.uniq([domain_blocked | user.domain_blocks]))
+    end
   end
+
+  # Compare the configured public host even when a client spells it with
+  # different case or a DNS root dot. Keep old entries removable verbatim.
+  defp local_domain_block?(domain) when is_binary(domain) do
+    candidate = domain |> String.trim() |> String.trim_trailing(".") |> String.downcase()
+    local_host = Endpoint.host() |> String.trim_trailing(".") |> String.downcase()
+
+    case candidate do
+      "*." <> parent ->
+        local_host == parent or String.ends_with?(local_host, "." <> parent)
+
+      _ ->
+        candidate == local_host
+    end
+  end
+
+  defp local_domain_block?(_domain), do: false
 
   def unblock_domain(user, domain_blocked) do
     set_domain_blocks(user, List.delete(user.domain_blocks, domain_blocked))
@@ -3358,7 +4348,6 @@ defmodule Pleroma.User do
           {:ok, UserRelationship.t()} | {:error, Ecto.Changeset.t()}
   defp add_to_block(%User{} = user, %User{} = blocked) do
     with {:ok, relationship} <- UserRelationship.create_block(user, blocked) do
-      @cachex.del(:user_cache, "blocked_users_ap_ids:#{user.ap_id}")
       {:ok, relationship}
     end
   end
@@ -3367,7 +4356,6 @@ defmodule Pleroma.User do
           {:ok, UserRelationship.t()} | {:ok, nil} | {:error, Ecto.Changeset.t()}
   defp remove_from_block(%User{} = user, %User{} = blocked) do
     with {:ok, relationship} <- UserRelationship.delete_block(user, blocked) do
-      @cachex.del(:user_cache, "blocked_users_ap_ids:#{user.ap_id}")
       {:ok, relationship}
     end
   end
@@ -3404,7 +4392,7 @@ defmodule Pleroma.User do
   end
 
   def get_host(%User{ap_id: ap_id} = _user) do
-    Pleroma.Instances.host(ap_id)
+    Instances.host(ap_id)
   end
 
   def update_last_active_at(%__MODULE__{local: true} = user) do
@@ -3416,7 +4404,8 @@ defmodule Pleroma.User do
   def active_user_count(days \\ 30) do
     active_after = Timex.shift(NaiveDateTime.utc_now(), days: -days)
 
-    Pleroma.User.Query.build(%{account_local: true})
+    %{account_local: true}
+    |> User.Query.build()
     |> where([u], u.last_active_at >= ^active_after)
     |> Repo.aggregate(:count)
   end
@@ -3448,3 +4437,5 @@ defmodule Pleroma.User do
     |> update_and_set_cache()
   end
 end
+
+# end of user.ex

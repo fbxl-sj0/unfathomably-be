@@ -1,3 +1,9 @@
+# Project: Unfathomably BE admin API
+# File: account_operation.ex
+# Purpose: Describe the Mastodon-compatible staff account endpoints.
+# Responsibilities: Document account query, moderation, and response contracts.
+# This file does not implement account queries or grant endpoint permissions.
+
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -69,7 +75,12 @@ defmodule Pleroma.Web.ApiSpec.MastodonAdmin.AccountOperation do
             :boolean,
             "Filter for currently suspended accounts? (not implemented yet)"
           ),
-          Operation.parameter(:username, :query, :string, "Username to search for"),
+          Operation.parameter(
+            :username,
+            :query,
+            :string,
+            "Search by username, or use bio:<text> or website:<pattern>. An asterisk (*) is a wildcard for website fields; bio searches match text unless a wildcard is supplied."
+          ),
           Operation.parameter(:display_name, :query, :string, "Display name to search for"),
           Operation.parameter(:email, :query, :string, "Lookup a user with this email"),
           Operation.parameter(
@@ -247,3 +258,5 @@ defmodule Pleroma.Web.ApiSpec.MastodonAdmin.AccountOperation do
     }
   end
 end
+
+# End of account_operation.ex

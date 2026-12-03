@@ -65,6 +65,18 @@ you have to get the _private key_, which is actually used for authentication.
 
 You will see a "Default Admin API Key", this is the key you actually put into your configuration file.
 
+### Status search operators
+
+Status search accepts standalone, unquoted filters: `is:reply`, `is:notreply`,
+`is:sensitive`, `is:notsensitive`, `has:media`, `has:nomedia`, `has:poll`,
+`has:nopoll`, `has:image`, `has:video`, and `has:audio`. Quoted operator text
+remains part of the search phrase.
+
+Image, video, and audio filters use the database search path even when
+Meilisearch is enabled. This keeps filtering ahead of pagination and includes
+older indexed posts without requiring a full Meilisearch rebuild. Broad media
+queries may be slower than ordinary Meilisearch searches.
+
 ### Initial indexing
 
 After setting up the configuration, you'll want to index all of your already existing posts. Only public and unlisted posts are indexed. You'll only

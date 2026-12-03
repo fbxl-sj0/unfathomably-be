@@ -1,3 +1,9 @@
+# Unfathomably BE
+# File: password_controller_test.exs
+# Purpose: Qualify current API authority and workflow contracts.
+# Responsibilities: Private fixtures and explicit security regressions.
+# Does not bypass privacy checks or operate on production test data.
+
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -11,6 +17,7 @@ defmodule Pleroma.Web.TwitterAPI.PasswordControllerTest do
   alias Pleroma.Tests.ObanHelpers
   alias Pleroma.User
   alias Pleroma.Web.OAuth.Token
+  import Ecto.Query
   import Pleroma.Factory
   import Swoosh.TestAssertions
 
@@ -53,13 +60,54 @@ defmodule Pleroma.Web.TwitterAPI.PasswordControllerTest do
   end
 
   describe "POST /api/pleroma/password_reset" do
+    test "a password change invalidates reset links despite a stale user cache" do
+      clear_config([:instance, :password_reset_token_validity], 3600)
+
+      user = insert(:user)
+      {:ok, token} = PasswordResetToken.create_token(user)
+      assert %User{password_hash: old_hash} = User.get_cached_by_id(user.id)
+
+      assert {1, _} =
+               Repo.update_all(
+                 from(record in User, where: record.id == ^user.id),
+                 set: [password_hash: "changed-outside-reset"]
+               )
+
+      assert {:error, _reason} =
+               PasswordResetToken.reset_password(token.token, %{
+                 "password" => "replacement-password",
+                 "password_confirmation" => "replacement-password"
+               })
+
+      assert Repo.get(User, user.id).password_hash == "changed-outside-reset"
+      assert old_hash != Repo.get(User, user.id).password_hash
+    end
+
+    test "using one reset link invalidates other links issued for the old password" do
+      clear_config([:instance, :password_reset_token_validity], 3600)
+
+      user = insert(:user)
+      {:ok, first_token} = PasswordResetToken.create_token(user)
+      {:ok, second_token} = PasswordResetToken.create_token(user)
+
+      data = %{
+        "password" => "replacement-password",
+        "password_confirmation" => "replacement-password"
+      }
+
+      assert {:ok, _used_token} = PasswordResetToken.reset_password(first_token.token, data)
+      assert {:error, _reason} = PasswordResetToken.reset_password(second_token.token, data)
+    end
+
     test "it fails for an expired token", %{conn: conn} do
       clear_config([:instance, :password_reset_token_validity], 0)
 
       user = insert(:user)
       {:ok, token} = PasswordResetToken.create_token(user)
       {:ok, token} = time_travel(token, -2)
-      {:ok, _access_token} = Token.create(insert(:oauth_app), user, %{})
+
+      {:ok, _access_token} =
+        Token.create(insert(:oauth_app, scopes: ["read", "write"]), user, %{})
 
       params = %{
         "password" => "test",
@@ -79,7 +127,9 @@ defmodule Pleroma.Web.TwitterAPI.PasswordControllerTest do
     test "it returns HTTP 200", %{conn: conn} do
       user = insert(:user)
       {:ok, token} = PasswordResetToken.create_token(user)
-      {:ok, _access_token} = Token.create(insert(:oauth_app), user, %{})
+
+      {:ok, _access_token} =
+        Token.create(insert(:oauth_app, scopes: ["read", "write"]), user, %{})
 
       params = %{
         "password" => "test",
@@ -101,10 +151,17 @@ defmodule Pleroma.Web.TwitterAPI.PasswordControllerTest do
     end
 
     test "it sets password_reset_pending to false", %{conn: conn} do
-      user = insert(:user, password_reset_pending: true)
+      user = insert(:user)
+
+      {:ok, _access_token} =
+        Token.create(insert(:oauth_app, scopes: ["read", "write"]), user, %{})
+
+      {:ok, user} =
+        user
+        |> Ecto.Changeset.change(password_reset_pending: true)
+        |> Pleroma.User.update_and_set_cache()
 
       {:ok, token} = PasswordResetToken.create_token(user)
-      {:ok, _access_token} = Token.create(insert(:oauth_app), user, %{})
 
       params = %{
         "password" => "test",
@@ -221,3 +278,5 @@ defmodule Pleroma.Web.TwitterAPI.PasswordControllerTest do
     end
   end
 end
+
+# End of password_controller_test.exs

@@ -35,6 +35,7 @@ const token = process.env.EVENT_TOKEN;
 const platform = process.env.EVENT_PLATFORM;
 const eventTitle = process.env.EVENT_TITLE;
 const eventGroupId = process.env.EVENT_GROUP_ID || '';
+const locationQuery = process.env.EVENT_LOCATION_QUERY || '';
 const expectedPlace = process.env.EVENT_EXPECTED_PLACE;
 const action = process.env.EVENT_ACTION;
 const editedTitle = process.env.EVENT_EDITED_TITLE;
@@ -143,7 +144,7 @@ const main = async () => {
 
       browserErrors.push(text);
     });
-    observedPage.on('pageerror', (error) => browserErrors.push(String(error)));
+    observedPage.on('pageerror', (error) => browserErrors.push(error.stack || String(error)));
     observedPage.on('response', (response) => {
       const expectedEditFailure = proveAdverseEdit
         && action === 'edit'
@@ -178,7 +179,7 @@ const main = async () => {
     await targetAudit.requireVisibleControl('Search events', submitSearch);
     await submitSearch.click();
 
-    const card = targetPage.locator('article').filter({ hasText: title }).first();
+    const card = targetPage.locator('article:visible').filter({ hasText: title }).first();
     await card.waitFor({ timeout: 90000 });
     await card.getByText(title, { exact: true }).first().waitFor({ timeout: 30000 });
     await card.getByText(expectedPlace, { exact: false }).first().waitFor({ timeout: 30000 });
@@ -252,6 +253,29 @@ const main = async () => {
       await audit.requireVisibleControl('Event description', description);
       await description.fill(`Created through the ${platform} native event workflow`);
 
+      if (locationQuery) {
+        if (!expectedPlace) throw new Error('Expected event place is missing');
+
+        const locationSearch = modal.getByPlaceholder('Find an address', { exact: true });
+        await audit.requireVisibleControl('Event location search', locationSearch);
+
+        const locationResponsePromise = page.waitForResponse(
+          response => response.request().method() === 'GET'
+            && responsePath(response) === '/api/v1/pleroma/search/location',
+          { timeout: 60000 },
+        );
+        await locationSearch.fill(locationQuery);
+        const locationResponse = await locationResponsePromise;
+        if (!locationResponse.ok()) {
+          throw new Error(`Searching for the event location returned HTTP ${locationResponse.status()}`);
+        }
+
+        // AutosuggestInput renders results in a document-level portal outside the modal.
+        const locationSuggestion = page.getByText(expectedPlace, { exact: false }).last();
+        await audit.requireVisibleControl('Event location result', locationSuggestion);
+        await locationSuggestion.click();
+      }
+
       if (eventGroupId) {
         const organizer = modal.getByLabel('Hosted by', { exact: true });
         await audit.requireVisibleControl('Hosted by', organizer);
@@ -287,6 +311,11 @@ const main = async () => {
         throw new Error('Created event response omitted the requested event name');
       }
 
+      const eventLocation = eventStatus?.pleroma?.event?.location || null;
+      if (locationQuery && !eventLocation?.name?.toLowerCase().includes(expectedPlace.toLowerCase())) {
+        throw new Error('Created event response omitted the selected event location');
+      }
+
       await modal.waitFor({ state: 'hidden', timeout: 30000 });
       await audit.requireStreamUpdate(streamCheckpoint, 'created event');
       await audit.directPass('create-event-from-calendar-editor');
@@ -297,6 +326,7 @@ const main = async () => {
         browserErrors,
         eventId: String(eventStatus.id),
         eventUri: eventStatus.uri,
+        eventLocation,
         organizerGroupId: eventGroupId || null,
         httpErrors,
         organizerGroups: organizerGroups.map(group => ({
@@ -309,7 +339,8 @@ const main = async () => {
       return;
     }
 
-    const card = await findEventCard(page, audit, eventTitle, true);
+    const gancioFixturePlace = eventTitle.includes('to Gancio ') ? 'Ottawa' : undefined;
+    const card = await findEventCard(page, audit, eventTitle, true, gancioFixturePlace);
 
     if (['join', 'reply'].includes(action)) {
       const addToCalendar = card.getByRole('button', { name: 'Add to calendar' });
@@ -397,6 +428,12 @@ const main = async () => {
         }
 
         const eventStatus = await asJson(updateResponse);
+        if (!eventStatus?.account?.id) {
+          throw new Error('Updated event response omitted the account required to import the status');
+        }
+        if (eventStatus?.id !== eventStatusId) {
+          throw new Error(`Updated event response targeted ${eventStatus?.id || 'no status ID'} instead of ${eventStatusId}`);
+        }
         if (eventStatus?.pleroma?.event?.name !== editedTitle) {
           throw new Error('Updated event response omitted the revised event name');
         }
@@ -404,11 +441,22 @@ const main = async () => {
       }
 
       await Promise.all(editPages.map(({ editor }) => editor.modal.waitFor({ state: 'hidden', timeout: 30000 })));
+      await Promise.all(editPages.map(({ page: editPage }) => (
+        editPage.waitForFunction(
+          (title) => Boolean(document.body && document.body.innerText.includes(title)),
+          editedTitle,
+          { timeout: 30000 },
+        )
+      )));
       await Promise.all(editPages.map(({ audit: editAudit }, index) => (
         editAudit.requireStreamUpdate(streamCheckpoints[index], 'edited event')
       )));
       await Promise.all(editPages.map(({ page: editPage }) => (
-        editPage.getByText(editedTitle, { exact: true }).first().waitFor({ timeout: 30000 })
+        editPage.waitForFunction(
+          (title) => Boolean(document.body && document.body.innerText.includes(title)),
+          editedTitle,
+          { timeout: 30000 },
+        )
       )));
 
       const credentialsAfterEdit = await asJson(await fetch(`${site}/api/v1/accounts/verify_credentials`, {

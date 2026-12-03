@@ -17,7 +17,7 @@
 
 defmodule Pleroma.Web.ActivityPub.ForgeDiscovery do
   alias Pleroma.Config
-  alias Pleroma.HTTP
+  alias Pleroma.HTTP.RemoteDocument, as: HTTP
 
   @http_timeout 15_000
   @max_body_bytes 4_000_000
@@ -85,7 +85,13 @@ defmodule Pleroma.Web.ActivityPub.ForgeDiscovery do
 
     with {:ok, %{status: 200, body: body}}
          when is_binary(body) and byte_size(body) <= @max_body_bytes <-
-           HTTP.get(url, headers, pool: :default, recv_timeout: @http_timeout),
+           HTTP.get(url, headers,
+             pool: :default,
+             public_only: true,
+             public_only: true,
+             recv_timeout: @http_timeout,
+             adapter: [max_body: @max_body_bytes]
+           ),
          {:ok, payload} when is_map(payload) <- Jason.decode(body) do
       {:ok, payload}
     else
@@ -102,6 +108,7 @@ defmodule Pleroma.Web.ActivityPub.ForgeDiscovery do
     title = bounded_text(repository["full_name"] || repository["name"], 300)
     project_url = same_origin_url(repository["html_url"], index)
     owner = normalize_owner(repository["owner"], index)
+    has_issues = repository["has_issues"] == true
 
     with host when is_binary(host) <- host,
          title when is_binary(title) <- title,
@@ -120,7 +127,10 @@ defmodule Pleroma.Web.ActivityPub.ForgeDiscovery do
         language: bounded_text(repository["language"], 80),
         stars_count: non_negative_integer(repository["stars_count"]),
         forks_count: non_negative_integer(repository["forks_count"]),
-        open_issues_count: non_negative_integer(repository["open_issues_count"]),
+        has_issues: has_issues,
+        issues_url: if(has_issues, do: repository_issues_url(project_url, index)),
+        open_issues_count:
+          if(has_issues, do: non_negative_integer(repository["open_issues_count"]), else: 0),
         topics: bounded_string_list(repository["topics"], 8, 80),
         updated_at: iso8601(repository["updated_at"]),
         source_host: String.downcase(host),
@@ -132,6 +142,17 @@ defmodule Pleroma.Web.ActivityPub.ForgeDiscovery do
   end
 
   defp normalize_repository(_repository, _index), do: nil
+
+  defp repository_issues_url(project_url, index) do
+    uri = URI.parse(project_url)
+
+    uri
+    |> Map.put(:path, String.trim_trailing(uri.path || "", "/") <> "/issues")
+    |> Map.put(:query, nil)
+    |> Map.put(:fragment, nil)
+    |> URI.to_string()
+    |> same_origin_url(index)
+  end
 
   defp normalize_owner(owner, index) when is_map(owner) do
     login = bounded_text(owner["login"] || owner["username"], 100)
@@ -225,7 +246,8 @@ defmodule Pleroma.Web.ActivityPub.ForgeDiscovery do
   end
 
   defp configured_indexes do
-    Config.get([:native_discovery, :forge_indexes], [])
+    [:native_discovery, :forge_indexes]
+    |> Config.get([])
     |> List.wrap()
     |> Enum.filter(&is_binary/1)
     |> Enum.map(&String.trim/1)

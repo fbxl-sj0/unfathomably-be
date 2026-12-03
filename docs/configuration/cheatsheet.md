@@ -383,6 +383,8 @@ This section describe PWA manifest instance-specific values. Currently this opti
 
 * `enabled`: Enables proxying of remote media preview to the instance’s proxy. Requires enabled media proxy (`media_proxy/enabled`).
 * `thumbnail_max_width`: Max width of preview thumbnail for images (video preview always has original dimensions).
+* `image_sizes`: Up to three long-side dimensions (1 to 1600 pixels) for responsive remote JPEG, PNG and WebP previews. The default is `[480, 960, 1600]`. Set `[]` to disable size variants.
+* `avif`: Opt in to AVIF for JPEG preview sizes up to 960 pixels. Uses the distribution FFmpeg with `librav1e`. Responses vary on `Accept`. JPEG is used if the encoder is unavailable or the encode misses its share of the preview deadline. Disabled by default.
 * `thumbnail_max_height`: Max height of preview thumbnail for images (video preview always has original dimensions).
 * `image_quality`: Quality of the output. Ranges from 0 (min quality) to 100 (max quality).
 * `min_content_length`: Min content length to perform preview, in bytes. If greater than 0, media smaller in size will be served as is, without thumbnailing.
@@ -677,7 +679,7 @@ No specific configuration.
 
 #### Pleroma.Upload.Filter.Exiftool.StripLocation
 
-This filter only strips the GPS and location metadata with Exiftool leaving color profiles and attributes intact.
+This filter strips GPS location data where the media format is supported. WebP, HEIC/HEIF and AVIF use a bounded Elixir parser that preserves image data; other image formats continue through ExifTool. SVG uploads are left unchanged.
 
 No specific configuration.
 
@@ -1045,6 +1047,10 @@ config :ueberauth, Ueberauth,
 
 # Keycloak
 # Note: make sure to add `keycloak:ueberauth_keycloak_strategy` entry to `OAUTH_CONSUMER_STRATEGIES` environment variable
+# Pleroma binds external logins by provider and UID. This example uses email as the UID.
+# Use email only when the provider enforces uniqueness and ownership verification.
+# Prefer a stable subject for new installations; changing UID later needs a migration
+# for existing registrations.
 keycloak_url = "https://publicly-reachable-keycloak-instance.org:8080"
 
 config :ueberauth, Ueberauth.Strategy.Keycloak.OAuth,
@@ -1284,3 +1290,48 @@ config :pleroma, :native_discovery,
 Custom cards are outbound links only. They do not assert that the linked
 community is already followed, locally resolved, or reachable for every
 ActivityPub operation.
+
+### External OAuth provider callback safety
+
+External provider login keeps the provider CSRF nonce separate from the native
+application state. A nonce-bound signed session carries at most 2,048 bytes of
+native context for fifteen minutes. Ueberauth still verifies its own CSRF cookie;
+this does not enable `ignores_csrf_attack`. Malformed callback field types are
+rejected. Legacy callback state is limited to 16,384 bytes.
+
+Strategy exceptions, throws and exits produce fixed failure diagnostics rather
+than provider URLs, bodies or credentials. This containment cannot redact logging
+already performed by an optional provider strategy: audit that plugin and its
+HTTP/debug logging configuration before enabling it. Native confidential client
+secrets, registered callback URI checks and provider-specific authentication
+requirements are unchanged; a foreign provider supporting blank secrets does
+not make blank native client secrets valid.
+
+### Private instances and machine OAuth
+
+Setting :instance, :public to false does not require a browser session for
+native OAuth token exchange, refresh or revocation. Scoped API access still
+requires its normal user/token permissions; an app-only token is not a user.
+Public instance metadata remains available for client discovery. This does not
+add MCP endpoints or advertise an OpenID Connect authorization server.
+
+Legacy session-token authentication remains supported when no Authorization
+header is supplied. An explicit malformed or duplicate header cannot borrow
+that session identity. Legacy access_token parameters retain their existing
+precedence and malformed parameters do not fall back to another credential.
+Token values are bounded to 8,192 bytes and must be valid text without control
+characters or spaces. Authorization-code decoding preserves double-encoded
+legacy codes but malformed values return client errors, not decoder exceptions.
+Token and revocation responses use Cache-Control: no-store and Pragma: no-cache.
+
+### Scheduled status quota admission
+
+Scheduled-post daily and total limits are admitted atomically per account across
+application nodes. New posts and moves between days share a transaction lock;
+rejected requests preserve the draft and pending job. Public rescheduling changes
+only the deadline, not the owner, stored post or an internal timer operation.
+Cancellation returns the Mastodon-compatible empty JSON object.
+
+The scheduled wall-clock qualification is tagged ha_qualification and intentionally
+waits across the real five-minute minimum. It checks database connections back in
+while waiting, does not replace the clock, and uses only an isolated test database.

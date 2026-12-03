@@ -26,8 +26,26 @@ defmodule Pleroma.Web.ActivityPub.ActorExtensionsTest do
     assert extensions["spdx:license"]["spdx:licenseId"] == "MIT"
     assert [%{"type" => "Link"}] = extensions["attachment"]
     refute Map.has_key?(extensions, "id")
-    refute Map.has_key?(extensions, "publicKey")
+    assert extensions["publicKey"] == actor["publicKey"]
+    normalized_key = %{"id" => actor["id"] <> "#normalized-key"}
+
+    assert ActorExtensions.merge_into_actor(%{"publicKey" => normalized_key}, extensions)[
+             "publicKey"
+           ] == normalized_key
+
     refute Map.has_key?(extensions, "inbox")
+  end
+
+  test "preserves unrecognized ActivityPub actor references such as Mobilizon todos_url", %{
+    actor: actor
+  } do
+    todos_url = "https://events.example/actors/example/todos"
+    extensions = ActorExtensions.extract(Map.put(actor, "todos_url", todos_url))
+
+    assert extensions["todos_url"] == todos_url
+
+    assert ActorExtensions.merge_into_actor(%{"id" => actor["id"]}, extensions)["todos_url"] ==
+             todos_url
   end
 
   test "does not retain identity statements outside the verified proof pipeline", %{
@@ -97,6 +115,42 @@ defmodule Pleroma.Web.ActivityPub.ActorExtensionsTest do
     assert presentation.fields.collections == [
              "https://manyfold.example/collections/calibration"
            ]
+  end
+
+  test "preserves and presents Smithereen actor collections and query endpoint" do
+    actor =
+      "test/fixtures/tesla_mock/smithereen_user.json"
+      |> File.read!()
+      |> Jason.decode!()
+      |> Map.put("wallComments", "https://friends.grishka.me/users/1/wallComments")
+      |> Map.put("photoAlbums", "https://friends.grishka.me/users/1/albums")
+      |> Map.put("privacySettings", %{
+        "wallPosting" => %{"allowedTo" => ["https://www.w3.org/ns/activitystreams#Public"]},
+        "commenting" => %{"allowedTo" => ["https://friends.grishka.me/users/1/friends"]}
+      })
+
+    extensions = ActorExtensions.extract(actor)
+    presentation = ActorExtensions.presentation(extensions, actor["id"])
+
+    assert get_in(extensions, ["endpoints", "collectionSimpleQuery"]) ==
+             "https://friends.grishka.me/users/1/collectionQuery"
+
+    assert presentation.type == "SmithereenActor"
+    assert presentation.class == "actor"
+    assert presentation.fields.platform == "smithereen"
+    assert presentation.fields.family == "groups"
+    assert presentation.fields.wall == ["https://friends.grishka.me/users/1/wall"]
+    assert presentation.fields.photo_albums == ["https://friends.grishka.me/users/1/albums"]
+    assert presentation.fields.wall_posting == "public"
+    assert presentation.fields.commenting == "restricted"
+
+    merged =
+      ActorExtensions.merge_into_actor(%{"endpoints" => %{"sharedInbox" => "local"}}, extensions)
+
+    assert merged["endpoints"]["sharedInbox"] == "local"
+
+    assert merged["endpoints"]["collectionSimpleQuery"] ==
+             "https://friends.grishka.me/users/1/collectionQuery"
   end
 
   test "rejects extension maps outside the configured JSON safety boundary" do

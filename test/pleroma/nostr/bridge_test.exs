@@ -29,6 +29,7 @@ defmodule Pleroma.Nostr.BridgeTest do
   alias Pleroma.Nostr.Identity
   alias Pleroma.Nostr.Protocol
   alias Pleroma.Nostr.Store
+  alias Pleroma.Notification
   alias Pleroma.Object
   alias Pleroma.Repo
   alias Pleroma.User
@@ -290,6 +291,38 @@ defmodule Pleroma.Nostr.BridgeTest do
     refute event["pubkey"] in read_authors
   end
 
+  test "contact lists notify a local actor once without publishing an ActivityPub follow" do
+    local_user = insert(:user)
+    private_key = String.duplicate("3", 64)
+
+    assert {:ok, local_entity} = Identity.local_actor(local_user)
+
+    assert {:ok, contacts} =
+             Protocol.sign_event(3, [["p", local_entity.pubkey]], "", private_key)
+
+    assert {:ok, _remote_user} =
+             Identity.resolve(%{
+               type: :profile,
+               pubkey: contacts["pubkey"],
+               relays: [@relay_url]
+             })
+
+    assert {:ok, ^contacts} = Bridge.ingest_event(contacts, @relay_url, :relay)
+
+    assert %Entity{user: follower} = Identity.get_profile(contacts["pubkey"])
+    assert Pleroma.FollowingRelationship.following?(follower, local_user)
+
+    assert [%Notification{type: "follow", activity: activity}] =
+             Notification.for_user(local_user)
+
+    assert activity.local == false
+    assert activity.federated == false
+    assert activity.data["unfathomably:bridgeProtocol"] == "nostr"
+
+    assert {:ok, ^contacts} = Bridge.ingest_event(contacts, @relay_url, :relay)
+    assert Repo.aggregate(Notification, :count, :id) == 1
+  end
+
   test "profile backfills accept only bounded events for the requested identity" do
     private_key = String.duplicate("5", 64)
 
@@ -342,7 +375,7 @@ defmodule Pleroma.Nostr.BridgeTest do
     assert Repo.aggregate(Activity, :count, :id) == activity_count
   end
 
-  test "profile mirror creation reuses an actor committed by a competing insert" do
+  test "profile mirror creation does not reclaim an actor without its identity binding" do
     pubkey = String.duplicate("d", 64)
     identity = %{type: :profile, pubkey: pubkey, relays: [@relay_url]}
 
@@ -350,10 +383,11 @@ defmodule Pleroma.Nostr.BridgeTest do
     assert %Entity{} = entity = Identity.get_profile(pubkey)
     Repo.delete!(entity)
 
-    assert {:ok, winner} = Identity.resolve(identity)
-    assert winner.id == user.id
-    assert %Entity{user_id: user_id} = Identity.get_profile(pubkey)
-    assert user_id == user.id
+    # Removing the entity leaves an actor-URI collision, not an authenticated
+    # concurrent winner. Reclaiming it would bypass protocol ownership checks.
+    assert {:error, :could_not_create_identity} = Identity.resolve(identity)
+    assert Repo.get!(User, user.id).ap_id == user.ap_id
+    refute Identity.get_profile(pubkey)
   end
 
   test "new profile mirrors enqueue bounded metadata hydration" do

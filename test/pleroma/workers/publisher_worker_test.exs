@@ -21,6 +21,20 @@ defmodule Pleroma.Workers.PublisherWorkerTest do
 
   setup do: clear_config([:instance, :federating], true)
 
+  defp policy_delivery_job(activity, inbox) do
+    %Oban.Job{
+      args: %{
+        "op" => "publish_one",
+        "module" => "Elixir.Pleroma.Web.ActivityPub.Publisher",
+        "params" => %{
+          "id" => activity.data["id"],
+          "inbox" => inbox,
+          "json" => Jason.encode!(activity.data)
+        }
+      }
+    }
+  end
+
   describe "backoff/1" do
     test "caps publisher retry delays at one day" do
       assert PublisherWorker.backoff(%Oban.Job{attempt: 1_000}) == 24 * 60 * 60
@@ -177,6 +191,41 @@ defmodule Pleroma.Workers.PublisherWorkerTest do
       assert {:cancel, :activity_not_found} = PublisherWorker.perform(job)
     end
 
+    test "cancels a publish snapshot whose actor differs from the stored activity" do
+      activity = insert(:note_activity)
+
+      job = %Oban.Job{
+        args: %{
+          "op" => "publish",
+          "activity_id" => activity.id,
+          "activity_data" =>
+            Map.put(activity.data, "actor", "https://foreign.example/users/other")
+        }
+      }
+
+      assert {:cancel, :invalid_activity_data} = PublisherWorker.perform(job)
+    end
+
+    test "cancels a durable actor Delete when its signing actor is gone" do
+      actor_id = "https://local.example/users/deleted"
+
+      job = %Oban.Job{
+        args: %{
+          "op" => "publish",
+          "activity_id" => Ecto.UUID.generate(),
+          "activity_data" => %{
+            "id" => actor_id <> "/delete",
+            "type" => "Delete",
+            "actor" => actor_id,
+            "object" => actor_id,
+            "to" => [actor_id <> "/followers"]
+          }
+        }
+      }
+
+      assert {:cancel, :actor_not_found} = PublisherWorker.perform(job)
+    end
+
     test "cancels per-inbox Create deliveries inserted after deletion" do
       activity = insert(:note_activity)
       activity_id = activity.data["id"]
@@ -273,9 +322,44 @@ defmodule Pleroma.Workers.PublisherWorkerTest do
       assert {:cancel, :bad_request} =
                PublisherWorker.perform(%Oban.Job{args: %{"op" => "unknown"}})
     end
+
+    test "cancels unreadable per-inbox payloads before delivery" do
+      for json <- ["{broken", "[]", ~s({"id":"https://local.example/activities/bad"}), nil] do
+        job = %Oban.Job{
+          args: %{
+            "op" => "publish_one",
+            "module" => "Elixir.Pleroma.Web.ActivityPub.Publisher",
+            "params" => %{
+              "id" => "https://local.example/activities/bad",
+              "inbox" => "https://remote.example/inbox",
+              "json" => json
+            }
+          }
+        }
+
+        assert {:cancel, :invalid_activity_data} = PublisherWorker.perform(job)
+      end
+    end
   end
 
   describe "delivery backoff" do
+    test "snoozes a delivery for a peer's bounded Retry-After response" do
+      job = %Oban.Job{
+        args: %{
+          "op" => "publish_one",
+          "module" => "Elixir.Pleroma.Web.ActivityPub.Publisher",
+          "params" => %{"inbox" => "https://remote.example/inbox"}
+        }
+      }
+
+      with_mock Federator,
+        perform: fn :publish_one, _module, _params ->
+          {:error, %Tesla.Env{status: 429, headers: [{"retry-after", "120"}]}}
+        end do
+        assert {:snooze, 120} = PublisherWorker.perform(job)
+      end
+    end
+
     test "snoozes a queued delivery while its recently failing host is backed off" do
       inbox = "https://backed-off.example/inbox"
 
@@ -319,6 +403,30 @@ defmodule Pleroma.Workers.PublisherWorkerTest do
         assert {:cancel, {:terminal_delivery_http_status, 421}} =
                  PublisherWorker.perform(job)
       end
+    end
+
+    test "cancels queued deliveries when the active accept list changes" do
+      clear_config([:mrf, :policies], [Pleroma.Web.ActivityPub.MRF.SimplePolicy])
+      clear_config([:mrf_simple, :accept], [{"friends.example", "trusted peer"}])
+      activity = insert(:note_activity)
+
+      assert {:cancel, :rejected} =
+               PublisherWorker.perform(
+                 policy_delivery_job(activity, "https://unknown.example/inbox")
+               )
+    end
+
+    test "cancels queued private deliveries to newly quarantined instances" do
+      clear_config([:instance, :quarantined_instances], [{"quarantined.example", "reason"}])
+      actor = insert(:user)
+
+      {:ok, activity} =
+        CommonAPI.post(actor, %{status: "Private queued post", visibility: "private"})
+
+      assert {:cancel, :rejected} =
+               PublisherWorker.perform(
+                 policy_delivery_job(activity, "https://quarantined.example/inbox")
+               )
     end
   end
 end

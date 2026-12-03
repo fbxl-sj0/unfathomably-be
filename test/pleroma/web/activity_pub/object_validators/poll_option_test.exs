@@ -8,6 +8,33 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.PollOptionTest do
   alias Pleroma.Web.ActivityPub.ObjectValidators.AnswerValidator
   alias Pleroma.Web.ActivityPub.ObjectValidators.QuestionOptionsValidator
 
+  import Pleroma.Factory
+
+  setup do
+    insert(:user, local: false, ap_id: "https://remote.example/users/voter")
+    author = insert(:user, local: false, ap_id: "https://remote.example/users/author")
+
+    poll =
+      insert(:note,
+        user: author,
+        data: %{
+          "id" => "https://remote.example/polls/1",
+          "type" => "Question",
+          "to" => ["https://www.w3.org/ns/activitystreams#Public"],
+          "cc" => []
+        }
+      )
+
+    insert(:note_activity,
+      user: author,
+      note: poll,
+      local: false,
+      recipients: ["https://www.w3.org/ns/activitystreams#Public"]
+    )
+
+    :ok
+  end
+
   test "Question options and Answer votes decode the same HTML entities" do
     option =
       QuestionOptionsValidator.changeset(%QuestionOptionsValidator{}, %{
@@ -29,23 +56,33 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.PollOptionTest do
     assert Ecto.Changeset.get_change(answer, :name) == "Cats & dogs"
   end
 
-  test "accepts Unicode emoji but rejects HTML markup in poll labels" do
-    option =
-      QuestionOptionsValidator.changeset(%QuestionOptionsValidator{}, %{
-        "name" => "No Android for me, I am using a real Linux phone \u{1F427}",
-        "type" => "Note"
-      })
+  test "keeps markup-looking option and vote names as plain text" do
+    names = ["<", ">", "&", "<strong>whatever</strong>", "boobs <"]
 
-    assert option.valid?
+    names
+    |> Enum.with_index()
+    |> Enum.each(fn {name, index} ->
+      option =
+        QuestionOptionsValidator.changeset(%QuestionOptionsValidator{}, %{
+          "name" => name,
+          "type" => "Note"
+        })
 
-    markup =
-      QuestionOptionsValidator.changeset(%QuestionOptionsValidator{}, %{
-        "name" => "<strong>not plain text</strong>",
-        "type" => "Note"
-      })
+      answer =
+        AnswerValidator.cast_and_validate(%{
+          "id" => "https://remote.example/answers/#{index}",
+          "type" => "Answer",
+          "actor" => "https://remote.example/users/voter",
+          "name" => name,
+          "inReplyTo" => "https://remote.example/polls/1",
+          "to" => ["https://remote.example/users/author"]
+        })
 
-    refute markup.valid?
-    assert {"must be plain text", []} = Keyword.fetch!(markup.errors, :name)
+      assert option.valid?
+      assert answer.valid?
+      assert Ecto.Changeset.get_change(option, :name) == name
+      assert Ecto.Changeset.get_change(answer, :name) == name
+    end)
   end
 end
 

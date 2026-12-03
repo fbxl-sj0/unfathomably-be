@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: connection_pool.ex
+# Purpose: Reuse outbound connections with matching transport and address policy.
+# Responsibilities: Route identity, worker checkout and stream lease lifecycle.
+# This file does not validate DNS answers, negotiate TLS or render HTTP bodies.
+
 defmodule Pleroma.Gun.ConnectionPool do
   @registry __MODULE__
   @locks Module.concat(__MODULE__, Locks)
@@ -15,6 +20,7 @@ defmodule Pleroma.Gun.ConnectionPool do
     :proxy,
     :proxy_auth,
     :proxy_tls_opts,
+    :public_only,
     :retry,
     :retry_timeout,
     :socks_opts,
@@ -70,6 +76,7 @@ defmodule Pleroma.Gun.ConnectionPool do
         case checkout_worker(worker_pid, :infinity) do
           {:ok, gun_pid} -> {:ok, gun_pid}
           :busy -> get_conn(uri, opts)
+          :stale -> get_conn(uri, opts)
           error -> error
         end
 
@@ -120,7 +127,20 @@ defmodule Pleroma.Gun.ConnectionPool do
     try do
       GenServer.call(worker_pid, :checkout, timeout)
     catch
-      :exit, reason -> {:error, {:connection_worker_exit, reason}}
+      :exit, {{:shutdown, {:error, _} = error}, {GenServer, :call, _}} ->
+        error
+
+      # An explicitly unsupervised Gun socket can exit before this worker
+      # publishes a TLS failure to waiters.
+      :exit,
+      {{:shutdown, {:tls_alert, _} = reason}, {GenServer, :call, [^worker_pid, :checkout, _]}} ->
+        {:error, reason}
+
+      :exit, {reason, {GenServer, :call, _}} when reason in [:noproc, :normal] ->
+        :stale
+
+      :exit, reason ->
+        {:error, {:connection_worker_exit, reason}}
     end
   end
 
@@ -133,8 +153,16 @@ defmodule Pleroma.Gun.ConnectionPool do
 
     receive do
       {:conn_pid, pid} ->
-        Process.demonitor(ref)
+        Process.demonitor(ref, [:flush])
         {:ok, pid}
+
+      {:conn_error, ^worker_pid, error} ->
+        Process.demonitor(ref, [:flush])
+
+        case error do
+          {:error, _} -> error
+          reason -> {:error, reason}
+        end
 
       {:DOWN, ^ref, :process, ^worker_pid, reason} ->
         case reason do
@@ -252,10 +280,19 @@ defmodule Pleroma.Gun.ConnectionPool do
       opts
       |> Map.new()
       |> Map.take(@connection_option_keys)
+      |> normalize_public_policy()
       |> :erlang.term_to_binary()
       |> then(&:crypto.hash(:sha256, &1))
 
     fingerprint = Base.encode16(profile, case: :lower)
     Enum.join(Tuple.to_list(origin) ++ [fingerprint], ":")
   end
+
+  # Validation happens when Conn opens a socket, not on every pool checkout.
+  # A protected request must never borrow a socket opened by a trusted caller.
+  # Keep the historical key for unset/false options, which have the same policy.
+  defp normalize_public_policy(%{public_only: true} = profile), do: profile
+  defp normalize_public_policy(profile), do: Map.delete(profile, :public_only)
 end
+
+# end of connection_pool.ex

@@ -1,3 +1,9 @@
+# Project: Unfathomably BE
+# File: safe_zip_test.exs
+# Purpose: Verify safe archive creation, listing, extraction, and limits.
+# Responsibilities: exercise synthetic ZIP inputs and local filesystem paths.
+# Does not contain production archive logic or network-based cases.
+
 defmodule Pleroma.SafeZipTest do
   # Not making this async because it creates and deletes files
   use ExUnit.Case
@@ -140,6 +146,54 @@ defmodule Pleroma.SafeZipTest do
                  @tmp_dir,
                  false
                )
+    end
+
+    test "rejects ZIP names unsafe across operating systems" do
+      unsafe_paths = ["..\\outside.txt", "C:\\outside.txt", <<"bad", 0, "name.txt">>]
+
+      for path <- unsafe_paths do
+        assert {:error, _} =
+                 SafeZip.zip(Path.join(@tmp_dir, "unsafe.zip"), [path], @tmp_dir, false)
+      end
+    end
+
+    test "rejects symbolic links in source and destination paths" do
+      source_dir = Path.join(@tmp_dir, "source")
+      File.mkdir_p!(source_dir)
+      source_path = Path.join(source_dir, "source.txt")
+      File.write!(source_path, "source")
+
+      source_link = Path.join(@tmp_dir, "source-link.txt")
+      File.ln_s!(source_path, source_link)
+
+      assert {:error, _} =
+               SafeZip.zip(
+                 Path.join(@tmp_dir, "source-link.zip"),
+                 ["source-link.txt"],
+                 @tmp_dir,
+                 false
+               )
+
+      directory_link = Path.join(@tmp_dir, "directory-link")
+      File.ln_s!(source_dir, directory_link)
+
+      assert {:error, _} =
+               SafeZip.zip(
+                 Path.join(@tmp_dir, "directory-link.zip"),
+                 ["directory-link/source.txt"],
+                 @tmp_dir,
+                 false
+               )
+
+      protected_target = Path.join(@tmp_dir, "protected.txt")
+      File.write!(protected_target, "keep")
+      destination_link = Path.join(@tmp_dir, "linked.zip")
+      File.ln_s!(protected_target, destination_link)
+
+      assert {:error, _} =
+               SafeZip.zip(destination_link, ["source/source.txt"], @tmp_dir, false)
+
+      assert File.read!(protected_target) == "keep"
     end
 
     test "can create zip with directories" do
@@ -494,3 +548,5 @@ defmodule Pleroma.SafeZipTest do
     to_string(charlist_path)
   end
 end
+
+# end of safe_zip_test.exs

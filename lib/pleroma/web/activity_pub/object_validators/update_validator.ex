@@ -1,3 +1,10 @@
+# Unfathomably BE
+#
+# File: update_validator.ex
+# Purpose: Validate ActivityPub Update ownership and immutable references.
+# Responsibilities: Separate actor-profile identity from object ownership checks.
+# This file intentionally does NOT contain object persistence or Update side effects.
+
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -9,10 +16,13 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.UpdateValidator do
   alias Pleroma.Object
   alias Pleroma.Object.Containment
   alias Pleroma.User
+  alias Pleroma.Web.ActivityPub.ActorProfile
+  alias Pleroma.Web.ActivityPub.Addressing
   alias Pleroma.Web.ActivityPub.CustomObject
   alias Pleroma.Web.ActivityPub.ObjectValidators.CommonValidations
 
   import Ecto.Changeset
+  require Pleroma.Constants
 
   @primary_key false
 
@@ -25,6 +35,9 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.UpdateValidator do
     end
 
     field(:actor, ObjectValidators.ObjectID)
+    # Envelope clocks belong to the activity, not its wrapped object's edit.
+    field(:published, ObjectValidators.DateTime)
+    field(:updated, ObjectValidators.DateTime)
     # In this case, we save the full object in this activity instead of just a
     # reference, so we can always see what was actually changed by this.
     field(:object, :map)
@@ -40,8 +53,10 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.UpdateValidator do
     |> validate_required([:id, :type, :actor, :to, :cc, :object])
     |> validate_inclusion(:type, ["Update"])
     |> CommonValidations.validate_actor_presence()
+    |> validate_actor_profile_identity()
     |> validate_updating_rights(meta)
     |> validate_immutable_reply_target()
+    |> validate_immutable_quote_target()
   end
 
   def cast_and_validate(data, meta \\ []) do
@@ -54,31 +69,140 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.UpdateValidator do
     if meta[:local] do
       validate_updating_rights_local(cng)
     else
-      validate_updating_rights_remote(cng)
+      validate_updating_rights_remote(cng, meta)
     end
   end
 
-  # For local Updates, verify the actor can edit the object.
+  # Read visibility is not edit ownership. In particular, Object.authorize_access
+  # intentionally lets anybody read legacy actorless objects. A local mutation
+  # instead needs a known persisted owner on both sides of the Update.
   def validate_updating_rights_local(cng) do
     actor = get_field(cng, :actor)
-    updated_object = get_field(cng, :object)
+    incoming = get_field(cng, :object)
 
-    if {:ok, actor} == ObjectValidators.ObjectID.cast(updated_object) do
-      cng
-    else
-      with %User{} = user <- User.get_cached_by_ap_id(actor),
-           {_, %Object{} = orig_object} <- {:object, Object.normalize(updated_object)},
-           :ok <- Object.authorize_access(orig_object, user) do
+    with true <- is_map(incoming),
+         %User{id: id} <- User.get_cached_by_ap_id(actor),
+         true <- not is_nil(id),
+         %User{local: true, is_active: true} = user <- User.get_by_id(id) do
+      if {:ok, actor} == ObjectValidators.ObjectID.cast(incoming) do
         cng
       else
-        _ ->
-          add_error(cng, :object, "Can't be updated by this actor")
+        validate_local_object_update(cng, incoming, user)
       end
+    else
+      _ -> add_error(cng, :object, "Can't be updated by this actor")
+    end
+  end
+
+  defp validate_local_object_update(cng, incoming, user) do
+    with %Object{data: original} <- Object.normalize(incoming, fetch: false),
+         false <- original["type"] == "Tombstone",
+         true <- local_object_owner?(original, user),
+         true <- incoming_local_owner?(original, incoming, user),
+         true <- compatible_local_type?(original["type"], incoming["type"]),
+         true <- unchanged_local_destination?(original, incoming),
+         true <- unchanged_local_group_destinations?(cng, original, incoming) do
+      cng
+    else
+      _ -> add_error(cng, :object, "Can't be updated by this actor")
+    end
+  end
+
+  defp local_object_owner?(object, %User{id: id}) do
+    with {:ok, author} <-
+           ObjectValidators.ObjectID.cast(object["actor"] || object["attributedTo"]),
+         %User{id: ^id} <- User.get_cached_by_ap_id(author) do
+      true
+    else
+      _ -> false
+    end
+  end
+
+  defp incoming_local_owner?(original, incoming, user) do
+    # A matching actor must not mask a conflicting attribution. Resolve each
+    # supplied identity to the persisted owner, retaining same-owner aliases
+    # and legacy null fields only when they were already null in storage.
+    Enum.all?(["actor", "attributedTo"], fn key ->
+      case Map.fetch(incoming, key) do
+        :error ->
+          true
+
+        {:ok, nil} ->
+          is_nil(original[key])
+
+        {:ok, references} when key == "attributedTo" and is_list(references) ->
+          references != [] and
+            Enum.all?(references, &local_object_owner?(%{"actor" => &1}, user))
+
+        {:ok, reference} ->
+          local_object_owner?(%{"actor" => reference}, user)
+      end
+    end)
+  end
+
+  # Adding/removing a normal status poll is supported. Other type changes must
+  # go through their destination's native creator, not an existing Note's edit
+  # permission. An omitted type supports partial C2S updates without recasting.
+  defp compatible_local_type?(_original, nil), do: true
+  defp compatible_local_type?(type, type), do: true
+
+  defp compatible_local_type?(original, incoming),
+    do: original in ["Note", "Question"] and incoming in ["Note", "Question"]
+
+  defp unchanged_local_destination?(original, incoming) do
+    fields =
+      [
+        "audience",
+        "library",
+        "https://unfathomably.social/ns#family",
+        "https://unfathomably.social/ns#kind"
+      ]
+
+    # A Ticket edit is not a project/issue-tracker move. These parent links can
+    # name repository objects rather than Group actors, including uncached IDs.
+    fields =
+      if original["type"] in ["Ticket", "Issue", "Patch", "MergeRequest"] do
+        fields ++ ~w[context target partOf repository project]
+      else
+        fields
+      end
+
+    Enum.all?(
+      fields,
+      fn key ->
+        not Map.has_key?(incoming, key) or same_local_identity?(original[key], incoming[key])
+      end
+    )
+  end
+
+  defp unchanged_local_group_destinations?(cng, original, incoming) do
+    original_groups = original |> Addressing.addressed_group_ap_ids() |> MapSet.new()
+
+    proposed = %{
+      "to" => get_field(cng, :to),
+      "cc" => get_field(cng, :cc),
+      "audience" => get_field(cng, :audience),
+      "object" => Map.merge(original, incoming)
+    }
+
+    # People and unresolved delivery addresses remain ordinary recipients.
+    # This shares actual cached Group classification with routing, not host or
+    # software-name guesses. Removal is allowed; a new destination is not.
+    proposed
+    |> Addressing.destination_group_ap_ids()
+    |> MapSet.new()
+    |> MapSet.subset?(original_groups)
+  end
+
+  defp same_local_identity?(left, right) do
+    case {ObjectValidators.ObjectID.cast(left), ObjectValidators.ObjectID.cast(right)} do
+      {{:ok, left_id}, {:ok, right_id}} -> left_id == right_id
+      _ -> left == right
     end
   end
 
   # For remote Updates, verify the Actor is the same.
-  def validate_updating_rights_remote(cng) do
+  def validate_updating_rights_remote(cng, meta \\ []) do
     with actor = get_field(cng, :actor),
          object = get_field(cng, :object),
          {:ok, object_id} <- ObjectValidators.ObjectID.cast(object),
@@ -90,12 +214,16 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.UpdateValidator do
 
         %Object{} ->
           authorized? =
-            if CustomObject.custom_object?(entity.data) do
-              CustomObject.authorized?(entity.data, actor) and
-                CustomObject.authorized?(object, actor)
-            else
-              object_actor_matches?(entity.data, actor) and
+            cond do
+              CustomObject.custom_object?(entity.data) ->
+                CustomObject.authorized?(entity.data, actor) and
+                  CustomObject.authorized?(object, actor)
+
+              object_actor_matches?(entity.data, actor) ->
                 object_actor_matches?(object, actor)
+
+              true ->
+                verified_video_editor?(entity, object, actor, meta[:canonical_video_object])
             end
 
           if authorized? do
@@ -144,6 +272,33 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.UpdateValidator do
     |> Enum.any?(fn object_actor ->
       match?({:ok, ^actor}, ObjectValidators.ObjectID.cast(object_actor))
     end)
+  end
+
+  # A fetched PeerTube video uses its channel as its local actor, while the
+  # origin can credit the uploading Person as an additional editor. The signed
+  # Update's own attribution is not proof: only the current public origin
+  # object may add that Person to the stored channel's authority set.
+  defp verified_video_editor?(%Object{data: stored}, incoming, editor, canonical) do
+    with %{"id" => id, "type" => "Video", "actor" => group}
+         when is_binary(id) and is_binary(group) <- stored,
+         %{"id" => ^id, "type" => "Video"} <- incoming,
+         %{"id" => ^id, "type" => "Video"} <- canonical,
+         true <- group != editor,
+         %User{actor_type: "Group"} <- User.get_cached_by_ap_id(group),
+         :ok <- validate_object_actor_origin(stored, editor),
+         :ok <- validate_object_actor_origin(stored, group),
+         true <- object_actor_matches?(incoming, editor),
+         true <- object_actor_matches?(canonical, editor),
+         true <- object_actor_matches?(canonical, group),
+         true <- public_video?(incoming) and public_video?(canonical) do
+      true
+    else
+      _ -> false
+    end
+  end
+
+  defp public_video?(object) do
+    Pleroma.Constants.as_public() in (List.wrap(object["to"]) ++ List.wrap(object["cc"]))
   end
 
   # An unknown object has no stored ownership record to consult. Requiring its
@@ -195,4 +350,41 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.UpdateValidator do
       _ -> false
     end
   end
+
+  # Status updates deliberately omit quoteUrl from the mutable field list.
+  # An explicit null withdraws a quote; a different non-null target would
+  # bypass the stored quote authorization and must remain a new post instead.
+  defp validate_immutable_quote_target(cng) do
+    with object when is_map(object) <- get_field(cng, :object),
+         true <- Map.has_key?(object, "quoteUrl"),
+         {:ok, object_id} <- ObjectValidators.ObjectID.cast(object),
+         %Object{} = original <- Object.normalize(object_id, fetch: false),
+         false <-
+           is_nil(object["quoteUrl"]) or
+             same_reply_target?(object["quoteUrl"], original.data["quoteUrl"]) do
+      add_error(cng, :object, "quoteUrl can't be changed")
+    else
+      _ -> cng
+    end
+  end
+
+  # Profile identity is not delegated by a shared host or an attributedTo claim.
+  # Share classification with persistence so specialized actors and type arrays
+  # cannot take a less restrictive path after this validation succeeds.
+  defp validate_actor_profile_identity(cng) do
+    case get_field(cng, :object) do
+      %{} = object ->
+        if ActorProfile.profile?(object) and
+             not ActorProfile.owned_by?(object, get_field(cng, :actor)) do
+          add_error(cng, :object, "Actor profile id must match the updating actor")
+        else
+          cng
+        end
+
+      _ ->
+        cng
+    end
+  end
 end
+
+# end of update_validator.ex

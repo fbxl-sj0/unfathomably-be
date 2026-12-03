@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably ActivityPub federation
+# File: federator_test.exs
+# Purpose: Exercise the job boundary for incoming and outgoing activities.
+# HTTP stubs replace peer delivery, and jobs run against the test database.
+
 defmodule Pleroma.Web.FederatorTest do
   alias Pleroma.Instances
   alias Pleroma.Object
@@ -27,6 +32,28 @@ defmodule Pleroma.Web.FederatorTest do
   setup do: clear_config([:instance, :allow_relay])
   setup do: clear_config([:mrf, :policies])
   setup do: clear_config([:mrf_keyword])
+
+  test "rejects nested NUL before queuing incoming and signature retry jobs" do
+    params = %{
+      "type" => "Create",
+      "actor" => "https://remote.example/users/alice",
+      "object" => %{"content" => ["before", "after" <> <<0>>]}
+    }
+
+    assert {:error, :invalid_json_value} = Federator.incoming_ap_doc(params)
+
+    assert {:error, :invalid_json_value} =
+             Federator.incoming_ap_doc(%{params: params, req_headers: []})
+
+    assert {:error, :invalid_json_value} =
+             Federator.incoming_failed_signature_ap_doc(%{
+               method: "POST",
+               params: params,
+               req_headers: [],
+               request_path: "/inbox",
+               query_string: ""
+             })
+  end
 
   describe "Publish an activity" do
     setup do
@@ -66,6 +93,31 @@ defmodule Pleroma.Web.FederatorTest do
       end
 
       refute_received :relay_publish
+    end
+
+    test "does not select local actors for remote inbox delivery" do
+      owner = insert(:user)
+      local_recipient = insert(:user)
+
+      remote_recipient =
+        insert(:user, %{
+          local: false,
+          nickname: "remote@remote.example",
+          ap_id: "https://remote.example/users/remote",
+          inbox: "https://remote.example/inbox"
+        })
+
+      activity = %{
+        data: %{
+          "to" => [local_recipient.ap_id, remote_recipient.ap_id],
+          "cc" => [local_recipient.ap_id],
+          "bcc" => [local_recipient.ap_id]
+        }
+      }
+
+      remote_users = Pleroma.Web.Federator.Publisher.remote_users(owner, activity)
+
+      assert Enum.map(remote_users, & &1.ap_id) == [remote_recipient.ap_id]
     end
   end
 
@@ -113,6 +165,60 @@ defmodule Pleroma.Web.FederatorTest do
   end
 
   describe "Receive an activity" do
+    test "does not persist request credentials after inbox authentication" do
+      params = %{
+        "actor" => "https://remote.example/users/alice",
+        "id" => "https://remote.example/activities/verified-1",
+        "type" => "Create"
+      }
+
+      assert {:ok, job} =
+               Federator.incoming_ap_doc(%{
+                 params: params,
+                 req_headers: [
+                   {"authorization", "Bearer private-token"},
+                   {"cookie", "session=private"}
+                 ]
+               })
+
+      refute Map.has_key?(job.args, "req_headers")
+    end
+
+    test "retains signature material but not credentials in retry jobs" do
+      headers = [
+        {"host", "remote.example"},
+        {"digest", "SHA-256=example"},
+        {"Authorization", "Signature keyId=remote-key"},
+        {"authorization", "Bearer private-token"},
+        {"cookie", "session=private"},
+        {"proxy-authorization", "Basic private-proxy"},
+        {"x-api-key", "private-api-key"}
+      ]
+
+      assert {:ok, job} =
+               Federator.incoming_failed_signature_ap_doc(%{
+                 method: "POST",
+                 params: %{"actor" => "https://remote.example/users/alice", "type" => "Create"},
+                 req_headers: headers,
+                 request_path: "/inbox",
+                 query_string: ""
+               })
+
+      stored_headers =
+        Map.new(job.args["req_headers"], fn
+          [name, value] -> {name, value}
+          {name, value} -> {name, value}
+        end)
+
+      assert stored_headers["host"] == "remote.example"
+      assert stored_headers["digest"] == "SHA-256=example"
+      assert stored_headers["Authorization"] == "Signature keyId=remote-key"
+      refute Map.has_key?(stored_headers, "authorization")
+      refute Map.has_key?(stored_headers, "cookie")
+      refute Map.has_key?(stored_headers, "proxy-authorization")
+      refute Map.has_key?(stored_headers, "x-api-key")
+    end
+
     test "successfully processes incoming AP docs with correct origin" do
       params = %{
         "@context" => "https://www.w3.org/ns/activitystreams",
@@ -279,6 +385,14 @@ defmodule Pleroma.Web.FederatorTest do
       assert {:cancel, :origin_containment_failed} = ObanHelpers.perform(job)
     end
 
+    test "receiving an existing local activity ends at the author boundary" do
+      actor = insert(:user)
+      assert {:ok, activity} = CommonAPI.post(actor, %{status: "Locally published"})
+
+      assert {:ok, job} = Federator.incoming_ap_doc(activity.data)
+      assert {:cancel, :origin_containment_failed} = ObanHelpers.perform(job)
+    end
+
     test "it does not crash if MRF rejects the post" do
       clear_config([:mrf_keyword, :reject], ["lain"])
 
@@ -296,3 +410,5 @@ defmodule Pleroma.Web.FederatorTest do
     end
   end
 end
+
+# end of federator_test.exs

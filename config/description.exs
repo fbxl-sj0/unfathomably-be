@@ -1,3 +1,9 @@
+# Project: Unfathomably instance configuration
+# File: description.exs
+# Purpose: Describe supported operator settings for configuration clients.
+# Responsibilities: Labels, types, examples and operational constraints.
+# Does not apply configuration or implement the described services.
+
 import Config
 
 websocket_config = [
@@ -623,6 +629,14 @@ config :pleroma, :config_description, [
         ]
       },
       %{
+        key: :max_owned_groups,
+        label: "Local groups per account",
+        type: :integer,
+        description:
+          "Maximum active local groups owned by one account. Zero disables new group creation; existing groups and deletion remain available.",
+        suggestions: [100]
+      },
+      %{
         key: :contact_username,
         type: :string,
         description: "Instance owner username",
@@ -1215,6 +1229,33 @@ config :pleroma, :config_description, [
         suggestions: [
           300_000
         ]
+      },
+      %{
+        key: :delivery_failure_threshold,
+        type: :integer,
+        description: "Consecutive outbound ActivityPub failures before a host circuit opens.",
+        suggestions: [5]
+      },
+      %{
+        key: :delivery_backoff_max_seconds,
+        type: :integer,
+        description:
+          "Maximum half-open probe backoff for an ActivityPub host. Values above 86400 seconds are capped.",
+        suggestions: [86_400]
+      },
+      %{
+        key: :delivery_failed_after_days,
+        type: :integer,
+        description:
+          "Mark a host failed after it remains unreachable through repeated half-open probes for this many days. A later authenticated inbox request revives delivery.",
+        suggestions: [7]
+      },
+      %{
+        key: :delivery_probe_lease_seconds,
+        type: :integer,
+        description:
+          "Lease duration for the single cross-node half-open ActivityPub delivery probe. Values above 600 seconds are capped.",
+        suggestions: [90]
       }
     ]
   },
@@ -1732,6 +1773,18 @@ config :pleroma, :config_description, [
           "Max height of preview thumbnail for images (video preview always has original dimensions)."
       },
       %{
+        key: :image_sizes,
+        type: {:list, :integer},
+        description:
+          "Up to three long-side dimensions for responsive previews, at most 1600 pixels."
+      },
+      %{
+        key: :avif,
+        type: :boolean,
+        description:
+          "Offer AVIF for JPEG preview sizes up to 960 pixels when the client accepts it."
+      },
+      %{
         key: :image_quality,
         type: :integer,
         description: "Quality of the output. Ranges from 0 (min quality) to 100 (max quality)."
@@ -1747,6 +1800,18 @@ config :pleroma, :config_description, [
         type: :integer,
         description:
           "Maximum time in milliseconds for each remote fetch or thumbnail helper operation. Slow failures are cached briefly so browser timelines do not repeat the work."
+      },
+      %{
+        key: :max_input_bytes,
+        type: :integer,
+        description:
+          "Maximum remote media body size accepted by a thumbnail helper. Larger media falls back to the ordinary media proxy without invoking ImageMagick or FFmpeg."
+      },
+      %{
+        key: :max_output_bytes,
+        type: :integer,
+        description:
+          "Maximum generated thumbnail size retained in BEAM memory before the helper is stopped."
       }
     ]
   },
@@ -2067,6 +2132,7 @@ config :pleroma, :config_description, [
           activity_expiration: 5,
           attachments_cleanup: 1,
           background: 3,
+          cache_repair: 1,
           federator_incoming: 8,
           federator_outgoing: 8,
           mailer: 5,
@@ -2083,6 +2149,12 @@ config :pleroma, :config_description, [
             type: :integer,
             description: "Activity expiration queue",
             suggestions: [10]
+          },
+          %{
+            key: :cache_repair,
+            type: :integer,
+            description: "Committed privacy cache repair queue",
+            suggestions: [1]
           },
           %{
             key: :backup,
@@ -2168,10 +2240,118 @@ config :pleroma, :config_description, [
           {"0 0 * * *", Pleroma.Workers.Cron.NewUsersDigestWorker},
           {"*/10 * * * *", Pleroma.Workers.Cron.AppCleanupWorker},
           {"17 * * * *", Pleroma.Workers.Cron.ObanCleanupWorker},
+          {"43 3 * * *", Pleroma.Workers.Cron.LocalStateCleanupWorker},
+          {"* * * * *", Pleroma.Workers.Cron.SearchIndexCleanupWorker},
           {"0 3 * * *", Pleroma.Workers.Cron.ScheduleReachabilityWorker},
           {"7 4 * * *", Pleroma.Workers.Cron.RemotePostCleanupWorker},
           {"30 4 * * *", Pleroma.Workers.Cron.GroupDiscussionCleanupWorker}
         ]
+      }
+    ]
+  },
+  %{
+    group: :pleroma,
+    key: Pleroma.Workers.Cron.LocalStateCleanupWorker,
+    type: :group,
+    description:
+      "Reconciles bounded local lifecycle records and derived counters left behind by interrupted or lost background work.",
+    children: [
+      %{
+        key: :enabled,
+        type: :boolean,
+        description:
+          "Enable recurring local OAuth, registration, backup, and counter reconciliation.",
+        suggestions: [true]
+      },
+      %{
+        key: :oauth_batch_size,
+        type: :integer,
+        description: "Maximum expired tokens and authorization grants removed per daily run.",
+        suggestions: [100, 500, 1_000]
+      },
+      %{
+        key: :used_authorization_retention_hours,
+        type: :integer,
+        description:
+          "Hours to retain already-exchanged OAuth authorization codes for diagnostics.",
+        suggestions: [1, 24, 72]
+      },
+      %{
+        key: :unconfirmed_account_max_age_days,
+        type: :integer,
+        description:
+          "Days before a never-confirmed local registration with no posts may be retired. Approval-pending accounts are always preserved.",
+        suggestions: [7, 30, 90]
+      },
+      %{
+        key: :unconfirmed_account_batch_size,
+        type: :integer,
+        description: "Maximum abandoned registrations retired per daily run.",
+        suggestions: [10, 20, 100]
+      },
+      %{
+        key: :backup_batch_size,
+        type: :integer,
+        description:
+          "Maximum expired account backups whose lost delayed-deletion work is restored per daily run.",
+        suggestions: [25, 100, 500]
+      },
+      %{
+        key: :account_counter_batch_size,
+        type: :integer,
+        description:
+          "Maximum local accounts whose post and relationship counters are recomputed per daily run.",
+        suggestions: [10, 50, 200]
+      },
+      %{
+        key: :reply_counter_batch_size,
+        type: :integer,
+        description:
+          "Maximum local objects with proven reply-count drift repaired per daily run.",
+        suggestions: [25, 100, 500]
+      }
+    ]
+  },
+  %{
+    group: :pleroma,
+    key: Pleroma.Workers.Cron.SearchIndexRepairWorker,
+    type: :group,
+    description:
+      "Repairs missing or outdated public Meilisearch documents from bounded database pages without rebuilding the index.",
+    children: [
+      %{
+        key: :enabled,
+        type: :boolean,
+        description: "Enable bounded search-index repair when Meilisearch is the active backend.",
+        suggestions: [true]
+      },
+      %{
+        key: :batch_size,
+        type: :integer,
+        description: "Maximum native objects checked every five minutes; capped at 500.",
+        suggestions: [50, 200, 500]
+      }
+    ]
+  },
+  %{
+    group: :pleroma,
+    key: Pleroma.Workers.Cron.SearchIndexCleanupWorker,
+    type: :group,
+    description:
+      "Reconciles historical Meilisearch documents with current native objects without rebuilding the index.",
+    children: [
+      %{
+        key: :enabled,
+        type: :boolean,
+        description:
+          "Enable bounded search-index cleanup when Meilisearch is the active backend.",
+        suggestions: [true]
+      },
+      %{
+        key: :batch_size,
+        type: :integer,
+        description: "Maximum document IDs checked each minute; capped at 500.",
+        suggestions: [50, 200, 500]
       }
     ]
   },
@@ -2187,7 +2367,7 @@ config :pleroma, :config_description, [
         description: "Max retry attempts for failed jobs, per `Oban` queue",
         suggestions: [
           federator_incoming: 5,
-          federator_outgoing: 5
+          federator_outgoing: 21
         ]
       }
     ]
@@ -2786,7 +2966,7 @@ config :pleroma, :config_description, [
         type: {:list, :string},
         description:
           "The list of enabled OAuth consumer strategies. By default it's set by OAUTH_CONSUMER_STRATEGIES environment variable." <>
-            " Each entry in this space-delimited string should be of format \"strategy\" or \"strategy:dependency\"" <>
+            ~s( Each entry in this space-delimited string should be of format "strategy" or "strategy:dependency") <>
             " (e.g. twitter or keycloak:ueberauth_keycloak_strategy in case dependency is named differently than ueberauth_<strategy>).",
         suggestions: ["twitter", "keycloak:ueberauth_keycloak_strategy"]
       }
@@ -2941,6 +3121,13 @@ config :pleroma, :config_description, [
         description: "Enable a background job to clean expired OAuth tokens. Default: disabled."
       },
       %{
+        key: :authorization_expires_in,
+        type: :integer,
+        description:
+          "Lifetime of a one-time OAuth authorization code in seconds. This is intentionally much shorter than an access-token lifetime.",
+        suggestions: [300, 600]
+      },
+      %{
         key: :max_active_tokens_per_user,
         type: :integer,
         description:
@@ -2998,6 +3185,35 @@ config :pleroma, :config_description, [
   },
   %{
     group: :pleroma,
+    key: :reauthentication_limit,
+    type: :group,
+    description:
+      "Shared database-backed limits for sensitive account and MFA requests. All attempts count; unrelated sessions are never revoked.",
+    children: [
+      %{
+        key: :window_seconds,
+        type: :integer,
+        description: "Fixed window in database-clock seconds (1 to 3600). Default: 60.",
+        suggestions: [60]
+      },
+      %{
+        key: :session_limit,
+        type: :integer,
+        description:
+          "Maximum sensitive requests per OAuth session and window (1 to 1000). Default: 10.",
+        suggestions: [10]
+      },
+      %{
+        key: :account_limit,
+        type: :integer,
+        description:
+          "Combined account ceiling across sessions; at least the session limit, at most 10000. Default: 40.",
+        suggestions: [40]
+      }
+    ]
+  },
+  %{
+    group: :pleroma,
     key: :rate_limit,
     type: :group,
     description:
@@ -3015,6 +3231,14 @@ config :pleroma, :config_description, [
         type: [:tuple, {:list, :tuple}],
         description: "For explicit group, feed, actor handle, and remote URL discovery requests",
         suggestions: [{60_000, 3}, [{60_000, 3}, {60_000, 30}]]
+      },
+      %{
+        key: :remote_follow,
+        label: "Remote follow discovery",
+        type: :tuple,
+        description:
+          "For caller-IP limits on remote-follow requests that can trigger WebFinger and remote object fetches",
+        suggestions: [{60_000, 10}]
       },
       %{
         key: :timeline,
@@ -3312,6 +3536,9 @@ config :pleroma, :config_description, [
     description: """
     `Pleroma.Web.Plugs.RemoteIp` is a shim to call [`RemoteIp`](https://hex.pm/packages/remote_ip) but with runtime configuration.
     **If your instance is not behind at least one reverse proxy, you should not enable this plug.**
+    Only addresses explicitly listed in `:proxies` may supply forwarded client
+    addresses. `:reserved` affects traversal of a trusted forwarded chain but
+    does not make a socket peer trustworthy.
     """,
     children: [
       %{
@@ -3336,7 +3563,7 @@ config :pleroma, :config_description, [
         key: :proxies,
         type: {:list, :string},
         description:
-          "A list of upstream proxy IP subnets in CIDR notation from which we will parse the content of `headers`. Defaults to `[]`. IPv4 entries without a bitmask will be assumed to be /32 and IPv6 /128."
+          "Additional trusted upstream proxy IP subnets in CIDR notation. Forwarded headers are ignored unless the socket peer is in this list or the configured reserved ranges. Defaults to `[]`. IPv4 entries without a bitmask will be assumed to be /32 and IPv6 /128."
       },
       %{
         key: :reserved,
@@ -4174,3 +4401,5 @@ config :pleroma, :config_description, [
     ]
   }
 ]
+
+# end of description.exs

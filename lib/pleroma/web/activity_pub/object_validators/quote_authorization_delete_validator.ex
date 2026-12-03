@@ -35,12 +35,13 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.QuoteAuthorizationDeleteValid
 
     case get_field(changeset, :object) do
       %{
+        "id" => id,
         "type" => "QuoteAuthorization",
         "attributedTo" => ^actor,
         "interactingObject" => quote,
         "interactionTarget" => target
       }
-      when is_binary(quote) and is_binary(target) ->
+      when is_binary(id) and is_binary(quote) and is_binary(target) ->
         changeset
 
       _ ->

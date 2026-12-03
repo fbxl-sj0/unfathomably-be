@@ -1,30 +1,47 @@
+# Unfathomably BE - activity_pub.ex
+# Coordinates ActivityPub operations and remote actor metadata, not HTTP routing
+# or client rendering. Collection entries identify content; they do not authorize it.
+
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+#
+# Project: Unfathomably backend
+# File: activity_pub.ex
+# Purpose: Coordinate ActivityPub operations and visibility-aware activity queries.
+# Responsibilities: Preserve existing behavior while exposing native feed facets.
+# This file does not implement frontend filter controls or infer peer capabilities.
 
 defmodule Pleroma.Web.ActivityPub.ActivityPub do
   alias Pleroma.Activity
   alias Pleroma.Activity.Ir.Topics
+  alias Pleroma.Activity.Queries
   alias Pleroma.Config
   alias Pleroma.Constants
   alias Pleroma.Conversation
   alias Pleroma.Conversation.Participation
+  alias Pleroma.Federation
   alias Pleroma.Filter
   alias Pleroma.Hashtag
+  alias Pleroma.Helpers.UriHelper
   alias Pleroma.Instances
   alias Pleroma.Maps
   alias Pleroma.Object
   alias Pleroma.Object.Containment
   alias Pleroma.Object.Fetcher
   alias Pleroma.Pagination
+  alias Pleroma.QuoteAuthorization
   alias Pleroma.Repo
   alias Pleroma.Upload
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.ActorExtensions
   alias Pleroma.Web.ActivityPub.Builder
   alias Pleroma.Web.ActivityPub.CustomObject
+  alias Pleroma.Web.ActivityPub.HomeTimeline
   alias Pleroma.Web.ActivityPub.IdentityProof
   alias Pleroma.Web.ActivityPub.MRF
+  alias Pleroma.Web.ActivityPub.NativeFeedFilters
+  alias Pleroma.Web.ActivityPub.ObjectValidators.UserValidator
   alias Pleroma.Web.ActivityPub.Pipeline
   alias Pleroma.Web.ActivityPub.RemoteCollection
   alias Pleroma.Web.ActivityPub.Transmogrifier
@@ -45,6 +62,11 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   require Pleroma.Constants
 
   @failed_featured_collection_cache :failed_featured_collection_cache
+  @actor_dns_failure_cache :actor_dns_failure_cache
+  # Incoming deliveries can try the same actor key more than once per request.
+  # Keep a short cooldown for a failed DNS lookup so repeated deliveries do
+  # not ask the resolver again immediately. Recheck on a later delivery.
+  @actor_dns_failure_ttl :timer.minutes(1)
 
   @behaviour Pleroma.Web.ActivityPub.ActivityPub.Persisting
   @behaviour Pleroma.Web.ActivityPub.ActivityPub.Streaming
@@ -53,13 +75,14 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   def get_recipients(%{"type" => "Create"} = data) do
     to = recipient_values(data, "to")
     cc = recipient_values(data, "cc")
+    bto = recipient_values(data, "bto")
     bcc = recipient_values(data, "bcc")
     audience = recipient_values(data, "audience")
     actor = recipient_values(data, "actor")
     nested_recipients = nested_object_recipient_values(data)
 
     recipients =
-      [to, cc, bcc, audience, actor, nested_recipients]
+      [to, cc, bto, bcc, audience, actor, nested_recipients]
       |> List.flatten()
       |> Enum.uniq()
 
@@ -69,12 +92,13 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   def get_recipients(data) do
     to = recipient_values(data, "to")
     cc = recipient_values(data, "cc")
+    bto = recipient_values(data, "bto")
     bcc = recipient_values(data, "bcc")
     audience = recipient_values(data, "audience")
     nested_recipients = nested_object_recipient_values(data)
 
     recipients =
-      [to, cc, bcc, audience, nested_recipients]
+      [to, cc, bto, bcc, audience, nested_recipients]
       |> Enum.concat()
       |> Enum.uniq()
 
@@ -101,6 +125,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
     object
     |> recipient_values("to")
     |> Kernel.++(recipient_values(object, "cc"))
+    |> Kernel.++(recipient_values(object, "bto"))
     |> Kernel.++(recipient_values(object, "bcc"))
     |> Kernel.++(recipient_values(object, "audience"))
   end
@@ -171,6 +196,27 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   end
 
   defp increase_quotes_count_if_quote(_create_data), do: :noop
+
+  # CommonAPI uses this direct Create path, not the incoming common pipeline.
+  # Grant state and the request must exist before either publication or the
+  # first streamed status. Otherwise a manual quote has no approvable ledger.
+  defp prepare_created_quote(
+         %Activity{local: true, object: %Object{data: %{"quoteUrl" => quote_url}} = object} =
+           activity,
+         _create_data
+       )
+       when is_binary(quote_url) do
+    with {:ok, object, counted?} <- QuoteAuthorization.register(object, true),
+         {:ok, object} <- QuoteAuthorization.maybe_request(object, true) do
+      if counted?, do: Object.increase_quotes_count(quote_url)
+      {:ok, %{activity | object: object}}
+    end
+  end
+
+  defp prepare_created_quote(activity, create_data) do
+    increase_quotes_count_if_quote(create_data)
+    {:ok, activity}
+  end
 
   @object_types ~w[ChatMessage Question Answer Audio Video Image Event Article Document Note Page Track]
   @impl true
@@ -270,18 +316,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
     case Repo.insert(changeset, on_conflict: :nothing) do
       {:ok, activity} ->
-        case persisted_activity(data["id"], activity) do
-          %Activity{} = persisted_activity ->
-            inserted? = persisted_activity.id == activity.id
-
-            with {:ok, persisted_activity} <-
-                   maybe_create_activity_expiration(persisted_activity) do
-              {:ok, persisted_activity, inserted?}
-            end
-
-          _ ->
-            {:error, :activity_conflict}
-        end
+        finish_activity_insert(data["id"], activity)
 
       {:error, %Ecto.Changeset{} = changeset} = error ->
         maybe_return_existing_activity(data["id"], changeset, error)
@@ -394,8 +429,11 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
     Streamer.stream("participation", participations)
   end
 
+  # A reply to an imported object can inherit a null context. Only look
+  # up participations for a context that could identify a conversation.
   @impl true
-  def stream_out_participations(%Object{data: %{"context" => context}}, user) do
+  def stream_out_participations(%Object{data: %{"context" => context}}, user)
+      when is_binary(context) and byte_size(context) > 0 do
     with %Conversation{} = conversation <- Conversation.get_for_ap_id(context) do
       conversation = Repo.preload(conversation, :participations)
 
@@ -415,16 +453,35 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   def stream_out_participations(_, _), do: :noop
 
   @impl true
+  def stream_out(%Activity{data: %{"type" => "Announce"}} = activity) do
+    # A local group's Announce can be nested inside the post's Create
+    # transaction. Returning from the inner pipeline is not a commit. Persist
+    # delivery in that same transaction so neither HA node sees a boost whose
+    # object is still invisible, and rollback removes the pending delivery.
+    if Repo.in_transaction?() do
+      case Pleroma.Workers.AnnounceStreamWorker.enqueue(activity) do
+        {:ok, _job} -> :ok
+        {:error, reason} -> Repo.rollback({:stream_enqueue_failed, reason})
+      end
+    else
+      stream_activity(activity)
+    end
+  end
+
   def stream_out(%Activity{data: %{"type" => data_type}} = activity)
-      when data_type in ["Create", "Announce", "Delete", "Update"] do
-    activity
-    |> Topics.get_activity_topics()
-    |> Streamer.stream(activity)
+      when data_type in ["Create", "Delete", "Update"] do
+    stream_activity(activity)
   end
 
   @impl true
   def stream_out(_activity) do
     :noop
+  end
+
+  defp stream_activity(activity) do
+    activity
+    |> Topics.get_activity_topics()
+    |> Streamer.stream(activity)
   end
 
   @spec create(map(), boolean()) :: {:ok, Activity.t()} | {:error, any()}
@@ -449,16 +506,14 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
     quick_insert? = Config.get([:env]) == :benchmark
 
     create_data =
-      make_create_data(
-        %{to: to, actor: actor, published: published, context: context, object: object},
-        additional
-      )
+      %{to: to, actor: actor, published: published, context: context, object: object}
+      |> make_create_data(additional)
       |> put_create_object_audience(object)
 
     with {:ok, activity} <- insert(create_data, local, fake),
          {:fake, false, activity} <- {:fake, fake, activity},
          _ <- increase_replies_count_if_reply(create_data),
-         _ <- increase_quotes_count_if_quote(create_data),
+         {:ok, activity} <- prepare_created_quote(activity, create_data),
          {:quick_insert, false, activity} <- {:quick_insert, quick_insert?, activity},
          {:ok, _actor} <- increase_note_count_if_public(actor, activity),
          {:ok, _actor} <- update_last_status_at_if_public(actor, activity),
@@ -589,9 +644,9 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
          _ <- Notify.trigger_webhooks(activity, :"report.created"),
          :ok <-
            maybe_federate(stripped_activity) do
-      User.all_users_with_privilege(:reports_manage_reports)
-      |> Enum.filter(fn user -> user.ap_id != actor end)
-      |> Enum.filter(fn user -> not is_nil(user.email) end)
+      :reports_manage_reports
+      |> User.all_users_with_privilege()
+      |> Enum.filter(fn user -> user.ap_id != actor and not is_nil(user.email) end)
       |> Enum.each(fn privileged_user ->
         privileged_user
         |> Pleroma.Emails.AdminEmail.report(actor, account, statuses, content)
@@ -614,11 +669,12 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
       "to" => [origin.follower_address]
     }
 
-    with true <- origin.ap_id in List.wrap(target.also_known_as),
+    with {:distinct, true} <- {:distinct, origin.ap_id != target.ap_id},
+         true <- origin.ap_id in List.wrap(target.also_known_as),
          {:ok, activity} <- insert(params, local),
+         :ok <- maybe_federate(activity),
          _ <- notify_and_stream(activity) do
-      maybe_federate(activity)
-
+      # Follower migration must not run when the Move could not be queued for delivery.
       BackgroundWorker.enqueue("move_following", %{
         "origin_id" => origin.id,
         "target_id" => target.id
@@ -630,6 +686,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
       {:ok, activity}
     else
+      {:distinct, false} -> {:error, :invalid_move_target}
       false -> {:error, "Target account must have the origin in `alsoKnownAs`"}
       err -> err
     end
@@ -640,8 +697,8 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
   def latest_move(%User{} = origin) do
     Activity
-    |> Activity.Queries.by_type("Move")
-    |> Activity.Queries.by_actor(origin.ap_id)
+    |> Queries.by_type("Move")
+    |> Queries.by_actor(origin.ap_id)
     |> where([activity], activity.local == true)
     |> order_by([activity], desc: activity.id)
     |> limit(1)
@@ -694,14 +751,16 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   end
 
   def fetch_activities_for_context_query(context, opts) do
+    user = opts[:user]
     public = [Constants.as_public()]
+    local_public = if user && user.local, do: [as_local_public()], else: []
 
     recipients =
-      if opts[:user],
-        do: [opts[:user].ap_id | User.following(opts[:user])] ++ public,
+      if user,
+        do: [user.ap_id | User.following(user)] ++ public ++ local_public,
         else: public
 
-    from(activity in Activity)
+    Activity
     |> maybe_preload_objects(opts)
     |> maybe_preload_bookmarks(opts)
     |> maybe_set_thread_muted_field(opts)
@@ -746,48 +805,94 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
       |> Map.put(:order_asc, true)
       |> Map.put(:id_type, :integer)
 
-    from(o in Object,
-      where:
-        fragment("?->>'inReplyTo' = ?", o.data, ^parent_ap_id) and
-          fragment(
-            "(?->'to' \\? ?::text OR ?->'cc' \\? ?::text)",
-            o.data,
-            ^Pleroma.Constants.as_public(),
-            o.data,
-            ^Pleroma.Constants.as_public()
-          ) and
-          fragment("?->>'type' <> 'Answer'", o.data),
-      select: %{id: o.id, ap_id: fragment("?->>'id'", o.data)}
+    Object
+    |> where(
+      [o],
+      fragment("?->>'inReplyTo' = ?", o.data, ^parent_ap_id) and
+        fragment(
+          "(?->'to' \\? ?::text OR ?->'cc' \\? ?::text)",
+          o.data,
+          ^Pleroma.Constants.as_public(),
+          o.data,
+          ^Pleroma.Constants.as_public()
+        ) and
+        fragment("?->>'type' <> 'Answer'", o.data)
     )
+    |> select([o], %{id: o.id, ap_id: fragment("?->>'id'", o.data)})
     |> Pagination.fetch_paginated(opts, :keyset)
   end
 
   @spec fetch_latest_direct_activity_id_for_context(String.t(), keyword() | map()) ::
           Ecto.UUID.t() | nil
-  def fetch_latest_direct_activity_id_for_context(context, opts \\ %{}) do
-    context
-    |> fetch_activities_for_context_query(Map.merge(%{skip_preload: true}, opts))
+  # Private inbox projections must share the context renderer's policy. In
+  # particular, invisible service actors are not public-timeline entries but
+  # may send legitimate private alarms. Do not substitute the broader feed query.
+  def fetch_direct_activity_visibility_query(opts) do
+    public = [Pleroma.Constants.as_public()]
+
+    recipients =
+      if opts[:user],
+        do: [opts[:user].ap_id | User.following(opts[:user])] ++ public,
+        else: public
+
+    Activity
+    |> maybe_preload_objects(opts)
+    |> maybe_preload_bookmarks(opts)
+    |> maybe_set_thread_muted_field(opts)
+    |> restrict_unauthenticated(opts[:user])
+    |> restrict_blocked(opts)
+    |> restrict_blockers_visibility(opts)
+    |> restrict_recipients(recipients, opts[:user])
+    |> restrict_filtered(opts)
+    |> where([a], fragment("?->>'type' = 'Create'", a.data))
+    |> exclude_poll_votes(opts)
+    |> exclude_id(opts)
     |> restrict_visibility(%{visibility: "direct"})
+  end
+
+  def fetch_latest_direct_activity_id_for_context(context, opts \\ %{}) do
+    opts = Map.merge(%{skip_preload: true}, opts)
+
+    fetch_direct_activity_visibility_query(opts)
+    |> where([a], fragment("?->>'context' = ?", a.data, ^context))
+    |> order_by([a], desc: a.id)
     |> limit(1)
     |> select([a], a.id)
     |> Repo.one()
   end
 
   defp fetch_paginated_optimized(query, opts, pagination) do
-    # Note: tag-filtering funcs may apply "ORDER BY objects.id DESC",
-    #   and extra sorting on "activities.id DESC NULLS LAST" would worse the query plan
+    # Preserve an explicit activity order supplied by the caller. Without one,
+    # Pagination applies the activity-ID order used by the timeline cursors.
     opts = Map.put(opts, :skip_extra_order, true)
 
-    Pagination.fetch_paginated(query, opts, pagination)
+    Pagination.fetch_paginated(query, opts, pagination, pagination_binding(opts))
   end
+
+  defp pagination_binding(%{favorited_by: _}), do: :favorited_activity
+  defp pagination_binding(_), do: nil
 
   def fetch_activities(recipients, opts \\ %{}, pagination \\ :keyset) do
     list_memberships = Pleroma.List.memberships(opts[:user])
 
-    fetch_activities_query(recipients ++ list_memberships, opts)
+    all_recipients = recipients ++ list_memberships
+
+    all_recipients
+    |> fetch_activities_query(opts)
     |> fetch_paginated_optimized(opts, pagination)
     |> Enum.reverse()
     |> maybe_update_cc(list_memberships, opts[:user])
+  end
+
+  def fetch_home_activities(recipients, opts) do
+    memberships = Pleroma.List.memberships(opts[:user])
+    recipients = Enum.uniq(recipients ++ memberships)
+
+    HomeTimeline.fetch(recipients, opts, fn source, matching ->
+      build_activities_query(recipients, opts, :indexed_object_reference, source, matching)
+    end)
+    |> Enum.reverse()
+    |> maybe_update_cc(memberships, opts[:user])
   end
 
   @spec fetch_public_or_unlisted_activities(map(), Pagination.type()) :: [Activity.t()]
@@ -802,7 +907,8 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
       else
         opts
       end
-      |> Map.delete(:user)
+
+    opts = Map.delete(opts, :user)
 
     intended_recipients =
       if includes_local_public do
@@ -825,6 +931,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
     intended_recipients
     |> fetch_activities_query(opts)
     |> restrict_unlisted(opts)
+    |> restrict_native_refresh_candidates(opts, pagination)
     |> fetch_paginated_optimized(opts, pagination)
   end
 
@@ -970,6 +1077,22 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
     |> Enum.reverse()
   end
 
+  @doc "Count reader-visible actor activities without loading a discarded page."
+  def count_user_activities(user, reading_user, params \\ %{}) do
+    {recipients, opts} = user_activity_query_options(user, reading_user, params)
+    list_memberships = Pleroma.List.memberships(opts[:user])
+
+    (recipients ++ list_memberships)
+    |> build_activities_query(opts, :inline_object_reference)
+    # Public addressing is common across actors. A generic prepared plan can
+    # intersect that large recipients index with a tiny actor result instead
+    # of scanning the actor directly. Keep the exact visibility query, but let
+    # PostgreSQL plan this count with the current actor and audience values.
+    # A server-side budget cancels optional metadata without disconnecting its
+    # pooled connection. Audience and filtering remain the same as the page.
+    |> Pleroma.Web.ActivityPub.OutboxCountQuery.run_for_actor(user, reading_user)
+  end
+
   @doc "Fetch public Audio creates belonging to a local Funkwhale-compatible Library."
   def fetch_audio_library_activities(
         %User{actor_type: "Library"} = library,
@@ -994,6 +1117,16 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   end
 
   defp fetch_activities_for_user(user, reading_user, params) do
+    {recipients, params} = user_activity_query_options(user, reading_user, params)
+    pagination_type = Map.get(params, :pagination_type) || :keyset
+
+    fetch_activities(recipients, params, pagination_type)
+  end
+
+  # Counts and pages must prepare identical audiences and filtering options.
+  # In particular, a count cannot replace the reader's visibility with a cached
+  # public note counter or omit their list, block, mute and pinned-object state.
+  defp user_activity_query_options(user, reading_user, params) do
     pinned_object_ids = if user.pinned_objects, do: Map.keys(user.pinned_objects), else: []
 
     params =
@@ -1002,6 +1135,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
       |> Map.put(:user, reading_user)
       |> Map.put(:actor_id, user.ap_id)
       |> Map.put(:actor_local, user.local)
+      |> Map.put(:profile_timeline, true)
       |> Map.put(:pinned_object_ids, pinned_object_ids)
 
     params =
@@ -1013,14 +1147,14 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
         |> Map.put(:muting_user, reading_user)
       end
 
-    pagination_type = Map.get(params, :pagination_type) || :keyset
+    recipients =
+      %{
+        godmode: params[:godmode],
+        reading_user: reading_user
+      }
+      |> user_activities_recipients()
 
-    %{
-      godmode: params[:godmode],
-      reading_user: reading_user
-    }
-    |> user_activities_recipients()
-    |> fetch_activities(params, pagination_type)
+    {recipients, params}
   end
 
   def fetch_statuses(reading_user, %{total: true} = params) do
@@ -1079,6 +1213,9 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
   defp restrict_announce_object_actor(query, _), do: query
 
+  # Favorite cursors identify the joined Like. The common paginator applies
+  # this bound after the join, using the same ID reported in the Link header.
+  defp restrict_since(query, %{favorited_by: _}), do: query
   defp restrict_since(query, %{since_id: ""}), do: query
 
   defp restrict_since(query, %{since_id: since_id}) do
@@ -1140,7 +1277,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   defp restrict_embedded_tag_reject_any(query, _), do: query
 
   defp object_ids_query_for_tags(tags) do
-    from(hto in "hashtags_objects")
+    "hashtags_objects"
     |> join(:inner, [hto], ht in Pleroma.Hashtag, on: hto.hashtag_id == ht.id)
     |> where([hto, ht], ht.name in ^tags)
     |> select([hto], hto.object_id)
@@ -1183,27 +1320,24 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   end
 
   defp restrict_hashtag_any(query, %{tag: [_ | _] = tags}) do
-    hashtag_ids =
-      from(ht in Hashtag, where: ht.name in ^tags, select: ht.id)
-      |> Repo.all()
-
-    # Note: NO extra ordering should be done on "activities.id desc nulls last" for optimal plan
-    query =
-      from(
-        [_activity, object] in query,
-        join: hto in "hashtags_objects",
-        on: hto.object_id == object.id,
-        where: hto.hashtag_id in ^hashtag_ids
-      )
-
-    if is_nil(query.distinct) do
-      from([_activity, object] in query,
-        distinct: [desc: object.id],
-        order_by: [desc: object.id]
-      )
-    else
-      query
-    end
+    # Membership must not change the timeline's cursor key. A late Create can
+    # have a newer activity ID but an older object ID; ordering by the object
+    # skips or repeats posts when the client advances an activity-ID cursor.
+    from(
+      [_activity, object] in query,
+      where:
+        fragment(
+          """
+          EXISTS (
+            SELECT 1 FROM hashtags_objects membership
+            JOIN hashtags tag ON tag.id = membership.hashtag_id
+            WHERE membership.object_id = ? AND tag.name = ANY(?)
+          )
+          """,
+          object.id,
+          type(^tags, {:array, :string})
+        )
+    )
   end
 
   defp restrict_hashtag_any(query, %{tag: tag}) when is_binary(tag) do
@@ -1247,26 +1381,82 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
     )
   end
 
-  defp restrict_recipients_or_hashtags(query, recipients, user, nil) do
+  defp restrict_recipients_or_hashtags(query, recipients, user, tags, _opts, :overlap)
+       when tags in [nil, []] do
     restrict_recipients(query, recipients, user)
   end
 
-  defp restrict_recipients_or_hashtags(query, recipients, user, []) do
-    restrict_recipients(query, recipients, user)
+  defp restrict_recipients_or_hashtags(query, recipients, user, tags, _opts, :member)
+       when tags in [nil, []] do
+    from(activity in query,
+      where:
+        fragment(
+          "EXISTS (SELECT 1 FROM unnest(?) AS x(recipient) WHERE x.recipient = ANY(?))",
+          activity.recipients,
+          type(^recipients, {:array, :string})
+        ),
+      or_where: activity.actor == ^user.ap_id
+    )
   end
 
-  defp restrict_recipients_or_hashtags(query, recipients, %User{} = user, hashtag_ids) do
-    from([activity, object] in query)
-    |> join(:left, [activity, object], hto in "hashtags_objects",
-      on: hto.object_id == object.id,
-      as: :hto
+  defp restrict_recipients_or_hashtags(
+         query,
+         recipients,
+         %User{} = user,
+         hashtag_ids,
+         opts,
+         _matching
+       ) do
+    tagged_object_ids =
+      from(hto in "hashtags_objects",
+        where: hto.hashtag_id in ^hashtag_ids,
+        select: hto.object_id
+      )
+
+    tagged_object_ids = restrict_hashtag_cursor(tagged_object_ids, opts)
+
+    from(
+      [activity, object] in query,
+      where:
+        (object.id in subquery(tagged_object_ids) and
+           ^Constants.as_public() in activity.recipients) or
+          fragment("? && ?", ^recipients, activity.recipients) or
+          activity.actor == ^user.ap_id
     )
-    |> where(
-      [activity, object, hto: hto],
-      (hto.hashtag_id in ^hashtag_ids and ^Constants.as_public() in activity.recipients) or
-        fragment("? && ?", ^recipients, activity.recipients) or
-        activity.actor == ^user.ap_id
-    )
+  end
+
+  # Limit tagged-object candidates to the page window before applying the
+  # recipient/hashtag OR. The outer activity query keeps the same cursor guard.
+  defp restrict_hashtag_cursor(query, opts) do
+    max_id = opts[:max_id]
+    min_id = opts[:min_id] || opts[:since_id]
+
+    if is_nil(max_id) and is_nil(min_id) do
+      query
+    else
+      query =
+        query
+        |> join(:inner, [hto], object in Object, on: object.id == hto.object_id)
+        |> join(:inner, [_hto, object], activity in Activity,
+          on: fragment("associated_object_id(?) = ?->>'id'", activity.data, object.data)
+        )
+
+      query =
+        if max_id do
+          where(query, [_hto, _object, activity], activity.id < ^max_id)
+        else
+          query
+        end
+
+      query =
+        if min_id do
+          where(query, [_hto, _object, activity], activity.id > ^min_id)
+        else
+          query
+        end
+
+      query
+    end
   end
 
   defp restrict_local(query, %{local_only: true}) do
@@ -1299,6 +1489,13 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
     )
   end
 
+  # Remote-instance timelines use a partial index over Create activities.
+  # PostgreSQL cannot select it for an unknown type parameter in a generic plan.
+  # Keep the fixed predicate visible while leaving every other type filter intact.
+  defp restrict_type(query, %{instance: instance, type: ["Create"]}) when is_binary(instance) do
+    from(activity in query, where: fragment("?->>'type' = 'Create'", activity.data))
+  end
+
   defp restrict_type(query, %{type: type}) when is_binary(type) do
     from(activity in query, where: fragment("?->>'type' = ?", activity.data, ^type))
   end
@@ -1324,9 +1521,31 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   defp restrict_assigned_account(query, _), do: query
 
   defp restrict_favorited_by(query, %{favorited_by: ap_id}) do
+    newer_favorite =
+      from(newer_favorite in Activity,
+        where: newer_favorite.actor == ^ap_id,
+        where: newer_favorite.id > parent_as(:favorited_activity).id,
+        where: fragment("?->>'type' = ?", newer_favorite.data, "Like"),
+        where:
+          fragment(
+            "associated_object_id(?) = associated_object_id(?)",
+            newer_favorite.data,
+            parent_as(:favorited_activity).data
+          ),
+        select: 1
+      )
+
     from(
-      [_activity, object] in query,
-      where: fragment("(?)->'likes' \\? (?)", object.data, ^ap_id)
+      [activity, object: object] in query,
+      join: favorited_activity in Activity,
+      as: :favorited_activity,
+      on:
+        favorited_activity.actor == ^ap_id and
+          fragment("?->>'type' = ?", favorited_activity.data, "Like") and
+          fragment("associated_object_id(?) = (?)->>'id'", favorited_activity.data, object.data),
+      where: fragment("(?)->'likes' \\? (?)", object.data, ^ap_id),
+      where: not exists(subquery(newer_favorite)),
+      select: %Activity{activity | pagination_id: favorited_activity.id}
     )
   end
 
@@ -1360,35 +1579,121 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
   defp restrict_events(query, _), do: query
 
-  defp restrict_native_objects(_query, %{only_native: _value, skip_preload: true}) do
-    raise "Can't inspect native object metadata without preloading objects"
-  end
+  # Internal envelope queries may intentionally omit the object join.
+  # A dedicated catalogue query can opt in without changing audience checks.
+  defp exclude_catalogue_records(query, %{skip_preload: true}), do: query
+  defp exclude_catalogue_records(query, %{include_catalogue_records: true}), do: query
 
-  defp restrict_native_objects(query, %{only_native: true}) do
+  defp exclude_catalogue_records(query, _opts) do
     from(
       [_activity, object] in query,
-      where: fragment("unfathomably_native_discoverable(?)", object.data),
-      where: fragment("unfathomably_native_feed_eligible(?)", object.data),
-      order_by: [desc: object.id]
+      where:
+        fragment(
+          "NOT (coalesce(?->>?, '') = 'books' AND coalesce(?->>?, '') = ANY(?))",
+          object.data,
+          "https://unfathomably.social/ns#family",
+          object.data,
+          "https://unfathomably.social/ns#kind",
+          ^~w[book_author book_work book_edition]
+        )
     )
   end
-
-  defp restrict_native_objects(query, _), do: query
 
   @native_discovery_families ~w[
     audio video longform photo books bookmarks groups events development
     models marketplace games routes culture coordination publishing
   ]
 
-  defp restrict_native_family(query, %{only_native: true, native_family: family})
+  defp restrict_native_objects(_query, %{only_native: _value, skip_preload: true}) do
+    raise "Can't inspect native object metadata without preloading objects"
+  end
+
+  defp restrict_native_objects(query, %{
+         only_native: true,
+         native_family: "longform" = family,
+         min_id: min_id
+       })
+       when is_binary(min_id) and min_id != "" do
+    # Each lookup row stores the AP ID from its object in the same transaction.
+    # Match the activity's object reference here so PostgreSQL can filter the
+    # refresh before reading object bodies. The ordinary object preload still
+    # uses that same AP ID and the remaining query applies reader visibility.
+    query
+    |> join(:inner, [activity], native in "native_feed_object_ids",
+      as: :native_feed_object,
+      on:
+        native.ap_id == fragment("associated_object_id(?)", activity.data) and
+          native.family == type(^family, :string)
+    )
+    |> order_by([native_feed_object: native], desc: native.object_id)
+  end
+
+  defp restrict_native_objects(query, %{
+         only_native: true,
+         native_family: family
+       })
        when family in @native_discovery_families do
+    # Each object has at most one lookup row, keyed by its database ID. Order
+    # on that key so PostgreSQL can scan the small lookup backwards and stop
+    # at the limit after applying the regular activity and audience filters.
+    query
+    |> join(:inner, [object: object], native in "native_feed_object_ids",
+      as: :native_feed_object,
+      on: native.object_id == object.id and native.family == type(^family, :string)
+    )
+    |> order_by([native_feed_object: native], desc: native.object_id)
+  end
+
+  defp restrict_native_objects(query, %{only_native: true}) do
     from(
       [_activity, object] in query,
-      where: fragment("unfathomably_native_family(?) = ?", object.data, ^family)
+      where: fragment("unfathomably_native_discoverable_v2(?)", object.data),
+      where: fragment("unfathomably_native_feed_eligible_v2(?)", object.data),
+      order_by: [desc: object.id]
     )
   end
 
-  defp restrict_native_family(query, _opts), do: query
+  defp restrict_native_objects(query, _), do: query
+
+  defp restrict_native_refresh_candidates(
+         query,
+         %{only_native: true, native_family: family, min_id: min_id},
+         :keyset
+       )
+       when family in ["audio", "video"] and is_binary(min_id) and min_id != "" do
+    # Audio and Video are sparse families with a verified indexed lookup plan.
+    # Walking every family member degrades large families such as Longform.
+    # A refresh usually has few eligible rows. Read matching activity IDs
+    # through the existing object-reference index for each family member.
+    # OFFSET 0 keeps PostgreSQL from flattening this correlated lookup into a
+    # scan of unrelated newer activities. The outer query still checks every
+    # audience, type and cursor condition and owns ordering and pagination.
+    after_cursor =
+      from(activity in Activity,
+        where:
+          fragment(
+            "associated_object_id(?) = ?",
+            activity.data,
+            parent_as(:native_refresh_object).ap_id
+          ),
+        where: activity.id > ^min_id,
+        select: %{id: activity.id},
+        offset: 0
+      )
+
+    candidates =
+      from(native in "native_feed_object_ids",
+        as: :native_refresh_object,
+        where: native.family == type(^family, :string),
+        inner_lateral_join: activity in subquery(after_cursor),
+        on: true,
+        select: activity.id
+      )
+
+    where(query, [activity], activity.id in subquery(candidates))
+  end
+
+  defp restrict_native_refresh_candidates(query, _opts, _pagination), do: query
 
   defp restrict_audio_library(query, %{audio_library: ap_id}) when is_binary(ap_id) do
     from(
@@ -1449,6 +1754,11 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
          reply_filtering_user: %User{} = user,
          reply_visibility: "following"
        }) do
+    following = [user.ap_id | User.get_cached_user_friends_ap_ids(user)]
+
+    # Authors are delivery recipients, so their presence alone cannot establish
+    # a self-reply. Consult the cached parent through its indexed object ID;
+    # missing parents do not relax the existing audience or visibility checks.
     from(
       [activity, object] in query,
       where:
@@ -1456,17 +1766,22 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
           """
           ?->>'type' != 'Create'     -- This isn't a Create
           OR ?->>'inReplyTo' is null -- this isn't a reply
-          OR ? && array_remove(?, ?) -- The recipient is us or one of our friends,
-                                     -- unless they are the author (because authors
-                                     -- are also part of the recipients). This leads
-                                     -- to a bug that self-replies by friends won't
-                                     -- show up.
+           OR ? && array_remove(?, ?) -- A recipient other than the author is followed
+           OR (? = ANY(?) AND EXISTS (
+             SELECT 1 FROM objects AS reply_parent
+             WHERE reply_parent.data->>'id' = ?->>'inReplyTo'
+               AND reply_parent.data->>'actor' = ?
+           ))                        -- A followed author replies to their own post
           OR ? = ?                   -- The actor is us
           """,
           activity.data,
           object.data,
-          ^[user.ap_id | User.get_cached_user_friends_ap_ids(user)],
+          ^following,
           activity.recipients,
+          activity.actor,
+          activity.actor,
+          ^following,
+          object.data,
           activity.actor,
           activity.actor,
           ^user.ap_id
@@ -1512,9 +1827,24 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   defp restrict_muted(query, %{muting_user: %User{} = user} = opts) do
     mutes = opts[:muted_users_ap_ids] || User.muted_users_ap_ids(user)
 
+    # A repost does not have to address its original author. Match the joined
+    # object as well as the sharer, before pagination, to keep REST timelines
+    # aligned with the existing streaming mute policy.
     query =
-      from([activity] in query,
+      if has_named_binding?(query, :object),
+        do: query,
+        else: Activity.with_joined_object(query, :left)
+
+    query =
+      from([activity, object: object] in query,
         where: fragment("not (? = ANY(?))", activity.actor, ^mutes),
+        where:
+          fragment(
+            "not (?->>'type' = 'Announce' and coalesce(?->>'actor' = ANY(?), false))",
+            activity.data,
+            object.data,
+            ^mutes
+          ),
         where:
           fragment(
             "not (?->'to' \\?| ?) or ? = ?",
@@ -1525,20 +1855,28 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
           )
       )
 
-    unless opts[:skip_preload] do
-      from([thread_mute: tm] in query, where: is_nil(tm.user_id))
-    else
+    if opts[:skip_preload] do
       query
+    else
+      from([thread_mute: tm] in query, where: is_nil(tm.user_id))
     end
   end
 
   defp restrict_muted(query, _), do: query
 
+  @doc "Apply reader blocks before paging a joined public discovery query."
+  def restrict_discovery_blocks(query, %User{} = user) do
+    opts = %{blocking_user: user}
+
+    query
+    |> restrict_blocked(opts)
+    |> restrict_blockers_visibility(opts)
+  end
+
+  def restrict_discovery_blocks(query, _reading_user), do: query
+
   defp restrict_blocked(query, %{blocking_user: %User{} = user} = opts) do
     blocked_ap_ids = opts[:blocked_users_ap_ids] || User.blocked_users_ap_ids(user)
-    domain_blocks = user.domain_blocks || []
-
-    following_ap_ids = opts[:following_ap_ids] || User.get_cached_user_friends_ap_ids(user)
 
     query =
       if has_named_binding?(query, :object), do: query, else: Activity.with_joined_object(query)
@@ -1558,6 +1896,37 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
           ^user.ap_id
         ),
 
+      # It's not a boost of a user you block
+      where:
+        fragment(
+          "not (?->>'type' = 'Announce' and ?->'to' \\?| ?)",
+          activity.data,
+          activity.data,
+          ^blocked_ap_ids
+        ),
+
+      # A remote Announce need not address the original author. Check the
+      # joined object as well as the Announce audience before showing a boost.
+      where:
+        fragment(
+          "not (?->>'type' = 'Announce' and coalesce(?->>'actor' = ANY(?), false))",
+          activity.data,
+          o.data,
+          ^blocked_ap_ids
+        )
+    )
+    |> restrict_blocked_domains(user, opts)
+  end
+
+  defp restrict_blocked(query, _), do: query
+
+  # A follow only overrides a domain block. Skip the domain predicates and
+  # avoid loading the follow list entirely when the reader has no domains blocked.
+  defp restrict_blocked_domains(query, %User{domain_blocks: [_ | _] = domain_blocks} = user, opts) do
+    following_ap_ids = opts[:following_ap_ids] || User.get_cached_user_friends_ap_ids(user)
+
+    from(
+      [activity, object: o] in query,
       # You don't block the domain of any recipients, and didn't author the post
       where:
         fragment(
@@ -1568,19 +1937,18 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
           ^user.ap_id
         ),
 
-      # It's not a boost of a user you block
+      # Check custom handles through the unique actor index. A scalar lookup
+      # prevents PostgreSQL from hashing a full users-table scan for EXISTS.
       where:
         fragment(
-          "not (?->>'type' = 'Announce' and ?->'to' \\?| ?)",
-          activity.data,
-          activity.data,
-          ^blocked_ap_ids
-        ),
-
-      # You don't block the author's domain, and also don't follow the author
-      where:
-        fragment(
-          "(not (split_part(?, '/', 3) = ANY(?))) or ? = ANY(?)",
+          """
+          NOT (split_part(?, '/', 3) = ANY(?) OR COALESCE((
+            SELECT split_part(lower(domain_actor.nickname), '@', 2)
+            FROM users AS domain_actor WHERE domain_actor.ap_id = ? LIMIT 1
+          ), '') = ANY(?)) OR ? = ANY(?)
+          """,
+          activity.actor,
+          ^domain_blocks,
           activity.actor,
           ^domain_blocks,
           activity.actor,
@@ -1590,7 +1958,14 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
       # Same as above, but checks the Object
       where:
         fragment(
-          "(not (split_part(?->>'actor', '/', 3) = ANY(?))) or (?->>'actor') = ANY(?)",
+          """
+          NOT (split_part(?->>'actor', '/', 3) = ANY(?) OR COALESCE((
+            SELECT split_part(lower(domain_actor.nickname), '@', 2)
+            FROM users AS domain_actor WHERE domain_actor.ap_id = ?->>'actor' LIMIT 1
+          ), '') = ANY(?)) OR (?->>'actor') = ANY(?)
+          """,
+          o.data,
+          ^domain_blocks,
           o.data,
           ^domain_blocks,
           o.data,
@@ -1599,7 +1974,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
     )
   end
 
-  defp restrict_blocked(query, _), do: query
+  defp restrict_blocked_domains(query, _user, _opts), do: query
 
   defp restrict_blockers_visibility(query, %{blocking_user: %User{} = user}) do
     if Config.get([:activitypub, :blockers_visible]) == true do
@@ -1913,12 +2288,49 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
   defp exclude_id(query, _), do: query
 
-  defp maybe_preload_objects(query, %{skip_preload: true}), do: query
+  defp maybe_preload_objects(query, opts),
+    do: maybe_preload_objects(query, opts, :indexed_object_reference)
 
-  defp maybe_preload_objects(query, _) do
-    query
-    |> Activity.with_preloaded_object()
+  defp maybe_preload_objects(query, %{skip_preload: true}, _object_lookup), do: query
+
+  defp maybe_preload_objects(query, _opts, :inline_object_reference) do
+    # A public outbox can join tens of thousands of activities to objects.
+    # Inline the same extraction as associated_object_id(jsonb) for this count
+    # so PostgreSQL can parallelize the join. Other queries keep using the
+    # function and its existing expression indexes.
+    join(query, :inner, [activity], object in Object,
+      as: :object,
+      on:
+        fragment(
+          """
+          (?->>'id') = CASE jsonb_typeof(?->'object')
+            WHEN 'string' THEN ?->'object'#>>'{}'
+            WHEN 'object' THEN
+              CASE WHEN jsonb_typeof(?->'object'->'id') = 'string' THEN ?->'object'->>'id' END
+            WHEN 'array' THEN
+              CASE jsonb_typeof(?->'object'->0)
+                WHEN 'string' THEN ?->'object'->0#>>'{}'
+                WHEN 'object' THEN
+                  CASE WHEN jsonb_typeof(?->'object'->0->'id') = 'string'
+                       THEN ?->'object'->0->>'id' END
+              END
+          END
+          """,
+          object.data,
+          activity.data,
+          activity.data,
+          activity.data,
+          activity.data,
+          activity.data,
+          activity.data,
+          activity.data,
+          activity.data
+        )
+    )
   end
+
+  defp maybe_preload_objects(query, _opts, :indexed_object_reference),
+    do: Activity.with_preloaded_object(query)
 
   defp maybe_preload_bookmarks(query, %{skip_preload: true}), do: query
 
@@ -1986,17 +2398,10 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
     preloaded_ap_ids = User.outgoing_relationships_ap_ids(source_user, ap_id_relationships)
 
-    following_ap_ids =
-      case opts[:blocking_user] do
-        %User{} = blocking_user -> User.get_cached_user_friends_ap_ids(blocking_user)
-        _ -> nil
-      end
-
     restrict_blocked_opts =
       Map.merge(
         %{
-          blocked_users_ap_ids: preloaded_ap_ids[:block],
-          following_ap_ids: following_ap_ids
+          blocked_users_ap_ids: preloaded_ap_ids[:block]
         },
         opts
       )
@@ -2010,6 +2415,14 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   end
 
   def fetch_activities_query(recipients, opts \\ %{}) do
+    build_activities_query(recipients, opts, :indexed_object_reference)
+  end
+
+  defp build_activities_query(recipients, opts, object_lookup) do
+    build_activities_query(recipients, opts, object_lookup, Activity, :overlap)
+  end
+
+  defp build_activities_query(recipients, opts, object_lookup, source, matching) do
     opts = normalize_fetch_activities_query_opts(opts)
 
     {restrict_blocked_opts, restrict_muted_opts, restrict_muted_reblogs_opts} =
@@ -2020,14 +2433,20 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
     }
 
     query =
-      Activity
-      |> maybe_preload_objects(opts)
+      source
+      |> maybe_preload_objects(opts, object_lookup)
       |> maybe_preload_bookmarks(opts)
       |> maybe_preload_report_notes(opts)
       |> maybe_set_thread_muted_field(opts)
       |> maybe_order(opts)
       |> maybe_restrict_unauthenticated(opts)
-      |> restrict_recipients_or_hashtags(recipients, opts[:user], opts[:followed_hashtags])
+      |> restrict_recipients_or_hashtags(
+        recipients,
+        opts[:user],
+        opts[:followed_hashtags],
+        opts,
+        matching
+      )
       |> restrict_replies(opts)
       |> restrict_discussion_roots(opts)
       |> restrict_since(opts)
@@ -2044,9 +2463,10 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
       |> restrict_muted(restrict_muted_opts)
       |> restrict_filtered(opts)
       |> restrict_media(opts)
+      |> NativeFeedFilters.restrict(opts)
       |> restrict_events(opts)
+      |> exclude_catalogue_records(opts)
       |> restrict_native_objects(opts)
-      |> restrict_native_family(opts)
       |> restrict_audio_library(opts)
       |> restrict_native_query(opts)
       |> restrict_visibility(opts)
@@ -2067,7 +2487,8 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
       |> exclude_invisible_actors(opts)
       |> exclude_visibility(opts)
 
-    if Config.feature_enabled?(:improved_hashtag_timeline) do
+    if Enum.any?([:tag, :tag_all, :tag_reject], &Map.has_key?(opts, &1)) and
+         Config.feature_enabled?(:improved_hashtag_timeline) do
       query
       |> restrict_hashtag_any(opts)
       |> restrict_hashtag_all(opts)
@@ -2086,8 +2507,8 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   @spec fetch_favourites(User.t(), map(), Pagination.type()) :: list(Activity.t())
   def fetch_favourites(user, params \\ %{}, pagination \\ :keyset) do
     user.ap_id
-    |> Activity.Queries.by_actor()
-    |> Activity.Queries.by_type("Like")
+    |> Queries.by_actor()
+    |> Queries.by_type("Like")
     |> Activity.with_joined_object()
     |> Object.with_joined_activity()
     |> select([like, object, activity], %{activity | object: object, pagination_id: like.id})
@@ -2129,7 +2550,8 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
         opts \\ %{},
         pagination \\ :keyset
       ) do
-    fetch_activities_query([], opts)
+    []
+    |> fetch_activities_query(opts)
     |> fetch_activities_bounded_query(recipients, recipients_with_public)
     |> Pagination.fetch_paginated(opts, pagination)
     |> Enum.reverse()
@@ -2198,7 +2620,24 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
     |> normalize_image()
   end
 
-  defp normalize_image(urls) when is_list(urls), do: urls |> List.first() |> normalize_image()
+  # Some ActivityPub servers wrap actor icons in arrays. Use the first usable
+  # entry so one malformed item does not discard a later image link.
+  defp normalize_image(images) when is_list(images) do
+    Enum.find_value(images, fn
+      %{"url" => _} = image -> normalize_image(image)
+      %{"href" => _} = image -> normalize_image(image)
+      url when is_binary(url) -> normalize_image(%{"url" => url})
+      _ -> nil
+    end)
+  end
+
+  defp normalize_image(%{"href" => href} = data) when is_binary(href) do
+    data
+    |> Map.delete("href")
+    |> Map.put("url", href)
+    |> normalize_image()
+  end
+
   defp normalize_image(_), do: nil
 
   defp maybe_put_image_description(map, %{"name" => description}) when is_binary(description) do
@@ -2241,22 +2680,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
     identity_proofs = IdentityProof.extract(data)
 
-    emojis =
-      data
-      |> Map.get("tag", [])
-      |> List.wrap()
-      |> Enum.filter(fn
-        %{"type" => "Emoji"} -> true
-        _ -> false
-      end)
-      |> Map.new(fn
-        %{"icon" => %{"url" => url}, "name" => name} when is_binary(url) and is_binary(name) ->
-          {String.trim(name, ":"), url}
-
-        _ ->
-          {nil, nil}
-      end)
-      |> Map.delete(nil)
+    emojis = actor_emojis(data)
 
     is_locked = data["manuallyApprovesFollowers"] || false
     capabilities = data["capabilities"] || %{}
@@ -2268,7 +2692,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
     featured_collection = data["featured"]
     featured_address = collection_address(featured_collection)
-    pinned_objects = prepare_embedded_featured_collection(featured_collection)
+    pinned_objects = prepare_embedded_featured_collection(featured_collection, data["id"])
     outbox_address = collection_address(data["outbox"])
     attributed_to_address = collection_address(data["attributedTo"])
     moderator_count = prepare_embedded_collection_count(data["attributedTo"])
@@ -2277,15 +2701,8 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
     shared_inbox = actor_shared_inbox(data)
 
-    birthday =
-      if is_binary(data["vcard:bday"]) do
-        case Date.from_iso8601(data["vcard:bday"]) do
-          {:ok, date} -> date
-          {:error, _} -> nil
-        end
-      end
-
-    show_birthday = !!birthday
+    birthday = actor_birthday(data["vcard:bday"])
+    show_birthday = not is_nil(birthday)
 
     with {:ok, nickname, nickname_authoritative} <- nickname_from_actor(data, additional) do
       user_data = %{
@@ -2300,8 +2717,8 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
         invisible: invisible,
         avatar: normalize_image(data["icon"]),
         name: data["name"],
-        follower_address: data["followers"],
-        following_address: data["following"],
+        follower_address: collection_address(data["followers"]),
+        following_address: collection_address(data["following"]),
         featured_address: featured_address,
         outbox_address: outbox_address,
         attributed_to_address: attributed_to_address,
@@ -2326,16 +2743,10 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
       }
 
       user_data =
-        case pinned_objects do
-          :deferred -> user_data
-          pinned_objects -> Map.put(user_data, :pinned_objects, pinned_objects)
-        end
+        put_prepared_actor_collection(user_data, :pinned_objects, pinned_objects)
 
       user_data =
-        case moderator_count do
-          :deferred -> user_data
-          moderator_count -> Map.put(user_data, :moderator_count, moderator_count)
-        end
+        put_prepared_actor_collection(user_data, :moderator_count, moderator_count)
 
       {:ok, user_data}
     end
@@ -2363,12 +2774,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
     trimmed = String.trim(pem)
 
     Enum.find_value(@remote_public_key_blocks, pem, fn {begin_marker, end_marker} ->
-      if String.starts_with?(trimmed, begin_marker) do
-        case String.split(trimmed, end_marker, parts: 2) do
-          [block, _trailing] -> block <> end_marker <> "\n"
-          _ -> nil
-        end
-      end
+      bounded_public_key_pem(trimmed, begin_marker, end_marker)
     end)
   end
 
@@ -2378,7 +2784,9 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
         normalize_remote_public_key_pem(data["publicKey"]["publicKeyPem"])
       end
 
-    [legacy_public_key | Pleroma.Keys.ed25519_public_key_pems(data)]
+    # Named RSA arrays and modern Ed25519 methods share the same bounded
+    # decoding path. Keep the legacy single-PEM compatibility normalization.
+    [legacy_public_key | Pleroma.Keys.actor_public_key_pems(data)]
     |> Enum.filter(&is_binary/1)
     |> Enum.uniq()
     |> Enum.take(8)
@@ -2530,7 +2938,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   end
 
   def fetch_follow_information_for_user(user) do
-    with :ok <- Pleroma.Federation.ensure_enabled() do
+    with :ok <- Federation.ensure_enabled() do
       do_fetch_follow_information_for_user(user)
     end
   end
@@ -2642,12 +3050,8 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
            {:collections_available,
             valid_follow_collection_address?(user_data[:following_address]) and
               valid_follow_collection_address?(user_data[:follower_address])},
-         {:ok, info} <-
-           fetch_follow_information_for_user(user_data) do
-      info = Map.merge(user_data[:info] || %{}, info)
-
+         {:ok, _job} <- Pleroma.Workers.RemoteFollowInformationWorker.schedule(user_data.ap_id) do
       user_data
-      |> Map.put(:info, info)
     else
       {:user_type_check, false} ->
         user_data
@@ -2755,6 +3159,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
   def user_data_from_user_object(data, additional \\ []) do
     with {:ok, data} <- MRF.filter(data),
+         {:ok, data, _meta} <- UserValidator.validate(data, []),
          {:ok, data} <- object_to_user_data(data, additional) do
       {:ok, data}
     else
@@ -2764,37 +3169,42 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   end
 
   defp fetch_and_prepare_user_from_ap_id(ap_id, additional) do
-    with {:ok, data} <- Fetcher.fetch_and_contain_remote_object_from_id(ap_id),
+    with {:ok, data} <- fetch_actor_document(ap_id),
          :ok <- reject_tombstone_actor(data),
          :ok <- validate_actor_public_key_owner(data),
          {:ok, data} <- user_data_from_user_object(data, additional) do
       {:ok, maybe_update_follow_information(data)}
     else
+      {:cached_dns_failure, reason} ->
+        {:error, reason}
+
+      {:error, :cached_remote_rate_limit} ->
+        {:error, {:http, 429}}
+
+      {:error, {:dns_absence, _host, :cached}} ->
+        {:error, :unresolvable_address}
+
       {:error, :actor_tombstone} ->
-        Logger.debug(
-          "Remote actor at #{Pleroma.Helpers.UriHelper.log_safe_url(ap_id)} is a Tombstone"
-        )
+        Logger.debug("Remote actor at #{UriHelper.log_safe_url(ap_id)} is a Tombstone")
 
         {:error, :actor_tombstone}
 
       # If this has been deleted, only log a debug and not an error
       {:error, "Object has been deleted" = e} ->
         Logger.debug(
-          "Could not read user at fetch #{Pleroma.Helpers.UriHelper.log_safe_url(ap_id)}, #{Pleroma.Helpers.UriHelper.log_safe_text(e)}"
+          "Could not read user at fetch #{UriHelper.log_safe_url(ap_id)}, #{UriHelper.log_safe_text(e)}"
         )
 
         {:error, e}
 
       {:error, :not_found} = e ->
-        Logger.debug(
-          "Could not read user at fetch #{Pleroma.Helpers.UriHelper.log_safe_url(ap_id)}, :not_found"
-        )
+        Logger.debug("Could not read user at fetch #{UriHelper.log_safe_url(ap_id)}, :not_found")
 
         e
 
       {:error, {:reject, reason} = e} ->
         Logger.info(
-          "Rejected user #{Pleroma.Helpers.UriHelper.log_safe_url(ap_id)}: #{Pleroma.Helpers.UriHelper.log_safe_text(reason)}"
+          "Rejected user #{UriHelper.log_safe_url(ap_id)}: #{UriHelper.log_safe_text(reason)}"
         )
 
         {:error, e}
@@ -2804,6 +3214,24 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
         {:error, e}
     end
   end
+
+  defp fetch_actor_document(ap_id) when is_binary(ap_id) and byte_size(ap_id) in 1..2_048 do
+    if match?({:ok, :unresolvable_address}, Cachex.get(@actor_dns_failure_cache, ap_id)) do
+      {:cached_dns_failure, :unresolvable_address}
+    else
+      result = Fetcher.fetch_remote_actor_document(ap_id)
+
+      if result == {:error, :unresolvable_address} do
+        Cachex.put(@actor_dns_failure_cache, ap_id, :unresolvable_address,
+          expire: @actor_dns_failure_ttl
+        )
+      end
+
+      result
+    end
+  end
+
+  defp fetch_actor_document(ap_id), do: Fetcher.fetch_remote_actor_document(ap_id)
 
   # The owner of an embedded ActivityPub public key is the actor authorized to
   # use it. Accept actors that omit the legacy owner field or use newer key
@@ -2827,49 +3255,49 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   defp log_remote_fetch_error(message, ap_id, {:http, code})
        when code in [400, 401, 403, 404, 405, 406, 410, 501] do
     Logger.debug(
-      "#{message} at fetch #{Pleroma.Helpers.UriHelper.log_safe_url(ap_id)}, remote returned HTTP #{code}"
+      "#{message} at fetch #{UriHelper.log_safe_url(ap_id)}, remote returned HTTP #{code}"
     )
   end
 
   defp log_remote_fetch_error(message, ap_id, {:content_type, content_type}) do
     Logger.debug(
-      "#{message} at fetch #{Pleroma.Helpers.UriHelper.log_safe_url(ap_id)}, remote returned content-type #{content_type}"
+      "#{message} at fetch #{UriHelper.log_safe_url(ap_id)}, remote returned content-type #{content_type}"
     )
   end
 
   defp log_remote_fetch_error(message, ap_id, "Object has been deleted") do
     Logger.debug(
-      "#{message} at fetch #{Pleroma.Helpers.UriHelper.log_safe_url(ap_id)}, \"Object has been deleted\""
+      "#{message} at fetch #{UriHelper.log_safe_url(ap_id)}, \"Object has been deleted\""
     )
   end
 
   defp log_remote_fetch_error(message, ap_id, :not_found) do
-    Logger.debug(
-      "#{message} at fetch #{Pleroma.Helpers.UriHelper.log_safe_url(ap_id)}, :not_found"
-    )
+    Logger.debug("#{message} at fetch #{UriHelper.log_safe_url(ap_id)}, :not_found")
   end
 
   defp log_remote_fetch_error(message, ap_id, reason)
        when reason in [:forbidden, :unauthorized] do
     Logger.debug(
-      "#{message} at fetch #{Pleroma.Helpers.UriHelper.log_safe_url(ap_id)}, #{Pleroma.Helpers.UriHelper.log_safe_text(reason)}"
+      "#{message} at fetch #{UriHelper.log_safe_url(ap_id)}, #{UriHelper.log_safe_text(reason)}"
     )
   end
 
   defp log_remote_fetch_error(message, ap_id, {:http, code}) do
     Logger.warning(
-      "#{message} at fetch #{Pleroma.Helpers.UriHelper.log_safe_url(ap_id)}, remote returned HTTP #{code}"
+      "#{message} at fetch #{UriHelper.log_safe_url(ap_id)}, remote returned HTTP #{code}"
     )
   end
 
   defp log_remote_fetch_error(message, ap_id, reason) do
-    if Churn.terminal_transport_error?(reason) do
+    # TLS rejection is terminal for this fetch, but the peer certificate or
+    # trust configuration still needs attention.
+    if Churn.terminal_transport_error?(reason) and not match?({:tls_alert, _}, reason) do
       Logger.debug(
-        "#{message} at fetch #{Pleroma.Helpers.UriHelper.log_safe_url(ap_id)}, #{Pleroma.Helpers.UriHelper.log_safe_text(reason)}"
+        "#{message} at fetch #{UriHelper.log_safe_url(ap_id)}, #{UriHelper.log_safe_text(reason)}"
       )
     else
       Logger.warning(
-        "#{message} at fetch #{Pleroma.Helpers.UriHelper.log_safe_url(ap_id)}, #{Pleroma.Helpers.UriHelper.log_safe_text(reason)}"
+        "#{message} at fetch #{UriHelper.log_safe_url(ap_id)}, #{UriHelper.log_safe_text(reason)}"
       )
     end
   end
@@ -2899,7 +3327,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
          %User{local: false} = old_user
        ) do
     Logger.info(
-      "Verified WebFinger alias #{data[:nickname]} moved from #{Pleroma.Helpers.UriHelper.log_safe_url(old_user.ap_id)} to #{Pleroma.Helpers.UriHelper.log_safe_url(data[:ap_id])}"
+      "Verified WebFinger alias #{data[:nickname]} moved from #{UriHelper.log_safe_url(old_user.ap_id)} to #{UriHelper.log_safe_url(data[:ap_id])}"
     )
 
     old_user
@@ -2920,7 +3348,8 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
   defp collision_safe_nickname(nickname, ap_id) do
     digest =
-      :crypto.hash(:sha256, ap_id)
+      :sha256
+      |> :crypto.hash(ap_id)
       |> Base.encode16(case: :lower)
       |> binary_part(0, 24)
 
@@ -2965,15 +3394,39 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
     objects
     |> List.wrap()
     |> Enum.flat_map(&featured_object_ap_ids/1)
+    |> Enum.uniq()
     |> Enum.take(@maximum_remote_featured_items)
     |> Map.new(&{&1, NaiveDateTime.utc_now()})
   end
 
+  # snac features Create envelopes whose activity IDs are not dereferenceable.
+  # Extract one object reference, then let the normal fetcher authenticate its
+  # origin and content. Never ingest the embedded body on collection authority.
+  defp featured_object_ap_ids(%{"type" => "Create", "object" => %{"id" => object_ap_id}})
+       when is_binary(object_ap_id) and object_ap_id != "",
+       do: [object_ap_id]
+
+  defp featured_object_ap_ids(%{"type" => "Create", "object" => object_ap_id})
+       when is_binary(object_ap_id) and object_ap_id != "",
+       do: [object_ap_id]
+
+  defp featured_object_ap_ids(%{"type" => "Create"}), do: []
+
   defp featured_object_ap_ids(%{"id" => object_ap_id}) when is_binary(object_ap_id),
+    do: [object_ap_id]
+
+  defp featured_object_ap_ids(%{"href" => object_ap_id}) when is_binary(object_ap_id),
     do: [object_ap_id]
 
   defp featured_object_ap_ids(object_ap_id) when is_binary(object_ap_id), do: [object_ap_id]
   defp featured_object_ap_ids(_), do: []
+
+  defp featured_object_ap_id(item) do
+    case featured_object_ap_ids(item) do
+      [id] -> id
+      _ -> nil
+    end
+  end
 
   def fetch_and_prepare_featured_from_ap_id(nil) do
     {:ok, %{}}
@@ -2993,12 +3446,12 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   def fetch_and_prepare_featured_from_ap_id(_), do: {:ok, %{}}
 
   def fetch_featured_collection_from_ap_id(ap_id) when is_binary(ap_id) do
-    with :ok <- Pleroma.Federation.ensure_enabled() do
+    with :ok <- Federation.ensure_enabled() do
       lock = {{__MODULE__, :featured_collection_fetch, ap_id}, self()}
 
-      case :global.trans(lock, fn ->
-             fetch_featured_collection_under_lock(ap_id)
-           end) do
+      result = :global.trans(lock, fn -> fetch_featured_collection_under_lock(ap_id) end)
+
+      case result do
         {:aborted, reason} -> {:error, {:featured_collection_lock, reason}}
         result -> result
       end
@@ -3010,13 +3463,20 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
       {:error, :cooldown}
     else
       with {:ok, objects} <-
-             RemoteCollection.fetch(ap_id,
+             RemoteCollection.fetch_with_cooldown_status(ap_id,
                max_items: @maximum_remote_featured_items,
-               max_pages: 4
+               max_pages: 4,
+               require_complete: true,
+               member_id: &featured_object_ap_id/1
              ) do
         Cachex.del(@failed_featured_collection_cache, ap_id)
         {:ok, pin_data_from_featured_items(objects)}
       else
+        # Keep the existing collection error shape. The origin already owns
+        # this pause and no new request failed, so avoid a second collection timer.
+        {:error, {:cached_remote_rate_limit, reason}} ->
+          {:error, reason}
+
         e ->
           Cachex.put(@failed_featured_collection_cache, ap_id, true)
 
@@ -3035,40 +3495,40 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
     match?({:ok, true}, Cachex.get(@failed_featured_collection_cache, ap_id))
   end
 
-  defp prepare_embedded_featured_collection(ap_id) when is_binary(ap_id), do: :deferred
+  defp prepare_embedded_featured_collection(ap_id, _actor_id) when is_binary(ap_id),
+    do: :deferred
 
-  defp prepare_embedded_featured_collection(data) do
-    {:ok, pinned_objects} = fetch_and_prepare_featured_from_ap_id(data)
-    pinned_objects
+  defp prepare_embedded_featured_collection(nil, _actor_id), do: %{}
+
+  defp prepare_embedded_featured_collection(%{} = data, actor_id) do
+    # Actor rendering must not fetch pagination links. If the embedded graph
+    # is incomplete, retain existing membership and let the collection worker
+    # obtain a complete, authenticated snapshot from its advertised address.
+    case RemoteCollection.from_embedded(data, collection_address(data) || actor_id,
+           max_items: @maximum_remote_featured_items,
+           max_pages: 4,
+           require_complete: true,
+           member_id: &featured_object_ap_id/1
+         ) do
+      {:ok, items} -> pin_data_from_featured_items(items)
+      {:error, _reason} -> :deferred
+    end
   end
+
+  defp prepare_embedded_featured_collection(_data, _actor_id), do: :deferred
 
   defp collection_address(address) when is_binary(address), do: address
   defp collection_address(%{"id" => address}) when is_binary(address), do: address
   defp collection_address(_), do: nil
 
   def fetch_actor_collection_count(address) when is_binary(address) do
-    with :ok <- Pleroma.Federation.ensure_enabled() do
+    with :ok <- Federation.ensure_enabled() do
       cache_key = {:actor_collection, address}
 
       if match?({:ok, true}, Cachex.get(@failed_featured_collection_cache, cache_key)) do
         {:error, :cooldown}
       else
-        case RemoteCollection.count(address, max_items: 1_000, max_pages: 8) do
-          {:ok, count} ->
-            Cachex.del(@failed_featured_collection_cache, cache_key)
-            {:ok, count}
-
-          e ->
-            Cachex.put(@failed_featured_collection_cache, cache_key, true)
-
-            log_remote_fetch_error(
-              "Could not fetch or read actor collection",
-              address,
-              unwrap_error(e)
-            )
-
-            e
-        end
+        fetch_actor_collection_count_uncached(address, cache_key)
       end
     end
   end
@@ -3122,9 +3582,12 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
   defp prepare_featured_collection(%{"type" => type, "first" => first})
        when type in @featured_collection_types and is_binary(first) do
-    case Fetcher.fetch_and_contain_remote_object_from_id(first) do
+    case Fetcher.fetch_remote_object_document(first) do
       {:ok, data} ->
         pin_data_from_featured_collection(data)
+
+      {:error, :cached_remote_rate_limit} ->
+        %{}
 
       e ->
         log_remote_fetch_error(
@@ -3144,23 +3607,34 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   defp unwrap_error({:error, reason}), do: reason
 
   def enqueue_pin_fetches(%{pinned_objects: pins}) when is_list(pins) or is_map(pins) do
-    # enqueue a task to fetch all pinned objects
-    pins
-    |> Enum.take(@maximum_remote_featured_items)
-    |> Enum.each(fn
-      {ap_id, _} when is_binary(ap_id) ->
-        if is_nil(Object.get_cached_by_ap_id(ap_id)) and not Instances.dormant?(ap_id) do
-          Pleroma.Workers.RemoteFetcherWorker.new(%{
-            "op" => "fetch_remote",
-            "id" => ap_id,
-            "depth" => 1
-          })
-          |> Oban.insert()
-        end
+    ids =
+      pins
+      |> Enum.take(@maximum_remote_featured_items)
+      |> Enum.flat_map(fn
+        {ap_id, _} when is_binary(ap_id) -> [ap_id]
+        _ -> []
+      end)
+      |> Enum.uniq()
 
-      _ ->
-        :ok
+    available = Object.get_cached_by_ap_ids(ids)
+
+    ids
+    |> Enum.flat_map(fn ap_id ->
+      if not Map.has_key?(available, ap_id) and not Instances.dormant?(ap_id) do
+        [{"fetch_remote", %{"id" => ap_id, "depth" => 1}}]
+      else
+        []
+      end
     end)
+    |> Pleroma.Workers.RemoteFetcherWorker.enqueue_many()
+    |> case do
+      {:ok, _jobs} ->
+        :ok
+
+      {:error, _reason} = error ->
+        Logger.warning("Remote featured fetches could not be scheduled")
+        error
+    end
   end
 
   def enqueue_pin_fetches(_), do: :ok
@@ -3186,7 +3660,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
   defp pinned_object_available?(_), do: true
 
   def make_user_from_ap_id(ap_id, additional \\ []) do
-    with :ok <- Pleroma.Federation.ensure_enabled() do
+    with :ok <- Federation.ensure_enabled() do
       do_make_user_from_ap_id(ap_id, additional)
     end
   end
@@ -3196,26 +3670,11 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
     case fetch_and_prepare_user_from_ap_id(ap_id, additional) do
       {:ok, data} ->
-        enqueue_pin_fetches(data)
-
         data = preserve_existing_nickname_without_alias_proof(data, user)
-
-        with {:ok, data} <- resolve_clashing_nickname(data) do
-          result =
-            if user do
-              user
-              |> User.remote_user_changeset(data)
-              |> User.update_and_set_cache()
-            else
-              data
-              |> User.remote_user_changeset()
-              |> insert_remote_user(data[:ap_id])
-            end
-
-          result = maybe_bind_verified_nickname(result, data)
-          enqueue_deferred_actor_collections(result, data)
-          result
-        end
+        result = persist_remote_actor(user, data)
+        result = maybe_bind_verified_nickname(result, data)
+        enqueue_deferred_actor_collections(result, data)
+        result
 
       {:error, :actor_tombstone} ->
         handle_tombstone_user_fetch(user)
@@ -3246,7 +3705,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
       {:error, reason} ->
         Logger.warning(
-          "Could not persist verified WebFinger alias #{Pleroma.Helpers.UriHelper.log_safe_text(nickname)} for #{Pleroma.Helpers.UriHelper.log_safe_url(user.ap_id)}: #{Pleroma.Helpers.UriHelper.log_safe_text(reason)}"
+          "Could not persist verified WebFinger alias #{UriHelper.log_safe_text(nickname)} for #{UriHelper.log_safe_url(user.ap_id)}: #{UriHelper.log_safe_text(reason)}"
         )
 
         result
@@ -3260,7 +3719,8 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
       enqueue_actor_collection_refresh(user, "featured", data[:featured_address])
     end
 
-    if is_binary(data[:attributed_to_address]) and not Map.has_key?(data, :moderator_count) do
+    if user.actor_type == "Group" and moderators_collection_url?(data[:attributed_to_address]) and
+         not Map.has_key?(data, :moderator_count) do
       enqueue_actor_collection_refresh(user, "moderators", data[:attributed_to_address])
     end
 
@@ -3271,12 +3731,28 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
   defp enqueue_deferred_actor_collections(_result, _data), do: :ok
 
+  defp moderators_collection_url?(address) when is_binary(address) do
+    case URI.parse(address) do
+      %URI{scheme: scheme, host: host, path: path}
+      when scheme in ["http", "https"] and is_binary(host) and is_binary(path) ->
+        String.ends_with?(String.trim_trailing(path, "/"), "/moderators")
+
+      _ ->
+        false
+    end
+  rescue
+    URI.Error -> false
+  end
+
+  defp moderators_collection_url?(_address), do: false
+
   defp enqueue_actor_collection_refresh(user, kind, collection) do
-    Pleroma.Workers.ActorCollectionRefreshWorker.new(%{
+    %{
       "ap_id" => user.ap_id,
       "kind" => kind,
       "collection" => collection
-    })
+    }
+    |> Pleroma.Workers.ActorCollectionRefreshWorker.new()
     |> Oban.insert()
 
     :ok
@@ -3336,10 +3812,21 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
   defp handle_tombstone_user_fetch(_), do: {:error, "Object has been deleted"}
 
+  defp valid_webfinger_acct?(acct) when is_binary(acct) do
+    case String.split(acct, "@") do
+      [username, domain] ->
+        String.trim(username) != "" and String.trim(domain) != ""
+
+      _ ->
+        false
+    end
+  end
+
   def make_user_from_nickname(nickname) do
-    with :ok <- Pleroma.Federation.ensure_enabled(),
-         {:ok, %{"ap_id" => ap_id, "subject" => "acct:" <> acct}} when not is_nil(ap_id) <-
-           WebFinger.finger(nickname) do
+    with :ok <- Federation.ensure_enabled(),
+         {:ok, %{"ap_id" => ap_id, "subject" => "acct:" <> acct}}
+         when is_binary(ap_id) and byte_size(ap_id) > 0 <- WebFinger.finger(nickname),
+         true <- valid_webfinger_acct?(acct) do
       make_user_from_ap_id(ap_id, nickname_from_acct: acct)
     else
       {:error, :federation_disabled} = error -> error
@@ -3371,8 +3858,8 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
 
   def fetch_joined_events(user, params \\ %{}, pagination \\ :keyset) do
     user.ap_id
-    |> Activity.Queries.by_actor()
-    |> Activity.Queries.by_type("Join")
+    |> Queries.by_actor()
+    |> Queries.by_type("Join")
     |> Activity.with_joined_object()
     |> Object.with_joined_activity()
     |> select([join, object, activity], %{activity | object: object, pagination_id: join.id})
@@ -3383,4 +3870,121 @@ defmodule Pleroma.Web.ActivityPub.ActivityPub do
       pagination
     )
   end
+
+  defp finish_activity_insert(ap_id, activity) do
+    case persisted_activity(ap_id, activity) do
+      %Activity{} = persisted_activity ->
+        inserted? = persisted_activity.id == activity.id
+
+        with {:ok, persisted_activity} <-
+               maybe_create_activity_expiration(persisted_activity) do
+          {:ok, persisted_activity, inserted?}
+        end
+
+      _ ->
+        {:error, :activity_conflict}
+    end
+  end
+
+  # Deferred collections must not overwrite the last known values while their
+  # asynchronous refresh is pending; embedded values can be persisted now.
+  defp put_prepared_actor_collection(user_data, _key, :deferred), do: user_data
+
+  defp put_prepared_actor_collection(user_data, key, value), do: Map.put(user_data, key, value)
+
+  defp actor_emojis(data) do
+    data
+    |> Map.get("tag", [])
+    |> List.wrap()
+    |> Enum.filter(fn
+      %{"type" => "Emoji"} -> true
+      _ -> false
+    end)
+    |> Map.new(fn
+      %{"icon" => %{"url" => url}, "name" => name} when is_binary(url) and is_binary(name) ->
+        {String.trim(name, ":"), url}
+
+      _ ->
+        {nil, nil}
+    end)
+    |> Map.delete(nil)
+  end
+
+  defp actor_birthday(value) when is_binary(value) do
+    case Date.from_iso8601(value) do
+      {:ok, date} -> date
+      {:error, _} -> nil
+    end
+  end
+
+  defp actor_birthday(_value), do: nil
+
+  defp bounded_public_key_pem(trimmed, begin_marker, end_marker) do
+    if String.starts_with?(trimmed, begin_marker) do
+      case String.split(trimmed, end_marker, parts: 2) do
+        [block, _trailing] -> block <> end_marker <> "\n"
+        _ -> nil
+      end
+    end
+  end
+
+  defp fetch_actor_collection_count_uncached(address, cache_key) do
+    case RemoteCollection.count(address, max_items: 1_000, max_pages: 8) do
+      {:ok, count} ->
+        Cachex.del(@failed_featured_collection_cache, cache_key)
+        {:ok, count}
+
+      e ->
+        Cachex.put(@failed_featured_collection_cache, cache_key, true)
+
+        log_remote_fetch_error(
+          "Could not fetch or read actor collection",
+          address,
+          unwrap_error(e)
+        )
+
+        e
+    end
+  end
+
+  defp persist_remote_actor(%User{ap_id: current, id: id} = user, %{ap_id: incoming} = data)
+       when current != incoming do
+    # A canonical document can be reached through an old URL without owning
+    # the separate local profile that was previously imported at that URL.
+    case User.get_by_ap_id(incoming) do
+      %User{id: owner} when owner != id ->
+        {:error, :actor_id_conflict}
+
+      _ ->
+        # If another request claims the ID after the lookup, roll back profile
+        # changes and associated writes. The unique index is the final guard.
+        case Repo.transact(fn -> persist_remote_actor_profile(user, data) end) do
+          {:error, reason} = error ->
+            if user_unique_ap_id_error?(reason), do: {:error, :actor_id_conflict}, else: error
+
+          result ->
+            result
+        end
+    end
+  end
+
+  defp persist_remote_actor(user, data), do: persist_remote_actor_profile(user, data)
+
+  defp persist_remote_actor_profile(user, data) do
+    enqueue_pin_fetches(data)
+
+    with {:ok, data} <- resolve_clashing_nickname(data) do
+      if user do
+        user
+        |> User.remote_user_changeset(data)
+        |> User.update_and_set_cache()
+      else
+        data
+        |> User.remote_user_changeset()
+        |> insert_remote_user(data[:ap_id])
+      end
+    end
+  end
 end
+
+# end of activity_pub.ex

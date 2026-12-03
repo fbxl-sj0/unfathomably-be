@@ -20,8 +20,10 @@ defmodule Pleroma.Web.ActivityPub.NativeObjectResolver do
 
   alias Pleroma.Activity
   alias Pleroma.HTML
+  alias Pleroma.HTTP.RemoteDocument, as: HTTP
   alias Pleroma.Object
   alias Pleroma.Object.Fetcher
+  alias Pleroma.ObjectUrlAlias
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.CustomObject
   alias Pleroma.Web.ActivityPub.MRF
@@ -35,6 +37,8 @@ defmodule Pleroma.Web.ActivityPub.NativeObjectResolver do
   @max_field_length 500
   @max_fields 48
   @max_list_items 16
+  @max_anonymous_resource_bytes 2_097_152
+  @anonymous_resource_timeout 10_000
 
   @native_families ~w[
     audio
@@ -60,8 +64,8 @@ defmodule Pleroma.Web.ActivityPub.NativeObjectResolver do
 
   Existing Create-backed objects retain the ordinary status visibility rules.
   Direct resources are returned only when their validated shape belongs to a
-  known Worlds family and their audience is either explicitly public or absent,
-  as is common for public catalog records.
+  known Worlds family. An unaddressed resource must also be available without
+  a signed fetch, as is common for public catalog records.
   """
   @spec resolve(User.t(), term()) ::
           {:ok, {:status, Activity.t()}}
@@ -70,8 +74,6 @@ defmodule Pleroma.Web.ActivityPub.NativeObjectResolver do
   def resolve(%User{} = user, value) do
     with {:ok, url} <- normalize_url(value) do
       resolve_url(user, url)
-    else
-      {:error, :invalid_url} = error -> error
     end
   end
 
@@ -80,19 +82,37 @@ defmodule Pleroma.Web.ActivityPub.NativeObjectResolver do
   defp resolve_url(user, url) do
     case Pleroma.ATProto.Bridge.resolve_url(url) do
       {:ok, %Activity{} = activity} ->
-        {:ok, {:status, activity}}
+        # A bridge may hydrate a post before returning it. Apply the same
+        # local visibility check used for Create-backed ActivityPub objects.
+        result_for_status(user, activity)
 
       _ ->
-        case Object.get_cached_by_ap_id(url) do
-          %Object{} = object ->
-            result_for_object(user, object)
+        resolve_stored_url(user, url)
+    end
+  end
 
-          nil ->
-            case User.get_cached_by_ap_id(url) do
-              %User{} = actor -> result_for_actor(actor)
-              nil -> resolve_uncached_url(user, url)
-            end
-        end
+  defp resolve_stored_url(user, url) do
+    # A cached presentation is not a current public grant. In particular, a
+    # missed peer eviction must not undo a committed audience withdrawal or
+    # actor deactivation. Aliases already resolve their current database row.
+    case Object.get_by_ap_id(url) || ObjectUrlAlias.get_fresh_object(url) do
+      %Object{} = object -> result_for_object(user, object)
+      nil -> resolve_actor_url(user, url)
+    end
+  end
+
+  defp resolve_actor_url(user, url) do
+    case User.get_by_ap_id(url) do
+      %User{} = actor -> result_for_actor(actor)
+      nil -> resolve_uncached_url(user, url)
+    end
+  end
+
+  defp result_for_status(user, activity) do
+    if Visibility.visible_for_user?(activity, user) do
+      {:ok, {:status, activity}}
+    else
+      {:error, :not_found}
     end
   end
 
@@ -100,14 +120,23 @@ defmodule Pleroma.Web.ActivityPub.NativeObjectResolver do
     data =
       actor.actor_extensions
       |> actor_extensions()
-      |> put_actor_field("id", actor.ap_id)
+      |> Map.put("id", actor.ap_id)
       |> put_actor_field("type", actor.actor_type)
       |> put_actor_field("name", actor.name)
       |> put_actor_field("summary", actor.bio)
       |> put_manyfold_model_url(actor)
 
     with {:ok, identity} <- native_identity(data),
-         true <- public_resource?(data) do
+         {:ok, data, source} <- public_resource_data(data),
+         {:ok, identity} <- resource_identity(identity, data, source) do
+      # Actor discovery may have used a signature too. For an unaddressed
+      # native resource, project only the anonymous document, never cached
+      # names, biographies or attachments that it did not make public.
+      data =
+        if source == :anonymous,
+          do: put_manyfold_model_url(data, %User{ap_id: actor.ap_id}),
+          else: data
+
       present_resource(data, identity)
     else
       _ -> {:error, :not_found}
@@ -159,7 +188,7 @@ defmodule Pleroma.Web.ActivityPub.NativeObjectResolver do
          {:ok, data} <- Fetcher.prefetched_object_data(prefetched_object) do
       case Fetcher.fetch_object_from_id(url, prefetched_object: prefetched_object) do
         {:ok, %Object{} = object} ->
-          result_for_object(user, object)
+          remember_resolved_object(url, object, result_for_object(user, object))
 
         _error ->
           resolve_source_resource(url, data)
@@ -169,30 +198,62 @@ defmodule Pleroma.Web.ActivityPub.NativeObjectResolver do
     end
   end
 
-  defp result_for_object(user, %Object{data: %{} = data} = object) do
-    with {:ok, identity} <- native_identity(data) do
-      case Activity.get_create_by_object_ap_id(data["id"]) do
-        %Activity{} = activity ->
-          if Visibility.visible_for_user?(activity, user) do
-            {:ok, {:status, activity}}
-          else
-            {:error, :not_found}
-          end
+  # An alias must never make a hidden object discoverable. Record it only
+  # after the same visibility and resource validation used for the response.
+  defp remember_resolved_object(url, object, {:ok, _} = result) do
+    _ = ObjectUrlAlias.remember(url, object)
+    result
+  end
 
-        nil ->
-          resource_result(object, identity)
+  defp remember_resolved_object(_url, _object, error), do: error
+
+  defp result_for_object(user, %Object{data: %{} = data} = object) do
+    if tombstone_data?(data) do
+      {:error, :not_found}
+    else
+      with {:ok, identity} <- native_identity(data) do
+        case Activity.get_create_by_object_ap_id_with_object(data["id"]) do
+          %Activity{} = activity ->
+            result_for_status(user, activity)
+
+          nil ->
+            resource_result(object, identity)
+        end
       end
     end
   end
 
   defp result_for_object(_user, _object), do: {:error, :not_found}
 
+  # A Delete may leave both the original Create and its object row in storage.
+  # Discovery must honor the object's current Tombstone state, not the stale
+  # Create activity that still references it.
+  defp tombstone_data?(%{"type" => "Tombstone"}), do: true
+
+  defp tombstone_data?(%{"type" => types}) when is_list(types),
+    do: Enum.member?(types, "Tombstone")
+
+  defp tombstone_data?(_data), do: false
+
   defp resource_result(%Object{data: data}, identity) do
-    if CustomObject.direct_resource?(data) and public_resource?(data) do
-      present_resource(data, identity)
+    with true <- CustomObject.direct_resource?(data),
+         {:ok, display_data, source} <- public_resource_data(data),
+         true <- CustomObject.direct_resource?(display_data),
+         {:ok, identity} <- resource_identity(identity, display_data, source),
+         {:ok, display_data} <- validate_anonymous_resource(display_data, source) do
+      present_resource(display_data, identity)
     else
-      {:error, :not_found}
+      _error -> {:error, :not_found}
     end
+  end
+
+  defp resource_identity(identity, _data, :stored), do: {:ok, identity}
+  defp resource_identity(_identity, data, :anonymous), do: native_identity(data)
+
+  defp validate_anonymous_resource(data, :stored), do: {:ok, data}
+
+  defp validate_anonymous_resource(data, :anonymous) do
+    validate_source_data(data, data["id"])
   end
 
   # Some specialized systems expose a public object directly without an
@@ -202,21 +263,141 @@ defmodule Pleroma.Web.ActivityPub.NativeObjectResolver do
   # object is not persisted and no synthetic social activity is created.
   defp resolve_source_resource(url, data) do
     with true <- CustomObject.discoverable?(data),
+         {:ok, data, _source} <- public_resource_data(data),
+         true <- CustomObject.discoverable?(data),
          {:ok, identity} <- native_identity(data),
-         true <- public_resource?(data),
-         data <- put_source_validation_audience(data),
-         {:ok, data, _meta} <-
-           ObjectValidator.validate(data, local: false, fetched_from: url),
-         {:ok, data} <- MRF.filter(data) do
+         {:ok, data} <- validate_source_data(data, url) do
       present_resource(data, identity)
     else
       _error -> {:error, :not_found}
     end
   end
 
+  defp validate_source_data(data, url) do
+    data = put_source_validation_audience(data)
+
+    with {:ok, data, _meta} <- ObjectValidator.validate(data, local: false, fetched_from: url) do
+      MRF.filter(data)
+    end
+  end
+
+  @activitystreams_public "https://www.w3.org/ns/activitystreams#Public"
+  @max_series_books 8
+
+  defp bookwyrm_series_entries(series_url) when is_binary(series_url) do
+    query = """
+    SELECT data
+    FROM objects
+    WHERE data @> jsonb_build_object('type', 'SeriesBook', 'series', $1::text)
+    ORDER BY data->>'seriesNumber' NULLS LAST, data->>'id'
+    LIMIT $2
+    """
+
+    case Pleroma.Repo.query(query, [series_url, @max_list_items]) do
+      {:ok, %{rows: rows}} ->
+        rows
+        |> Enum.map(fn [entry_data] -> entry_data end)
+        |> Enum.flat_map(fn entry_data ->
+          case bookwyrm_series_entry(entry_data) do
+            nil -> []
+            entry -> [entry]
+          end
+        end)
+        |> Enum.sort_by(&bookwyrm_series_position_key/1)
+        |> Enum.take(@max_series_books)
+
+      _ ->
+        []
+    end
+  end
+
+  defp bookwyrm_series_entries(_series_url), do: []
+
+  defp bookwyrm_series_entry(entry_data) when is_map(entry_data) do
+    with true <- public_bookwyrm_data?(entry_data),
+         book_url when is_binary(book_url) <- bookwyrm_object_url(Map.get(entry_data, "book")),
+         true <- safe_bookwyrm_url?(book_url),
+         %Pleroma.Object{data: book_data} when is_map(book_data) <-
+           Pleroma.Object.get_by_ap_id(book_url),
+         true <- public_bookwyrm_data?(book_data),
+         title when is_binary(title) <- Map.get(book_data, "name") || Map.get(book_data, "title") do
+      title = String.trim(title)
+
+      if title == "" do
+        nil
+      else
+        %{
+          url: book_url,
+          title: title,
+          position: bookwyrm_series_position(Map.get(entry_data, "seriesNumber"))
+        }
+      end
+    else
+      _ -> nil
+    end
+  end
+
+  defp bookwyrm_series_entry(_entry_data), do: nil
+
+  defp bookwyrm_object_url(url) when is_binary(url), do: url
+  defp bookwyrm_object_url(%{"id" => url}) when is_binary(url), do: url
+  defp bookwyrm_object_url(_book), do: nil
+
+  defp public_bookwyrm_data?(data) when is_map(data) do
+    Enum.any?(["to", "cc", "audience"], fn key ->
+      data
+      |> Map.get(key)
+      |> List.wrap()
+      |> Enum.member?(@activitystreams_public)
+    end)
+  end
+
+  defp safe_bookwyrm_url?(url) when is_binary(url) do
+    uri = URI.parse(url)
+
+    uri.scheme in ["http", "https"] and is_binary(uri.host) and uri.host != "" and
+      is_nil(uri.userinfo)
+  rescue
+    ArgumentError -> false
+  end
+
+  defp bookwyrm_series_position(value) when is_binary(value), do: String.trim(value)
+  defp bookwyrm_series_position(value) when is_integer(value), do: Integer.to_string(value)
+
+  defp bookwyrm_series_position(value) when is_float(value),
+    do: :erlang.float_to_binary(value, [:compact])
+
+  defp bookwyrm_series_position(_value), do: nil
+
+  defp bookwyrm_series_position_key(%{position: position}) when is_binary(position) do
+    case Integer.parse(position) do
+      {number, ""} -> {0, number}
+      _ -> {1, String.downcase(position)}
+    end
+  end
+
+  defp bookwyrm_series_position_key(_entry), do: {2, ""}
+
   defp present_resource(data, identity) do
     presentation = CustomObject.presentation(data) || %{}
     fields = presentation[:fields] || %{}
+
+    fields =
+      if data["type"] == "Series" do
+        case bookwyrm_series_entries(data["id"]) do
+          [] ->
+            fields
+
+          entries ->
+            Map.merge(fields, %{
+              series_books: Enum.map(entries, & &1.url),
+              series_book_titles: Enum.map(entries, & &1.title)
+            })
+        end
+      else
+        fields
+      end
+
     source_url = safe_http_reference(data["url"]) || safe_http_reference(data["id"])
 
     if source_url do
@@ -242,7 +423,17 @@ defmodule Pleroma.Web.ActivityPub.NativeObjectResolver do
   defp native_identity(data) do
     presentation = CustomObject.presentation(data) || %{}
     fields = presentation[:fields] || %{}
-    classification = Platform.classify(data)
+
+    # NodeInfo describes the server and may advertise a compatibility name,
+    # while an explicit native ActivityPub type describes this object itself.
+    object_classification = Platform.classify_object(data)
+
+    classification =
+      if object_classification.family in @native_families do
+        object_classification
+      else
+        Platform.classify(data)
+      end
 
     family =
       fields
@@ -282,6 +473,61 @@ defmodule Pleroma.Web.ActivityPub.NativeObjectResolver do
     blind_recipients == [] and
       (recipients == [] or Pleroma.Constants.as_public() in recipients)
   end
+
+  # A signed fetch can see more than an anonymous visitor. Missing addressing
+  # does not prove a resource is public, so use only the anonymous copy when a
+  # publisher omits to/cc/audience on a direct catalog object.
+  defp public_resource_data(data) do
+    recipients =
+      recipient_ids(data["to"]) ++ recipient_ids(data["cc"]) ++ recipient_ids(data["audience"])
+
+    cond do
+      not public_resource?(data) -> {:error, :not_found}
+      recipients == [] -> fetch_anonymous_resource(data["id"])
+      true -> {:ok, data, :stored}
+    end
+  end
+
+  defp fetch_anonymous_resource(id) do
+    with id when is_binary(id) <- safe_http_reference(id),
+         {:ok, %Tesla.Env{status: 200, body: body, headers: headers}} <-
+           HTTP.get(id, [{"accept", Pleroma.Constants.activity_json_accept_header()}],
+             pool: :federation,
+             redirects: false,
+             public_only: true,
+             follow_redirect: false,
+             force_redirect: false,
+             adapter: [max_body: @max_anonymous_resource_bytes],
+             recv_timeout: @anonymous_resource_timeout
+           ),
+         true <- is_binary(body) and byte_size(body) <= @max_anonymous_resource_bytes,
+         true <- activity_json_content_type?(headers),
+         {:ok, %{"id" => ^id} = data} <- Jason.decode(body),
+         true <- public_resource?(data) do
+      {:ok, data, :anonymous}
+    else
+      _error -> {:error, :not_found}
+    end
+  end
+
+  defp activity_json_content_type?(headers) when is_list(headers) do
+    Enum.any?(headers, fn
+      {name, value} when is_binary(name) and is_binary(value) ->
+        String.downcase(name) == "content-type" and
+          not is_nil(
+            Pleroma.Web.MediaType.match(value, [
+              {"application", "activity+json"},
+              {"application", "ld+json"},
+              {"application", "json"}
+            ])
+          )
+
+      _header ->
+        false
+    end)
+  end
+
+  defp activity_json_content_type?(_headers), do: false
 
   # Object validators require an addressed Note. A source-only native resource
   # may omit addressing entirely, so validate a non-persisted public copy after
@@ -342,23 +588,24 @@ defmodule Pleroma.Web.ActivityPub.NativeObjectResolver do
   defp serializable_fields(fields) when is_map(fields) do
     fields
     |> Enum.sort_by(fn {key, _value} -> to_string(key) end)
-    |> Enum.reduce_while(%{}, fn {key, value}, result ->
-      if map_size(result) >= @max_fields do
-        {:halt, result}
-      else
-        key = to_string(key)
-        value = serializable_value(value)
-
-        if byte_size(key) <= 64 and not is_nil(value) do
-          {:cont, Map.put(result, key, value)}
-        else
-          {:cont, result}
-        end
-      end
-    end)
+    |> Enum.reduce_while(%{}, &put_serializable_field/2)
   end
 
   defp serializable_fields(_fields), do: %{}
+
+  defp put_serializable_field(_field, result) when map_size(result) >= @max_fields,
+    do: {:halt, result}
+
+  defp put_serializable_field({key, value}, result) do
+    key = to_string(key)
+    value = serializable_value(value)
+
+    if byte_size(key) <= 64 and not is_nil(value) do
+      {:cont, Map.put(result, key, value)}
+    else
+      {:cont, result}
+    end
+  end
 
   defp serializable_value(value) when is_binary(value),
     do: normalize_scalar(value, @max_field_length)

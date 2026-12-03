@@ -6,6 +6,8 @@ defmodule Pleroma.Web.MastodonAPI.InstanceControllerTest do
   # ConnCase boots the application caches used by the controller path.
   use Pleroma.Web.ConnCase
 
+  import Mock
+
   alias Pleroma.Rule
   alias Pleroma.User
   import Pleroma.Factory
@@ -53,6 +55,7 @@ defmodule Pleroma.Web.MastodonAPI.InstanceControllerTest do
     assert result["version"] =~ "unfathomably-be"
     assert result["pleroma"]["metadata"]["account_activation_required"] != nil
     assert result["pleroma"]["metadata"]["features"]
+    assert "search_relationship_filters" in result["pleroma"]["metadata"]["features"]
     assert result["pleroma"]["metadata"]["federation"]
     assert result["pleroma"]["metadata"]["fields_limits"]
     assert result["pleroma"]["vapid_public_key"]
@@ -304,6 +307,34 @@ defmodule Pleroma.Web.MastodonAPI.InstanceControllerTest do
              conn
              |> get("/api/v1/instance/translation_languages")
              |> json_response_and_validate_schema(200)
+  end
+
+  test "instance metadata does not fetch OpenTranslate source languages", %{conn: conn} do
+    clear_config(
+      [Pleroma.Language.Translation, :provider],
+      Pleroma.Language.Translation.Opentranslate
+    )
+
+    clear_config(
+      [Pleroma.Language.Translation.Opentranslate, :base_url],
+      "http://opentranslate.example:5000"
+    )
+
+    with_mock Pleroma.HTTP,
+      get: fn _url, _headers, _options ->
+        flunk("instance metadata must not fetch OpenTranslate languages")
+      end do
+      for path <- ["/api/v1/instance", "/api/v2/instance"] do
+        translation =
+          conn
+          |> get(path)
+          |> json_response_and_validate_schema(200)
+          |> get_in(["pleroma", "metadata", "translation"])
+
+        assert translation["source_languages"] == nil
+        assert translation["target_languages"] == ["en"]
+      end
+    end
   end
 
   test "restrict_unauthenticated", %{conn: conn} do

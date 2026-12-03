@@ -27,6 +27,8 @@
 %% Token: {token, binary()}
 %% Byte sequence: {binary, binary()}
 %% Boolean: boolean()
+%% Date: {date, {{Y, M, D}, {H, Min, S}}} UTC
+%% Display string: {display_string, binary()}
 
 -module(cow_http_struct_hd).
 
@@ -37,6 +39,7 @@
 -export([item/1]).
 -export([list/1]).
 
+-include("cow_inline.hrl").
 -include("cow_parse.hrl").
 
 -type sh_list() :: [sh_item() | sh_inner_list()].
@@ -45,7 +48,8 @@
 -type sh_dictionary() :: [{binary(), sh_item() | sh_inner_list()}].
 -type sh_item() :: {item, sh_bare_item(), sh_params()}.
 -type sh_bare_item() :: integer() | sh_decimal() | boolean()
-	| {string | token | binary, binary()}.
+	| {string | token | binary | display_string, binary()}
+	| {date, calendar:datetime()}.
 -type sh_decimal() :: {decimal, {integer(), integer()}}.
 
 -define(IS_LC_ALPHA(C),
@@ -190,7 +194,16 @@ parse_bare_item(<<C,R/bits>>) when ?IS_ALPHA(C) or (C =:= $*) -> parse_token(R, 
 parse_bare_item(<<$:,R/bits>>) -> parse_binary(R, <<>>);
 %% Boolean.
 parse_bare_item(<<"?0",R/bits>>) -> {false, R};
-parse_bare_item(<<"?1",R/bits>>) -> {true, R}.
+parse_bare_item(<<"?1",R/bits>>) -> {true, R};
+%% Date.
+parse_bare_item(<<$@,R0/bits>>) ->
+	case parse_bare_item(R0) of
+		{Int, R} when is_integer(Int) ->
+			{{date, seconds_to_date(Int)}, R}
+	end;
+%% Display string.
+parse_bare_item(<<$%,$",R/bits>>) ->
+	parse_display_string(R, <<>>).
 
 parse_number(<<C,R/bits>>, L, Acc) when ?IS_DIGIT(C) ->
 	parse_number(R, L+1, <<Acc/binary,C>>);
@@ -207,9 +220,9 @@ parse_decimal(R, L1, L2, IntAcc, FracAcc0) when L1 =< 12, L2 >= 1, L2 =< 3 ->
 		<<$0>> -> <<>>;
 		<<$0,$0>> -> <<>>;
 		<<$0,$0,$0>> -> <<>>;
-		<<A,B,$0>> -> <<A,B>>;
 		<<A,$0,$0>> -> <<A>>;
 		<<A,$0>> -> <<A>>;
+		<<A,B,$0>> -> <<A,B>>;
 		_ -> FracAcc0
 	end,
 	Mul = case byte_size(FracAcc) of
@@ -219,13 +232,66 @@ parse_decimal(R, L1, L2, IntAcc, FracAcc0) when L1 =< 12, L2 >= 1, L2 =< 3 ->
 		0 -> 1
 	end,
 	Int = binary_to_integer(IntAcc),
+	<<Sign, _/bits>> = IntAcc,
 	Frac = case FracAcc of
 		<<>> -> 0;
-		%% Mind the sign.
-		_ when Int < 0 -> -binary_to_integer(FracAcc);
+		%% Mind the sign. Int may be 0 for values such as -0.5.
+		_ when Sign =:= $- -> -binary_to_integer(FracAcc);
 		_ -> binary_to_integer(FracAcc)
 	end,
 	{{decimal, {Int * Mul + Frac, -byte_size(FracAcc)}}, R}.
+
+-ifdef(TEST).
+parse_decimal_signed_zero_test_() ->
+	Tests = [
+		{<<"0.5">>, {item, {decimal, {5, -1}}, []}},
+		{<<"0.05">>, {item, {decimal, {5, -2}}, []}},
+		{<<"0.005">>, {item, {decimal, {5, -3}}, []}},
+		{<<"0.50">>, {item, {decimal, {5, -1}}, []}},
+		{<<"0.500">>, {item, {decimal, {5, -1}}, []}},
+		{<<"0.050">>, {item, {decimal, {5, -2}}, []}},
+		{<<"0.0">>, {item, {decimal, {0, 0}}, []}},
+		{<<"-0.5">>, {item, {decimal, {-5, -1}}, []}},
+		{<<"-0.05">>, {item, {decimal, {-5, -2}}, []}},
+		{<<"-0.005">>, {item, {decimal, {-5, -3}}, []}},
+		{<<"-0.50">>, {item, {decimal, {-5, -1}}, []}},
+		{<<"-0.500">>, {item, {decimal, {-5, -1}}, []}},
+		{<<"-0.050">>, {item, {decimal, {-5, -2}}, []}},
+		{<<"-0.1">>, {item, {decimal, {-1, -1}}, []}},
+		{<<"-0.01">>, {item, {decimal, {-1, -2}}, []}},
+		{<<"-0.001">>, {item, {decimal, {-1, -3}}, []}},
+		{<<"-0.123">>, {item, {decimal, {-123, -3}}, []}},
+		{<<"-0.12">>, {item, {decimal, {-12, -2}}, []}},
+		{<<"-0.0">>, {item, {decimal, {0, 0}}, []}},
+		{<<"-0.00">>, {item, {decimal, {0, 0}}, []}},
+		{<<"-0.000">>, {item, {decimal, {0, 0}}, []}},
+		{<<"-1.5">>, {item, {decimal, {-15, -1}}, []}},
+		{<<"-1.23">>, {item, {decimal, {-123, -2}}, []}},
+		{<<"-1.0">>, {item, {decimal, {-1, 0}}, []}},
+		{<<"-0.5;foo">>, {item, {decimal, {-5, -1}}, [{<<"foo">>, true}]}}
+	],
+	[{V, fun() -> R = parse_item(V) end} || {V, R} <- Tests].
+
+decimal_signed_zero_identity_test_() ->
+	Tests = [
+		<<"0.5">>,
+		<<"0.05">>,
+		<<"0.005">>,
+		<<"0.0">>,
+		<<"-0.5">>,
+		<<"-0.05">>,
+		<<"-0.005">>,
+		<<"-0.1">>,
+		<<"-0.01">>,
+		<<"-0.001">>,
+		<<"-0.123">>,
+		<<"-0.12">>,
+		<<"-1.5">>,
+		<<"-1.23">>,
+		<<"-1.0">>
+	],
+	[{V, fun() -> V = iolist_to_binary(item(parse_item(V))) end} || V <- Tests].
+-endif.
 
 parse_string(<<$\\,$",R/bits>>, Acc) ->
 	parse_string(R, <<Acc/binary,$">>);
@@ -249,12 +315,35 @@ parse_binary(<<$:,R/bits>>, Acc) ->
 parse_binary(<<C,R/bits>>, Acc) when ?IS_ALPHANUM(C) or (C =:= $+) or (C =:= $/) or (C =:= $=) ->
 	parse_binary(R, <<Acc/binary,C>>).
 
+parse_display_string(<<$",R/bits>>, Acc) ->
+	case unicode:characters_to_list(Acc, utf8) of
+		L when is_list(L) ->
+			{{display_string, Acc}, R}
+	end;
+parse_display_string(<<$%,A,B,R/bits>>, Acc)
+		when ?IS_LHEX(A), ?IS_LHEX(B) ->
+	Byte = list_to_integer([A, B], 16),
+	parse_display_string(R, <<Acc/binary, Byte>>);
+parse_display_string(<<C,R/bits>>, Acc)
+		when C >= 16#20, C =< 16#7e, C =/= $%, C =/= $" ->
+	parse_display_string(R, <<Acc/binary, C>>).
+
 -ifdef(TEST).
+%% date.json builds and parses dates. That conversion requires OTP 29.
+-if(?OTP_RELEASE >= 29).
+sh_suite_files(Wildcard) ->
+	filelib:wildcard(Wildcard).
+-else.
+sh_suite_files(Wildcard) ->
+	[File || File <- filelib:wildcard(Wildcard),
+		filename:basename(File) =/= "date.json"].
+-endif.
+
 parse_struct_hd_test_() ->
-	Files = filelib:wildcard("deps/structured-header-tests/*.json"),
+	Files = sh_suite_files("deps/structured-header-tests/*.json"),
 	lists:flatten([begin
 		{ok, JSON} = file:read_file(File),
-		Tests = jsx:decode(JSON, [return_maps]),
+		Tests = json:decode(JSON),
 		[
 			{iolist_to_binary(io_lib:format("~s: ~s", [filename:basename(File), Name])), fun() ->
 				%% The implementation is strict. We fail whenever we can.
@@ -343,6 +432,12 @@ e2tb(#{<<"__type">> := <<"token">>, <<"value">> := V}) ->
 	{token, V};
 e2tb(#{<<"__type">> := <<"binary">>, <<"value">> := V}) ->
 	{binary, base32:decode(V)};
+e2tb(#{<<"__type">> := <<"date">>, <<"value">> := V}) ->
+	{date, seconds_to_date(V)};
+e2tb(#{<<"__type">> := <<"displaystring">>, <<"value">> := V}) ->
+	{display_string, V};
+e2tb(#{<<"__type">> := <<"decimal">>, <<"value">> := {Base, Exp}}) ->
+	{decimal, {Base, Exp}};
 e2tb(V) when is_binary(V) ->
 	{string, V};
 e2tb(V) when is_float(V) ->
@@ -390,9 +485,17 @@ dictionary(Map) when is_map(Map) ->
 	dictionary(maps:to_list(Map));
 dictionary(KVList) when is_list(KVList) ->
 	lists:join(<<", ">>, [
-		case Value of
-			true -> Key;
-			_ -> [Key, $=, item_or_inner_list(Value)]
+		begin
+			ok = validate_key(Key),
+			case Value of
+				%% Boolean true omits =?1; parameters are kept.
+				true ->
+					Key;
+				{item, true, Params} ->
+					[Key, params(Params)];
+				_ ->
+					[Key, $=, item_or_inner_list(Value)]
+			end
 		end
 	|| {Key, Value} <- KVList]).
 
@@ -419,7 +522,8 @@ bare_item({token, Token}) ->
 	Token;
 bare_item({binary, Binary}) ->
 	[$:, base64:encode(Binary), $:];
-bare_item({decimal, {Base, Exp}}) when Exp >= 0 ->
+bare_item({decimal, {Base, Exp}})
+		when is_integer(Base), is_integer(Exp), Exp >= 0 ->
 	Mul = case Exp of
 		0 -> 1;
 		1 -> 10;
@@ -442,46 +546,56 @@ bare_item({decimal, {Base, Exp}}) when Exp >= 0 ->
 	Bin = integer_to_binary(Base * Mul),
 	true = byte_size(Bin) =< MaxLenWithSign,
 	[Bin, <<".0">>];
-bare_item({decimal, {Base, -1}}) ->
+bare_item({decimal, {Base, -1}}) when is_integer(Base) ->
 	Int = Base div 10,
 	Frac = abs(Base) rem 10,
-	[integer_to_binary(Int), $., integer_to_binary(Frac)];
-bare_item({decimal, {Base, -2}}) ->
+	decimal_out(Base, Int, integer_to_binary(Frac));
+bare_item({decimal, {Base, -2}}) when is_integer(Base) ->
 	Int = Base div 100,
 	Frac = abs(Base) rem 100,
-	[integer_to_binary(Int), $., integer_to_binary(Frac)];
-bare_item({decimal, {Base, -3}}) ->
+	decimal_out(Base, Int, decimal_frac(Frac, 2));
+bare_item({decimal, {Base, -3}}) when is_integer(Base) ->
 	Int = Base div 1000,
 	Frac = abs(Base) rem 1000,
-	[integer_to_binary(Int), $., integer_to_binary(Frac)];
-bare_item({decimal, {Base, Exp}}) ->
-	Div = exp_div(Exp),
-	Int0 = Base div Div,
-	true = abs(Int0) < 1000000000000,
-	Frac0 = abs(Base) rem Div,
-	DivFrac = Div div 1000,
-	Frac1 = Frac0 div DivFrac,
-	{Int, Frac} = if
-		(Frac0 rem DivFrac) > (DivFrac div 2) ->
-			case Frac1 of
-				999 when Int0 < 0 -> {Int0 - 1, 0};
-				999 -> {Int0 + 1, 0};
-				_ -> {Int0, Frac1 + 1}
-			end;
-		true ->
-			{Int0, Frac1}
-	end,
-	[integer_to_binary(Int), $., if
-		Frac < 10 -> [$0, $0, integer_to_binary(Frac)];
-		Frac < 100 -> [$0, integer_to_binary(Frac)];
-		true -> integer_to_binary(Frac)
-	end];
-bare_item(Integer) when is_integer(Integer) ->
+	decimal_out(Base, Int, decimal_frac(Frac, 3));
+bare_item({decimal, {Base, Exp}}) when is_integer(Base), is_integer(Exp) ->
+	decimal_long_frac(Base, -Exp);
+bare_item({date, DateTime}) ->
+	Secs = date_seconds(DateTime),
+	%% The wire integer has at most 15 digits.
+	true = abs(Secs) =< 999999999999999,
+	[$@, integer_to_binary(Secs)];
+bare_item({display_string, String}) ->
+	%% Invalid UTF-8 fails serialization.
+	case unicode:characters_to_binary(String, utf8) of
+		Utf8 when is_binary(Utf8) ->
+			[$%, $", encode_display_string(Utf8, <<>>), $"]
+	end;
+bare_item(Integer) when is_integer(Integer),
+		Integer >= -999999999999999, Integer =< 999999999999999 ->
 	integer_to_binary(Integer);
 bare_item(true) ->
 	<<"?1">>;
 bare_item(false) ->
 	<<"?0">>.
+
+%% Seconds since 1970-01-01T00:00:00Z. Requires OTP 29:
+%% earlier calendar rejects years before 0.
+%% datetime_to_gregorian_seconds/1 accepts 31 February.
+-if(?OTP_RELEASE >= 29).
+date_seconds({Date, _Time} = DateTime) ->
+	true = calendar:valid_date(Date),
+	calendar:universal_time_to_system_time(DateTime).
+
+seconds_to_date(Secs) when is_integer(Secs) ->
+	calendar:system_time_to_universal_time(Secs, second).
+-else.
+date_seconds(_DateTime) ->
+	error(otp_29_required).
+
+seconds_to_date(_Secs) ->
+	error(otp_29_required).
+-endif.
 
 validate_token(<<C,R/bits>>)
 		when ?IS_ALPHA(C) or (C =:= $*) ->
@@ -493,27 +607,159 @@ validate_token1(<<C,R/bits>>)
 validate_token1(<<>>) ->
 	ok.
 
-exp_div(0) -> 1;
-exp_div(N) -> 10 * exp_div(N + 1).
+validate_key(<<C,R/bits>>) when ?IS_LC_ALPHA(C) or (C =:= $*) ->
+	validate_key1(R).
+
+validate_key1(<<C,R/bits>>)
+		when ?IS_LC_ALPHA(C) or ?IS_DIGIT(C)
+			or (C =:= $_) or (C =:= $-) or (C =:= $.) or (C =:= $*) ->
+	validate_key1(R);
+validate_key1(<<>>) ->
+	ok.
+
+decimal_int(Base, 0) when Base < 0 ->
+	<<"-0">>;
+decimal_int(_, Int) ->
+	integer_to_binary(Int).
+
+decimal_out(Base, Int, Frac) ->
+	true = abs(Int) < 1000000000000,
+	[decimal_int(Base, Int), $., Frac].
+
+decimal_frac(Frac, 2) when Frac < 10 ->
+	[$0, integer_to_binary(Frac)];
+decimal_frac(Frac, 3) when Frac < 10 ->
+	[$0, $0, integer_to_binary(Frac)];
+decimal_frac(Frac, 3) when Frac < 100 ->
+	[$0, integer_to_binary(Frac)];
+decimal_frac(Frac, _) ->
+	integer_to_binary(Frac).
+
+%% Value = Base * 10^(-N), N >= 4. Half-even to three fractional
+%% digits needs those digits and the remainder, not 10^N.
+decimal_long_frac(Base, N) ->
+	Bin = integer_to_binary(abs(Base)),
+	Digits = byte_size(Bin),
+	Pad = N - Digits,
+	if
+		%% |value| < 0.0001, which is below the 0.0005 tie.
+		Pad > 3 ->
+			<<"0.0">>;
+		Pad > 0 ->
+			%% One, two, or three leading fractional zeros.
+			Zeros = binary:copy(<<$0>>, Pad),
+			decimal_from_frac(Base, <<>>, <<Zeros/binary, Bin/binary>>);
+		true ->
+			IntDigits = Digits - N,
+			<<IntBin:IntDigits/binary, FracBin/binary>> = Bin,
+			decimal_from_frac(Base, IntBin, FracBin)
+	end.
+
+decimal_from_frac(Base, IntBin, <<F3:3/binary, Rest/binary>>) ->
+	Frac1 = binary_to_integer(F3),
+	decimal_apply(Base, IntBin, Frac1, round_tail(Frac1, Rest)).
+
+round_tail(_, <<C, _/binary>>) when C > $5 ->
+	true;
+round_tail(_, <<C, _/binary>>) when C < $5 ->
+	false;
+round_tail(Frac1, <<$5, Rest/binary>>) ->
+	nonzero_digit(Rest) orelse ((Frac1 rem 2) =:= 1).
+
+nonzero_digit(<<>>) ->
+	false;
+nonzero_digit(<<$0, Rest/binary>>) ->
+	nonzero_digit(Rest);
+nonzero_digit(<<_, _/binary>>) ->
+	true.
+
+%% Sign is chosen after rounding. Rounded zero has no sign.
+decimal_apply(Base, IntBin, Frac1, RoundUp) ->
+	Int0 = case IntBin of
+		<<>> ->
+			0;
+		_ ->
+			binary_to_integer(IntBin)
+	end,
+	{IntAbs, Frac} = case RoundUp of
+		false ->
+			{Int0, Frac1};
+		true when Frac1 =:= 999 ->
+			{Int0 + 1, 0};
+		true ->
+			{Int0, Frac1 + 1}
+	end,
+	SignedBase = case IntAbs =:= 0 andalso Frac =:= 0 of
+		true -> 0;
+		false -> Base
+	end,
+	Int = case Base < 0 andalso IntAbs =/= 0 of
+		true -> -IntAbs;
+		false -> IntAbs
+	end,
+	%% 000 stays one zero so the decimal still has a fractional digit.
+	FracBin = case iolist_to_binary(decimal_frac(Frac, 3)) of
+		<<$0,$0,$0>> -> <<"0">>;
+		<<A,$0,$0>> -> <<A>>;
+		<<A,B,$0>> -> <<A,B>>;
+		Bin -> Bin
+	end,
+	decimal_out(SignedBase, Int, FracBin).
 
 escape_string(<<>>, Acc) -> Acc;
 escape_string(<<$\\,R/bits>>, Acc) -> escape_string(R, <<Acc/binary,$\\,$\\>>);
 escape_string(<<$",R/bits>>, Acc) -> escape_string(R, <<Acc/binary,$\\,$">>);
-escape_string(<<C,_/bits>>, _Acc) when C < 16#20; C > 16#7e -> error(badarg);
-escape_string(<<C,R/bits>>, Acc) -> escape_string(R, <<Acc/binary,C>>).
+escape_string(<<C,R/bits>>, Acc)
+		when C >= 16#20, C =< 16#7e ->
+	escape_string(R, <<Acc/binary,C>>).
+
+encode_display_string(<<>>, Acc) ->
+	Acc;
+encode_display_string(<<C,R/bits>>, Acc)
+		when C >= 16#20, C =< 16#7e, C =/= $%, C =/= $" ->
+	encode_display_string(R, <<Acc/binary, C>>);
+encode_display_string(<<C,R/bits>>, Acc) ->
+	encode_display_string(R, <<Acc/binary, $%, ?LHEX(C)>>).
 
 params(Params) ->
 	[case Param of
-		{Key, true} -> [$;, Key];
-		{Key, Value} -> [$;, Key, $=, bare_item(Value)]
+		{Key, true} ->
+			ok = validate_key(Key),
+			[$;, Key];
+		{Key, Value} ->
+			ok = validate_key(Key),
+			[$;, Key, $=, bare_item(Value)]
 	end || Param <- Params].
 
 -ifdef(TEST).
+item_decimal_signed_zero_test_() ->
+	Tests = [
+		{{decimal, {5, -1}}, <<"0.5">>},
+		{{decimal, {5, -2}}, <<"0.05">>},
+		{{decimal, {5, -3}}, <<"0.005">>},
+		{{decimal, {0, 0}}, <<"0.0">>},
+		{{decimal, {-5, -1}}, <<"-0.5">>},
+		{{decimal, {-5, -2}}, <<"-0.05">>},
+		{{decimal, {-5, -3}}, <<"-0.005">>},
+		{{decimal, {-1, -1}}, <<"-0.1">>},
+		{{decimal, {-1, -2}}, <<"-0.01">>},
+		{{decimal, {-1, -3}}, <<"-0.001">>},
+		{{decimal, {-123, -3}}, <<"-0.123">>},
+		{{decimal, {-12, -2}}, <<"-0.12">>},
+		{{decimal, {-15, -1}}, <<"-1.5">>},
+		{{decimal, {-123, -2}}, <<"-1.23">>},
+		{{decimal, {-10, -1}}, <<"-1.0">>},
+		{{decimal, {50, -2}}, <<"0.50">>},
+		{{decimal, {500, -3}}, <<"0.500">>}
+	],
+	[{Res, fun() -> Res = iolist_to_binary(item({item, Dec, []})) end}
+		|| {Dec, Res} <- Tests].
+
 struct_hd_identity_test_() ->
-	Files = filelib:wildcard("deps/structured-header-tests/*.json"),
+	Files = sh_suite_files("deps/structured-header-tests/*.json"),
 	lists:flatten([begin
 		{ok, JSON} = file:read_file(File),
-		Tests = jsx:decode(JSON, [return_maps]),
+		Tests = json:decode(JSON),
 		[
 			{iolist_to_binary(io_lib:format("~s: ~s", [filename:basename(File), Name])), fun() ->
 				io:format("expected json ~0p~n", [Expected0]),
@@ -540,4 +786,219 @@ struct_hd_item_test() ->
 	<<"token">> = iolist_to_binary(item({item, {token, <<"token">>}, []})),
 	?assertError(_, item({item, {token, <<"tok\0en">>}, []})),
 	ok.
+
+%% Serialise the suite's expected value and compare it to canonical,
+%% or to raw when the test does not give a separate canonical form.
+%% An empty canonical array means the field is omitted.
+struct_hd_canonical_test_() ->
+	Files = sh_suite_files("deps/structured-header-tests/*.json"),
+	lists:flatten([begin
+		{ok, JSON} = file:read_file(File),
+		Tests = json:decode(JSON),
+		[
+			{iolist_to_binary(io_lib:format("~s: ~s", [filename:basename(File), Name])),
+				fun() ->
+					Expected = expected_to_term(Expected0),
+					Canonical = canonical_field(Test),
+					Canonical = iolist_to_binary(serialize_field(HeaderType, Expected))
+				end}
+		|| #{
+				<<"name">> := Name,
+				<<"header_type">> := HeaderType,
+				<<"expected">> := Expected0
+			} = Test <- Tests,
+			maps:get(<<"must_fail">>, Test, false) =:= false]
+	end || File <- Files]).
+
+struct_hd_serialisation_test_() ->
+	Files = filelib:wildcard("deps/structured-header-tests/serialisation-tests/*.json"),
+	lists:flatten([begin
+		{ok, JSON} = file:read_file(File),
+		%% Keep the JSON digits. A precision-3 conversion would round
+		%% 0.0015 before half-even rounding runs.
+		{Tests, _, _} = json:decode(JSON, ok, #{float => fun json_float_digits/1}),
+		[
+			{iolist_to_binary(io_lib:format("~s: ~s", [filename:basename(File), Name])),
+				fun() ->
+					Expected = expected_to_term(Expected0),
+					case maps:get(<<"must_fail">>, Test, false) of
+						true ->
+							?assertError(_, serialize_field(HeaderType, Expected));
+						false ->
+							Canonical = canonical_field(Test),
+							Canonical = iolist_to_binary(serialize_field(HeaderType, Expected))
+					end
+				end}
+		|| #{
+				<<"name">> := Name,
+				<<"header_type">> := HeaderType,
+				<<"expected">> := Expected0
+			} = Test <- Tests]
+	end || File <- Files]).
+
+%% Dates are UTC calendar:datetime() values. The wire form is
+%% @ plus the integer seconds since 1970-01-01T00:00:00Z.
+-if(?OTP_RELEASE >= 29).
+date_test_() ->
+	Item = fun(DT) -> {item, {date, DT}, []} end,
+	Ok = [
+		{<<"@0">>, {{1970, 1, 1}, {0, 0, 0}}},
+		{<<"@1659578233">>, {{2022, 8, 4}, {1, 57, 13}}},
+		{<<"@-1659578233">>, {{1917, 5, 30}, {22, 2, 47}}},
+		{<<"@253402214400">>, {{9999, 12, 31}, {0, 0, 0}}},
+		{<<"@253402300799">>, {{9999, 12, 31}, {23, 59, 59}}},
+		{<<"@253402300800">>, {{10000, 1, 1}, {0, 0, 0}}},
+		{<<"@-62135596800">>, {{1, 1, 1}, {0, 0, 0}}},
+		{<<"@-62167219200">>, {{0, 1, 1}, {0, 0, 0}}},
+		{<<"@-62162121600">>, {{0, 2, 29}, {0, 0, 0}}},
+		{<<"@-62167219201">>, {{-1, 12, 31}, {23, 59, 59}}},
+		{<<"@86399">>, {{1970, 1, 1}, {23, 59, 59}}},
+		{<<"@951782400">>, {{2000, 2, 29}, {0, 0, 0}}},
+		{<<"@-2203977600">>, {{1900, 2, 28}, {0, 0, 0}}},
+		{<<"@1556582400">>, {{2019, 4, 30}, {0, 0, 0}}},
+		{<<"@999999999999999">>, {{31690708, 7, 5}, {1, 46, 39}}},
+		{<<"@-999999999999999">>, {{-31686769, 6, 29}, {22, 13, 21}}}
+	],
+	Bad = [
+		{{31690708, 7, 5}, {1, 46, 40}},
+		{{-31686769, 6, 29}, {22, 13, 20}},
+		{{2019, 2, 29}, {0, 0, 0}},
+		{{1900, 2, 29}, {0, 0, 0}},
+		{{-100, 2, 29}, {0, 0, 0}},
+		{{2020, 2, 31}, {0, 0, 0}},
+		{{2019, 4, 31}, {0, 0, 0}},
+		{{2020, 0, 1}, {0, 0, 0}},
+		{{2020, 1, 0}, {0, 0, 0}},
+		{{2020, 1, 1}, {24, 0, 0}},
+		{{2020, 1, 1}, {0, 60, 0}},
+		{{2020, 1, 1}, {0, 0, 60}},
+		{{2020, 1, 1}, {-1, 0, 0}}
+	],
+	[{Bin, fun() ->
+		{item, {date, DT}, []} = parse_item(Bin),
+		Bin = iolist_to_binary(item(Item(DT)))
+	end} || {Bin, DT} <- Ok]
+	++
+	[{<<"parse @-0">>, fun() ->
+		{item, {date, {{1970, 1, 1}, {0, 0, 0}}}, []} = parse_item(<<"@-0">>)
+	end},
+	{<<"build rejects an integer date">>, fun() ->
+		?assertError(_, item(Item(0)))
+	end}]
+	++
+	[{iolist_to_binary(io_lib:format("~p", [DT])), fun() ->
+		?assertError(_, item(Item(DT)))
+	end} || DT <- Bad]
+	++
+	[{<<"parse past 15 digits">>, fun() ->
+		?assertError(_, parse_item(<<"@1000000000000000">>)),
+		?assertError(_, parse_item(<<"@-1000000000000000">>))
+	end}].
+-endif.
+
+serialize_limits_test_() ->
+	Ok = [
+		{{display_string, <<>>}, <<"%\"\"">>},
+		{{display_string, <<"a">>}, <<"%\"a\"">>},
+		{{display_string, <<$f, 16#c3, 16#bc>>}, <<"%\"f%c3%bc\"">>},
+		{{display_string, <<$%, $">>}, <<"%\"%25%22\"">>},
+		{{display_string, <<16#00, 16#1f, 16#20, 16#7e, 16#7f>>}, <<"%\"%00%1f ~%7f\"">>},
+		{{display_string, <<16#0a, 16#0d, 16#0e>>}, <<"%\"%0a%0d%0e\"">>},
+		{{display_string, <<16#c3, 16#bf>>}, <<"%\"%c3%bf\"">>},
+		{{decimal, {9995, -4}}, <<"1.0">>},
+		{{decimal, {-9995, -4}}, <<"-1.0">>},
+		{{decimal, {1, -4}}, <<"0.0">>},
+		{{decimal, {-1, -4}}, <<"0.0">>},
+		{{decimal, {5, -4}}, <<"0.0">>},
+		{{decimal, {-5, -4}}, <<"0.0">>},
+		{{decimal, {-6, -4}}, <<"-0.001">>},
+		{{decimal, {9999999999994999, -4}}, <<"999999999999.5">>},
+		{{decimal, {9999999999999994, -4}}, <<"999999999999.999">>}
+	],
+	Bad = [
+		{{display_string, <<16#ff>>}, <<"display string illegal byte">>},
+		{{display_string, <<16#c3>>}, <<"display string incomplete utf-8">>},
+		{{display_string, <<16#c0, 16#80>>}, <<"display string overlong utf-8">>},
+		{{display_string, <<16#ed, 16#a0, 16#80>>}, <<"display string utf-8 surrogate">>},
+		{{decimal, {9999999999999995, -4}}, <<"decimal rounds past 12 integer digits">>},
+		{{decimal, {-9999999999999995, -4}}, <<"negative decimal rounds past 12 integer digits">>},
+		{{decimal, {1, -4.0}}, <<"decimal exponent float">>},
+		{{decimal, {1, -3.0}}, <<"decimal exponent float at scale -3">>},
+		{{decimal, {1, -1.0}}, <<"decimal exponent float at scale -1">>},
+		{{decimal, {1.0, -1}}, <<"decimal base float">>},
+		{{decimal, {1.0, 0}}, <<"decimal base float at scale 0">>}
+	],
+	[{Res, fun() ->
+		Res = iolist_to_binary(item({item, Value, []}))
+	end} || {Value, Res} <- Ok]
+	++
+	[{Name, fun() ->
+		?assertError(_, item({item, Value, []}))
+	end} || {Value, Name} <- Bad].
+
+%% Exponents below -3 round from the decimal digits of the base.
+%% 10^100 * 10^-100 is 1.0. 5 * 10^96 * 10^-100 is the 0.0005 tie.
+decimal_long_exponent_test_() ->
+	Pow10 = fun(Zeros) ->
+		binary_to_integer(<<$1, (binary:copy(<<$0>>, Zeros))/binary>>)
+	end,
+	Ok = [
+		{1, -100000, <<"0.0">>},
+		{-1, -100000, <<"0.0">>},
+		{6, -4, <<"0.001">>},
+		{-6, -4, <<"-0.001">>},
+		{15, -4, <<"0.002">>},
+		{25, -4, <<"0.002">>},
+		{15, -5, <<"0.0">>},
+		{51, -5, <<"0.001">>},
+		{50, -5, <<"0.0">>},
+		{150, -5, <<"0.002">>},
+		{250, -5, <<"0.002">>},
+		{9995, -5, <<"0.1">>},
+		{-9995, -5, <<"-0.1">>},
+		{9995, -6, <<"0.01">>},
+		{5000, -7, <<"0.0">>},
+		{5001, -7, <<"0.001">>},
+		{4999, -7, <<"0.0">>},
+		{5000000, -10, <<"0.0">>},
+		{5000001, -10, <<"0.001">>},
+		{6000000, -10, <<"0.001">>},
+		{4000000, -10, <<"0.0">>},
+		{Pow10(100), -100, <<"1.0">>},
+		{Pow10(100), -104, <<"0.0">>},
+		{5 * Pow10(96), -100, <<"0.0">>},
+		{5 * Pow10(96) + 1, -100, <<"0.001">>}
+	],
+	Bad = [
+		{9999999999999995000, -7}
+	],
+	[{Res, fun() ->
+		Res = iolist_to_binary(item({item, {decimal, {Base, Exp}}, []}))
+	end} || {Base, Exp, Res} <- Ok]
+	++
+	[{integer_to_binary(Base), fun() ->
+		?assertError(_, item({item, {decimal, {Base, Exp}}, []}))
+	end} || {Base, Exp} <- Bad].
+
+horse_decimal_long_exponent() ->
+	horse:repeat(4,
+		item({item, {decimal, {1, -100000}}, []})).
+
+canonical_field(#{<<"canonical">> := []}) ->
+	<<>>;
+canonical_field(#{<<"canonical">> := [Bin]}) ->
+	Bin;
+canonical_field(#{<<"raw">> := [Bin]}) ->
+	Bin.
+
+serialize_field(<<"dictionary">>, Expected) ->
+	dictionary(Expected);
+serialize_field(<<"item">>, Expected) ->
+	item(Expected);
+serialize_field(<<"list">>, Expected) ->
+	list(Expected).
+
+json_float_digits(Bin) ->
+	{Base, Exp} = decimal_conv:from_binary(Bin),
+	#{<<"__type">> => <<"decimal">>, <<"value">> => {Base, Exp}}.
 -endif.

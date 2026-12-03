@@ -1,0 +1,14 @@
+# Unfathomably HA: bounded detection of a missing third proxy.
+[Unit]
+Description=Check caddy-c standby health every twenty seconds
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=20s
+AccuracySec=3s
+Unit=unfathomably-caddy-spare-watch.service
+
+[Install]
+WantedBy=timers.target
+
+# end of unfathomably-caddy-spare-watch.timer

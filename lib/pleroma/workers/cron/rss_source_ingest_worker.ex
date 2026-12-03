@@ -93,12 +93,12 @@ defmodule Pleroma.Workers.Cron.RssSourceIngestWorker do
     safe_source = Pleroma.Helpers.UriHelper.log_safe_url(source.ap_id)
 
     try do
-      case FederatedTarget.source_items_result(source, %{"limit" => item_limit()}, nil) do
+      case FederatedTarget.ingest_rss_source_items(source, item_limit()) do
         {:ok, %{items: items}} when is_list(items) ->
           length(items)
 
         {:error, reason} ->
-          Logger.debug("RSS source ingest skipped #{safe_source}: #{inspect(reason)}")
+          Logger.warning("RSS source ingest failed for #{safe_source}: #{inspect(reason)}")
           0
       end
     rescue

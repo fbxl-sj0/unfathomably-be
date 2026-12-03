@@ -17,7 +17,7 @@
 
 defmodule Pleroma.Web.ActivityPub.ManyfoldDiscovery do
   alias Pleroma.Config
-  alias Pleroma.HTTP
+  alias Pleroma.HTTP.RemoteDocument, as: HTTP
 
   @http_timeout 15_000
   @max_body_bytes 4_000_000
@@ -81,7 +81,13 @@ defmodule Pleroma.Web.ActivityPub.ManyfoldDiscovery do
 
     with {:ok, %{status: 200, body: body}}
          when is_binary(body) and byte_size(body) <= @max_body_bytes <-
-           HTTP.get(url, headers, pool: :default, recv_timeout: @http_timeout) do
+           HTTP.get(url, headers,
+             pool: :default,
+             public_only: true,
+             public_only: true,
+             recv_timeout: @http_timeout,
+             adapter: [max_body: @max_body_bytes]
+           ) do
       Floki.parse_document(body)
     else
       _ -> {:error, :provider_unavailable}
@@ -109,7 +115,7 @@ defmodule Pleroma.Web.ActivityPub.ManyfoldDiscovery do
         summary: card |> Floki.find(".card-subtitle") |> List.first() |> node_text(1_000),
         url: model_url,
         activitypub_handle: "@#{slug}@#{String.downcase(host)}",
-        thumbnail_url: image_url(card, index) |> Pleroma.Web.MediaProxy.browser_url(),
+        thumbnail_url: card |> image_url(index) |> Pleroma.Web.MediaProxy.browser_url(),
         creator: related_actor(card, index, ~r{^/creators/[^/?#]+$}),
         collection: related_actor(card, index, ~r{^/collections/[^/?#]+$}),
         tags: tags(card),
@@ -234,7 +240,8 @@ defmodule Pleroma.Web.ActivityPub.ManyfoldDiscovery do
   end
 
   defp configured_indexes do
-    Config.get([:native_discovery, :manyfold_indexes], [])
+    [:native_discovery, :manyfold_indexes]
+    |> Config.get([])
     |> List.wrap()
     |> Enum.filter(&is_binary/1)
     |> Enum.map(&String.trim/1)

@@ -181,6 +181,8 @@ defmodule Pleroma.Web.ActivityPub.Builder do
        "id" => announce_activity_id(actor, object),
        "actor" => actor.ap_id,
        "type" => "Undo",
+       # A retraction describes a new event, not its target's publication time.
+       "published" => Utils.make_date(),
        "object" => object.data["id"],
        "to" => object.data["to"] || [],
        "cc" => object.data["cc"] || []
@@ -427,6 +429,16 @@ defmodule Pleroma.Web.ActivityPub.Builder do
   @spec like(User.t(), Object.t()) :: {:ok, map(), keyword()}
   def like(actor, object) do
     with {:ok, data, meta} <- object_action(actor, object) do
+      object_id = object.data["id"]
+
+      data =
+        if is_binary(object_id) do
+          # A human permalink may differ from the ActivityPub object identity.
+          Map.put(data, "object", object_id)
+        else
+          data
+        end
+
       data =
         data
         |> Map.put("type", "Like")
@@ -452,6 +464,10 @@ defmodule Pleroma.Web.ActivityPub.Builder do
 
   @spec update(User.t(), Object.t()) :: {:ok, map(), keyword()}
   def update(actor, object) do
+    # Envelope revision time is distinct from the object's content-edit date.
+    # In particular, a quote authorization can change without editing content.
+    published = Utils.make_date()
+
     {to, cc, bcc} =
       if object["type"] in Pleroma.Constants.actor_types() do
         # User updates, always public
@@ -465,6 +481,8 @@ defmodule Pleroma.Web.ActivityPub.Builder do
      %{
        "id" => update_activity_id(actor, object),
        "type" => "Update",
+       "published" => published,
+       "updated" => published,
        "actor" => actor.ap_id,
        "object" => object,
        "to" => to,
@@ -777,7 +795,8 @@ defmodule Pleroma.Web.ActivityPub.Builder do
         "location_id" => draft.location_id,
         "location_provider" => draft.location_provider,
         "startTime" => draft.start_time,
-        "endTime" => draft.end_time
+        "endTime" => draft.end_time,
+        "timezone" => draft.params[:timezone]
       }
       |> Map.reject(fn {_key, value} -> is_nil(value) end)
 

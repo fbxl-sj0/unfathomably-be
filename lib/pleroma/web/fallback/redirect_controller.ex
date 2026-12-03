@@ -19,7 +19,7 @@ defmodule Pleroma.Web.Fallback.RedirectController do
   </html>
   """
 
-  @static_fallback_roots ~w(doc emoji finmoji images instance packs schemas sounds static static-fe)
+  @static_fallback_roots ~w(.well-known doc emoji finmoji images instance packs schemas sounds static static-fe)
   @static_fallback_files ~w(embed.css embed.js favicon.png manifest.json manifest.webmanifest robots.txt sw.js sw.mjs sw-pleroma.js)
   @scanner_probe_roots ~w(.git .svn __debug__ actuator backup backups cgi-bin config private wp-admin wp-content wp-includes)
   @scanner_probe_extensions ~w(.bak .backup .conf .env .ini .old .sql .tar .tgz .yml .yaml .zip)

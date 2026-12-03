@@ -1,3 +1,8 @@
+# Project: Unfathomably hashtag persistence
+# File: hashtag.ex
+# Purpose: Normalize, persist, and maintain hashtag records.
+# Responsibilities: Batch canonical names and unlink unreferenced records.
+# Does not parse post content or decide hashtag visibility.
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -48,7 +53,26 @@ defmodule Pleroma.Hashtag do
   end
 
   def get_or_create_by_names(names) when is_list(names) do
-    names = Enum.map(names, &normalize_name/1)
+    # Hashtags are optional remote metadata. Preserve valid names when a peer
+    # includes malformed entries, and avoid inserting repeated canonical names.
+    names =
+      names
+      |> Enum.filter(&is_binary/1)
+      |> Enum.map(&normalize_name/1)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.uniq()
+      # Overlapping batches must acquire unique-index locks in the same order.
+      |> Enum.sort()
+
+    case names do
+      [] -> {:ok, []}
+      names -> insert_names(names)
+    end
+  end
+
+  def get_or_create_by_names(_names), do: {:error, :invalid_hashtags}
+
+  defp insert_names(names) do
     timestamp = NaiveDateTime.truncate(NaiveDateTime.utc_now(), :second)
 
     structs =
@@ -66,8 +90,8 @@ defmodule Pleroma.Hashtag do
                on_conflict: :nothing,
                conflict_target: :name
              )
-             |> Multi.run(:query_op, fn _repo, _changes ->
-               {:ok, Repo.all(from(ht in Hashtag, where: ht.name in ^names))}
+             |> Multi.run(:query_op, fn repo, _changes ->
+               lock_names(repo, names, structs, 1)
              end)
              |> Repo.transaction() do
         {:ok, hashtags}
@@ -76,6 +100,38 @@ defmodule Pleroma.Hashtag do
       end
     rescue
       e -> {:error, e}
+    end
+  end
+
+  defp lock_names(repo, names, structs, retries) do
+    # Keep KEY SHARE until the caller's transaction writes its post links. The
+    # janitor uses the same ID order for UPDATE locks and checks references in a
+    # fresh statement after a waiting writer commits. No hot tag row is rewritten.
+    hashtags =
+      repo.all(
+        from(hashtag in Hashtag,
+          where: hashtag.name in ^names,
+          order_by: [asc: hashtag.id],
+          lock: "FOR KEY SHARE"
+        )
+      )
+
+    found = MapSet.new(hashtags, & &1.name)
+    missing = Enum.reject(structs, &MapSet.member?(found, &1.name))
+
+    case missing do
+      [] ->
+        {:ok, hashtags}
+
+      missing when retries > 0 ->
+        # A conflicting existing row can be deleted after INSERT ... DO NOTHING
+        # but before our locking SELECT. Recreate that name rather than silently
+        # dropping it. One retry bounds work under sustained external writers.
+        repo.insert_all(Hashtag, missing, on_conflict: :nothing, conflict_target: :name)
+        lock_names(repo, names, structs, retries - 1)
+
+      _ ->
+        {:error, :concurrent_hashtag_pruning}
     end
   end
 
@@ -104,13 +160,33 @@ defmodule Pleroma.Hashtag do
     (SELECT hashtags.id FROM hashtags
       LEFT OUTER JOIN hashtags_objects
         ON hashtags_objects.hashtag_id = hashtags.id
-      WHERE hashtags_objects.hashtag_id IS NULL AND hashtags.id = ANY($1));
+      WHERE hashtags_objects.hashtag_id IS NULL AND hashtags.id = ANY($1)
+        AND NOT EXISTS
+          (SELECT 1 FROM user_follows_hashtag
+            WHERE user_follows_hashtag.hashtag_id = hashtags.id));
   """
 
+  def delete_unreferenced([]), do: {:ok, 0}
+
   def delete_unreferenced(ids) do
-    with {:ok, %{num_rows: deleted_count}} <- Repo.query(@delete_unreferenced_query, [ids]) do
-      {:ok, deleted_count}
-    end
+    Repo.transaction(fn ->
+      # A follow takes KEY SHARE on its tag. Lock candidates in a stable order,
+      # then check references in a separate statement: READ COMMITTED gives the
+      # DELETE a fresh snapshot after any concurrent follow has committed.
+      Repo.all(
+        from(hashtag in Hashtag,
+          where: hashtag.id in ^ids,
+          order_by: [asc: hashtag.id],
+          select: hashtag.id,
+          lock: "FOR UPDATE"
+        )
+      )
+
+      case Repo.query(@delete_unreferenced_query, [ids]) do
+        {:ok, %{num_rows: deleted_count}} -> deleted_count
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
   end
 
   def get_followers(%Hashtag{id: hashtag_id}) do
@@ -187,3 +263,5 @@ defmodule Pleroma.Hashtag do
     end
   end
 end
+
+# end of hashtag.ex

@@ -1,6 +1,12 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+#
+# Project: Unfathomably backend
+# File: timeline_controller.ex
+# Purpose: Expose authorized timeline queries and stable pagination contracts.
+# Responsibilities: Preserve existing behavior while exposing native feed facets.
+# This file does not implement frontend filter controls or infer peer capabilities.
 
 defmodule Pleroma.Web.MastodonAPI.TimelineController do
   use Pleroma.Web, :controller
@@ -9,6 +15,7 @@ defmodule Pleroma.Web.MastodonAPI.TimelineController do
   alias Pleroma.Pagination
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.ActivityPub
+  alias Pleroma.Web.ActivityPub.NativeFeedFilters
   alias Pleroma.Web.ControllerHelper
   alias Pleroma.Web.FederatedTarget
   alias Pleroma.Web.MastodonAPI.InstanceView
@@ -79,7 +86,7 @@ defmodule Pleroma.Web.MastodonAPI.TimelineController do
 
     activities =
       [user.ap_id | home_following -- excluded_list_members]
-      |> ActivityPub.fetch_activities(params)
+      |> ActivityPub.fetch_home_activities(params)
       |> Enum.reverse()
 
     conn
@@ -130,36 +137,46 @@ defmodule Pleroma.Web.MastodonAPI.TimelineController do
   def public(%{assigns: %{user: user}} = conn, params) do
     local_only = params[:local]
 
-    if is_nil(user) and restrict_unauthenticated?(local_only) do
-      fail_on_bad_auth(conn)
-    else
-      activities =
-        params
-        |> Map.put(:type, public_timeline_activity_types(params))
-        |> Map.put(:local_only, local_only)
-        |> Map.put(:blocking_user, user)
-        |> Map.put(:muting_user, user)
-        |> Map.put(:reply_filtering_user, user)
-        |> Map.put(:user, user)
-        |> Map.put(:instance, params[:instance])
-        # Restricts unfederated content to authenticated users
-        |> Map.put(:includes_local_public, not is_nil(user))
-        |> ActivityPub.fetch_public_activities()
+    cond do
+      NativeFeedFilters.requested?(params) and params[:only_native] != true ->
+        render_error(conn, :bad_request, "Native feed filters require only_native")
 
-      conn
-      |> add_link_headers(activities, %{
-        "local" => local_only,
-        "only_native" => params[:only_native],
-        "native_family" => params[:native_family],
-        "native_query" => params[:native_query]
-      })
-      |> render("index.json",
-        activities: activities,
-        for: user,
-        filter_context: "public",
-        as: :activity,
-        with_muted: Map.get(params, :with_muted, false)
-      )
+      is_nil(user) and restrict_unauthenticated?(local_only) ->
+        fail_on_bad_auth(conn)
+
+      true ->
+        activities =
+          params
+          |> NativeFeedFilters.tag_options()
+          |> Map.put(:type, public_timeline_activity_types(params))
+          |> Map.put(:local_only, local_only)
+          |> Map.put(:blocking_user, user)
+          |> Map.put(:muting_user, user)
+          |> Map.put(:reply_filtering_user, user)
+          |> Map.put(:user, user)
+          |> Map.put(:instance, params[:instance])
+          # Restricts unfederated content to authenticated users
+          |> Map.put(:includes_local_public, not is_nil(user))
+          |> ActivityPub.fetch_public_activities()
+
+        conn
+        |> add_link_headers(activities, %{
+          "local" => local_only,
+          "only_native" => params[:only_native],
+          "native_family" => params[:native_family],
+          "native_query" => params[:native_query],
+          "native_media_types" => params[:native_media_types],
+          "native_exclude_media_types" => params[:native_exclude_media_types],
+          "native_tags" => params[:native_tags],
+          "native_exclude_tags" => params[:native_exclude_tags]
+        })
+        |> render("index.json",
+          activities: activities,
+          for: user,
+          filter_context: "public",
+          as: :activity,
+          with_muted: Map.get(params, :with_muted, false)
+        )
     end
   end
 
@@ -288,3 +305,5 @@ defmodule Pleroma.Web.MastodonAPI.TimelineController do
     end
   end
 end
+
+# end of timeline_controller.ex

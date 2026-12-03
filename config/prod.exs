@@ -28,6 +28,11 @@ config :logger, :ex_syslogger, level: :info
 # releases while parsing upstream tzdata rules.
 config :tzdata, :autoupdate, :disabled
 
+# The local mailbox is a development adapter. Its storage process uses a global
+# name, so starting it on clustered production nodes causes needless ownership
+# conflicts even when the configured mailer uses a real delivery adapter.
+config :swoosh, local: false
+
 # ## SSL Support
 #
 # To get SSL working, you will need to add the `https` key

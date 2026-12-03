@@ -35,6 +35,7 @@ defmodule Pleroma.ReverseProxyRangeTest do
     end)
     |> expect(:stream_body, fn %{body: body} -> {:ok, body, :finished} end)
     |> expect(:stream_body, fn :finished -> :done end)
+    |> expect(:close, fn %{body: ^body} -> :ok end)
   end
 
   test "bounds the initial open-ended playback request", %{conn: conn, url: url} do

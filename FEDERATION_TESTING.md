@@ -10,6 +10,176 @@ result separately so protocol acceptance cannot stand in for a usable feature.
 
 ## Lanes
 
+The current wide-matrix inventory contains 52 execution lanes: 46 selectable
+local peer adapters and six separate public-target checks. These are lane
+invocations, not 52 unique platform names; a platform may be represented in
+both the local-peer and public-target modes. The current checkout has 53
+smoke-script files, which is not the lane count: the wide public-target script
+executes six separately reported checks, while shared safety and bridge scripts
+are not selectable peer adapters. The 53-row software-source census is a
+separate inventory. The public
+[`guysoft/fedigroup`](https://github.com/guysoft/fedigroup) repository is a
+candidate implementation. Its README describes a federated simple-group
+service, but the hosted `fedigroups.social` service is not confirmed to run
+this code. Keep the hosted behavior lane in scope while counting its mapping
+as unverified.
+
+The release gate combines 15 standalone local-peer adapters with the wide
+runner's 31 default local adapters, plus all six public-target checks. Its
+complete default therefore covers the 46 local adapters and six public checks;
+`qualification-matrix-selection.test.sh` guards this 52-lane union.
+
+### PeerTube over public HTTPS
+
+The 2026-11-07 owned public fixture passed the complete native browser and
+federation lifecycle and strict public-matrix mode without `--allow-partial`.
+This includes PeerTube comments and their Deletes on an Unfathomably-authored
+video, numeric comment-policy interoperability, and verified reverse unfollow.
+The strict public result is 23 passed capabilities, three inherent unsupported
+text-community/moderation capabilities, zero failed and zero untested.
+
+See [`README-public-companion.md`](build_scripts/README-public-companion.md) for
+the raw-evidence producer and strict replay procedure. Proof is bound to the
+selected owned actor, mounted BE sources and FE artifact identity. It does not
+qualify an unrelated curated instance or replace the shared safety gate.
+
+`PEERTUBE_PUBLIC_ORIGINS=1` selects real operator-owned HTTPS origins for the
+existing native PeerTube harness. Supply distinct `SMOKE_BE_ORIGIN` and
+`PEERTUBE_ORIGIN` values on port 443, an explicit RFC1918
+`SMOKE_BIND_ADDRESS`, and gateway routes to `BE_PORT` and `PEERTUBE_PORT`.
+The advertised names must resolve normally; Docker proxy aliases are separate.
+Syntax validation with `PEERTUBE_SMOKE_VALIDATE_ORIGINS=1` allocates no fixture
+or services, but does not replace live DNS and certificate checks.
+
+Public mode retains PeerTube's fetch protection, removes the private smoke CA
+override from the peer, and enables normal browser certificate verification.
+The private fixture mode remains available for isolated development runs.
+`PEERTUBE_RUN_PUBLIC_AUDIT=1` additionally exercises the live auditor against
+the fixture's own channel while its video still exists. The report is saved
+as `public-peertube.json` in the owned fixture directory. It must preserve the
+already-established channel follow; the native workflow later tests unfollow.
+This option performs actions only on the newly created QA channel and video.
+
+The full native lifecycle also checks PeerTube Like and Undo Like on an
+imported Unfathomably-authored video, plus actual follower removal after the
+PeerTube unfollow API call. A controlled public run is not evidence that every
+curated third-party target passed its separate authenticated checks.
+
+### Matrix result accounting
+
+Use a dedicated audit account rather than sharing a human account with concurrent
+clients. The API does not offer conditional follow updates. The public auditor
+reads authenticated relationship state, preserves existing follows and pending
+requests, and compensates only its own follow attempt when cleanup is enabled.
+Cleanup is verified even after a preview fails or a successful join response is
+lost. A preserved relationship remains `not_tested` for unfollow coverage; it is
+not permission to label a nonexistent Undo as tested. Failed or unconfirmed
+favourites do not trigger an unfavourite.
+
+Discovery success does not imply full coverage. The public dispatcher must
+propagate the summarizer's exit status even when the auditor process itself
+exits successfully. Public reverse-direction checks without an authenticated
+peer adapter remain `not_tested` and fail full mode. `--allow-partial` is an
+explicit diagnostic option, not release acceptance; it retains those rows and
+must still reject any measured failure.
+
+Required native dimensions reported as `not_tested` also fail acceptance.
+Measured `unsupported` stock behavior remains distinct. Browser evidence must
+include zero error, warning, WebSocket-error, and backend-5xx counters rather
+than omitting counters that were not collected. The result-accounting tests use
+isolated fake transport, not fake federation acceptance.
+
+### Mutual Aid native workflow acceptance (2026-11-07)
+
+The complete Mutual Aid lane passed against unmodified `mutual-aid.app`
+`a4559f8a1a2956537d436bb1f761cf1b5b6c747c` and its ActivityPods provider
+`8e0efd6e4df5e8ddde603f38f0b2d4d726acf516`. The provider prerequisite also
+passed in the same run. Evidence on CT139 is retained at
+`/tmp/unfathomably-mutualaid-full-20261107-r6/`, including `result.json`,
+`lane.log`, source guards, the exact matrix parser, and
+`matrix-acceptance-20261107.json`.
+
+The real browser discovers an offer through its normal post presentation,
+opens the optional coordination details, saves without publishing a status,
+sends a private participation request, and starts a contextual discussion.
+It also creates an offer, recovers from a stale lifecycle transition, handles
+concurrent transitions, and deletes it. Native Pod state verifies the resulting
+Create, Update, finished Intent graph, reply cleanup, Delete, and application
+revocation. The current parser reports 15 passed checks, seven explicit stock
+limitations, and no failed or untested checks. This is one current-source lane
+acceptance, not proof that every lane has passed on this candidate.
+
+Browser tasks can reuse prepared packages through
+`UNFATHOMABLY_SMOKE_PLAYWRIGHT_NODE_MODULES=/path/to/node_modules`. Both
+`playwright` and `playwright-core` must match the requested pinned version.
+The helper mounts them read-only and refuses stale or incomplete packages
+before launching Docker. Without this option it retains isolated per-run
+installation. `qualification-native-browser-runtime.test.py` covers both paths.
+
+### Block synchronization fault acceptance
+
+Private stock Pixelfed testing covers deliberately dropped Block and Undo
+deliveries in both directions. The receiver must recover through its native
+periodic mechanism using a peer URL learned from real signed traffic, not a
+manually inserted repair job or a fabricated relationship. Check application
+state as well as signed collection responses, and verify that repair creates
+neither timeline entries nor notifications.
+
+The isolated October 18 qualification used stock Pixelfed commit
+`b9437e00e4346f8dc8a2a7d1c84bb00120af8dbc`. Receipts `native3667`,
+`native3668`, `native3678` and `native3679` passed the four dropped-delivery
+cases. Private fixture timestamps were advanced only for the exact owned
+relationship or revision marker when exercising the recent-change guard;
+production clocks and policy were unchanged. Inbox fault gates were restored
+after every case. This is protocol and application-state evidence, not a
+browser workflow or production rollout claim.
+
+Follow repair with an ordinary native Undo while the repaired relationship is
+still recent. The original Block envelope may legitimately be absent. Require
+the Undo's actor, local target and activity origins to validate without
+fabricating a historical Block. Replaying an old Undo after periodic cleanup
+has already removed the relationship does not prove this immediate lifecycle.
+Receipt `native3681-fresh-repaired-undo` passed this fresh lifecycle: the
+native Undo removed the repaired relationship with a 21-second-old marker,
+without creating its missing Block envelope or an additional notification.
+
+The stock fixture must run with its normal production federation delivery
+enabled, strict certificate validation and real queue workers. A successful
+signed GET alone does not establish that the peer is sending activities.
+
+The canonical fault driver is
+`build_scripts/unfathomably-block-sync-fault-smoke.py`. It reuses an already
+provisioned private peer pair; it never builds another image or copies SQL.
+Run its Docker-free refusal tests with:
+
+```sh
+python3 -Werror build_scripts/unfathomably-block-sync-fault-smoke-test.py
+```
+
+Its private JSON configuration names `backend_origin`, `stock_origin`,
+`username`, `network`, `backend_container`, `stock_container`,
+`proxy_container`, `proxy_config` and `stock_api_file`. Origins must be HTTPS
+roots under `.test`. All three containers must have only the named internal
+Docker network. The stock API file contains `Token` and `RemoteProfileId` for
+the already discovered backend user; protect it as a secret. The driver also
+checks each application's actual configured origin before mutation.
+
+```sh
+python3 -Werror build_scripts/unfathomably-block-sync-fault-smoke.py \
+  --config /private/fixture.json --output /private/new-result \
+  --case unfathomably-unblock
+```
+
+Cases are `pixelfed-block`, `pixelfed-unblock`, `unfathomably-block` and
+`unfathomably-unblock`. Start with both peers agreeing on the opposite native
+block state for the selected direction. The driver refuses a missing baseline
+rather than fabricating it. Results go into a new private directory, and the
+proxy lock prevents concurrent fault injection. Neither a receiver ACK nor an
+empty worker queue substitutes for the final application-state assertions.
+Add `--fresh-undo` to `pixelfed-block` to verify the subsequent native unblock
+before the revision marker is two minutes old. This also requires a newly
+stored Undo, no fabricated original Block envelope and no extra notification.
+
 Specialized federation has four separate acceptance layers. A lane only proves
 a complete native workflow when all four pass:
 
@@ -121,29 +291,43 @@ matching Accept.result, incremented native Vervis ticket state, and the
 authoritative accepted ticket in both browser interfaces. A clean Vervis 0.1
 peer currently verifies a new Person without publishing the Create-self record
 that its own Factory grant requires. The lane reports that measured stock
-provisioning limitation explicitly and is therefore opt-in rather than part of
-the default local adapter list. It must not manufacture the missing Vervis row
-or report a clean-peer pass. Forgejo's lane likewise remains failed until its
-unmodified stock peer accepts the full repository and issue lifecycle.
+Vervis is part of the default 52-lane selection. Stock Vervis 0.1 currently
+blocks the native tracker workflow because provisioning does not create its
+required `Create-self` actor record. Keep that lane in the default denominator
+and report it as blocked or unqualified, never as a pass or as an opt-in lane.
+Forgejo's lane likewise remains failed until its unmodified stock peer accepts
+the full repository and issue lifecycle.
 
-Bonfire ValueFlows now activates the official `bonfire_api_graphql` and
-`bonfire_valueflows_api_schema` extensions at the exact revisions recorded in
-the pinned Cooperation lockfile. The lane requires a native EconomicEvent to
-exist in Bonfire, retain its ValueFlows fields in Unfathomably, appear as a
-plain-language recorded activity, survive an authoritative update, and accept
-a browser-authored contextual discussion that Bonfire records against the
-same event. It remains red only at the measured stock EconomicEvent Delete
-boundary: the pinned Bonfire `APActivities` API cannot complete that deletion.
-Generic Notes, follows, replies, and Likes still do not substitute for the
-native checks.
+The Bonfire ValueFlows lane requires an EconomicEvent to exist natively on
+Bonfire, retain its ValueFlows fields in Unfathomably, survive an authoritative
+update, and accept a browser-authored discussion linked to the same event.
+Record the native EconomicEvent Delete result separately from ordinary Note
+deletion. The pinned Cooperation build uses the official
+`bonfire_api_graphql` and `bonfire_valueflows_api_schema` extensions at the
+revisions in its lockfile.
 
-The reverse Bonfire path begins conservatively as `not_tested`. A browser must
-publish an offer with the ordinary offer/request editor. Bonfire must then
-retain exactly one native `Proposal`, one linking `ProposedIntent`, and one
-provider-owned `Intent`, including their canonical fragment identifiers. The
-author's Delete must leave no active Bonfire proposal before the lane promotes
-stock application state or lifecycle. An accepted inbox delivery is not
-enough.
+The reverse workflow publishes an offer through the ordinary browser editor.
+Stock Bonfire must retain one native `Proposal`, one linking `ProposedIntent`,
+and one provider-owned `Intent` with the expected canonical fragment IDs.
+Check that Update changes the original Intent and Delete retires the original
+records. A shared Intent must remain on the other Proposal. For the private
+response to a Bonfire offer, verify the native Intent type, organizer and
+unrelated-user boundaries, and exact deletion of the original record.
+
+Stock Coordination rc.9 timed out importing the mixed-attribution Group.
+The scalar control imported, and the reverse global Group discovery, Follow
+and Undo passed. A clean boot also reproduced migration `20261113000003`
+failing on the missing `bonfire_data_time_span` table. The migration rolled
+back before creating `vf_event_view` and the other ValueFlows views. The
+running stock receiver routed the mixed private Create to `Bonfire.Posts`
+and had no matching native Proposal Update handler.
+[Bonfire rc.9](https://github.com/bonfire-networks/bonfire-app/releases/tag/v1.1.0-rc.9)
+[ValueFlows migration](https://github.com/bonfire-networks/bonfire_valueflows/blob/2f3d040dfe301690d4afc07360d8cc63b3bb6285/priv/repo/migrations/20261113000003_move_vf_time_spans_to_mixin.exs)
+
+The patched rc.8 controls passed mixed Group Follow and Undo, private native
+Intent creation and deletion, and signed Proposal Update and Delete. These
+results verify the peer changes in the isolated fixture. Keep the stock row
+open until the published peer passes the required checks.
 
 `python3 build_scripts/unfathomably-pinned-mix-lock-test.py`
 
@@ -163,16 +347,47 @@ classification, source item normalization, and local group creation.
 
 `build_scripts/unfathomably-wide-federation-smoke.sh`
 
-Runs the broad compatibility lane across 47 selectable disposable peer
-adapters. The default local list is a 29-peer high-signal set that now includes
-stock Hollo/Fedify, Ghost, Loops, and Takahe alongside the established social, group, event, media,
+Runs the broad compatibility lane across 46 selectable disposable peer
+adapters. The default local list is a 31-peer high-signal set that now includes
+stock Hollo/Fedify, Ghost, Loops, Takahe, Smithereen, and ActivityRelay
+alongside the established social, group, event, media,
 publishing, marketplace, and native-object peers. Set
 `FEDERATION_WIDE_LOCAL_PLATFORMS` or use `--local-platforms` to select any
 combination from the complete set. The runner builds the checked-in
-`unfathomably-elixir-smoke:otp28` image automatically before local peers run,
+`unfathomably-elixir-smoke:otp29` image automatically before local peers run,
 so a separate unpublished image-preparation step is not required. A custom
 prebuilt image can still be selected with `UNFATHOMABLY_SMOKE_IMAGE` or
 `SMOKE_IMAGE`.
+
+`build_scripts/unfathomably-smithereen-smoke.sh`
+
+Runs a digest-pinned stock Smithereen 1.0.3 server against a disposable
+Unfathomably instance. The lane proves actor wall, album, board, and collection
+discovery; person follow/unfollow; public Group membership/unmembership; Group
+wall create, edit, reply, like, unlike, and delete; native PhotoAlbum create,
+edit, and delete; TopicCreationRequest delivery to exactly one cached remote
+Group; authoritative BoardTopic return; board reply and reply-delete behavior;
+TopicRenameRequest; and first-comment topic deletion.
+
+Smithereen 1.0.3 caches a newly created topic before writing its
+`first_comment_id`, and TopicRenameRequest similarly caches an incomplete
+native topic. Immediate first-comment deletion can therefore remove the comment,
+return HTTP 500, and leave an orphaned topic until the peer cache is rebuilt.
+The lane recreates only the stock application container while preserving its
+MySQL rows before proving the normal Delete contract, and tests rename on an
+independent topic. This is reported as a stock limitation rather than hidden as
+federation noise. Stock Smithereen also does not support remote Group managers,
+remote creation of Group photo albums, or remote board close/pin moderation;
+those operations are not claimed as Unfathomably failures.
+
+`build_scripts/unfathomably-activityrelay-smoke.sh`
+
+Builds stock ActivityRelay at commit
+`f11d57580f2c18517d646407e6e30990ad419c8f` and proves Follow, Accept, relay
+follow-back, subscriber registration, one-time public Create fanout through the
+relay Announce path, verbatim public Update/Delete forwarding, followers-only
+post exclusion, and Undo-based subscription and publisher cleanup. Private
+activities and interaction verbs are deliberately outside relay amplification.
 
 `build_scripts/unfathomably-hollo-smoke.sh`
 
@@ -271,6 +486,16 @@ local user's rate on a local video in its aggregate video rate collection and
 broadcasts a `Video` update rather than an individual `Dislike` or
 `Undo Dislike`. The harness records that reverse per-user limitation, along
 with non-video text group-post import, rather than patching PeerTube.
+
+For private nested-Docker QA, set `UNFATHOMABLY_SMOKE_NESTED_MEDIA=1` on the
+lane invocation when the parent Docker profile prevents decoder namespaces.
+Only the disposable BE container receives `seccomp=unconfined`,
+`apparmor=unconfined`, and `systempaths=unconfined`; no `SYS_ADMIN` capability
+or privileged-container mode is added. A real `media_sandbox.py`/`ffprobe`
+preflight must succeed before the stack starts. Upload filters and the inner
+decoder's file, process, credential, and network restrictions remain enabled.
+This is a private QA opt-in, not a production deployment recipe. Federation
+TLS verification uses the generated smoke CA rather than an insecure adapter.
 
 `build_scripts/unfathomably-friendica-smoke.sh`
 
@@ -456,7 +681,7 @@ docker rm -f uf-discourse-330a-discourse-proxy uf-discourse-330a-discourse \
   uf-discourse-330a-be-proxy uf-discourse-330a-be \
   uf-discourse-330a-be-a uf-discourse-330a-be-b uf-discourse-330a-be-db >/dev/null 2>&1 || true
 docker network rm uf-discourse-330a-net >/dev/null 2>&1 || true
-cd /home/jkfirth/unfathomably-smoke/work/pleroma
+cd "$HOME/unfathomably-smoke/work/pleroma"
 SMOKE_PREFIX=uf-discourse-330a SMOKE_POLL_ATTEMPTS=120 \
   bash build_scripts/unfathomably-discourse-smoke.sh
 ```
@@ -480,9 +705,9 @@ The `.99` fixture uses:
 Run the post-lifecycle verifier on the smoke host:
 
 ```sh
-cd /home/jkfirth/.cache/unfathomably-nostr-smoke/run-20260728-1/unfathomably-be
+cd "${NOSTR_SMOKE_WORKTREE:?Set the path to the smoke checkout}"
 NOSTR_GROUP_ID=04b568 \
-NOSTR_OWNER_PUBKEY=091ce6d285f6980dffd725a3070c996a71235f0484474c62069c37d2d4ddbe82 \
+NOSTR_OWNER_PUBKEY="${NOSTR_OWNER_PUBKEY:?Set the smoke actor public key}" \
 bash build_scripts/unfathomably-nostr-smoke.sh
 ```
 
@@ -549,7 +774,44 @@ retained so old links and conversations do not break. Candidate discovery is
 bounded to Mostr-hosted actors with local followers; it does not resolve every
 historical Mostr actor cached in the users table.
 
+## 3.9.0 release disposition
+
+The 52-case release matrix has 50 accepted cases and two documented upstream
+limitations. The count comes from the accumulated qualification of this cohort.
+It does not include the separate 206-candidate historical audit.
+
+| Peer and tested release | Stock result | Patched control |
+| --- | --- | --- |
+| Bonfire `v1.1.0-rc.9` (`sha256:6bd053309e3eb1b0f28af17bd69abf5044030abd67353a1d1ff50e26f035565d`) | The TimeSpan migration rolls back before creating `vf_event_view`. The stock mixed private Create and native Proposal Update checks also remain unqualified. | Mixed Group Follow/Undo, private Intent Create/Delete, and signed Proposal Update/Delete passed in the isolated patched receiver. |
+| MBin `1.11.1` (`sha256:ca2df3cdf09b646f724072cca7e52d05383fc42ef7285dd1ae5a12913897b600`) | A copied reply stayed visible after MBin relayed the Delete over public HTTPS. The independent subscriber stored the matching Tombstone. | The patched peer physically removed both tested reply types, kept parent counts coherent, and passed the independent subscriber checks. |
+
+The 3.9.0 release accepts these two limitations. The stock smoke tests
+continue to require full released-peer behavior. Retest each limitation when
+an official build contains the relevant fix. See the
+[Bonfire release](https://github.com/bonfire-networks/bonfire-app/releases/tag/v1.1.0-rc.9)
+and the [MBin stock findings](docs/FEDERATION_MBIN_STOCK_FINDINGS.md).
+
 ## Remaining broad-platform full-matrix boundaries
+
+### Wafrn
+
+The stock Wafrn backend's signed actor fetch uses a public-unicast DNS lookup.
+In the November 5, 2026 disposable test, its Docker bridge resolved the
+Unfathomably actor to a private `172.20.x.x` address. Wafrn completed its
+actor-lookup jobs without fetching that actor, and the Follow did not become
+accepted in Wafrn. A direct HTTPS fetch with the smoke CA succeeded, so the
+observed boundary is the peer's SSRF policy, not DNS or TLS. Keep this lane
+unqualified until a controlled, publicly routable QA endpoint is available.
+Do not disable Wafrn's SSRF guard or borrow an unrelated public address block
+for the test network.
+
+### MBin fixture integrity
+
+The MBin fixture must not repair the peer's persistence, deletion or notification
+logic to obtain a passing result. See the [stock-behavior findings](docs/FEDERATION_MBIN_STOCK_FINDINGS.md)
+for the currently open remote-comment Delete failure, observed controls and
+unresolved Like/Undo refetch signal. Diagnostic continuations are not complete
+lane passes.
 
 ### FediGroups
 
@@ -567,6 +829,64 @@ The remaining useful FediGroups harness work is narrower: boot a disposable
 stock FediGroup instance, create a test group through its supported setup path,
 and prove Unfathomably-to-FediGroup group mentions are accepted and reboosted.
 
+### MBin stock HTTPS fixture
+
+The MBin lane uses a digest-pinned, unmodified official image. Set distinct
+`SMOKE_A_ORIGIN`, `SMOKE_B_ORIGIN` and `MBIN_ORIGIN` HTTPS origins on port 443,
+with real public DNS and trusted certificates. Keep `SMOKE_A_HOST`,
+`SMOKE_B_HOST` and `MBIN_PROXY_ALIAS` as separate private Docker aliases.
+Publish the three services through the explicit RFC1918 `SMOKE_BIND_ADDRESS`;
+the peer HTTP listener is private ingress behind the managed TLS gateway.
+`MBIN_SMOKE_VALIDATE_ORIGINS=1` validates syntax without creating services or
+work directories. Preload `MBIN_IMAGE` by official digest; this lane neither
+builds a modified peer nor rewrites signatures, discovery, DTOs or fetch policy.
+Actor discovery uses MBin's normal search API. Mercure compatibility uses its
+native environment setting. Earlier patched-peer results are diagnostic only,
+not qualification evidence for this clean fixture.
+
+Use the current `/api/search/v2` actor resolver, not the deprecated URL import
+path. Set `MBIN_TRUSTED_PROXIES` to the actual managed ingress addresses or
+subnets. The fixture provisions push keys with MBin's native idempotent command
+before creating users, and checks the messenger's queue rather than Caddy.
+The clean run on 2026-11-07 passed discovery and both follows, but remains failed:
+MBin's native Delete handler left a remote comment visible after a Doctrine
+`Activity#objectPostComment` cascade-persistence error. No peer source or vendor
+files changed. The observed reaction refetches use MBin's instance actor, not a
+named recipient of the private Undo; the Like row is gone after retraction.
+Keep recipient-scoped fetch authorization: a shared host is not delegation.
+The peer must use an authorized recipient or its validated received activity.
+This diagnosis does not resolve comment Delete or make the lane pass. The
+published `v1.11.0` amd64 image resolves to the same tested digest, so pulling
+that tag again does not provide different peer code.
+
+### PieFed stock HTTPS fixture and restarts
+
+The stock local lane requires three real public HTTPS origins and a verified,
+pinned upstream source archive. Its `stock-https-v1` image compiles the upstream
+Dockerfile without source changes; the old `private-http-v2` rewrite image is
+not stock-peer qualification. Keep public actor names separate from Docker
+aliases and use the explicit LAN binding for the independently managed gateway.
+See `build_scripts/README-public-origin-qa.md` for origin-only preflight and
+gateway requirements. A successful preflight is not a full matrix pass.
+
+The stock `flask init-db` command drops application tables and rotates actor
+keys. The maintained terminal helper first inspects the native Site and local
+administrator models. It reuses only the expected verified administrator,
+credentials, role and keys, and refuses a populated database that does not
+match the owned fixture. An empty migrated database still takes the ordinary
+stock initialization path. Never bypass this guard to restart a retained peer.
+
+Restart qualification must compare native key fingerprints and row counts,
+not just HTTP readiness. A fixture already reset by the old startup command
+must be recreated for the full federation lane; restoring a green health check
+does not restore its former communities, relationships or activity evidence.
+
+For group-wrapped votes, a missing individual activity may be confirmed only
+by fetching the canonical Announce from the voter's own origin and matching
+the wrapper actor, activity identity, type, author and target. A Group's signed
+inline assertion alone is insufficient. Other-origin voters and temporary or
+authentication failures do not use this recovery path.
+
 ### Hubzilla
 
 Hubzilla now has a stock local Docker harness:
@@ -581,6 +901,19 @@ inbox deliveries without exposing matching item-table state, and the stock
 authenticated API cannot drive every browser-visible operation for imported
 ActivityPub content. Those cases are reported as `not_supported`, not as
 Unfathomably failures.
+
+Do not infer forum publication from a successful inbox response. The pinned
+stock 11.4.2 fixture currently blocks the mandatory public forum-root workflow:
+its `tgroup_check()` checks the plural `terms` field but reads singular `term`.
+Unfathomably now emits a canonical Group Mention for an explicitly addressed
+opening post, without promoting replies or cc-only recipients into mentions.
+The stock receiver persists that tag, the public audience, and the direct
+forum recipient, but stores the post only for its system channel, not the
+forum. A read-only diagnosis against that actual received item reproduces the
+admission failure; supplying the alias only in the diagnostic's memory makes
+the stock function accept it. This is evidence of the peer defect, not a peer
+patch, alternate wire format, or passing forum test. Keep this lane unaccepted
+until its mandatory public forum workflow passes on an unmodified stock peer.
 
 ## Peer-specific feature audit
 
@@ -606,9 +939,9 @@ explicit adapter results rather than being hidden as generic success.
 | Mitra | Subscription/payment metadata layered onto microblog ActivityPub | Keep payment and chain-specific state out of the generic status model until a stable portable consumer exists. Test profiles, posts, reactions, moderation, and lifecycle without inventing wallet UX. |
 | Mobilizon | Groups, Events, Places, event comments, and RSVP `Join`/`Leave` | Reuse the existing event card and RSVP controls. Test Join, Accept, Leave, event comments, deletes, group follows, and reports across the boundary. |
 | NodeBB | Forum category actors, topics, and NodeBB profile fields | Treat categories as groups and topics as threaded status roots. Keep NodeBB-only administration outside the product UI. |
-| Owncast | `Service` actor and live-stream lifecycle/preview metadata | Render a native live-stream preview and retain Service actor identity. Prove local channel video upload and deletion separately, then use Owncast's stock featured-server API to measure that Unfathomably is not an Owncast broadcaster instead of leaving local authoring untested. Treat transient `Offer`, `View`, and `Leave` receipts as lifecycle signals, not posts. |
+| Owncast | Stock 0.3 `Service` actors, live-stream lifecycle/preview metadata, and featured-stream `Offer`/`Leave` signals | Render a native live-stream preview and retain Service actor identity. Test the current stock 0.3.0 featured-stream endpoint and assert its Owncast-only target restriction, while reporting that Unfathomably cannot originate an Owncast broadcast without an RTMP ingest service. Owncast's directory protocol is opt-in and can deliver lifecycle pings to third-party ActivityPub directories, but Unfathomably does not currently request directory follows. Treat transient `Offer`, `View`, and `Leave` receipts as lifecycle signals, not posts. |
 | PeerTube | Channel groups, `Video`, comments, and video `Dislike` | Reuse media cards and status dislikes. Test Unfathomably `Dislike`/`Undo Dislike`, comments, comment deletes, video delete, and channel follow behavior. Stock PeerTube exposes local-user rates on local videos through aggregate ActivityPub collections and broadcasts a `Video` update rather than sending an individual `Dislike`/`Undo Dislike`, so the reverse per-user action is explicitly unsupported. |
-| PieFed | Community actors, threaded content, and signed vote activities | Promote native downvotes as status dislikes. Test group posts, comments, deletes, votes, downvotes, and undo in both directions. Current PieFed main stores new downvotes with zero effect. It removes Unfathomably's voter row after `Undo Dislike` but leaves its aggregate counter stale; for its own downvote, `score: 0` cannot reverse the row and queues another `Dislike` instead of `Undo`. The adapter proves row removal in the first direction and duplicate idempotency in the second while reporting both stock-peer defects explicitly. |
+| PieFed | Community actors, threaded content, and signed vote activities | Promote native downvotes as status dislikes. Test group posts, comments, deletes, votes, downvotes, and undo in both directions. The unmodified HTTPS run at revision `9c1da22995365231155011a9b33ae8d5979f103e` passed both `Undo Dislike` directions, including vote-row removal and aggregate counts. The current matrix parser accepted all eight capability checks with native requirements enabled; PieFed is not a specialized-browser-gated lane. Earlier zero-effect/stale-counter reports from the private-HTTP fixture did not reproduce and are not confirmed limitations of this clean stock run. |
 | Pixelfed | Photo-first posts and media-centric profiles | Reuse the attachment/gallery UI and verify real image attachment federation in both directions. Keep Pixelfed collections outside scope until they have portable wire semantics. |
 | Postmarks | Bookmark-oriented ActivityPub objects and collections | Preserve bookmark source metadata and render bookmark cards. Test bookmark creation, hydration, deletion, and supported follow/moderation behavior. |
 | Sharkey | Misskey-compatible quotes, reactions, profile summary, and polls | Run the shared Misskey-family harness against the stock Sharkey image, including poll votes and quote/reaction cleanup. |

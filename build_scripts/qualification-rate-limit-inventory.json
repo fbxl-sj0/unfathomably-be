@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "suites": [
+    {
+      "id": "native-rate-limit-contract",
+      "type": "cases",
+      "cases": [
+        "Elixir.Pleroma.Web.Plugs.RateLimiterTest:test config config is required for plug to work",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterTest:test it is disabled if remote ip plug cannot derive a forwarded IP",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterTest:test it is enabled if remote ip found",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterTest:test it is enabled if remote_ip_found flag doesn't exist",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterTest:test valid account identities remain usable when forwarded IP resolution fails",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterTest:test missing forwarded IP does not bypass independent authenticated buckets",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterTest:test parameter identity buckets remain enforced without a forwarded IP",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterTest:test it restricts based on config values",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterTest:test throttled responses use the bucket's remaining lifetime rather than a full window",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterTest:test options `bucket_name` option overrides default bucket name",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterTest:test options `params` option allows different queries to be tracked independently",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterTest:test options `params` option groups malformed structured values without crashing",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterTest:test options it supports combination of options modifying bucket name",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterTest:test doesn't crash due to a race condition when multiple requests are made at the same time and the bucket is not yet initialized",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterTest:test doesn't crash if rate limit scale is invalid",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterRequestAccountingTest:test accepted requests expose private caller-bound credits",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterRequestAccountingTest:test repeated admission of one returned connection charges once",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterRequestAccountingTest:test aliases of the same actual counter share one request receipt",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterRequestAccountingTest:test separate endpoint buckets each consume their own request credit",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterRequestAccountingTest:test normalized target identity is reused but a new target is charged",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterRequestAccountingTest:test changing account identity cannot reuse another account's receipt",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterRequestAccountingTest:test changing client address cannot reuse another caller's receipt",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterRequestAccountingTest:test missing account ids use independent anonymous address buckets",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterRequestAccountingTest:test accepted counter updates do not renew the fixed expiry window",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterRequestAccountingTest:test refused requests do not renew expiry and expose actual backoff",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterRequestAccountingTest:test the last credit is admitted before a separate request is refused",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterRequestAccountingTest:test client parameters cannot provide a request-private accounting receipt",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterRequestAccountingTest:test changing the configured policy requires fresh admission",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterRequestAccountingTest:test native OAuth requests enforce independent caller budgets before grant dispatch",
+        "Elixir.Pleroma.Web.Plugs.RateLimiterRequestAccountingTest:test concurrent callers cannot spend more than the configured budget"
+      ],
+      "files": [
+        "test/pleroma/web/plugs/rate_limiter_test.exs",
+        "test/pleroma/web/plugs/rate_limiter_request_accounting_test.exs"
+      ]
+    }
+  ]
+}

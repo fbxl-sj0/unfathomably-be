@@ -175,6 +175,51 @@ defmodule Pleroma.Web.MastodonAPI.MediaControllerTest do
       assert media["description"] == "test-media"
       assert refresh_record(object).data["name"] == "test-media"
     end
+
+    test "it returns 403 if media object updated by non-owner", %{
+      object: object,
+      user: owner
+    } do
+      %{conn: conn, user: other_user} = oauth_access(["write:media"])
+
+      assert object.data["actor"] == owner.ap_id
+      refute owner.id == other_user.id
+
+      conn
+      |> put_req_header("content-type", "multipart/form-data")
+      |> put("/api/v1/media/#{object.id}", %{"description" => "other account"})
+      |> json_response_and_validate_schema(403)
+
+      assert refresh_record(object).data["name"] == "test-m"
+    end
+
+    test "it refuses updates to legacy objects without an actor", %{conn: conn, object: object} do
+      legacy_object =
+        Pleroma.Repo.update!(
+          Ecto.Changeset.change(object, data: Map.delete(object.data, "actor"))
+        )
+
+      conn
+      |> put_req_header("content-type", "multipart/form-data")
+      |> put("/api/v1/media/#{legacy_object.id}", %{"description" => "unauthorized"})
+      |> json_response_and_validate_schema(403)
+
+      assert refresh_record(legacy_object).data["name"] == "test-m"
+    end
+
+    test "it refuses updates to non-media object IDs", %{conn: conn, object: object} do
+      non_media_object =
+        Pleroma.Repo.update!(
+          Ecto.Changeset.change(object, data: Map.put(object.data, "type", "Note"))
+        )
+
+      conn
+      |> put_req_header("content-type", "multipart/form-data")
+      |> put("/api/v1/media/#{non_media_object.id}", %{"description" => "unauthorized"})
+      |> json_response_and_validate_schema(403)
+
+      assert refresh_record(non_media_object).data["name"] == "test-m"
+    end
   end
 
   describe "Get media by id (/api/v1/media/:id)" do

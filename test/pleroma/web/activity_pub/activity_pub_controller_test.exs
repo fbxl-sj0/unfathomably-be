@@ -1,3 +1,9 @@
+# Project: Unfathomably backend tests
+# File: activity_pub_controller_test.exs
+# Purpose: Exercise ActivityPub routes with synthetic peers and local fixtures.
+# Responsibilities: Cover authenticated client posts, inbox/outbox, and read responses.
+# This file intentionally does not contact live peers or alter production data.
+
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -8,10 +14,12 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
 
   alias Pleroma.Activity
   alias Pleroma.Delivery
+  alias Pleroma.FeatureAuthorization
   alias Pleroma.GroupMembership
   alias Pleroma.Instances
   alias Pleroma.Instances.Instance
   alias Pleroma.Object
+  alias Pleroma.Repo
   alias Pleroma.Tests.ObanHelpers
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.ActivityPub
@@ -19,12 +27,12 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
   alias Pleroma.Web.ActivityPub.ObjectView
   alias Pleroma.Web.ActivityPub.Relay
   alias Pleroma.Web.ActivityPub.UserView
-  alias Pleroma.Web.ActivityPub.Utils
   alias Pleroma.Web.CommonAPI
   alias Pleroma.Web.Endpoint
   alias Pleroma.Workers.ReceiverWorker
 
   import Pleroma.Factory
+  import Mock
 
   require Pleroma.Constants
 
@@ -385,6 +393,44 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
       json_response(response, 404)
     end
 
+    test "does not expose direct messages to non-recipients through object URLs", %{conn: conn} do
+      author = insert(:user)
+      recipient = insert(:user)
+      stranger = insert(:user)
+
+      {:ok, status} =
+        CommonAPI.post(author, %{
+          status: "@#{recipient.nickname} private object",
+          visibility: "direct"
+        })
+
+      object = Object.normalize(status, fetch: false)
+      uuid = String.split(object.data["id"], "/") |> List.last()
+
+      anonymous_response =
+        conn
+        |> put_req_header("accept", "application/activity+json")
+        |> get("/objects/#{uuid}")
+
+      assert json_response(anonymous_response, 404)
+
+      recipient_response =
+        conn
+        |> assign(:user, recipient)
+        |> put_req_header("accept", "application/activity+json")
+        |> get("/objects/#{uuid}")
+
+      assert json_response(recipient_response, 200)["id"] == object.data["id"]
+
+      stranger_response =
+        conn
+        |> assign(:user, stranger)
+        |> put_req_header("accept", "application/activity+json")
+        |> get("/objects/#{uuid}")
+
+      assert json_response(stranger_response, 404)
+    end
+
     test "it returns a json representation of the object with accept application/json", %{
       conn: conn
     } do
@@ -597,7 +643,8 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
     end
 
     test "it returns 410 for tombstone objects", %{conn: conn} do
-      tombstone = insert(:tombstone)
+      note = insert(:note)
+      assert {:ok, tombstone, _} = Object.delete(note)
       uuid = String.split(tombstone.data["id"], "/") |> List.last()
 
       conn =
@@ -698,6 +745,77 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
         |> get("/activities/#{uuid}")
 
       assert json_response(conn, 200) == ObjectView.render("object.json", %{object: activity})
+    end
+
+    test "returns a public Delete with the canonical actor and Tombstone", %{conn: conn} do
+      author = insert(:user)
+      {:ok, post} = CommonAPI.post(author, %{status: "Deleted public reply"})
+      {:ok, delete} = CommonAPI.delete(post.id, author)
+      path = URI.parse(delete.data["id"]).path
+
+      response =
+        conn
+        |> put_req_header("accept", "application/activity+json")
+        |> get(path)
+        |> json_response(200)
+
+      assert response["id"] == delete.data["id"]
+      assert response["type"] == "Delete"
+      assert response["actor"] == author.ap_id
+      assert %{"id" => object_id, "type" => "Tombstone"} = response["object"]
+      assert object_id == post.object.data["id"]
+      refute Map.has_key?(response["object"], "content")
+      refute Map.has_key?(response["object"], "to")
+    end
+
+    test "keeps a private Delete private", %{conn: conn} do
+      author = insert(:user)
+
+      {:ok, post} =
+        CommonAPI.post(author, %{status: "Deleted private post", visibility: "private"})
+
+      {:ok, delete} = CommonAPI.delete(post.id, author)
+      path = URI.parse(delete.data["id"]).path
+
+      conn
+      |> put_req_header("accept", "application/activity+json")
+      |> get(path)
+      |> assert_problem_details(404)
+    end
+
+    test "keeps a local-only Delete local", %{conn: conn} do
+      author = insert(:user)
+      {:ok, post} = CommonAPI.post(author, %{status: "Deleted local post", visibility: "local"})
+      {:ok, delete} = CommonAPI.delete(post.id, author)
+      path = URI.parse(delete.data["id"]).path
+
+      conn
+      |> put_req_header("accept", "application/activity+json")
+      |> get(path)
+      |> assert_problem_details(404)
+    end
+
+    test "requires authentication for public Deletes when public fetching is restricted", %{
+      conn: conn
+    } do
+      clear_config([:restrict_unauthenticated, :activities, :local], true)
+      author = insert(:user)
+      remote_reader = insert(:user, local: false)
+      {:ok, post} = CommonAPI.post(author, %{status: "Deleted restricted public post"})
+      {:ok, delete} = CommonAPI.delete(post.id, author)
+      path = URI.parse(delete.data["id"]).path
+
+      conn = put_req_header(conn, "accept", "application/activity+json")
+      conn |> get(path) |> assert_problem_details(404)
+
+      response =
+        conn
+        |> assign(:user, remote_reader)
+        |> assign_valid_signature()
+        |> get(path)
+        |> json_response(200)
+
+      assert response["id"] == delete.data["id"]
     end
 
     test "renders an embedded local Page as Article when Ghost verifies its Create", %{conn: conn} do
@@ -837,6 +955,22 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
   end
 
   describe "/inbox" do
+    test "returns 400 for a NUL in signed remote JSON before queuing it", %{conn: conn} do
+      data =
+        File.read!("test/fixtures/mastodon-post-activity.json")
+        |> Jason.decode!()
+        |> put_in(["object", "content"], "before" <> <<0>> <> "after")
+
+      conn =
+        conn
+        |> assign_valid_signature()
+        |> put_req_header("content-type", "application/activity+json")
+        |> post("/inbox", data)
+
+      assert_problem_details(conn, 400)
+      refute_enqueued(worker: ReceiverWorker)
+    end
+
     test "it inserts an incoming activity into the database", %{conn: conn} do
       data = File.read!("test/fixtures/mastodon-post-activity.json") |> Jason.decode!()
 
@@ -852,13 +986,130 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
       assert Activity.get_by_ap_id(data["id"])
     end
 
+    test "accepts an actorless FeatureRequest signed by the collection owner", %{conn: conn} do
+      requester = insert(:user, local: false)
+      featured = insert(:user, is_discoverable: true)
+      collection_uri = requester.ap_id <> "/collections/starter-pack"
+      request_id = requester.ap_id <> "/feature-requests/" <> Ecto.UUID.generate()
+
+      data = %{
+        "id" => request_id,
+        "instrument" => collection_uri,
+        "object" => featured.ap_id,
+        "to" => [featured.ap_id],
+        "type" => "FeatureRequest"
+      }
+
+      with_mock Pleroma.Object.Fetcher,
+        fetch_object_from_id: fn _uri ->
+          {:ok, %Object{data: %{"id" => collection_uri, "attributedTo" => requester.ap_id}}}
+        end do
+        response =
+          conn
+          |> assign_valid_signature()
+          |> assign(:actor_id, requester.ap_id)
+          |> put_req_header("content-type", "application/activity+json")
+          |> post("/inbox", data)
+
+        assert "ok" == json_response(response, 200)
+        ObanHelpers.perform(all_enqueued(worker: ReceiverWorker))
+      end
+
+      assert %Activity{data: %{"actor" => actor}} = Activity.get_by_ap_id(request_id)
+      assert actor == requester.ap_id
+
+      assert Repo.get_by(FeatureAuthorization,
+               user_id: featured.id,
+               collection_uri: collection_uri
+             )
+    end
+
+    test "rejects an actorless FeatureRequest whose ID origin differs from its signer", %{
+      conn: conn
+    } do
+      requester = insert(:user, local: false)
+      featured = insert(:user, is_discoverable: true)
+      collection_uri = requester.ap_id <> "/collections/starter-pack"
+      request_id = "https://different-origin.example/feature-requests/" <> Ecto.UUID.generate()
+
+      data = %{
+        "id" => request_id,
+        "instrument" => collection_uri,
+        "object" => featured.ap_id,
+        "to" => [featured.ap_id],
+        "type" => "FeatureRequest"
+      }
+
+      with_mock Pleroma.Object.Fetcher,
+        fetch_object_from_id: fn _uri ->
+          {:ok, %Object{data: %{"id" => collection_uri, "attributedTo" => requester.ap_id}}}
+        end do
+        response =
+          conn
+          |> assign_valid_signature()
+          |> Plug.Conn.assign(:actor_id, requester.ap_id)
+          |> post("/inbox", data)
+
+        assert response.status == 400
+      end
+
+      refute Activity.get_by_ap_id(request_id)
+
+      refute Repo.get_by(FeatureAuthorization,
+               user_id: featured.id,
+               collection_uri: collection_uri
+             )
+    end
+
+    test "rejects an actorless FeatureRequest when its signer does not own the collection", %{
+      conn: conn
+    } do
+      requester = insert(:user, local: false)
+      other_owner = insert(:user, local: false)
+      featured = insert(:user, is_discoverable: true)
+      collection_uri = requester.ap_id <> "/collections/starter-pack"
+      request_id = requester.ap_id <> "/feature-requests/" <> Ecto.UUID.generate()
+
+      data = %{
+        "id" => request_id,
+        "instrument" => collection_uri,
+        "object" => featured.ap_id,
+        "to" => [featured.ap_id],
+        "type" => "FeatureRequest"
+      }
+
+      with_mock Pleroma.Object.Fetcher,
+        fetch_object_from_id: fn _uri ->
+          {:ok, %Object{data: %{"id" => collection_uri, "attributedTo" => other_owner.ap_id}}}
+        end do
+        response =
+          conn
+          |> assign_valid_signature()
+          |> assign(:actor_id, requester.ap_id)
+          |> put_req_header("content-type", "application/activity+json")
+          |> post("/inbox", data)
+
+        assert "ok" == json_response(response, 200)
+        ObanHelpers.perform(all_enqueued(worker: ReceiverWorker))
+      end
+
+      refute Repo.get_by(FeatureAuthorization,
+               user_id: featured.id,
+               collection_uri: collection_uri
+             )
+
+      assert Enum.any?(Repo.all(Activity), fn activity ->
+               activity.data["type"] == "Reject" and activity.data["object"] == request_id
+             end)
+    end
+
     @tag capture_log: true
     test "it inserts an incoming activity into the database" <>
            "even if we can't fetch the user but have it in our db",
          %{conn: conn} do
       user =
         insert(:user,
-          ap_id: "https://mastodon.example.org/users/raymoo",
+          ap_id: "http://mastodon.example.org/users/raymoo",
           local: false,
           last_refreshed_at: nil
         )
@@ -881,6 +1132,25 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
       assert Activity.get_by_ap_id(data["id"])
     end
 
+    test "unsigned internal-fetch inbox requests cannot mark their claimed actor reachable", %{
+      conn: conn
+    } do
+      sender_url = "https://remote.example/users/alice"
+      Instances.set_consistently_unreachable(sender_url)
+      refute Instances.reachable?(sender_url)
+
+      conn
+      |> put_req_header("content-type", "application/activity+json")
+      |> post("/internal/fetch/inbox", %{
+        "actor" => sender_url,
+        "id" => "https://remote.example/activities/like",
+        "object" => "https://remote.example/objects/post",
+        "type" => "Like"
+      })
+
+      refute Instances.reachable?(sender_url)
+    end
+
     test "it clears `unreachable` federation status of the sender", %{conn: conn} do
       data = File.read!("test/fixtures/mastodon-post-activity.json") |> Jason.decode!()
 
@@ -891,6 +1161,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
       conn =
         conn
         |> assign_valid_signature()
+        |> assign(:actor_id, sender_url)
         |> put_req_header("content-type", "application/activity+json")
         |> post("/inbox", data)
 
@@ -943,6 +1214,23 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
       data = File.read!("test/fixtures/mastodon-post-activity.json") |> Jason.decode!()
       non_create_data = File.read!("test/fixtures/mastodon-announce.json") |> Jason.decode!()
 
+      object_id = data["object"]["id"]
+
+      # An unsigned Create is a fetch hint, not evidence that the object exists.
+      # Supply its authoritative response explicitly instead of relying on an
+      # unmapped fixture URL being acknowledged despite a failed fetch.
+      Tesla.Mock.mock(fn
+        %{method: :get, url: ^object_id} ->
+          %Tesla.Env{
+            status: 200,
+            body: Jason.encode!(data["object"]),
+            headers: HttpRequestMock.activitypub_object_headers()
+          }
+
+        env ->
+          HttpRequestMock.request(env)
+      end)
+
       conn = put_req_header(conn, "content-type", "application/activity+json")
 
       clear_config([:instance, :federating], false)
@@ -959,10 +1247,32 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
 
       ret_conn = post(conn, "/inbox", data)
       assert "ok" == json_response(ret_conn, 200)
+      assert %Object{} = Object.get_by_ap_id(object_id)
 
       conn
       |> post("/inbox", non_create_data)
       |> json_response(400)
+    end
+
+    test "does not acknowledge an unsigned Create when the origin fetch fails", %{conn: conn} do
+      data = File.read!("test/fixtures/mastodon-post-activity.json") |> Jason.decode!()
+      object_id = data["object"]["id"]
+
+      Tesla.Mock.mock(fn
+        %{method: :get, url: ^object_id} ->
+          %Tesla.Env{status: 503, body: "temporarily unavailable"}
+
+        env ->
+          HttpRequestMock.request(env)
+      end)
+
+      conn
+      |> put_req_header("content-type", "application/activity+json")
+      |> post("/inbox", data)
+      |> assert_problem_details(503)
+
+      assert Object.get_by_ap_id(object_id) == nil
+      refute_enqueued(worker: ReceiverWorker)
     end
 
     test "rejects malformed unsigned relayed Create objects without raising", %{conn: conn} do
@@ -1171,7 +1481,9 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
 
       data =
         data
+        |> Map.put("bto", ["https://hidden.example/users/quiet"])
         |> Map.put("bcc", [user.ap_id])
+        |> Kernel.put_in(["object", "bto"], ["https://hidden.example/users/quiet"])
         |> Kernel.put_in(["object", "bcc"], [user.ap_id])
 
       conn =
@@ -1183,6 +1495,20 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
       assert "ok" == json_response(conn, 200)
       ObanHelpers.perform(all_enqueued(worker: ReceiverWorker))
       assert Activity.get_by_ap_id(data["id"])
+
+      page =
+        build_conn()
+        |> assign(:user, user)
+        |> put_req_header("accept", "application/activity+json")
+        |> get("/users/#{user.nickname}/inbox?page=true")
+        |> json_response(200)
+
+      assert %{"orderedItems" => items} = page
+      assert Enum.any?(items, &(&1["id"] == data["id"]))
+
+      encoded_items = Jason.encode!(items)
+      refute encoded_items =~ ~s("bto")
+      refute encoded_items =~ ~s("bcc")
     end
 
     test "it accepts incoming activities whose actor is embedded as an object", %{
@@ -1381,7 +1707,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
       data: data
     } do
       recipient = insert(:user)
-      actor = insert(:user, %{ap_id: "http://mastodon.example.org/users/actor"})
+      actor = insert(:user, local: false, ap_id: "http://mastodon.example.org/users/actor")
 
       {:ok, recipient, actor} = User.follow(recipient, actor)
 
@@ -1477,8 +1803,10 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
       data =
         data
         |> Map.put("actor", actor.ap_id)
+        |> Map.put("id", actor.ap_id <> "/statuses/99512778738411822/activity")
         |> Map.put("bcc", [user.ap_id])
         |> Kernel.put_in(["object", "attributedTo"], actor.ap_id)
+        |> Kernel.put_in(["object", "id"], actor.ap_id <> "/statuses/99512778738411822")
         |> Kernel.put_in(["object", "bcc"], [user.ap_id])
 
       conn =
@@ -1518,6 +1846,18 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
       assert response(conn, 200) =~ note_object.data["content"]
     end
 
+    test "it ignores unknown inbox pagination parameters", %{conn: conn} do
+      user = insert(:user)
+
+      conn =
+        conn
+        |> assign(:user, user)
+        |> put_req_header("accept", "application/activity+json")
+        |> get("/users/#{user.nickname}/inbox?page=true&unrecognized_inbox_parameter=1")
+
+      assert %{"type" => "OrderedCollectionPage"} = json_response(conn, 200)
+    end
+
     test "it clears `unreachable` federation status of the sender", %{conn: conn, data: data} do
       user = insert(:user)
       data = Map.put(data, "bcc", [user.ap_id])
@@ -1538,7 +1878,8 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
 
     @tag capture_log: true
     test "it removes all follower collections but actor's", %{conn: conn} do
-      [actor, recipient] = insert_pair(:user)
+      actor = insert(:user, local: false)
+      recipient = insert(:user)
 
       to = [
         recipient.ap_id,
@@ -1551,7 +1892,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
       data = %{
         "@context" => ["https://www.w3.org/ns/activitystreams"],
         "type" => "Create",
-        "id" => Utils.generate_activity_id(),
+        "id" => actor.ap_id <> "/activities/1",
         "to" => to,
         "cc" => cc,
         "actor" => actor.ap_id,
@@ -1561,7 +1902,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
           "cc" => cc,
           "content" => "It's a note",
           "attributedTo" => actor.ap_id,
-          "id" => Utils.generate_object_id()
+          "id" => actor.ap_id <> "/statuses/1"
         }
       }
 
@@ -1622,7 +1963,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
         ],
         "content" => "test",
         "context" => "context",
-        "id" => "http://#{remote_domain}/activities/02be56cf-35e3-46b4-b2c6-47ae08dfee9e",
+        "id" => "https://#{remote_domain}/activities/02be56cf-35e3-46b4-b2c6-47ae08dfee9e",
         "nickname" => reported_user.nickname,
         "object" => [
           reported_user.ap_id,
@@ -1736,12 +2077,38 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
   end
 
   describe "GET /users/:nickname/outbox" do
+    test "rejects invalid cursor text before querying the outbox", %{conn: conn} do
+      user = insert(:user)
+      outbox = user.ap_id <> "/outbox"
+      malformed = "nostr_" <> String.duplicate("a", 24)
+
+      for cursor <- [
+            {"max_id", malformed},
+            {"min_id", "short"},
+            {"since_id", String.duplicate("z", 22)},
+            {"max_id[]", "123"}
+          ] do
+        result =
+          conn
+          |> put_req_header("accept", "application/activity+json")
+          |> get(outbox <> "?" <> URI.encode_query([{"page", "true"}, cursor]))
+          |> json_response(400)
+
+        assert result["detail"] == "Invalid outbox pagination cursor"
+      end
+
+      conn
+      |> put_req_header("accept", "application/activity+json")
+      |> get(outbox <> "?page=true&since_id=1")
+      |> json_response(200)
+    end
+
     test "it paginates correctly", %{conn: conn} do
       user = insert(:user)
       conn = assign(conn, :user, user)
       outbox_endpoint = user.ap_id <> "/outbox"
 
-      _posts =
+      posts =
         for i <- 0..25 do
           {:ok, activity} = CommonAPI.post(user, %{status: "post #{i}"})
           activity
@@ -1750,14 +2117,19 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
       result =
         conn
         |> put_req_header("accept", "application/activity+json")
-        |> get(outbox_endpoint <> "?page=true")
+        |> get(outbox_endpoint <> "?page=true&unrelated=should-not-propagate")
         |> json_response(200)
 
       result_ids = Enum.map(result["orderedItems"], fn x -> x["id"] end)
       assert length(result["orderedItems"]) == 20
       assert length(result_ids) == 20
       assert result["next"]
+      assert URI.decode_query(URI.parse(result["next"]).query)["max_id"] == Enum.at(posts, 6).id
       assert String.starts_with?(result["next"], outbox_endpoint)
+
+      refute Enum.any?(~w[id next prev], fn key ->
+               String.contains?(result[key], "unrelated")
+             end)
 
       result_next =
         conn
@@ -2301,6 +2673,47 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
 
       assert %{"status" => 400, "type" => "about:blank"} = result
     end
+
+    test "it is rate limited", %{conn: conn, activity: activity} do
+      clear_config([:rate_limit, :statuses_actions], {60_000, 2})
+      user = insert(:user)
+      conn = put_req_header(conn, "content-type", "application/activity+json")
+
+      for _ <- 1..2 do
+        conn
+        |> assign(:user, user)
+        |> post("/users/#{user.nickname}/outbox", activity)
+        |> json_response(201)
+      end
+
+      result =
+        conn
+        |> assign(:user, user)
+        |> post("/users/#{user.nickname}/outbox", activity)
+        |> json_response(429)
+
+      assert %{"status" => 429, "detail" => "Throttled"} = result
+    end
+
+    test "it shares the rate limit with the Mastodon API", %{activity: activity} do
+      clear_config([:rate_limit, :statuses_actions], {60_000, 2})
+      %{user: user, conn: conn} = oauth_access(["write"])
+
+      for _ <- 1..2 do
+        conn
+        |> put_req_header("content-type", "application/json")
+        |> post("/api/v1/statuses", %{status: "cofe"})
+        |> json_response(200)
+      end
+
+      result =
+        conn
+        |> put_req_header("content-type", "application/activity+json")
+        |> post("/users/#{user.nickname}/outbox", activity)
+        |> json_response(429)
+
+      assert %{"status" => 429, "detail" => "Throttled"} = result
+    end
   end
 
   describe "/relay/followers" do
@@ -2378,18 +2791,23 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
       assert is_binary(result["first"])
     end
 
-    test "it returns a 403 error on pages, if the user has 'hide_followers' set and the request is from another user",
+    test "it returns a count-only page when followers are hidden from another user",
          %{conn: conn} do
       user = insert(:user)
       other_user = insert(:user, hide_followers: true)
+      User.follow(user, other_user)
 
       result =
         conn
         |> assign(:user, user)
         |> get("/users/#{other_user.nickname}/followers?page=1")
+        |> json_response(200)
 
-      assert result.status == 403
-      assert_problem_details(result, 403)
+      assert result["totalItems"] == 1
+      assert result["orderedItems"] == []
+      assert result["results"] == []
+      refute Map.has_key?(result, "prev")
+      refute Map.has_key?(result, "next")
     end
 
     test "it renders the page, if the user has 'hide_followers' set and the request is authenticated with the same user",
@@ -2800,3 +3218,5 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubControllerTest do
     assert moderator.ap_id in items
   end
 end
+
+# end of activity_pub_controller_test.exs

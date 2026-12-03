@@ -2,6 +2,9 @@
 # Copyright (c) 2017-2021 Pleroma Authors <https://pleroma.social/>
 # Copyright (c) 2025 Akkoma Authors <https://akkoma.dev/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: collection_view_helper.ex
+# Purpose: Render collection pages without confusing page length and known totals.
+# Does not authorize collection access, resolve identities or fetch members.
 
 defmodule Pleroma.Web.ActivityPub.CollectionViewHelper do
   alias Pleroma.Web.ActivityPub.Utils
@@ -10,7 +13,9 @@ defmodule Pleroma.Web.ActivityPub.CollectionViewHelper do
     offset = (page - 1) * 10
     items = Enum.slice(collection, offset, 10)
     items = Enum.map(items, fn user -> user.ap_id end)
-    total = total || length(collection)
+    # This legacy offset helper receives the complete collection. If no valid
+    # override is available, its full length is known, unlike the page length.
+    total = if is_integer(total) and total >= 0, do: total, else: length(collection)
 
     map = %{
       "id" => "#{iri}?page=#{page}",
@@ -62,3 +67,5 @@ defmodule Pleroma.Web.ActivityPub.CollectionViewHelper do
   defp maybe_add_activitypub_context(map, true), do: map
   defp maybe_add_activitypub_context(map, false), do: Map.merge(map, Utils.make_json_ld_header())
 end
+
+# end of collection_view_helper.ex

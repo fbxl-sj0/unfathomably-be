@@ -22,17 +22,23 @@ defmodule Pleroma.Nostr.RelaySocket do
   alias Pleroma.Nostr
   alias Pleroma.Nostr.Bridge
   alias Pleroma.Nostr.Protocol
+  alias Pleroma.Nostr.RelayAuth
   alias Pleroma.Nostr.RelayHub
   alias Pleroma.Nostr.RelayPublisher
+  alias Pleroma.Nostr.RelayVisibility
   alias Pleroma.Nostr.Store
 
   @impl true
   def init(_state) do
     RelayHub.register_socket()
+    challenge = RelayAuth.challenge()
+    send(self(), {:nostr_auth_challenge, challenge})
 
     {:ok,
      %{
        subscriptions: %{},
+       auth_challenge: challenge,
+       authenticated_pubkeys: MapSet.new(),
        event_count: 0,
        event_window_started_at: System.monotonic_time(:millisecond)
      }}
@@ -51,19 +57,51 @@ defmodule Pleroma.Nostr.RelaySocket do
     do: push_notice("error: binary frames are not supported", state)
 
   @impl true
-  def handle_info({:nostr_event, event}, state) do
-    messages =
-      state.subscriptions
-      |> Enum.filter(fn {_id, filters} -> Enum.any?(filters, &Protocol.matches?(event, &1)) end)
-      |> Enum.map(fn {id, _filters} -> {:text, Jason.encode!(["EVENT", id, event])} end)
+  def handle_info({:nostr_auth_challenge, challenge}, %{auth_challenge: challenge} = state),
+    do: push(["AUTH", challenge], state)
 
-    if messages == [], do: {:ok, state}, else: {:push, messages, state}
+  def handle_info({:nostr_event, event}, state) do
+    relay_url =
+      if RelayVisibility.group_event?(event) do
+        case Store.get(event["id"]) do
+          %{relay_url: relay_url} -> relay_url
+          _ -> nil
+        end
+      end
+
+    deliver_event(event, relay_url, state)
   end
+
+  def handle_info({:nostr_event, event, relay_url}, state),
+    do: deliver_event(event, relay_url, state)
 
   def handle_info(_message, state), do: {:ok, state}
 
+  defp deliver_event(event, relay_url, state) do
+    if RelayVisibility.allowed?(event, readers(state), relay_url) do
+      messages =
+        state.subscriptions
+        |> Enum.filter(fn {_id, filters} -> Enum.any?(filters, &Protocol.matches?(event, &1)) end)
+        |> Enum.map(fn {id, _filters} -> {:text, Jason.encode!(["EVENT", id, event])} end)
+
+      if messages == [], do: {:ok, state}, else: {:push, messages, state}
+    else
+      {:ok, state}
+    end
+  end
+
   @impl true
   def terminate(_reason, _state), do: :ok
+
+  defp handle_message({:ok, ["AUTH", event]}, state) when is_map(event) do
+    case take_event_slot(state) do
+      {:ok, state} ->
+        authenticate(event, state)
+
+      {:error, state} ->
+        push(["OK", event["id"] || "", false, "rate-limited: too many events"], state)
+    end
+  end
 
   defp handle_message({:ok, ["EVENT", event]}, state) when is_map(event) do
     event_id = event["id"] || ""
@@ -92,32 +130,18 @@ defmodule Pleroma.Nostr.RelaySocket do
         push(["CLOSED", subscription_id, "restricted: too many subscriptions"], state)
 
       true ->
-        case Protocol.validate_filters(filters) do
-          {:ok, filters} ->
-            events = Store.query(filters)
-
-            messages =
-              Enum.map(events, fn event ->
-                {:text, Jason.encode!(["EVENT", subscription_id, event.data])}
-              end) ++ [{:text, Jason.encode!(["EOSE", subscription_id])}]
-
-            {:push, messages,
-             %{state | subscriptions: Map.put(state.subscriptions, subscription_id, filters)}}
-
-          _ ->
-            push(["CLOSED", subscription_id, "error: invalid filter"], state)
-        end
+        request_history(subscription_id, filters, state)
     end
   end
 
   defp handle_message({:ok, ["COUNT", subscription_id | filters]}, state)
-       when is_binary(subscription_id) do
-    case Protocol.validate_filters(filters) do
-      {:ok, filters} ->
-        push(["COUNT", subscription_id, %{"count" => length(Store.query(filters))}], state)
+       when is_binary(subscription_id) and byte_size(subscription_id) in 1..64 do
+    case take_event_slot(state) do
+      {:ok, state} ->
+        count_history(subscription_id, filters, state)
 
-      _ ->
-        push(["CLOSED", subscription_id, "error: invalid filter"], state)
+      {:error, state} ->
+        push(["CLOSED", subscription_id, "rate-limited: too many requests"], state)
     end
   end
 
@@ -127,6 +151,93 @@ defmodule Pleroma.Nostr.RelaySocket do
   end
 
   defp handle_message(_message, state), do: push_notice("error: invalid message", state)
+
+  defp request_history(subscription_id, filters, state) do
+    case take_event_slot(state) do
+      {:ok, state} ->
+        case Protocol.validate_filters(filters) do
+          {:ok, filters} ->
+            request_authorized_history(subscription_id, filters, state)
+
+          _ ->
+            close_subscription(subscription_id, "error: invalid filter", state)
+        end
+
+      {:error, state} ->
+        close_subscription(subscription_id, "rate-limited: too many requests", state)
+    end
+  end
+
+  defp request_authorized_history(subscription_id, filters, state) do
+    if authentication_required?(filters, state) do
+      close_subscription(
+        subscription_id,
+        "auth-required: authenticate to read private events",
+        state
+      )
+    else
+      events = Store.query(filters, readers(state))
+
+      messages =
+        Enum.map(events, fn event ->
+          {:text, Jason.encode!(["EVENT", subscription_id, event.data])}
+        end) ++ [{:text, Jason.encode!(["EOSE", subscription_id])}]
+
+      {:push, messages,
+       %{state | subscriptions: Map.put(state.subscriptions, subscription_id, filters)}}
+    end
+  end
+
+  defp count_history(subscription_id, filters, state) do
+    case Protocol.validate_filters(filters) do
+      {:ok, filters} ->
+        if authentication_required?(filters, state) do
+          push(
+            ["CLOSED", subscription_id, "auth-required: authenticate to read private events"],
+            state
+          )
+        else
+          events = Store.query(filters, readers(state))
+          push(["COUNT", subscription_id, %{"count" => length(events)}], state)
+        end
+
+      _invalid ->
+        push(["CLOSED", subscription_id, "error: invalid filter"], state)
+    end
+  end
+
+  defp authenticate(event, state) do
+    case RelayAuth.authenticate(event, state.auth_challenge, Nostr.relay_url()) do
+      {:ok, pubkey} ->
+        keys = readers(state)
+
+        # Retain every accepted NIP-42 key. Reject excess keys instead of
+        # silently replacing an identity that already owns subscriptions.
+        if MapSet.size(keys) < 16 or MapSet.member?(keys, pubkey) do
+          state = %{state | authenticated_pubkeys: MapSet.put(keys, pubkey)}
+          push(["OK", event["id"], true, ""], state)
+        else
+          push(["OK", event["id"], false, "restricted: too many authenticated keys"], state)
+        end
+
+      _invalid ->
+        push(
+          ["OK", event["id"] || "", false, "invalid: connection-bound authentication failed"],
+          state
+        )
+    end
+  end
+
+  defp readers(state), do: Map.get(state, :authenticated_pubkeys, MapSet.new())
+
+  defp authentication_required?(filters, state) do
+    MapSet.size(readers(state)) == 0 and RelayVisibility.private_only?(filters)
+  end
+
+  defp close_subscription(id, reason, state) do
+    state = %{state | subscriptions: Map.delete(state.subscriptions, id)}
+    push(["CLOSED", id, reason], state)
+  end
 
   defp push_notice(message, state), do: push(["NOTICE", message], state)
   defp push(message, state), do: {:push, {:text, Jason.encode!(message)}, state}

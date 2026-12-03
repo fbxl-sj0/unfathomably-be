@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+#
+# File: activity_pub_test.exs
+# Purpose: Exercise ActivityPub persistence, queries and remote actor handling.
+# Uses local records and controlled fixtures for network responses.
 
 defmodule Pleroma.Web.ActivityPub.ActivityPubTest do
   use Pleroma.DataCase
@@ -72,6 +76,21 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubTest do
 
         assert called(Pleroma.Web.Streamer.stream("participation", conversation.participations))
       end
+    end
+
+    test "deletes a reply whose stored context is null" do
+      user = insert(:user)
+      {:ok, parent} = CommonAPI.post(user, %{status: "Parent"})
+      {:ok, reply} = CommonAPI.post(user, %{status: "Reply", in_reply_to_status_id: parent.id})
+      object = Object.normalize(reply, fetch: false)
+
+      # A remote parent can leave its local reply without a conversation URI.
+      assert {:ok, _object} = Object.update_data(object, %{"context" => nil})
+
+      assert {:ok, delete} = CommonAPI.delete(reply.id, user)
+      assert delete.data["type"] == "Delete"
+      refute Activity.get_by_id(reply.id)
+      assert Activity.get_by_id(parent.id)
     end
 
     test "streams a created activity only after its transaction commits" do
@@ -196,12 +215,74 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubTest do
   end
 
   describe "building a user from his ap id" do
+    test "a repeated actor DNS failure uses the cooldown and can recover" do
+      actor_id = "http://mastodon.example.org/users/admin"
+      cache = :actor_dns_failure_cache
+      Cachex.del(cache, actor_id)
+      on_exit(fn -> Cachex.del(cache, actor_id) end)
+
+      with_mock Pleroma.Object.Fetcher, [:passthrough],
+        fetch_remote_actor_document: fn ^actor_id ->
+          {:error, :unresolvable_address}
+        end do
+        assert capture_log([level: :warning], fn ->
+                 assert {:error, :unresolvable_address} =
+                          ActivityPub.make_user_from_ap_id(actor_id)
+               end) =~ "Could not read user"
+
+        assert capture_log([level: :warning], fn ->
+                 assert {:error, :unresolvable_address} =
+                          ActivityPub.make_user_from_ap_id(actor_id)
+               end) == ""
+
+        assert :meck.num_calls(Pleroma.Object.Fetcher, :fetch_remote_actor_document, [
+                 actor_id
+               ]) == 1
+
+        assert {:ok, remaining} = Cachex.ttl(cache, actor_id)
+        assert remaining in 1..60_000
+      end
+
+      assert {:ok, true} = Cachex.expire(cache, actor_id, 0)
+      assert {:ok, %User{ap_id: ^actor_id}} = ActivityPub.make_user_from_ap_id(actor_id)
+    end
+
     test "it returns a user" do
       user_id = "http://mastodon.example.org/users/admin"
       {:ok, user} = ActivityPub.make_user_from_ap_id(user_id)
       assert user.ap_id == user_id
       assert user.nickname == "admin@mastodon.example.org"
       assert user.follower_address == "http://mastodon.example.org/users/admin/followers"
+    end
+
+    test "imports an actor with absent profile images without fetching media" do
+      actor_id = "https://mobilizon.example/actors/organizer"
+
+      actor = %{
+        "@context" => "https://www.w3.org/ns/activitystreams",
+        "id" => actor_id,
+        "type" => "Person",
+        "preferredUsername" => "organizer",
+        "name" => "Event organizer",
+        "inbox" => "https://mobilizon.example/actors/organizer/inbox",
+        "outbox" => "https://mobilizon.example/actors/organizer/outbox",
+        "followers" => "https://mobilizon.example/actors/organizer/followers",
+        "icon" => nil,
+        "image" => nil
+      }
+
+      Tesla.Mock.mock(fn
+        %{method: :get, url: ^actor_id} ->
+          %Tesla.Env{
+            status: 200,
+            body: Jason.encode!(actor),
+            headers: [{"content-type", "application/activity+json"}]
+          }
+      end)
+
+      assert {:ok, user} = ActivityPub.make_user_from_ap_id(actor_id)
+      assert is_nil(user.avatar)
+      assert is_nil(user.banner)
     end
 
     test "it returns a user that is invisible" do
@@ -389,7 +470,8 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubTest do
       assert user.actor_types == ["Service"]
       assert user.actor_extensions["f3di:concreteType"] == "3DModel"
       assert user.actor_extensions["spdx:license"]["spdx:licenseId"] == "MIT"
-      refute Map.has_key?(user.actor_extensions, "publicKey")
+      original = "test/fixtures/manyfold-model-actor.json" |> File.read!() |> Jason.decode!()
+      assert user.actor_extensions["publicKey"] == original["publicKey"]
     end
 
     test "imports NodeBB-style actor custom fields" do
@@ -611,7 +693,10 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubTest do
         |> String.replace("{{nickname}}", "image-array")
         |> Jason.decode!()
         |> Map.delete("featured")
-        |> Map.put("icon", %{"type" => "Image", "url" => ["https://example.com/avatar.webp"]})
+        |> Map.put("icon", [
+          %{"type" => "Image"},
+          %{"type" => "Link", "href" => "https://example.com/avatar.webp"}
+        ])
         |> Map.put("image", %{"type" => "Image", "url" => ["https://example.com/banner.gif"]})
         |> Jason.encode!()
 
@@ -743,7 +828,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubTest do
     test "stores Misskey source profile text separately from the HTML summary" do
       user_id = "https://example.com/users/misskey-source"
       raw_summary = "I write MFM here :blobcat:"
-      html_summary = "<p>I write MFM here <img alt=\":blobcat:\"></p>"
+      html_summary = "<p>I write MFM here <img alt=\":blobcat:\"/></p>"
 
       user_data =
         "test/fixtures/users_mock/user.json"
@@ -1649,8 +1734,18 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubTest do
     assert Enum.member?(activities, activity_one)
 
     {:ok, _user_relationship} = User.block(user, %{ap_id: activity_three.data["actor"]})
-    {:ok, %{data: %{"object" => id}}} = CommonAPI.repeat(activity_three.id, booster)
-    %Activity{} = boost_activity = Activity.get_create_by_object_ap_id(id)
+    {:ok, boost_activity} = CommonAPI.repeat(activity_three.id, booster)
+
+    # Remote boosters often address Public rather than the original author.
+    # Blocking that author must still hide the Announce itself.
+    boost_activity =
+      boost_activity
+      |> Ecto.Changeset.change(
+        data: Map.put(boost_activity.data, "to", [Pleroma.Constants.as_public()]),
+        recipients: [Pleroma.Constants.as_public()]
+      )
+      |> Pleroma.Repo.update!()
+
     activity_three = Activity.get_by_id(activity_three.id)
 
     activities = ActivityPub.fetch_activities([], %{blocking_user: user, skip_preload: true})
@@ -2765,6 +2860,14 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubTest do
                ActivityPub.move(old_user, new_user)
     end
 
+    test "does not move an account to itself even if it lists itself as an alias" do
+      user = insert(:user)
+      target = %{user | also_known_as: [user.ap_id]}
+
+      assert {:error, :invalid_move_target} = ActivityPub.move(user, target)
+      refute_enqueued(worker: Pleroma.Workers.BackgroundWorker, args: %{"op" => "move_following"})
+    end
+
     test "do not move remote user following relationships" do
       %{ap_id: old_ap_id} = old_user = insert(:user)
       %{ap_id: new_ap_id} = new_user = insert(:user, also_known_as: [old_ap_id])
@@ -3351,10 +3454,18 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubTest do
       %{user: user}
     end
 
-    test "logs an error when it can't fetch the info", %{user: user} do
-      assert capture_log(fn ->
-               ActivityPub.maybe_update_follow_information(user)
-             end) =~ "Follower/Following counter update for #{user.ap_id} failed"
+    test "queues a delayed refresh without fetching collections inline", %{user: user} do
+      with_mock Pleroma.Object.Fetcher,
+        fetch_and_contain_remote_collection_from_id: fn _address ->
+          raise "follow collections must be refreshed by the background worker"
+        end do
+        assert ^user = ActivityPub.maybe_update_follow_information(user)
+      end
+
+      assert_enqueued(
+        worker: Pleroma.Workers.RemoteFollowInformationWorker,
+        args: %{"op" => "refresh", "ap_id" => user.ap_id}
+      )
     end
 
     test "does not warn when remote follow collections are unavailable", %{user: user} do
@@ -3363,7 +3474,10 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubTest do
           {:error, "Object has been deleted"}
         end do
         refute capture_log([level: :warning], fn ->
-                 ActivityPub.maybe_update_follow_information(user)
+                 ActivityPub.log_follow_information_refresh_error(
+                   user.ap_id,
+                   {:error, "Object has been deleted"}
+                 )
                end) =~ "Follower/Following counter update for #{user.ap_id} failed"
       end
     end
@@ -3374,7 +3488,10 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubTest do
           {:error, :recv_response_timeout}
         end do
         refute capture_log([level: :warning], fn ->
-                 ActivityPub.maybe_update_follow_information(user)
+                 ActivityPub.log_follow_information_refresh_error(
+                   user.ap_id,
+                   {:error, :recv_response_timeout}
+                 )
                end) =~ "Follower/Following counter update for #{user.ap_id} failed"
       end
     end
@@ -3524,11 +3641,6 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubTest do
       assert length(activities) == 2
     end
 
-    # This test is skipped because, while this is the desired behavior,
-    # there seems to be no good way to achieve it with the method that
-    # we currently use for detecting to who a reply is directed. Keep it
-    # as skipped coverage for the next reply visibility rewrite.
-    @tag skip: true
     test "`following` still contains self-replies by friends" do
       user = insert(:user)
       followed = insert(:user)
@@ -3542,7 +3654,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubTest do
       {:ok, _followed_to_not_followed} =
         CommonAPI.post(followed, %{status: "sup", in_reply_to_status_id: not_followed_post.id})
 
-      {:ok, _followed_self_reply} =
+      {:ok, followed_self_reply} =
         CommonAPI.post(followed, %{status: "Also cofe", in_reply_to_status_id: followed_post.id})
 
       params =
@@ -3559,7 +3671,8 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubTest do
         [user.ap_id | User.following(user)]
         |> ActivityPub.fetch_activities(params)
 
-      assert length(activities) == 2
+      assert MapSet.new(collect_ids(activities)) ==
+               MapSet.new([followed_post.id, followed_self_reply.id])
     end
   end
 
@@ -3662,3 +3775,5 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubTest do
            end) =~ "Could not parse featured collection"
   end
 end
+
+# end of activity_pub_test.exs

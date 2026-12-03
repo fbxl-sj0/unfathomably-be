@@ -22,6 +22,8 @@ defmodule Pleroma.ATProto.Client do
   alias Pleroma.HTTP
 
   @json_headers [{"accept", "application/json"}]
+  @default_backlink_index_url "https://constellation.microcosm.blue"
+  @backlink_user_agent "Unfathomably-BE (ATProto reply discovery)"
   @max_response_bytes 4_194_304
   @max_password_bytes 1_024
   @max_admin_password_bytes 4_096
@@ -39,6 +41,14 @@ defmodule Pleroma.ATProto.Client do
 
   def get_profile(actor),
     do: public_get("app.bsky.actor.getProfile", %{"actor" => actor})
+
+  def get_followers(actor, cursor \\ nil, limit \\ 100) do
+    params =
+      %{"actor" => actor, "limit" => clamp(limit, 1, 100)}
+      |> maybe_put("cursor", cursor)
+
+    public_get("app.bsky.graph.getFollowers", params)
+  end
 
   def get_author_feed(actor, cursor \\ nil, limit \\ 50) do
     params =
@@ -67,6 +77,48 @@ defmodule Pleroma.ATProto.Client do
     |> maybe_put("cursor", cursor)
     |> then(&public_get("app.bsky.feed.getLikes", &1))
   end
+
+  def get_backlinks(subject, source, cursor \\ nil, limit \\ 100, reverse \\ true)
+
+  def get_backlinks(subject, source, cursor, limit, reverse)
+      when is_binary(subject) and byte_size(subject) in 1..2_048 and is_binary(source) and
+             byte_size(source) in 1..256 and
+             (is_nil(cursor) or (is_binary(cursor) and byte_size(cursor) <= 4_096)) and
+             is_boolean(reverse) do
+    params =
+      %{
+        "subject" => subject,
+        "source" => source,
+        "limit" => clamp(limit, 1, 100),
+        "reverse" => reverse
+      }
+      |> maybe_put("cursor", cursor)
+
+    case Config.get([Pleroma.ATProto, :backlink_index_url], @default_backlink_index_url) do
+      url when is_binary(url) ->
+        with true <- URL.public_https_url?(url),
+             {:ok, origin} <- URL.normalize_origin(url) do
+          request_json(
+            :get,
+            origin,
+            "blue.microcosm.links.getBacklinks",
+            params,
+            nil,
+            nil,
+            [{"user-agent", @backlink_user_agent}]
+          )
+        else
+          false -> {:error, :unsafe_service_url}
+          error -> error
+        end
+
+      _disabled ->
+        {:error, :backlink_service_disabled}
+    end
+  end
+
+  def get_backlinks(_subject, _source, _cursor, _limit, _reverse),
+    do: {:error, :invalid_backlink_request}
 
   def get_reposted_by(uri, cursor \\ nil, limit \\ 50) do
     %{"uri" => uri, "limit" => clamp(limit, 1, 100)}
@@ -154,15 +206,39 @@ defmodule Pleroma.ATProto.Client do
 
   def create_invite_code(_pds_url, _admin_password), do: {:error, :invalid_admin_credentials}
 
+  def update_account_password(pds_url, admin_password, did, password)
+      when is_binary(admin_password) and is_binary(did) and is_binary(password) and
+             byte_size(admin_password) in 1..@max_admin_password_bytes and
+             byte_size(did) in 1..2_048 and byte_size(password) in 1..@max_password_bytes do
+    case pds_post(
+           pds_url,
+           "com.atproto.admin.updateAccountPassword",
+           %{"did" => did, "password" => password},
+           {:basic, "admin", admin_password}
+         ) do
+      # This administrative procedure returns HTTP 200 without a response body.
+      # Keep the shared JSON response checks strict and normalize the endpoint's
+      # empty success response only at this boundary.
+      {:error, :invalid_response} -> {:ok, %{}}
+      result -> result
+    end
+  end
+
+  def update_account_password(_pds_url, _admin_password, _did, _password),
+    do: {:error, :invalid_admin_credentials}
+
   def create_account(pds_url, handle, email, password, invite_code)
-      when is_binary(handle) and is_binary(email) and is_binary(password) and
+      when is_binary(handle) and (is_binary(email) or is_nil(email)) and is_binary(password) and
              is_binary(invite_code) and byte_size(password) in 1..@max_password_bytes do
-    pds_post(pds_url, "com.atproto.server.createAccount", %{
-      "email" => email,
-      "handle" => handle,
-      "password" => password,
-      "inviteCode" => invite_code
-    })
+    body =
+      %{
+        "handle" => handle,
+        "password" => password,
+        "inviteCode" => invite_code
+      }
+      |> maybe_put("email", email)
+
+    pds_post(pds_url, "com.atproto.server.createAccount", body)
   end
 
   def create_account(_pds_url, _handle, _email, _password, _invite_code),
@@ -217,7 +293,7 @@ defmodule Pleroma.ATProto.Client do
              url,
              body,
              headers,
-             authorization,
+             normalize_authorization(authorization),
              Keyword.put(request_options(), :pool, :upload)
            ),
          {:ok, data} <- decode_body(response_body) do
@@ -263,9 +339,9 @@ defmodule Pleroma.ATProto.Client do
     end
   end
 
-  defp request_json(method, origin, nsid, params, body, authorization) do
+  defp request_json(method, origin, nsid, params, body, authorization, extra_headers \\ []) do
     url = origin <> "/xrpc/" <> nsid
-    headers = [{"content-type", "application/json"} | @json_headers]
+    headers = [{"content-type", "application/json"} | @json_headers] ++ extra_headers
     encoded_body = if is_map(body), do: Jason.encode!(body), else: ""
     options = Keyword.put(request_options(), :params, Map.to_list(params))
 

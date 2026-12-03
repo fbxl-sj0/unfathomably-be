@@ -6,51 +6,48 @@ defmodule Pleroma.Web.ActivityPub.MRF.MediaProxyWarmingPolicy do
   @moduledoc "Preloads any attachments in the MediaProxy cache by prefetching them"
   @behaviour Pleroma.Web.ActivityPub.MRF.Policy
 
-  alias Pleroma.HTTP
   alias Pleroma.Web.MediaProxy
+  alias Pleroma.Workers.MediaProxyWarmingWorker
 
   require Logger
-
-  @adapter_options [
-    pool: :media,
-    recv_timeout: 10_000
-  ]
 
   @impl true
   def history_awareness, do: :auto
 
-  defp prefetch(url) do
+  defp prefetch(url) when is_binary(url) do
     # Fetching only proxiable resources
     if MediaProxy.enabled?() and MediaProxy.url_proxiable?(url) do
-      # If preview proxy is enabled, it'll also hit media proxy (so we're caching both requests)
-      prefetch_url = MediaProxy.preview_url(url)
-
-      Logger.debug(
-        "Prefetching #{Pleroma.Helpers.UriHelper.log_safe_url(url)} as #{Pleroma.Helpers.UriHelper.log_safe_url(prefetch_url)}"
-      )
-
-      fetch(prefetch_url)
+      # MRF runs inside the activity transaction. Queue optional warming in
+      # that transaction so a rejected activity rolls it back, and never hold
+      # a database connection while waiting for a remote attachment body.
+      case MediaProxyWarmingWorker.enqueue(url) do
+        {:ok, _job} -> :ok
+        {:error, _reason} -> Logger.warning("Could not queue media proxy warming")
+      end
     end
   end
 
-  defp fetch(url) do
-    # Redirect following is handled by the HTTP middleware layer.
-    # Do not enable adapter-level redirects here: Hackney has known edge
-    # cases around relative redirects and CONNECT proxies.
-    http_client_opts =
-      Pleroma.Config.get([:media_proxy, :proxy_opts, :http], @adapter_options)
-      |> Keyword.drop([:follow_redirect, :force_redirect])
+  defp prefetch(_url), do: :ok
 
-    HTTP.get(url, [], http_client_opts)
-  end
+  defp preload_object(%{"attachment" => attachments}) do
+    attachments
+    |> List.wrap()
+    |> Enum.each(fn
+      %{"type" => "Link"} ->
+        # A nested Link URL is a destination, not a media resource. Probing it
+        # as a thumbnail can send HEAD to an HTML page that does not support it.
+        :ok
 
-  defp preload_object(%{"attachment" => attachments}) when is_list(attachments) do
-    Enum.each(attachments, fn
-      %{"url" => url} when is_list(url) ->
+      %{"url" => url} = attachment when is_binary(url) ->
+        if warmable_media?(attachment), do: prefetch(url)
+
+      %{"url" => url} = attachment when is_list(url) ->
         url
         |> Enum.each(fn
-          %{"href" => href} ->
-            prefetch(href)
+          %{"href" => href} = resource ->
+            if warmable_media?(attachment) and warmable_media?(resource) do
+              prefetch(href)
+            end
 
           x ->
             Logger.debug("Unhandled attachment URL object #{inspect(x)}")
@@ -62,6 +59,14 @@ defmodule Pleroma.Web.ActivityPub.MRF.MediaProxyWarmingPolicy do
   end
 
   defp preload_object(_object), do: :ok
+
+  defp warmable_media?(%{"mediaType" => media_type}) when is_binary(media_type) do
+    String.starts_with?(String.downcase(media_type), ["image/", "audio/", "video/"])
+  end
+
+  # Some peers omit mediaType on genuine attachments. Preserve their existing
+  # warming behavior while excluding destinations with an explicit non-media type.
+  defp warmable_media?(_resource), do: true
 
   defp preload_history(%{"formerRepresentations" => %{"orderedItems" => items}})
        when is_list(items) do
@@ -89,3 +94,5 @@ defmodule Pleroma.Web.ActivityPub.MRF.MediaProxyWarmingPolicy do
   @impl true
   def describe, do: {:ok, %{}}
 end
+
+# end of media_proxy_warming_policy.ex

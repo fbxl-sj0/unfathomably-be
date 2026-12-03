@@ -1,3 +1,9 @@
+# Project: Unfathomably ActivityPub questions
+# File: question_validator.ex
+# Purpose: Cast and validate federated poll objects.
+# Responsibilities: Choice normalization, closure and actor containment.
+# This file does not accept votes or fetch poll results.
+#
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -54,9 +60,24 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.QuestionValidator do
 
   defp fix_closed(data) do
     cond do
-      is_binary(data["closed"]) -> data
-      is_binary(data["endTime"]) -> Map.put(data, "closed", data["endTime"])
-      true -> Map.drop(data, ["closed"])
+      # ActivityStreams permits boolean closure. Record the time we observed
+      # it so existing date-based renderers can represent an immediate close;
+      # a later scheduled endTime must not reopen an explicitly closed poll.
+      data["closed"] == true ->
+        Map.put(
+          data,
+          "closed",
+          DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+        )
+
+      is_binary(data["closed"]) ->
+        data
+
+      is_binary(data["endTime"]) ->
+        Map.put(data, "closed", data["endTime"])
+
+      true ->
+        Map.drop(data, ["closed"])
     end
   end
 
@@ -133,3 +154,5 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.QuestionValidator do
     end
   end
 end
+
+# end of question_validator.ex

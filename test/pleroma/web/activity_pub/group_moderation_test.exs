@@ -78,6 +78,7 @@ defmodule Pleroma.Web.ActivityPub.GroupModerationTest do
       assert activity.data["to"] == [Pleroma.Constants.as_public()]
       assert group.ap_id in activity.data["cc"]
       assert account.ap_id in activity.data["bcc"]
+      refute owner.follower_address in activity.recipients
 
       assert_group_update(group)
       assert_group_announce(group, activity)
@@ -99,6 +100,7 @@ defmodule Pleroma.Web.ActivityPub.GroupModerationTest do
       assert activity.data["to"] == [Pleroma.Constants.as_public()]
       assert group.ap_id in activity.data["cc"]
       assert account.ap_id in activity.data["bcc"]
+      refute owner.follower_address in activity.recipients
 
       assert activity.data["object"]["type"] == "Block"
       assert activity.data["object"]["actor"] == owner.ap_id

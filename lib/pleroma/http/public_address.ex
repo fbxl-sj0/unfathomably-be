@@ -20,15 +20,34 @@ defmodule Pleroma.HTTP.PublicAddress do
   import Bitwise
 
   alias Pleroma.Config
+  alias Pleroma.HTTP.DNSResolver
+
+  # DNS validation happens before the HTTP adapter starts its own timeout.
+  # Both address families must share one caller-wait budget, not two full
+  # resolver timeouts. Invalid configuration must never mean an infinite wait.
+  @default_dns_timeout 5_000
+  @maximum_dns_timeout 30_000
 
   @type address :: :inet.ip_address()
+
+  @doc "Checks an IP literal without DNS or operator hostname exceptions."
+  @spec public_ip_address?(term()) :: boolean()
+  def public_ip_address?(address), do: public_address?(address)
 
   @spec public_url?(String.t()) :: boolean()
   def public_url?(url), do: match?(:ok, check_public_url(url))
 
   @doc "Validates an outbound HTTP URL while preserving the rejection reason."
   @spec check_public_url(String.t()) :: :ok | {:error, atom()}
-  def check_public_url(url) when is_binary(url) do
+  def check_public_url(url) do
+    case check_public_url_with_cache_status(url) do
+      {:error, {:dns_absence, _host, _status}} -> {:error, :unresolvable_address}
+      result -> result
+    end
+  end
+
+  @doc false
+  def check_public_url_with_cache_status(url) when is_binary(url) do
     case URI.new(url) do
       {:ok, %URI{scheme: scheme, host: host, userinfo: nil}}
       when scheme in ["http", "https"] and is_binary(host) and host != "" ->
@@ -37,7 +56,7 @@ defmodule Pleroma.HTTP.PublicAddress do
             :ok
 
           true ->
-            case resolve_public_address(host) do
+            case resolve_address(host, :any) do
               {:ok, _address} -> :ok
               {:error, reason} -> {:error, reason}
             end
@@ -50,7 +69,7 @@ defmodule Pleroma.HTTP.PublicAddress do
     URI.Error -> {:error, :invalid_address}
   end
 
-  def check_public_url(_), do: {:error, :invalid_address}
+  def check_public_url_with_cache_status(_), do: {:error, :invalid_address}
 
   @doc """
   Reports whether a federation host is safe to contact.
@@ -76,41 +95,74 @@ defmodule Pleroma.HTTP.PublicAddress do
   def federation_host_allowed?(_), do: false
 
   @spec resolve_public_address(String.t()) :: {:ok, address()} | {:error, atom()}
-  def resolve_public_address(host) when is_binary(host) do
+  @spec resolve_public_address(String.t(), :any | :inet | :inet6) ::
+          {:ok, address()} | {:error, atom()}
+  def resolve_public_address(host, family \\ :any)
+
+  def resolve_public_address(host, family) do
+    case resolve_address(host, family) do
+      {:error, {:dns_absence, _host, _status}} -> {:error, :unresolvable_address}
+      result -> result
+    end
+  end
+
+  defp resolve_address(host, family)
+       when is_binary(host) and family in [:any, :inet, :inet6] do
     host = host |> String.trim() |> String.trim_leading("[") |> String.trim_trailing("]")
 
     cond do
       test_reserved_host?(host) ->
-        {:ok, {192, 0, 2, 1}}
+        {:ok, fixture_address(family)}
 
       private_address_allowed_host?(host) ->
-        resolve_allowed_host(host)
+        resolve_allowed_host(host, family)
 
       true ->
-        resolve_public_host(host)
+        resolve_public_host(host, family)
     end
   end
 
-  def resolve_public_address(_), do: {:error, :invalid_address}
+  defp resolve_address(_host, family) when family not in [:any, :inet, :inet6],
+    do: {:error, :invalid_address_family}
 
-  defp resolve_public_host(host) do
+  defp resolve_address(_host, _family), do: {:error, :invalid_address}
+
+  defp resolve_public_host(host, family) do
     with false <- host == "" or local_name?(host) or onion_host?(host),
-         {:ok, [address | _] = addresses} <- resolve_addresses(host),
+         {:ok, addresses} <- resolve_addresses(host, :absolute),
          true <- Enum.all?(addresses, &public_address?/1) do
-      {:ok, address}
+      # Validate all A and AAAA answers before choosing a family. Filtering
+      # first would permit a public IPv6 answer to conceal a private IPv4 one.
+      select_address(addresses, family)
     else
       true -> {:error, :private_network_address}
       false -> {:error, :private_network_address}
-      {:error, _reason} -> {:error, :unresolvable_address}
+      {:error, _reason} = error -> error
     end
   end
 
-  defp resolve_allowed_host(host) do
-    case resolve_addresses(host) do
-      {:ok, [address | _]} -> {:ok, address}
-      {:error, _reason} -> {:error, :unresolvable_address}
+  defp resolve_allowed_host(host, family) do
+    # An exact operator allowlist entry can name an internal native alias.
+    case resolve_addresses(host, :configured) do
+      {:ok, addresses} -> select_address(addresses, family)
+      {:error, _reason} = error -> error
     end
   end
+
+  defp select_address([address | _], :any), do: {:ok, address}
+
+  defp select_address(addresses, family) do
+    # OTP represents IPv4 as four octets and IPv6 as eight 16-bit segments.
+    width = if family == :inet, do: 4, else: 8
+
+    case Enum.find(addresses, &(is_tuple(&1) and tuple_size(&1) == width)) do
+      nil -> {:error, :address_family_unavailable}
+      address -> {:ok, address}
+    end
+  end
+
+  defp fixture_address(:inet6), do: {0x2001, 0xDB8, 0, 0, 0, 0, 0, 1}
+  defp fixture_address(_family), do: {192, 0, 2, 1}
 
   # Private destinations remain denied unless an operator names the exact
   # host in source configuration.  This supports isolated federation labs and
@@ -158,32 +210,24 @@ defmodule Pleroma.HTTP.PublicAddress do
   end
 
   defp ip_literal?(host) do
+    host = host |> String.trim_leading("[") |> String.trim_trailing("]")
     match?({:ok, _address}, :inet.parse_address(String.to_charlist(host)))
   end
 
-  defp resolve_addresses(host) do
+  defp resolve_addresses(host, scope) do
     case :inet.parse_address(String.to_charlist(host)) do
       {:ok, address} ->
         {:ok, [address]}
 
       {:error, _reason} ->
-        resolve_dns_addresses(host)
+        DNSResolver.resolve_with_cache_status(host, dns_timeout(), scope)
     end
   end
 
-  defp resolve_dns_addresses(host) do
-    addresses =
-      [:inet, :inet6]
-      |> Enum.flat_map(&lookup_addresses(host, &1))
-      |> Enum.uniq()
-
-    if addresses == [], do: {:error, :nxdomain}, else: {:ok, addresses}
-  end
-
-  defp lookup_addresses(host, family) do
-    case :inet.getaddrs(String.to_charlist(host), family) do
-      {:ok, values} -> values
-      {:error, _reason} -> []
+  defp dns_timeout do
+    case Config.get([:http, :dns_timeout], @default_dns_timeout) do
+      timeout when is_integer(timeout) and timeout in 1..@maximum_dns_timeout -> timeout
+      _ -> @default_dns_timeout
     end
   end
 
@@ -227,30 +271,64 @@ defmodule Pleroma.HTTP.PublicAddress do
   defp private_ipv4?({a, _, _, _}) when a >= 224, do: true
   defp private_ipv4?(_), do: false
 
-  defp private_ipv6?({0, 0, 0, 0, 0, 0, 0, 0}), do: true
-  defp private_ipv6?({0, 0, 0, 0, 0, 0, 0, 1}), do: true
+  # RFC 6052's well-known prefix carries its IPv4 destination in the last
+  # 32 bits. Validate that destination, but keep the original IPv6 address for
+  # the transport. The operator-local RFC 8215 prefix is not this encoding.
+  defp private_ipv6?({0x64, 0xFF9B, 0, 0, 0, 0, g, h}) do
+    private_ipv4?({g >>> 8, g &&& 255, h >>> 8, h &&& 255})
+  end
 
-  # IPv4-compatible and IPv4-mapped IPv6 addresses inherit the IPv4 policy.
-  defp private_ipv6?({0, 0, 0, 0, 0, marker, g, h}) when marker in [0, 0xFFFF] do
+  # IANA's protocol-assignment block is not generally Internet-routable.
+  # Preserve its specific public service allocations, not identifier-only
+  # ORCHID/DRIP ranges or unassigned addresses.
+  defp private_ipv6?({0x2001, 1, 0, 0, 0, 0, 0, service})
+       when service in [1, 2, 3],
+       do: false
+
+  defp private_ipv6?({0x2001, 3, _, _, _, _, _, _}), do: false
+  defp private_ipv6?({0x2001, 4, 0x112, _, _, _, _, _}), do: false
+
+  defp private_ipv6?({0x2001, assignment, _, _, _, _, _, _})
+       when assignment < 0x200,
+       do: true
+
+  # Dummy addresses and SRv6 SIDs are not public HTTP destinations.
+  defp private_ipv6?({0x100, 0, 0, 1, _, _, _, _}), do: true
+  defp private_ipv6?({0x5F00, _, _, _, _, _, _, _}), do: true
+  defp private_ipv6?(address), do: legacy_private_ipv6?(address)
+
+  defp legacy_private_ipv6?({0, 0, 0, 0, 0, 0, 0, 0}), do: true
+  defp legacy_private_ipv6?({0, 0, 0, 0, 0, 0, 0, 1}), do: true
+
+  # Deprecated IPv4-compatible addresses have ambiguous routing semantics.
+  # Do not treat a public embedded IPv4 address as proof that ::/96 is safe.
+  defp legacy_private_ipv6?({0, 0, 0, 0, 0, 0, _, _}), do: true
+
+  # IPv4-mapped and IPv4-translated addresses inherit the embedded IPv4 policy.
+  defp legacy_private_ipv6?({0, 0, 0, 0, 0, 0xFFFF, g, h}) do
+    private_ipv4?({g >>> 8, g &&& 0xFF, h >>> 8, h &&& 0xFF})
+  end
+
+  defp legacy_private_ipv6?({0, 0, 0, 0, 0xFFFF, 0, g, h}) do
     private_ipv4?({g >>> 8, g &&& 0xFF, h >>> 8, h &&& 0xFF})
   end
 
   # RFC 6052 and RFC 8215 translation prefixes can conceal an IPv4 target.
-  defp private_ipv6?({0x64, 0xFF9B, 0, 0, 0, 0, _, _}), do: true
-  defp private_ipv6?({0x64, 0xFF9B, 1, _, _, _, _, _}), do: true
-  defp private_ipv6?({0x100, 0, 0, 0, _, _, _, _}), do: true
+  defp legacy_private_ipv6?({0x64, 0xFF9B, 0, 0, 0, 0, _, _}), do: true
+  defp legacy_private_ipv6?({0x64, 0xFF9B, 1, _, _, _, _, _}), do: true
+  defp legacy_private_ipv6?({0x100, 0, 0, 0, _, _, _, _}), do: true
 
-  defp private_ipv6?({a, _, _, _, _, _, _, _}) when (a &&& 0xFE00) == 0xFC00, do: true
-  defp private_ipv6?({a, _, _, _, _, _, _, _}) when (a &&& 0xFFC0) == 0xFE80, do: true
-  defp private_ipv6?({a, _, _, _, _, _, _, _}) when (a &&& 0xFFC0) == 0xFEC0, do: true
-  defp private_ipv6?({a, _, _, _, _, _, _, _}) when (a &&& 0xFF00) == 0xFF00, do: true
-  defp private_ipv6?({0x2001, 0, _, _, _, _, _, _}), do: true
-  defp private_ipv6?({0x2001, b, _, _, _, _, _, _}) when b in 0x10..0x1F, do: true
-  defp private_ipv6?({0x2001, b, _, _, _, _, _, _}) when b in 0x20..0x2F, do: true
-  defp private_ipv6?({0x2001, 0xDB8, _, _, _, _, _, _}), do: true
-  defp private_ipv6?({0x2002, _, _, _, _, _, _, _}), do: true
-  defp private_ipv6?({0x3FFF, b, _, _, _, _, _, _}) when b < 0x1000, do: true
-  defp private_ipv6?(_), do: false
+  defp legacy_private_ipv6?({a, _, _, _, _, _, _, _}) when (a &&& 0xFE00) == 0xFC00, do: true
+  defp legacy_private_ipv6?({a, _, _, _, _, _, _, _}) when (a &&& 0xFFC0) == 0xFE80, do: true
+  defp legacy_private_ipv6?({a, _, _, _, _, _, _, _}) when (a &&& 0xFFC0) == 0xFEC0, do: true
+  defp legacy_private_ipv6?({a, _, _, _, _, _, _, _}) when (a &&& 0xFF00) == 0xFF00, do: true
+  defp legacy_private_ipv6?({0x2001, 0, _, _, _, _, _, _}), do: true
+  defp legacy_private_ipv6?({0x2001, b, _, _, _, _, _, _}) when b in 0x10..0x1F, do: true
+  defp legacy_private_ipv6?({0x2001, b, _, _, _, _, _, _}) when b in 0x20..0x2F, do: true
+  defp legacy_private_ipv6?({0x2001, 0xDB8, _, _, _, _, _, _}), do: true
+  defp legacy_private_ipv6?({0x2002, _, _, _, _, _, _, _}), do: true
+  defp legacy_private_ipv6?({0x3FFF, b, _, _, _, _, _, _}) when b < 0x1000, do: true
+  defp legacy_private_ipv6?(_), do: false
 end
 
 # end of public_address.ex

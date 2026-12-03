@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: authentication_plug_test.exs
+# Purpose: verify persisted password authentication and legacy hash upgrades.
+# Responsibilities: credential and upgrade controls against private fixtures.
+# This file does not create production accounts or send federation traffic.
+
 defmodule Pleroma.Web.Plugs.AuthenticationPlugTest do
   use Pleroma.Web.ConnCase, async: true
 
@@ -14,11 +19,12 @@ defmodule Pleroma.Web.Plugs.AuthenticationPlugTest do
   import Pleroma.Factory
 
   setup %{conn: conn} do
-    user = %User{
-      id: 1,
-      name: "dude",
-      password_hash: Pleroma.Password.Pbkdf2.hash_pwd_salt("guy")
-    }
+    # A successful login requires an existing account, not an unsaved struct.
+    user =
+      insert(:user,
+        name: "dude",
+        password_hash: Pleroma.Password.Pbkdf2.hash_pwd_salt("guy")
+      )
 
     conn =
       conn
@@ -121,3 +127,5 @@ defmodule Pleroma.Web.Plugs.AuthenticationPlugTest do
     end
   end
 end
+
+# end of authentication_plug_test.exs

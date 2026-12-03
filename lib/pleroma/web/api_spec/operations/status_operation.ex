@@ -855,36 +855,7 @@ defmodule Pleroma.Web.ApiSpec.StatusOperation do
     }
   end
 
-  def poll_params do
-    %Schema{
-      nullable: true,
-      type: :object,
-      required: [:options, :expires_in],
-      properties: %{
-        options: %Schema{
-          type: :array,
-          items: %Schema{type: :string},
-          description: "Array of possible answers. Must be provided with `poll[expires_in]`."
-        },
-        expires_in: %Schema{
-          type: :integer,
-          nullable: true,
-          description:
-            "Duration the poll should be open, in seconds. Must be provided with `poll[options]`"
-        },
-        multiple: %Schema{
-          allOf: [BooleanLike],
-          nullable: true,
-          description: "Allow multiple choices?"
-        },
-        hide_totals: %Schema{
-          allOf: [BooleanLike],
-          nullable: true,
-          description: "Hide vote counts until the poll ends?"
-        }
-      }
-    }
-  end
+  defdelegate poll_params(), to: Pleroma.Web.ApiSpec.Schemas.StatusPollParams, as: :schema
 
   def id_param do
     Operation.parameter(:id, :path, FlakeID, "Status ID",
@@ -945,6 +916,11 @@ defmodule Pleroma.Web.ApiSpec.StatusOperation do
               allOf: [Poll],
               nullable: true,
               description: "The poll attached to the status"
+            },
+            quote: %Schema{
+              allOf: [Status],
+              nullable: true,
+              description: "A cached quoted status, included only when visible to the viewer"
             }
           }
         }
@@ -1023,6 +999,21 @@ defmodule Pleroma.Web.ApiSpec.StatusOperation do
         provider: %Schema{
           type: :string,
           description: "Translation provider service name"
+        },
+        poll: %Schema{
+          type: :object,
+          nullable: true,
+          description: "Translated poll options, when the status contains a poll",
+          properties: %{
+            id: %Schema{type: :string},
+            options: %Schema{
+              type: :array,
+              items: %Schema{
+                type: :object,
+                properties: %{title: %Schema{type: :string}}
+              }
+            }
+          }
         }
       },
       example: %{

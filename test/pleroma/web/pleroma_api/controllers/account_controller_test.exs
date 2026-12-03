@@ -11,7 +11,6 @@ defmodule Pleroma.Web.PleromaAPI.AccountControllerTest do
   alias Pleroma.Web.CommonAPI
 
   import Pleroma.Factory
-  import Swoosh.TestAssertions
 
   describe "POST /api/v1/pleroma/accounts/confirmation_resend" do
     setup do
@@ -27,6 +26,24 @@ defmodule Pleroma.Web.PleromaAPI.AccountControllerTest do
 
     setup do: clear_config([:instance, :account_activation_required], true)
 
+    test "resend target limiter treats email case variants as one address", %{
+      conn: conn,
+      user: user
+    } do
+      clear_config([:rate_limit, :account_confirmation_resend_target], {60_000, 1})
+
+      first = post(conn, "/api/v1/pleroma/accounts/confirmation_resend?email=#{user.email}")
+      assert first.status == 204
+
+      second =
+        post(
+          conn,
+          "/api/v1/pleroma/accounts/confirmation_resend?email=#{String.upcase(user.email)}"
+        )
+
+      assert second.status == 429
+    end
+
     test "resend account confirmation email", %{conn: conn, user: user} do
       conn
       |> put_req_header("content-type", "application/json")
@@ -39,11 +56,10 @@ defmodule Pleroma.Web.PleromaAPI.AccountControllerTest do
       notify_email = Config.get([:instance, :notify_email])
       instance_name = Config.get([:instance, :name])
 
-      assert_email_sent(
-        from: {instance_name, notify_email},
-        to: {user.name, user.email},
-        html_body: email.html_body
-      )
+      from = {instance_name, notify_email}
+      to = [{user.name, user.email}]
+      html_body = email.html_body
+      assert_received {:email, %{from: ^from, to: ^to, html_body: ^html_body}}
     end
 
     test "resend account confirmation email (with nickname)", %{conn: conn, user: user} do
@@ -58,11 +74,10 @@ defmodule Pleroma.Web.PleromaAPI.AccountControllerTest do
       notify_email = Config.get([:instance, :notify_email])
       instance_name = Config.get([:instance, :name])
 
-      assert_email_sent(
-        from: {instance_name, notify_email},
-        to: {user.name, user.email},
-        html_body: email.html_body
-      )
+      from = {instance_name, notify_email}
+      to = [{user.name, user.email}]
+      html_body = email.html_body
+      assert_received {:email, %{from: ^from, to: ^to, html_body: ^html_body}}
     end
   end
 
@@ -89,6 +104,20 @@ defmodule Pleroma.Web.PleromaAPI.AccountControllerTest do
 
       assert length(response) == 1
       assert like["id"] == activity.id
+    end
+
+    test "orders statuses by when they were favorited", %{conn: conn, user: user} do
+      [older_post, newer_post] = insert_pair(:note_activity)
+
+      CommonAPI.favorite(user, newer_post.id)
+      CommonAPI.favorite(user, older_post.id)
+
+      response =
+        conn
+        |> get("/api/v1/pleroma/accounts/#{user.id}/favourites")
+        |> json_response_and_validate_schema(:ok)
+
+      assert Enum.map(response, & &1["id"]) == [older_post.id, newer_post.id]
     end
 
     test "returns favorites for specified user_id when requester is not logged in", %{
@@ -168,19 +197,25 @@ defmodule Pleroma.Web.PleromaAPI.AccountControllerTest do
         CommonAPI.favorite(user, activity.id)
       end)
 
-      third_activity = Enum.at(activities, 2)
-      seventh_activity = Enum.at(activities, 6)
+      favorites =
+        Pleroma.Web.ActivityPub.ActivityPub.fetch_favourites(user)
+        |> Enum.reverse()
+
+      third_favorite = Enum.at(favorites, 2)
+      seventh_favorite = Enum.at(favorites, 6)
 
       response =
         conn
         |> get(
-          "/api/v1/pleroma/accounts/#{user.id}/favourites?since_id=#{third_activity.id}&max_id=#{seventh_activity.id}"
+          "/api/v1/pleroma/accounts/#{user.id}/favourites?since_id=#{third_favorite.pagination_id}&max_id=#{seventh_favorite.pagination_id}"
         )
         |> json_response_and_validate_schema(:ok)
 
+      response_ids = Enum.map(response, & &1["id"])
+
       assert length(response) == 3
-      refute third_activity in response
-      refute seventh_activity in response
+      refute third_favorite.id in response_ids
+      refute seventh_favorite.id in response_ids
     end
 
     test "limits favorites using limit parameter", %{

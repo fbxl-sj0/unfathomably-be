@@ -2,6 +2,10 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: pbkdf2_test.exs, Pleroma-compatible password hash regression coverage.
+# Verifies historical hash compatibility and generated-password round trips.
+# Does not depend on the retired optional pbkdf2_elixir implementation.
+
 defmodule Pleroma.Password.Pbkdf2Test do
   use Pleroma.DataCase, async: true
 
@@ -18,11 +22,10 @@ defmodule Pleroma.Password.Pbkdf2Test do
     assert hash == Password.hash_pwd_salt("password", salt: salt)
   end
 
-  @tag skip: "Works when Pbkd2 is present. Source: trust me bro"
-  test "Pbkdf2 can verify passwords generated with it" do
-    # Commented to prevent warnings.
-    # hash = Password.hash_pwd_salt("password")
-    # assert Pbkdf2.verify_pass("password", hash)
+  test "verifies generated passwords and rejects a different password" do
+    hash = Password.hash_pwd_salt("password")
+    assert Password.verify_pass("password", hash)
+    refute Password.verify_pass("wrong password", hash)
   end
 
   test "it verifies pbkdf2_elixir hashes" do
@@ -33,3 +36,5 @@ defmodule Pleroma.Password.Pbkdf2Test do
     assert Password.verify_pass("password", hash)
   end
 end
+
+# end of pbkdf2_test.exs

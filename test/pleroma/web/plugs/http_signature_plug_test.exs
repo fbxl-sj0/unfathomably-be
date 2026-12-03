@@ -16,11 +16,18 @@ defmodule Pleroma.Web.Plugs.HTTPSignaturePlugTest do
 
   defp put_valid_legacy_signature(conn, key_id) do
     conn
+    |> put_signed_host_header()
     |> put_req_header("date", Signature.signed_date())
     |> put_req_header(
       "signature",
       ~s|keyId="#{key_id}",algorithm="rsa-sha256",headers="(request-target) host date",signature="dGVzdA=="|
     )
+  end
+
+  # Plug's test connection stores the host separately. Cowboy supplies it
+  # in req_headers to the actual verifier, so put that wire header on the fixture.
+  defp put_signed_host_header(conn) do
+    %{conn | req_headers: List.keystore(conn.req_headers, "host", 0, {"host", conn.host})}
   end
 
   test "logs activity context when a signing key is temporarily unavailable" do
@@ -130,6 +137,33 @@ defmodule Pleroma.Web.Plugs.HTTPSignaturePlugTest do
     assert conn.halted == false
   end
 
+  test "trims legacy signature parameter separators before verification and actor lookup" do
+    actor = "http://mastodon.example.org/users/admin"
+
+    signature =
+      ~s|algorithm="rsa-sha256", keyId="#{actor}#main-key", headers="(request-target) host date", signature="dGVzdA=="|
+
+    expect(HTTPSignaturesMock, :validate_conn, fn signed_conn ->
+      assert get_req_header(signed_conn, "signature") == [
+               String.replace(signature, ", ", ",")
+             ]
+
+      true
+    end)
+
+    conn =
+      build_conn(:get, "/doesntmatter", %{"actor" => actor})
+      |> put_signed_host_header()
+      |> put_req_header("date", Signature.signed_date())
+      |> put_req_header("signature", signature)
+      |> put_format("activity+json")
+      |> HTTPSignaturePlug.call(%{})
+
+    assert conn.assigns.valid_signature
+    assert conn.assigns.actor_id == actor
+    refute conn.halted
+  end
+
   describe "requires a signature when `authorized_fetch_mode` is enabled" do
     setup do
       clear_config([:activitypub, :authorized_fetch_mode], true)
@@ -231,5 +265,24 @@ defmodule Pleroma.Web.Plugs.HTTPSignaturePlugTest do
       assert conn.assigns.valid_signature
       refute conn.assigns[:authorized_fetch_redacted]
     end
+
+    test "rejects signed actor fetches outside the active SimplePolicy accept list" do
+      clear_config([:mrf, :policies], [Pleroma.Web.ActivityPub.MRF.SimplePolicy])
+      clear_config([:mrf_simple, :accept], [{"friends.example", "trusted peer"}])
+      clear_config([:instance, :rejected_instances], [])
+      expect(HTTPSignaturesMock, :validate_conn, fn _ -> true end)
+
+      conn =
+        build_conn(:get, "/users/alice")
+        |> put_format("activity+json")
+        |> put_valid_legacy_signature("https://outside.example/users/alice#main-key")
+        |> HTTPSignaturePlug.call(%{})
+
+      assert conn.halted
+      assert conn.status == 401
+      assert conn.resp_body == "Request rejected"
+    end
   end
 end
+
+# end of http_signature_plug_test.exs

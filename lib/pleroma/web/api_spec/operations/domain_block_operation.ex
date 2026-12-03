@@ -2,9 +2,15 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably Mastodon API
+# File: domain_block_operation.ex
+# Purpose: Document the inputs and responses of the domain block endpoints.
+# Authorization, validation of local identity and persistence run in the API and account layers.
+
 defmodule Pleroma.Web.ApiSpec.DomainBlockOperation do
   alias OpenApiSpex.Operation
   alias OpenApiSpex.Schema
+  alias Pleroma.Web.ApiSpec.Schemas.ApiError
   import Pleroma.Web.ApiSpec.Helpers
 
   def open_api_operation(action) do
@@ -47,7 +53,10 @@ defmodule Pleroma.Web.ApiSpec.DomainBlockOperation do
       requestBody: domain_block_request(),
       parameters: [Operation.parameter(:domain, :query, %Schema{type: :string}, "Domain name")],
       security: [%{"oAuth" => ["follow", "write:blocks"]}],
-      responses: %{200 => empty_object_response()}
+      responses: %{
+        200 => empty_object_response(),
+        422 => Operation.response("Domain block rejected", "application/json", ApiError)
+      }
     }
   end
 
@@ -83,3 +92,5 @@ defmodule Pleroma.Web.ApiSpec.DomainBlockOperation do
     )
   end
 end
+
+# end of domain_block_operation.ex

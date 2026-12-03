@@ -269,7 +269,9 @@ defmodule Pleroma.Web.ApiSpec.TwitterUtilOperation do
         401 => Operation.response("Invalid credentials", "application/json", ApiError),
         403 => Operation.response("Error", "application/json", ApiError),
         404 => Operation.response("Error", "application/json", ApiError),
-        429 => Operation.response("Error", "application/json", ApiError)
+        422 => Operation.response("Invalid migration target", "application/json", ApiError),
+        429 => Operation.response("Error", "application/json", ApiError),
+        500 => Operation.response("Migration failed", "application/json", ApiError)
       }
     }
   end

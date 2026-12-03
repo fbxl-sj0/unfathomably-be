@@ -181,6 +181,7 @@ defmodule Pleroma.Web.MastodonAPI.WebsocketPlug do
 
     connect_info =
       Transport.connect_info(conn, Endpoint, keys, Keyword.take(opts, @connect_info_opts))
+      |> Map.put(:authorization, get_req_header(conn, "authorization"))
 
     %{
       endpoint: Endpoint,
@@ -208,8 +209,12 @@ defmodule Pleroma.Web.MastodonAPI.WebsocketPlug do
         |> send_chunked(200)
 
       case chunk(conn, ":\n\n") do
-        {:ok, conn} -> eventsource_loop(conn, state)
-        {:error, _reason} -> conn
+        {:ok, conn} ->
+          state = Map.put(state, :last_auth_check, System.monotonic_time(:millisecond))
+          eventsource_loop(conn, state)
+
+        {:error, _reason} ->
+          conn
       end
     after
       Enum.each(state.topics, fn topic -> Streamer.remove_socket(topic) end)
@@ -217,6 +222,30 @@ defmodule Pleroma.Web.MastodonAPI.WebsocketPlug do
   end
 
   defp eventsource_loop(conn, state) do
+    case revalidate_eventsource_session(state, System.monotonic_time(:millisecond)) do
+      {:ok, state} -> receive_eventsource(conn, state)
+      :expired -> conn
+    end
+  end
+
+  # Receive timeouts do not run while a busy stream keeps receiving events.
+  # Check elapsed monotonic time on each pass, but query the token only once
+  # per interval so active timelines do not create one database read per post.
+  @doc false
+  def revalidate_eventsource_session(%{last_auth_check: checked_at} = state, now)
+      when is_integer(checked_at) and is_integer(now) do
+    if now - checked_at < @eventsource_tick do
+      {:ok, state}
+    else
+      if WebsocketHandler.active_session?(state) do
+        {:ok, %{state | last_auth_check: now}}
+      else
+        :expired
+      end
+    end
+  end
+
+  defp receive_eventsource(conn, state) do
     receive do
       {:render_with_user, view, template, item, topic} ->
         case User.get_cached_by_ap_id(state.user.ap_id) do

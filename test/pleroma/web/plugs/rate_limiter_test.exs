@@ -1,3 +1,8 @@
+# Project: Unfathomably request protection tests
+# File: rate_limiter_test.exs
+# Purpose: Prove bucket identity, bounds and failure behavior with isolated counters.
+# Responsibilities: Authentication-independent key behavior and throttling regressions.
+# Does not make production requests or authenticate synthetic test accounts.
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -5,16 +10,20 @@
 defmodule Pleroma.Web.Plugs.RateLimiterTest do
   use Pleroma.Web.ConnCase
 
+  alias Ecto.Adapters.SQL.Sandbox
   alias Phoenix.ConnTest
+  alias Pleroma.User
+  alias Pleroma.Web.Endpoint
   alias Pleroma.Web.Plugs.RateLimiter
   alias Plug.Conn
+  alias Plug.Conn.Status
 
   import ExUnit.CaptureLog
   import Pleroma.Factory
   import Pleroma.Tests.Helpers, only: [clear_config: 1, clear_config: 2]
 
   # Note: each example must work with separate buckets in order to prevent concurrency issues
-  setup do: clear_config([Pleroma.Web.Endpoint, :http, :ip])
+  setup do: clear_config([Endpoint, :http, :ip])
   setup do: clear_config(:rate_limit)
 
   describe "config" do
@@ -23,7 +32,7 @@ defmodule Pleroma.Web.Plugs.RateLimiterTest do
 
     test "config is required for plug to work" do
       clear_config([:rate_limit, @limiter_name], {1, 1})
-      clear_config([Pleroma.Web.Endpoint, :http, :ip], {8, 8, 8, 8})
+      clear_config([Endpoint, :http, :ip], {8, 8, 8, 8})
 
       assert %{limits: {1, 1}, name: :test_init, opts: [name: :test_init]} ==
                [name: @limiter_name]
@@ -49,12 +58,59 @@ defmodule Pleroma.Web.Plugs.RateLimiterTest do
     refute RateLimiter.disabled?(build_conn())
   end
 
+  test "valid account identities remain usable when forwarded IP resolution fails" do
+    conn =
+      build_conn()
+      |> Conn.assign(:remote_ip_found, false)
+      |> Conn.assign(:user, %User{id: "rate-limit-account"})
+
+    refute RateLimiter.disabled?(conn)
+    assert RateLimiter.disabled?(Conn.assign(conn, :user, %User{id: nil}))
+  end
+
+  test "missing forwarded IP does not bypass independent authenticated buckets" do
+    limiter_name = :test_authenticated_missing_forwarded_ip
+    clear_config([:rate_limit, limiter_name], {60_000, 1})
+    opts = RateLimiter.init(name: limiter_name)
+
+    first =
+      build_conn()
+      |> Conn.assign(:remote_ip_found, false)
+      |> Conn.assign(:user, %User{id: "rate-limit-first"})
+
+    second = Conn.assign(first, :user, %User{id: "rate-limit-second"})
+
+    refute RateLimiter.call(first, opts).halted
+    refute RateLimiter.call(second, opts).halted
+    assert {1, 0} = RateLimiter.inspect_bucket(first, limiter_name, opts)
+    assert {1, 0} = RateLimiter.inspect_bucket(second, limiter_name, opts)
+    assert RateLimiter.call(first, opts).halted
+    assert RateLimiter.call(second, opts).halted
+  end
+
+  test "parameter identity buckets remain enforced without a forwarded IP" do
+    limiter_name = :test_parameter_identity_missing_forwarded_ip
+    clear_config([:rate_limit, limiter_name], {60_000, 1})
+    opts = RateLimiter.init(name: limiter_name, identity: :params, params: ["id"])
+
+    conn =
+      :get
+      |> build_conn("/?id=target")
+      |> Conn.fetch_query_params()
+      |> Conn.assign(:remote_ip_found, false)
+
+    refute RateLimiter.call(conn, opts).halted
+    assert RateLimiter.call(conn, opts).halted
+  end
+
   test "it restricts based on config values" do
     limiter_name = :test_plug_opts
-    scale = 80
+    # The test expires the entry directly below, so the request window can
+    # stay long without slowing the test or expiring on a delayed CI worker.
+    scale = 60_000
     limit = 5
 
-    clear_config([Pleroma.Web.Endpoint, :http, :ip], {127, 0, 0, 1})
+    clear_config([Endpoint, :http, :ip], {127, 0, 0, 1})
     clear_config([:rate_limit, limiter_name], {scale, limit})
 
     plug_opts = RateLimiter.init(name: limiter_name)
@@ -63,7 +119,7 @@ defmodule Pleroma.Web.Plugs.RateLimiterTest do
     for _ <- 1..5 do
       conn_limited = RateLimiter.call(conn, plug_opts)
 
-      refute conn_limited.status == Conn.Status.code(:too_many_requests)
+      refute conn_limited.status == Status.code(:too_many_requests)
       refute conn_limited.resp_body
       refute conn_limited.halted
     end
@@ -71,13 +127,18 @@ defmodule Pleroma.Web.Plugs.RateLimiterTest do
     conn_limited = RateLimiter.call(conn, plug_opts)
     assert %{"error" => "Throttled"} = ConnTest.json_response(conn_limited, :too_many_requests)
     assert conn_limited.halted
+    assert ["1"] = Conn.get_resp_header(conn_limited, "retry-after")
+    assert ["5"] = Conn.get_resp_header(conn_limited, "ratelimit-limit")
+    assert ["0"] = Conn.get_resp_header(conn_limited, "ratelimit-remaining")
+    assert ["1"] = Conn.get_resp_header(conn_limited, "ratelimit-reset")
+    assert ["private, no-store"] = Conn.get_resp_header(conn_limited, "cache-control")
 
     expire_ttl(conn, limiter_name)
 
     for _ <- 1..5 do
       conn_limited = RateLimiter.call(conn, plug_opts)
 
-      refute conn_limited.status == Conn.Status.code(:too_many_requests)
+      refute conn_limited.status == Status.code(:too_many_requests)
       refute conn_limited.resp_body
       refute conn_limited.halted
     end
@@ -87,12 +148,33 @@ defmodule Pleroma.Web.Plugs.RateLimiterTest do
     assert conn_limited.halted
   end
 
+  test "throttled responses use the bucket's remaining lifetime rather than a full window" do
+    limiter_name = :test_retry_after_remaining_ttl
+    clear_config([:rate_limit, limiter_name], {60_000, 1})
+
+    plug_opts = RateLimiter.init(name: limiter_name)
+    conn = build_conn(:get, "/")
+
+    refute RateLimiter.call(conn, plug_opts).halted
+
+    Cachex.put(:"anon:test_retry_after_remaining_ttl", "ip::127.0.0.1", 1, expire: 2_500)
+
+    limited = RateLimiter.call(conn, plug_opts)
+    assert %{"error" => "Throttled"} = ConnTest.json_response(limited, :too_many_requests)
+    assert [retry_after] = Conn.get_resp_header(limited, "retry-after")
+    assert String.to_integer(retry_after) in 1..3
+    assert ["1"] = Conn.get_resp_header(limited, "ratelimit-limit")
+    assert ["0"] = Conn.get_resp_header(limited, "ratelimit-remaining")
+    assert [^retry_after] = Conn.get_resp_header(limited, "ratelimit-reset")
+    assert ["private, no-store"] = Conn.get_resp_header(limited, "cache-control")
+  end
+
   describe "options" do
     test "`bucket_name` option overrides default bucket name" do
       limiter_name = :test_bucket_name
 
       clear_config([:rate_limit, limiter_name], {1000, 5})
-      clear_config([Pleroma.Web.Endpoint, :http, :ip], {8, 8, 8, 8})
+      clear_config([Endpoint, :http, :ip], {8, 8, 8, 8})
 
       base_bucket_name = "#{limiter_name}:group1"
       plug_opts = RateLimiter.init(name: limiter_name, bucket_name: base_bucket_name)
@@ -107,7 +189,7 @@ defmodule Pleroma.Web.Plugs.RateLimiterTest do
     test "`params` option allows different queries to be tracked independently" do
       limiter_name = :test_params
       clear_config([:rate_limit, limiter_name], {1000, 5})
-      clear_config([Pleroma.Web.Endpoint, :http, :ip], {8, 8, 8, 8})
+      clear_config([Endpoint, :http, :ip], {8, 8, 8, 8})
 
       plug_opts = RateLimiter.init(name: limiter_name, params: ["id"])
 
@@ -120,10 +202,24 @@ defmodule Pleroma.Web.Plugs.RateLimiterTest do
       assert {0, 5} = RateLimiter.inspect_bucket(conn_2, limiter_name, plug_opts)
     end
 
+    test "`params` option groups malformed structured values without crashing" do
+      limiter_name = :test_structured_params
+      clear_config([:rate_limit, limiter_name], {1000, 1})
+
+      plug_opts = RateLimiter.init(name: limiter_name, params: ["id"])
+      map_conn = %{build_conn(:get, "/") | params: %{"id" => %{"nested" => "value"}}}
+      list_conn = %{build_conn(:get, "/") | params: %{"id" => ["value"]}}
+
+      refute RateLimiter.call(map_conn, plug_opts).halted
+
+      limited = RateLimiter.call(list_conn, plug_opts)
+      assert %{"error" => "Throttled"} = ConnTest.json_response(limited, :too_many_requests)
+    end
+
     test "it supports combination of options modifying bucket name" do
       limiter_name = :test_options_combo
       clear_config([:rate_limit, limiter_name], {1000, 5})
-      clear_config([Pleroma.Web.Endpoint, :http, :ip], {8, 8, 8, 8})
+      clear_config([Endpoint, :http, :ip], {8, 8, 8, 8})
 
       base_bucket_name = "#{limiter_name}:group1"
 
@@ -147,7 +243,7 @@ defmodule Pleroma.Web.Plugs.RateLimiterTest do
     test "are restricted based on remote IP" do
       limiter_name = :test_unauthenticated
       clear_config([:rate_limit, limiter_name], [{1000, 5}, {1, 10}])
-      clear_config([Pleroma.Web.Endpoint, :http, :ip], {8, 8, 8, 8})
+      clear_config([Endpoint, :http, :ip], {8, 8, 8, 8})
 
       plug_opts = RateLimiter.init(name: limiter_name)
 
@@ -168,7 +264,7 @@ defmodule Pleroma.Web.Plugs.RateLimiterTest do
       conn_2 = RateLimiter.call(conn_2, plug_opts)
       assert {1, 4} = RateLimiter.inspect_bucket(conn_2, limiter_name, plug_opts)
 
-      refute conn_2.status == Conn.Status.code(:too_many_requests)
+      refute conn_2.status == Status.code(:too_many_requests)
       refute conn_2.resp_body
       refute conn_2.halted
     end
@@ -176,7 +272,7 @@ defmodule Pleroma.Web.Plugs.RateLimiterTest do
 
   describe "authenticated users" do
     setup do
-      Ecto.Adapters.SQL.Sandbox.checkout(Pleroma.Repo)
+      Sandbox.checkout(Pleroma.Repo)
 
       :ok
     end
@@ -185,15 +281,16 @@ defmodule Pleroma.Web.Plugs.RateLimiterTest do
     test "can have limits separate from unauthenticated connections" do
       limiter_name = :test_authenticated1
 
-      scale = 50
+      # Keep the authenticated bucket alive across the repeated assertions.
+      scale = 60_000
       limit = 5
-      clear_config([Pleroma.Web.Endpoint, :http, :ip], {8, 8, 8, 8})
+      clear_config([Endpoint, :http, :ip], {8, 8, 8, 8})
       clear_config([:rate_limit, limiter_name], [{1000, 1}, {scale, limit}])
 
       plug_opts = RateLimiter.init(name: limiter_name)
 
       user = insert(:user)
-      conn = build_conn(:get, "/") |> assign(:user, user)
+      conn = :get |> build_conn("/") |> assign(:user, user)
 
       for i <- 1..5 do
         conn = RateLimiter.call(conn, plug_opts)
@@ -211,15 +308,15 @@ defmodule Pleroma.Web.Plugs.RateLimiterTest do
     test "different users are counted independently" do
       limiter_name = :test_authenticated2
       clear_config([:rate_limit, limiter_name], [{1, 10}, {1000, 5}])
-      clear_config([Pleroma.Web.Endpoint, :http, :ip], {8, 8, 8, 8})
+      clear_config([Endpoint, :http, :ip], {8, 8, 8, 8})
 
       plug_opts = RateLimiter.init(name: limiter_name)
 
       user = insert(:user)
-      conn = build_conn(:get, "/") |> assign(:user, user)
+      conn = :get |> build_conn("/") |> assign(:user, user)
 
       user_2 = insert(:user)
-      conn_2 = build_conn(:get, "/") |> assign(:user, user_2)
+      conn_2 = :get |> build_conn("/") |> assign(:user, user_2)
 
       for i <- 1..5 do
         conn = RateLimiter.call(conn, plug_opts)
@@ -232,7 +329,7 @@ defmodule Pleroma.Web.Plugs.RateLimiterTest do
 
       conn_2 = RateLimiter.call(conn_2, plug_opts)
       assert {1, 4} = RateLimiter.inspect_bucket(conn_2, limiter_name, plug_opts)
-      refute conn_2.status == Conn.Status.code(:too_many_requests)
+      refute conn_2.status == Status.code(:too_many_requests)
       refute conn_2.resp_body
       refute conn_2.halted
     end
@@ -241,7 +338,7 @@ defmodule Pleroma.Web.Plugs.RateLimiterTest do
   test "doesn't crash due to a race condition when multiple requests are made at the same time and the bucket is not yet initialized" do
     limiter_name = :test_race_condition
     clear_config([:rate_limit, limiter_name], {1000, 5})
-    clear_config([Pleroma.Web.Endpoint, :http, :ip], {8, 8, 8, 8})
+    clear_config([Endpoint, :http, :ip], {8, 8, 8, 8})
 
     opts = RateLimiter.init(name: limiter_name)
 
@@ -276,7 +373,7 @@ defmodule Pleroma.Web.Plugs.RateLimiterTest do
     limiter_name = :test_invalid_rate_limit_config
 
     clear_config([:rate_limit, limiter_name], [{"", 0}, {"", ""}])
-    clear_config([Pleroma.Web.Endpoint, :http, :ip], {8, 8, 8, 8})
+    clear_config([Endpoint, :http, :ip], {8, 8, 8, 8})
 
     opts = RateLimiter.init(name: limiter_name)
 
@@ -284,7 +381,7 @@ defmodule Pleroma.Web.Plugs.RateLimiterTest do
 
     conn_limited = RateLimiter.call(conn, opts)
 
-    refute conn_limited.status == Conn.Status.code(:too_many_requests)
+    refute conn_limited.status == Status.code(:too_many_requests)
     refute conn_limited.halted
   end
 
@@ -296,3 +393,5 @@ defmodule Pleroma.Web.Plugs.RateLimiterTest do
     Cachex.put(bucket_name, key_name, bucket_value, expire: -1)
   end
 end
+
+# end of rate_limiter_test.exs

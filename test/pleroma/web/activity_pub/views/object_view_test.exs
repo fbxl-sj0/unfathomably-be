@@ -1,3 +1,8 @@
+# Project: Unfathomably ActivityPub representation tests
+# File: object_view_test.exs
+# Purpose: Verify object and collection wire representations.
+# Owns rendering assertions, not collection authorization or transport.
+
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -9,6 +14,71 @@ defmodule Pleroma.Web.ActivityPub.ObjectViewTest do
   alias Pleroma.Object
   alias Pleroma.Web.ActivityPub.ObjectView
   alias Pleroma.Web.CommonAPI
+
+  defp context_conn(path) do
+    conn =
+      Plug.Test.conn(:get, path)
+      |> Plug.Conn.fetch_query_params()
+      |> Plug.Conn.put_private(:phoenix_endpoint, Pleroma.Web.Endpoint)
+
+    %{conn | params: conn.query_params}
+  end
+
+  describe "ordered thread contexts" do
+    test "renders context roots with an ordered first page" do
+      activity = insert(:note_activity)
+      object = Object.normalize(activity, fetch: false)
+      context = Pleroma.Web.Endpoint.url() <> "/contexts/thread"
+      conn = context_conn("/contexts/thread")
+
+      result =
+        ObjectView.render("context.json", %{
+          conn: conn,
+          context: context,
+          activities: [activity]
+        })
+
+      assert result["id"] == context
+      assert result["type"] == "OrderedCollection"
+      assert result["first"]["type"] == "OrderedCollectionPage"
+      assert result["first"]["orderedItems"] == [object.data["id"]]
+      assert result["first"]["items"] == result["first"]["orderedItems"]
+    end
+
+    test "preserves supplied keyset order and the legacy page items alias" do
+      first = insert(:note_activity)
+      second = insert(:note_activity)
+      context = Pleroma.Web.Endpoint.url() <> "/contexts/thread"
+      conn = context_conn("/contexts/thread/items?page=true")
+      ids = Enum.map([second, first], &Object.normalize(&1, fetch: false).data["id"])
+
+      result =
+        ObjectView.render("context_items.json", %{
+          conn: conn,
+          context: context,
+          activities: [second, first],
+          page: true
+        })
+
+      assert result["type"] == "OrderedCollectionPage"
+      assert result["partOf"] == context <> "/items"
+      assert result["orderedItems"] == ids
+      assert result["items"] == ids
+    end
+
+    test "renders the context items root as an ordered collection" do
+      result =
+        ObjectView.render("context_items.json", %{
+          conn: context_conn("/contexts/thread/items"),
+          context: Pleroma.Web.Endpoint.url() <> "/contexts/thread",
+          activities: []
+        })
+
+      assert result["type"] == "OrderedCollection"
+      assert result["first"]["orderedItems"] == []
+      refute Map.has_key?(result["first"], "next")
+    end
+  end
 
   test "renders a note object" do
     note = insert(:note)
@@ -113,3 +183,5 @@ defmodule Pleroma.Web.ActivityPub.ObjectViewTest do
     assert result["type"] == "Undo"
   end
 end
+
+# end of object_view_test.exs

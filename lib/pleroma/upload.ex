@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: upload.ex
+# Purpose: Validate media bytes and hand complete temporary files to the uploader.
+# Owns upload limits, filters, metadata and storage URL construction.
+# Does not authenticate HTTP requests or select storage from client form fields.
+
 defmodule Pleroma.Upload do
   @moduledoc """
   Manage user uploads
@@ -100,8 +105,10 @@ defmodule Pleroma.Upload do
     opts = get_opts(opts)
 
     with {:ok, %__MODULE__{} = upload} <- prepare_upload(upload, opts),
+         {:ok, %__MODULE__{} = upload} <- check_image_upload(upload, opts),
          upload = %__MODULE__{upload | path: upload.path || "#{upload.id}/#{upload.name}"},
          {:ok, upload} <- Pleroma.Upload.Filter.filter(opts.filters, upload),
+         {:ok, upload} <- verify_filtered_upload(upload, opts),
          description = get_description(upload),
          {_, true} <-
            {:description_limit,
@@ -123,6 +130,8 @@ defmodule Pleroma.Upload do
          ],
          "name" => description
        }
+       |> Maps.put_if_present("width", upload.width)
+       |> Maps.put_if_present("height", upload.height)
        |> Maps.put_if_present("blurhash", upload.blurhash)
        |> Maps.put_if_present("size", upload.size)
        |> Maps.put_if_present("duration", upload.duration)
@@ -130,6 +139,9 @@ defmodule Pleroma.Upload do
     else
       {:description_limit, _} ->
         {:error, :description_too_long}
+
+      {:error, :invalid_image_type} ->
+        {:error, :invalid_image_type}
 
       {:error, error} ->
         Logger.error(
@@ -145,6 +157,8 @@ defmodule Pleroma.Upload do
   end
 
   defp get_opts(opts) do
+    uploader = Keyword.get(opts, :uploader, Config.get([__MODULE__, :uploader]))
+
     {size_limit, activity_type} =
       case Keyword.get(opts, :type) do
         :banner ->
@@ -162,13 +176,58 @@ defmodule Pleroma.Upload do
 
     %{
       activity_type: Keyword.get(opts, :activity_type, activity_type),
+      image_only: Keyword.get(opts, :type) in [:avatar, :banner, :background],
       size_limit: Keyword.get(opts, :size_limit, size_limit),
-      uploader: Keyword.get(opts, :uploader, Pleroma.Config.get([__MODULE__, :uploader])),
+      uploader: uploader,
       filters: Keyword.get(opts, :filters, Pleroma.Config.get([__MODULE__, :filters])),
       description: Keyword.get(opts, :description),
-      base_url: base_url()
+      base_url: Keyword.get(opts, :base_url, base_url(uploader))
     }
   end
+
+  # Filters can replace or enlarge the file after initial admission. Recheck
+  # the final bytes before storage, and serialize their MIME/size rather than
+  # stale filter metadata. This does not authorize replacing an existing file.
+  defp verify_filtered_upload(%__MODULE__{} = upload, opts) do
+    with {:ok, %File.Stat{type: :regular, size: size}} <- File.stat(upload.tempfile),
+         :ok <- check_byte_count(size, opts.size_limit),
+         {:ok, %{mime_type: content_type}} when is_binary(content_type) <-
+           Majic.perform(upload.tempfile, pool: Pleroma.MajicPool) do
+      if opts.image_only and not String.starts_with?(content_type, "image/") do
+        {:error, :invalid_image_type}
+      else
+        {:ok, %__MODULE__{upload | content_type: content_type, size: size}}
+      end
+    else
+      {:error, _reason} = error -> error
+      _other -> {:error, :invalid_upload}
+    end
+  end
+
+  defp check_byte_count(size, limit)
+       when is_integer(limit) and limit > 0 and size > limit,
+       do: {:error, :file_too_large}
+
+  defp check_byte_count(_size, _limit), do: :ok
+
+  defp check_image_upload(%__MODULE__{tempfile: path} = upload, %{image_only: true}) do
+    # Upload metadata must describe the bytes, not a client-provided MIME type.
+    case Majic.perform(path, pool: Pleroma.MajicPool) do
+      {:ok, %{mime_type: "image/" <> _ = content_type}} ->
+        {:ok, %__MODULE__{upload | content_type: content_type}}
+
+      {:ok, _} ->
+        {:error, :invalid_image_type}
+
+      {:error, _} = error ->
+        error
+
+      _ ->
+        {:error, :invalid_image_type}
+    end
+  end
+
+  defp check_image_upload(%__MODULE__{} = upload, _opts), do: {:ok, upload}
 
   defp prepare_upload(%Plug.Upload{} = file, opts) do
     with :ok <- check_file_size(file.path, opts.size_limit) do
@@ -184,15 +243,18 @@ defmodule Pleroma.Upload do
   end
 
   defp prepare_upload(%{img: "data:image/" <> image_data}, opts) do
-    parsed = Regex.named_captures(~r/(?<filetype>jpeg|png|gif);base64,(?<data>.*)/, image_data)
-    data = Base.decode64!(parsed["data"], ignore: :whitespace)
-    hash = Base.encode16(:crypto.hash(:sha256, data), case: :lower)
-
-    with :ok <- check_binary_size(data, opts.size_limit),
-         tmp_path <- tempfile_for_image(data),
+    # The data URI is supplied by the caller. A malformed subtype or Base64
+    # payload must fail like an invalid image, not raise before MIME detection.
+    with %{"data" => encoded} <-
+           Regex.named_captures(~r/\A(?:jpeg|png|gif);base64,(?<data>.*)\z/s, image_data),
+         {:ok, data} <- Base.decode64(encoded, ignore: :whitespace),
+         :ok <- check_binary_size(data, opts.size_limit),
          {:ok, %{mime_type: content_type}} <-
            Majic.perform({:bytes, data}, pool: Pleroma.MajicPool),
-         [ext | _] <- MIME.extensions(content_type) do
+         [ext | _] <- MIME.extensions(content_type),
+         {:ok, tmp_path} <- tempfile_for_image(data) do
+      hash = Base.encode16(:crypto.hash(:sha256, data), case: :lower)
+
       {:ok,
        %__MODULE__{
          id: UUID.generate(),
@@ -201,6 +263,11 @@ defmodule Pleroma.Upload do
          content_type: content_type,
          description: opts.description
        }}
+    else
+      nil -> {:error, :invalid_image_type}
+      :error -> {:error, :invalid_image_type}
+      [] -> {:error, :invalid_image_type}
+      error -> error
     end
   end
 
@@ -212,7 +279,7 @@ defmodule Pleroma.Upload do
   end
 
   defp check_binary_size(binary, size_limit)
-       when is_integer(size_limit) and size_limit > 0 and byte_size(binary) >= size_limit do
+       when is_integer(size_limit) and size_limit > 0 and byte_size(binary) > size_limit do
     {:error, :file_too_large}
   end
 
@@ -233,11 +300,18 @@ defmodule Pleroma.Upload do
   # Creates a tempfile using the Plug.Upload Genserver which cleans them up
   # automatically.
   defp tempfile_for_image(data) do
-    {:ok, tmp_path} = Plug.Upload.random_file("profile_pics")
-    {:ok, tmp_file} = File.open(tmp_path, [:write, :raw, :binary])
-    IO.binwrite(tmp_file, data)
+    with {:ok, tmp_path} <- Plug.Upload.random_file("profile_pics") do
+      # File.write closes its descriptor before returning. A unique Plug-owned
+      # tempfile must contain every decoded byte before filters or storage run.
+      case File.write(tmp_path, data, [:binary]) do
+        :ok ->
+          {:ok, tmp_path}
 
-    tmp_path
+        {:error, _} = error ->
+          File.rm(tmp_path)
+          error
+      end
+    end
   end
 
   defp url_from_spec(%__MODULE__{name: name}, base_url, {:file, path}) do
@@ -255,8 +329,11 @@ defmodule Pleroma.Upload do
 
   defp url_from_spec(_upload, _base_url, {:url, url}), do: url
 
-  def base_url do
-    uploader = Config.get([Pleroma.Upload, :uploader])
+  def base_url, do: base_url(Config.get([Pleroma.Upload, :uploader]))
+
+  # Storage migration and trusted callers can choose a different adapter
+  # without changing instance configuration. Its URL must follow that adapter.
+  def base_url(uploader) do
     upload_base_url = Config.get([Pleroma.Upload, :base_url])
     public_endpoint = Config.get([uploader, :public_endpoint])
 
@@ -299,3 +376,5 @@ defmodule Pleroma.Upload do
     end
   end
 end
+
+# end of upload.ex

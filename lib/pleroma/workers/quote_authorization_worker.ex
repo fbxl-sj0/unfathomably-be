@@ -31,16 +31,24 @@ defmodule Pleroma.Workers.QuoteAuthorizationWorker do
         args: %{"quote_object_id" => quote_object_id, "authorization" => authorization}
       }) do
     with %Object{} = quote_object <- Repo.get(Object, quote_object_id),
-         %QuoteAuthorization{} = record <- QuoteAuthorization.get_by_quote_object(quote_object),
+         %QuoteAuthorization{state: state} = record
+         when state in ["pending", "rejected"] <-
+           QuoteAuthorization.get_by_quote_object(quote_object),
          %Object{} = quoted_object <- Repo.get(Object, record.quoted_object_id),
          {:ok, document} <- Fetcher.fetch_and_contain_remote_object_from_id(authorization),
          true <-
            QuotePolicy.valid_authorization?(document, authorization, quote_object, quoted_object),
-         {:ok, _object} <- QuoteAuthorization.transition(record, "accepted", authorization) do
+         {:ok, _object} <-
+           QuoteAuthorization.transition(record, "accepted", authorization,
+             allowed_from: ["pending", "rejected"],
+             expected_quote_authorization: authorization
+           ) do
       :ok
     else
       false -> {:cancel, :invalid_quote_authorization}
       nil -> {:cancel, :missing_quote}
+      %QuoteAuthorization{} -> :discard
+      {:error, :stale_quote_authorization} -> :discard
       {:error, :not_found} -> {:cancel, :authorization_not_found}
       error -> error
     end

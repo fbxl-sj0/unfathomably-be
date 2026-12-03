@@ -1,6 +1,9 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# Unfathomably streamer_view.ex: Render streaming envelopes, status projections
+# and allowlisted transport error codes. This view does not own subscriptions,
+# schedule timers or expose arbitrary client-supplied error payloads.
 
 defmodule Pleroma.Web.StreamerView do
   use Pleroma.Web, :view
@@ -9,44 +12,18 @@ defmodule Pleroma.Web.StreamerView do
   alias Pleroma.Conversation.Participation
   alias Pleroma.Marker
   alias Pleroma.Notification
-  alias Pleroma.Object
   alias Pleroma.User
+  alias Pleroma.Web.ActivityPub.Visibility
   alias Pleroma.Web.MastodonAPI.NotificationView
 
   require Pleroma.Constants
 
   def render("update.json", %Activity{} = activity, %User{} = user, topic) do
-    activity = preload_status_object(activity)
-
-    %{
-      stream: render("stream.json", %{topic: topic}),
-      event: "update",
-      payload:
-        Pleroma.Web.MastodonAPI.StatusView.render(
-          "show.json",
-          activity: activity,
-          for: user
-        )
-        |> Jason.encode!()
-    }
-    |> Jason.encode!()
+    render_status_event("update", activity, user, topic)
   end
 
   def render("status_update.json", %Activity{} = activity, %User{} = user, topic) do
-    activity = preload_status_object(activity)
-
-    %{
-      stream: render("stream.json", %{topic: topic}),
-      event: "status.update",
-      payload:
-        Pleroma.Web.MastodonAPI.StatusView.render(
-          "show.json",
-          activity: activity,
-          for: user
-        )
-        |> Jason.encode!()
-    }
-    |> Jason.encode!()
+    render_status_event("status.update", activity, user, topic)
   end
 
   def render("notification.json", %Notification{} = notify, %User{} = user, topic) do
@@ -54,45 +31,19 @@ defmodule Pleroma.Web.StreamerView do
       stream: render("stream.json", %{topic: topic}),
       event: "notification",
       payload:
-        NotificationView.render(
-          "show.json",
-          %{notification: notify, for: user}
-        )
+        "show.json"
+        |> NotificationView.render(%{notification: notify, for: user})
         |> Jason.encode!()
     }
     |> Jason.encode!()
   end
 
   def render("update.json", %Activity{} = activity, topic) do
-    activity = preload_status_object(activity)
-
-    %{
-      stream: render("stream.json", %{topic: topic}),
-      event: "update",
-      payload:
-        Pleroma.Web.MastodonAPI.StatusView.render(
-          "show.json",
-          activity: activity
-        )
-        |> Jason.encode!()
-    }
-    |> Jason.encode!()
+    render_status_event("update", activity, nil, topic)
   end
 
   def render("status_update.json", %Activity{} = activity, topic) do
-    activity = preload_status_object(activity)
-
-    %{
-      stream: render("stream.json", %{topic: topic}),
-      event: "status.update",
-      payload:
-        Pleroma.Web.MastodonAPI.StatusView.render(
-          "show.json",
-          activity: activity
-        )
-        |> Jason.encode!()
-    }
-    |> Jason.encode!()
+    render_status_event("status.update", activity, nil, topic)
   end
 
   def render("chat_update.json", %{chat_message_reference: cm_ref}, topic) do
@@ -155,27 +106,33 @@ defmodule Pleroma.Web.StreamerView do
   end
 
   def render("conversation.json", %Participation{} = participation, topic) do
-    %{
-      stream: render("stream.json", %{topic: topic}),
-      event: "conversation",
-      payload:
-        Pleroma.Web.MastodonAPI.ConversationView.render("participation.json", %{
-          participation: participation,
-          for: participation.user
-        })
-        |> Jason.encode!()
-    }
-    |> Jason.encode!()
+    # A stored participation is not proof that its current messages are visible.
+    # Recheck persisted visibility at delivery and suppress cleanup races rather
+    # than announcing a hidden/empty thread or a JSON-null status to the client.
+    with %User{} = user <- User.get_cached_by_id(participation.user_id),
+         id when is_binary(id) <- Participation.latest_visible_activity_id(participation, user),
+         participation = %{participation | user: user, last_activity_id: id},
+         %{last_status: %{} = _status} = payload <-
+           Pleroma.Web.MastodonAPI.ConversationView.render("participation.json", %{
+             participation: participation,
+             for: user
+           }) do
+      Jason.encode!(%{
+        stream: render("stream.json", %{topic: topic}),
+        event: "conversation",
+        payload: Jason.encode!(payload)
+      })
+    else
+      _ -> nil
+    end
   end
 
   def render("marker.json", %Marker{} = marker) do
     %{
       event: "marker",
       payload:
-        Pleroma.Web.MastodonAPI.MarkerView.render(
-          "markers.json",
-          markers: [marker]
-        )
+        "markers.json"
+        |> Pleroma.Web.MastodonAPI.MarkerView.render(markers: [marker])
         |> Jason.encode!()
     }
     |> Jason.encode!()
@@ -215,17 +172,42 @@ defmodule Pleroma.Web.StreamerView do
   def render("stream.json", %{topic: stream}) when stream in Pleroma.Constants.public_streams(),
     do: [stream]
 
-  # Incoming federation often reaches the streamer with the object association
-  # unloaded. Load it once at the rendering boundary so every status helper can
-  # reuse the same object instead of normalizing it repeatedly.
-  defp preload_status_object(%Activity{object: %Object{}} = activity), do: activity
+  # Deletion or cleanup can win the race against a queued stream update. A
+  # missing representation is not a JSON null status and must not reach clients.
+  defp render_status_event(event, activity, user, topic) do
+    # Topic access and thread containment are not permission to read a status.
+    # Check both the envelope and its loaded object at the last render boundary,
+    # including sockets subscribed before a follower relationship was removed.
+    # An already-loaded object is only an earlier snapshot: deletion or an edit
+    # can commit while this event waits. Never fall back to the stale envelope
+    # when its persisted row has disappeared.
+    with %Activity{} = current <- Activity.get_by_id_with_object(activity.id),
+         true <- Visibility.visible_for_user?(current, user) do
+      render_visible_status_event(event, current, user, topic)
+    else
+      _ -> nil
+    end
+  end
 
-  defp preload_status_object(%Activity{id: id} = activity) do
-    Activity.get_by_id_with_object(id) || activity
+  defp render_visible_status_event(event, activity, user, topic) do
+    case Pleroma.Web.MastodonAPI.StatusView.render("show.json", %{activity: activity, for: user}) do
+      %{} = status ->
+        Jason.encode!(%{
+          stream: render("stream.json", %{topic: topic}),
+          event: event,
+          payload: Jason.encode!(status)
+        })
+
+      nil ->
+        nil
+    end
   end
 
   defp maybe_error(%{error: :bad_topic}), do: %{error: "bad_topic"}
   defp maybe_error(%{error: :unauthorized}), do: %{error: "unauthorized"}
   defp maybe_error(%{error: :already_authenticated}), do: %{error: "already_authenticated"}
+  defp maybe_error(%{error: :too_many_subscriptions}), do: %{error: "too_many_subscriptions"}
   defp maybe_error(_), do: %{}
 end
+
+# End of streamer_view.ex

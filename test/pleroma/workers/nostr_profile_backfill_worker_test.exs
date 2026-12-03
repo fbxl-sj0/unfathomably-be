@@ -120,28 +120,35 @@ defmodule Pleroma.Workers.NostrProfileBackfillWorkerTest do
     end)
   end
 
-  test "periodic recovery stops retrying an unhydrated profile after the configured limit" do
+  test "periodic recovery stops retrying profiles at and beyond the configured limit" do
     clear_config([Pleroma.Nostr, :profile_backfill], max_unhydrated_attempts: 2)
 
-    pubkey = String.duplicate("a", 64)
+    profiles =
+      for {marker, attempts} <- [{"a", 2}, {"b", 3}] do
+        pubkey = String.duplicate(marker, 64)
 
-    assert {:ok, _user} =
-             Identity.resolve(%{type: :profile, pubkey: pubkey, relays: [@relay_url]})
+        assert {:ok, _user} =
+                 Identity.resolve(%{type: :profile, pubkey: pubkey, relays: [@relay_url]})
 
-    entity = Identity.get_profile(pubkey)
+        entity = Identity.get_profile(pubkey)
 
-    entity
-    |> Ecto.Changeset.change(%{
-      metadata: %{
-        "profile_backfill_attempts" => 2,
-        "profile_backfill_attempted_at" => 0
-      }
-    })
-    |> Repo.update!()
+        entity
+        |> Ecto.Changeset.change(%{
+          metadata: %{
+            "profile_backfill_attempts" => attempts,
+            "profile_backfill_attempted_at" => 0
+          }
+        })
+        |> Repo.update!()
+
+        {pubkey, attempts}
+      end
 
     assert {:ok, 0} = NostrProfileBackfillWorker.enqueue_unhydrated_profiles()
 
-    assert Identity.get_profile(pubkey).metadata["profile_backfill_attempts"] == 2
+    for {pubkey, attempts} <- profiles do
+      assert Identity.get_profile(pubkey).metadata["profile_backfill_attempts"] == attempts
+    end
   end
 end
 

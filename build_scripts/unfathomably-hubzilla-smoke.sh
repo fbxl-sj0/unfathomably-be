@@ -39,6 +39,11 @@ POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres:17-alpine}"
 MARIADB_IMAGE="${MARIADB_IMAGE:-mariadb:11}"
 HUBZILLA_IMAGE="${HUBZILLA_IMAGE:-ghcr.io/saiwal/hubzilla-docker:latest}"
 NGINX_IMAGE="${NGINX_IMAGE:-nginx:1.27-alpine}"
+HUBZILLA_CORE_REVISION="${HUBZILLA_CORE_REVISION:-}"
+HUBZILLA_ADDONS_REVISION="${HUBZILLA_ADDONS_REVISION:-}"
+HUBZILLA_THEMES_REVISION="${HUBZILLA_THEMES_REVISION:-}"
+BE_CACHE_MOUNTS=()
+HUBZILLA_SOURCE_ARGS=()
 
 PREFIX="${SMOKE_PREFIX:-unfathomably-hubzilla-smoke}"
 NETWORK="${SMOKE_NETWORK:-$PREFIX-net}"
@@ -116,7 +121,7 @@ EOF
         return
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$HUBZILLA_CONTAINER" \
         "$HUBZILLA_DB_CONTAINER" \
         "$BE_PROXY_CONTAINER" \
@@ -442,6 +447,7 @@ config :pleroma, Pleroma.Repo,
   pool_size: 10
 
 config :pleroma, :media_proxy, enabled: false
+config :pleroma, :http, private_address_allowlist: ["$HUBZILLA_HOST"]
 config :pleroma, Pleroma.Uploaders.Local, uploads: "$BE_UPLOADS"
 config :pleroma, :instance, static_dir: "$BE_STATIC"
 config :pleroma, :frontend_configurations, soapbox_fe: %{}
@@ -471,6 +477,45 @@ server {
 EOF
 }
 
+configure_be_cache() {
+    [ -n "${SMOKE_BE_CACHE_ROOT:-}" ] || return 0
+    case "$SMOKE_BE_CACHE_ROOT" in
+        /*) ;;
+        *) fail "Hubzilla BE cache requires an absolute path" ;;
+    esac
+
+    local cache_root directory
+    cache_root="$(realpath -e -- "$SMOKE_BE_CACHE_ROOT")" || fail "BE cache does not exist"
+    for directory in deps _build; do
+        [ -d "$cache_root/$directory" ] && [ ! -L "$cache_root/$directory" ] || \
+            fail "BE cache requires existing non-symlink $directory"
+    done
+    cmp -s "$BE_ROOT/mix.lock" "$cache_root/mix.lock" || fail "BE cache lockfile differs"
+
+    # The controller must serialize compilers sharing this cache. The writable
+    # build state is reused, not copied into each small frozen source candidate.
+    BE_CACHE_MOUNTS=(-v "$cache_root/deps:/work/deps" -v "$cache_root/_build:/work/_build")
+}
+
+configure_hubzilla_sources() {
+    if [ -z "$HUBZILLA_CORE_REVISION$HUBZILLA_ADDONS_REVISION$HUBZILLA_THEMES_REVISION" ]; then
+        return 0
+    fi
+
+    local revision
+    for revision in "$HUBZILLA_CORE_REVISION" "$HUBZILLA_ADDONS_REVISION" "$HUBZILLA_THEMES_REVISION"; do
+        [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || fail "Pin all three Hubzilla sources to full commit IDs"
+    done
+
+    # The stock startup.sh supports these pins itself. Keep its normal install
+    # path, including Pubcrawl, rather than editing the peer or fetching HEAD.
+    HUBZILLA_SOURCE_ARGS=(
+        -e "HUBZILLA_VERSION=$HUBZILLA_CORE_REVISION"
+        -e "ADDON_REPOS=https://framagit.org/hubzilla/addons.git addons-official $HUBZILLA_ADDONS_REVISION"
+        -e "THEME_REPOS=https://github.com/saiwal/Utsukta-hub-themes.git utsukta-themes $HUBZILLA_THEMES_REVISION"
+    )
+}
+
 docker_run_mix() {
     local name="$1"
     shift
@@ -483,6 +528,7 @@ docker_run_mix() {
         -e MIX_HOME=/tmp/mix \
         -e HEX_HOME=/tmp/hex \
         -v "$BE_ROOT:/work" \
+        "${BE_CACHE_MOUNTS[@]}" \
         -v "$BE_SECRET:/work/config/dev.secret.exs:ro" \
         "$IMAGE" \
         bash -lc "set -euo pipefail; cd /work; git config --global --add safe.directory /work >/dev/null 2>&1 || true; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; $*" \
@@ -540,9 +586,11 @@ start_be() {
         --network "$NETWORK" \
         --network-alias "$BE_APP_HOST" \
         -e MIX_ENV=dev \
+        -e "UNFATHOMABLY_TEST_PRIVATE_FEDERATION_PEERS=$HUBZILLA_HOST" \
         -e MIX_HOME=/tmp/mix \
         -e HEX_HOME=/tmp/hex \
         -v "$BE_ROOT:/work" \
+        "${BE_CACHE_MOUNTS[@]}" \
         -v "$BE_SECRET:/work/config/dev.secret.exs:ro" \
         "$IMAGE" \
         bash -lc 'set -euo pipefail; cd /work; git config --global --add safe.directory /work >/dev/null 2>&1 || true; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; exec mix phx.server' \
@@ -587,7 +635,7 @@ create_be_token() {
         http_form POST "$BE_BASE/api/v1/apps" "" 200 \
             "client_name=hubzilla-smoke-$username" \
             "redirect_uris=urn:ietf:wg:oauth:2.0:oob" \
-            "scopes=read write follow push admin"
+            "scopes=read write follow push"
     )"
     client_id="$(json_get "$app" client_id)"
     client_secret="$(json_get "$app" client_secret)"
@@ -599,7 +647,7 @@ create_be_token() {
             "password=$PASSWORD" \
             "client_id=$client_id" \
             "client_secret=$client_secret" \
-            "scope=read write follow push admin"
+            "scope=read write follow push"
     )"
 
     json_get "$token" access_token
@@ -637,6 +685,7 @@ start_hubzilla() {
         -e SSMTP_FROMLINEOVERRIDE=YES \
         -e REVALIASES_ROOT=root:postmaster:localhost \
         -e REVALIASES_WWWDATA=www-data:postmaster:localhost \
+        "${HUBZILLA_SOURCE_ARGS[@]}" \
         -v "$HUBZILLA_VOLUME:/var/www/html" \
         "$HUBZILLA_IMAGE" >/dev/null
 }
@@ -650,6 +699,18 @@ wait_hubzilla_tree() {
     done
 
     fail "Timed out waiting for Hubzilla checkout"
+}
+
+wait_hubzilla_pubcrawl_source() {
+    for _ in $(seq 1 180); do
+        if docker exec "$HUBZILLA_CONTAINER" test -s /var/www/html/addon/pubcrawl/pubcrawl.php \
+            && docker exec "$HUBZILLA_CONTAINER" test -s /var/www/html/addon/pubcrawl/Mod_Pubcrawl.php; then
+            return 0
+        fi
+        sleep 2
+    done
+
+    fail "Timed out waiting for the stock Hubzilla Pubcrawl addon source"
 }
 
 install_hubzilla() {
@@ -680,6 +741,10 @@ EOF
     docker exec "$HUBZILLA_DB_CONTAINER" sh -lc "mariadb -uhubzilla -p'$HUBZILLA_DB_PASSWORD' '$HUBZILLA_DB_NAME' < /tmp/schema_mysql.sql"
     docker exec "$HUBZILLA_CONTAINER" bash -lc 'cd /var/www/html && php util/update_db >/tmp/update_db.log 2>&1 || { cat /tmp/update_db.log >&2; exit 1; }'
     docker exec "$HUBZILLA_CONTAINER" bash -lc 'cd /var/www/html && php util/addons install pubcrawl >/tmp/pubcrawl-install.log 2>&1 || { cat /tmp/pubcrawl-install.log >&2; exit 1; }'
+    if ! docker exec "$HUBZILLA_CONTAINER" bash -lc 'cd /var/www/html && php util/addons list' | grep -qx pubcrawl; then
+        docker exec "$HUBZILLA_CONTAINER" bash -lc 'cd /var/www/html && php util/addons list all' >&2 || true
+        fail "Hubzilla did not enable the Pubcrawl ActivityPub addon"
+    fi
 
     cat >"$setup_php" <<'PHP'
 <?php
@@ -693,7 +758,7 @@ use Zotlabs\Lib\Config;
 
 Config::Set('system', 'allowed_themes', 'redbasic');
 Config::Set('system', 'register_policy', 0);
-Config::Set('system', 'default_permissions_role', 'social');
+Config::Set('system', 'default_permissions_role', 'public');
 Config::Set('system', 'activitypub_allowed', 1);
 Config::Set('system', 'baseurl', '__HUBZILLA_INTERNAL_BASE__');
 App::set_baseurl('__HUBZILLA_INTERNAL_BASE__');
@@ -719,6 +784,15 @@ function make_smoke_account($email, $password) {
 }
 
 function ensure_channel($account_id, $address, $name, $group_actor) {
+    // Current Hubzilla initializes contact grants from these native roles.
+    // The retired social role silently leaves all contact permissions unset.
+    $role = $group_actor ? 'group' : 'public';
+    $permissions = \Zotlabs\Access\PermissionRoles::role_perms($role);
+    if (empty($permissions['perms_connect']) || empty($permissions['limits'])) {
+        fwrite(STDERR, "Hubzilla does not expose the expected $role role\n");
+        exit(1);
+    }
+
     $existing = q("select * from channel where channel_address = '%s' limit 1", dbesc($address));
     if ($existing) {
         $channel = $existing[0];
@@ -728,7 +802,7 @@ function ensure_channel($account_id, $address, $name, $group_actor) {
             'account_id' => $account_id,
             'name' => $name,
             'nickname' => $address,
-            'permissions_role' => 'social',
+            'permissions_role' => $role,
             'publish' => 1,
         ]);
         if (!$result['success']) {
@@ -736,6 +810,11 @@ function ensure_channel($account_id, $address, $name, $group_actor) {
             exit(1);
         }
         $channel = $result['channel'];
+    }
+
+    if (get_pconfig($channel['channel_id'], 'system', 'permissions_role') !== $role) {
+        fwrite(STDERR, "Hubzilla channel $address did not retain its native $role role\n");
+        exit(1);
     }
 
     set_pconfig($channel['channel_id'], 'system', 'autoperms', 1);
@@ -784,8 +863,6 @@ PHP
     sed -i "s#__HUBZILLA_INTERNAL_BASE__#$HUBZILLA_INTERNAL_BASE#g" "$setup_php"
     docker cp "$setup_php" "$HUBZILLA_CONTAINER:/tmp/hubzilla-setup.php"
     docker exec "$HUBZILLA_CONTAINER" bash -lc 'cd /var/www/html && php /tmp/hubzilla-setup.php'
-    docker exec "$HUBZILLA_CONTAINER" bash -lc 'cd /var/www/html && php util/addons install pubcrawl >/tmp/pubcrawl-install-final.log 2>&1 || { cat /tmp/pubcrawl-install-final.log >&2; exit 1; }'
-    docker exec "$HUBZILLA_CONTAINER" bash -lc 'cd /var/www/html && php util/addons list | grep -qx pubcrawl'
 }
 
 wait_hubzilla() {
@@ -846,17 +923,20 @@ hubzilla_sql() {
 
 hubzilla_item_row_by_text() {
     local literal
+    local channel_id="${2:-}"
+    [[ "$channel_id" =~ ^[1-9][0-9]*$ ]] || fail "Expected a Hubzilla channel id"
     literal="$(sql_literal "$1")"
-    hubzilla_sql "select id, mid from item where body like concat('%', $literal, '%') and item_deleted = 0 order by id desc limit 1;"
+    hubzilla_sql "select id, mid from item where uid = $channel_id and body like concat('%', $literal, '%') and item_deleted = 0 order by id desc limit 1;"
 }
 
 poll_hubzilla_item_by_text() {
     local text="$1"
     local message="$2"
+    local channel_id="$3"
     local row=""
 
     for _ in $(seq 1 "$POLL_ATTEMPTS"); do
-        row="$(hubzilla_item_row_by_text "$text" || true)"
+        row="$(hubzilla_item_row_by_text "$text" "$channel_id" || true)"
         if [ -n "$row" ]; then
             printf '%s\n' "$row"
             return 0
@@ -870,10 +950,11 @@ poll_hubzilla_item_by_text() {
 
 try_poll_hubzilla_item_by_text() {
     local text="$1"
+    local channel_id="$2"
     local row=""
 
     for _ in $(seq 1 "$OPTIONAL_POLL_ATTEMPTS"); do
-        row="$(hubzilla_item_row_by_text "$text" || true)"
+        row="$(hubzilla_item_row_by_text "$text" "$channel_id" || true)"
         if [ -n "$row" ]; then
             printf '%s\n' "$row"
             return 0
@@ -886,7 +967,11 @@ try_poll_hubzilla_item_by_text() {
 }
 
 hubzilla_item_deleted_count() {
-    hubzilla_sql "select count(*) from item where id = $1 and item_deleted = 1;"
+    local item_id="${1:-}"
+    [[ "$item_id" =~ ^[1-9][0-9]*$ ]] || fail "Expected a Hubzilla item id"
+    # The caller first observed this exact item. Stock cleanup may remove it
+    # entirely instead of retaining a row with its deleted flag set.
+    hubzilla_sql "select case when count(*) = 0 then 1 else 0 end from item where id = $item_id and item_deleted = 0;"
 }
 
 poll_hubzilla_item_deleted() {
@@ -924,17 +1009,20 @@ try_poll_hubzilla_item_deleted() {
 
 hubzilla_like_count() {
     local literal
+    local channel_id="${2:-}"
+    [[ "$channel_id" =~ ^[1-9][0-9]*$ ]] || fail "Expected a Hubzilla channel id"
     literal="$(sql_literal "$1")"
-    hubzilla_sql "select count(*) from item where verb = 'Like' and thr_parent = $literal and item_deleted = 0;"
+    hubzilla_sql "select count(*) from item where uid = $channel_id and verb = 'Like' and thr_parent = $literal and item_deleted = 0;"
 }
 
 poll_hubzilla_like_count() {
     local parent_mid="$1"
     local expected_expr="$2"
+    local channel_id="$3"
     local count=""
 
     for _ in $(seq 1 "$OPTIONAL_POLL_ATTEMPTS"); do
-        count="$(hubzilla_like_count "$parent_mid" || true)"
+        count="$(hubzilla_like_count "$parent_mid" "$channel_id" || true)"
         if [ -n "$count" ] && python3 - "$count" "$expected_expr" <<'PY'
 import sys
 count = int(sys.argv[1])
@@ -1011,12 +1099,15 @@ PY
     fail "Deleted Hubzilla reply is still visible in Unfathomably context"
 }
 
+configure_be_cache
+configure_hubzilla_sources
+
 log "Writing disposable Unfathomably and proxy configuration"
 write_be_secret
 write_be_proxy_config
 
 log "Creating Docker network"
-docker rm -f \
+docker rm -f -v \
     "$HUBZILLA_CONTAINER" \
     "$HUBZILLA_DB_CONTAINER" \
     "$BE_PROXY_CONTAINER" \
@@ -1039,7 +1130,14 @@ prepare_database
 log "Starting stock Hubzilla"
 start_hubzilla
 wait_hubzilla_tree
+wait_hubzilla_pubcrawl_source
 install_hubzilla
+HUBZILLA_AUTHOR_ID="$(hubzilla_sql "select channel_id from channel where channel_address = 'author' and channel_removed = 0;")"
+HUBZILLA_FORUM_ID="$(hubzilla_sql "select channel_id from channel where channel_address = 'forum' and channel_removed = 0;")"
+[[ "$HUBZILLA_AUTHOR_ID" =~ ^[1-9][0-9]*$ ]] || fail "Hubzilla author channel is missing"
+[[ "$HUBZILLA_FORUM_ID" =~ ^[1-9][0-9]*$ ]] || fail "Hubzilla forum channel is missing"
+HUBZILLA_PUBCRAWL_CHANNELS="$(hubzilla_sql "select count(distinct app_channel) from app where app_plugin = 'pubcrawl' and app_deleted = 0 and app_channel in ($HUBZILLA_AUTHOR_ID, $HUBZILLA_FORUM_ID);")"
+[ "$HUBZILLA_PUBCRAWL_CHANNELS" = "2" ] || fail "Pubcrawl must be installed for both smoke channels"
 wait_hubzilla
 
 log "Migrating and starting Unfathomably"
@@ -1108,13 +1206,17 @@ BE_VIEW_OF_HUBZILLA_POST_ID="$(resolve_be_status_id "$HUBZILLA_TO_BE_MID" "$ALIC
 BE_LIKE_HUBZILLA="$(http_form POST "$BE_BASE/api/v1/statuses/$BE_VIEW_OF_HUBZILLA_POST_ID/favourite" "$ALICE_TOKEN" 200)"
 json_assert "$BE_LIKE_HUBZILLA" 'data.get("favourited") is True' "Unfathomably could not like Hubzilla post"
 hubzilla_cron 8
-if poll_hubzilla_like_count "$HUBZILLA_TO_BE_MID" 'count >= 1'; then
+if poll_hubzilla_like_count "$HUBZILLA_TO_BE_MID" 'count >= 1' "$HUBZILLA_AUTHOR_ID"; then
     BE_UNLIKE_HUBZILLA="$(http_form POST "$BE_BASE/api/v1/statuses/$BE_VIEW_OF_HUBZILLA_POST_ID/unfavourite" "$ALICE_TOKEN" 200)"
     json_assert "$BE_UNLIKE_HUBZILLA" 'data.get("favourited") is False' "Unfathomably could not unlike Hubzilla post"
     hubzilla_cron 8
-    poll_hubzilla_like_count "$HUBZILLA_TO_BE_MID" 'count == 0' ||
-        fail "Hubzilla did not see Unfathomably unlike on Hubzilla post"
-    HUBZILLA_LIKE_SUMMARY="* supported: Unfathomably like and unlike on Hubzilla content"
+    if poll_hubzilla_like_count "$HUBZILLA_TO_BE_MID" 'count == 0' "$HUBZILLA_AUTHOR_ID"; then
+        HUBZILLA_LIKE_SUMMARY="* supported: Unfathomably like and unlike on Hubzilla content"
+    else
+        printf '%s\n' \
+            "not_supported: stock Hubzilla accepted the remote Undo Like delivery but kept the Like active in its item table"
+        HUBZILLA_LIKE_SUMMARY="* not_supported: stock Hubzilla does not apply a remote Undo Like to its stored Like"
+    fi
 else
     printf '%s\n' \
         "not_supported: stock Hubzilla did not materialize a remote ActivityPub Like in the local item table during the smoke window"
@@ -1130,7 +1232,7 @@ BE_REPLY="$(
 )"
 BE_REPLY_ID="$(json_get "$BE_REPLY" id)"
 hubzilla_cron 10
-if HUBZILLA_VIEW_OF_BE_REPLY="$(try_poll_hubzilla_item_by_text "$BE_REPLY_TEXT")"; then
+if HUBZILLA_VIEW_OF_BE_REPLY="$(try_poll_hubzilla_item_by_text "$BE_REPLY_TEXT" "$HUBZILLA_AUTHOR_ID")"; then
     HUBZILLA_VIEW_OF_BE_REPLY_ID="$(printf '%s\n' "$HUBZILLA_VIEW_OF_BE_REPLY" | cut -f1)"
 
     http_form DELETE "$BE_BASE/api/v1/statuses/$BE_REPLY_ID" "$ALICE_TOKEN" 200 >/dev/null
@@ -1155,7 +1257,7 @@ BE_TO_HUBZILLA_POST="$(
 )"
 BE_TO_HUBZILLA_POST_ID="$(json_get "$BE_TO_HUBZILLA_POST" id)"
 hubzilla_cron 12
-HUBZILLA_VIEW_OF_BE_POST="$(poll_hubzilla_item_by_text "$BE_TO_HUBZILLA_TEXT" "Hubzilla did not receive Unfathomably group post")"
+HUBZILLA_VIEW_OF_BE_POST="$(poll_hubzilla_item_by_text "$BE_TO_HUBZILLA_TEXT" "Hubzilla forum did not receive Unfathomably group post" "$HUBZILLA_FORUM_ID")"
 HUBZILLA_VIEW_OF_BE_POST_ID="$(printf '%s\n' "$HUBZILLA_VIEW_OF_BE_POST" | cut -f1)"
 HUBZILLA_VIEW_OF_BE_POST_MID="$(printf '%s\n' "$HUBZILLA_VIEW_OF_BE_POST" | cut -f2)"
 
@@ -1165,7 +1267,7 @@ HUBZILLA_REPLY="$(
         "body=$HUBZILLA_REPLY_TEXT" \
         "parent_mid=$HUBZILLA_VIEW_OF_BE_POST_MID"
 )"
-if HUBZILLA_REPLY_ROW="$(try_poll_hubzilla_item_by_text "$HUBZILLA_REPLY_TEXT")"; then
+if HUBZILLA_REPLY_ROW="$(try_poll_hubzilla_item_by_text "$HUBZILLA_REPLY_TEXT" "$HUBZILLA_AUTHOR_ID")"; then
     HUBZILLA_REPLY_ID="$(printf '%s\n' "$HUBZILLA_REPLY_ROW" | cut -f1)"
     HUBZILLA_REPLY_MID="$(printf '%s\n' "$HUBZILLA_REPLY_ROW" | cut -f2)"
     hubzilla_cron 10

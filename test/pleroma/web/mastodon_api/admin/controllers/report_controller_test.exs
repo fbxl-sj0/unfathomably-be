@@ -57,6 +57,24 @@ defmodule Pleroma.Web.MastodonAPI.Admin.ReportControllerTest do
                conn
                |> get("/api/v1/admin/reports?resolved=true")
                |> json_response_and_validate_schema(200)
+
+      assert [%{"id" => ^report_id1}] =
+               conn
+               |> get("/api/v1/admin/reports?unresolved=true")
+               |> json_response_and_validate_schema(200)
+
+      assert [%{"id" => ^report_id1}] =
+               conn
+               |> get("/api/v1/admin/reports?resolved=false&unresolved=true")
+               |> json_response_and_validate_schema(200)
+
+      all_report_ids =
+        conn
+        |> get("/api/v1/admin/reports?resolved=true&unresolved=true")
+        |> json_response_and_validate_schema(200)
+        |> Enum.map(& &1["id"])
+
+      assert Enum.sort(all_report_ids) == Enum.sort([report_id1, report_id2])
     end
 
     test "includes staff role fields on embedded account payloads", %{conn: conn} do

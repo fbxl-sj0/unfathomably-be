@@ -49,7 +49,8 @@ BE_FEDERATION_PORT=443
 # shellcheck source=unfathomably-gotosocial-smoke.sh
 source "$SCRIPT_DIR/unfathomably-gotosocial-smoke.sh"
 
-eval "$(declare -f write_proxy_configs | sed '1s/write_proxy_configs/base_write_proxy_configs/')"
+# The sourced GoToSocial helpers already provide this base implementation.
+# Renaming its wrapper under the same base name would make it recurse forever.
 
 LOOPS_REPOSITORY="${LOOPS_REPOSITORY:-https://github.com/joinloops/loops-server.git}"
 LOOPS_REF="${LOOPS_REF:-b01ed9d9b8b49571c7cc50e4dce985dcb1869cb3}"
@@ -91,8 +92,46 @@ LOOPS_USERNAME="${LOOPS_USERNAME:-loopssmoke}"
 
 MYSQL_IMAGE="${MYSQL_IMAGE:-mysql:9}"
 REDIS_IMAGE="${REDIS_IMAGE:-redis:8-trixie}"
-MINIO_IMAGE="${MINIO_IMAGE:-minio/minio:latest}"
-MINIO_MC_IMAGE="${MINIO_MC_IMAGE:-minio/mc:latest}"
+S3_IMAGE="${S3_IMAGE:-${MINIO_IMAGE:-rustfs/rustfs:1.0.0}}"
+AWS_CLI_IMAGE="${AWS_CLI_IMAGE:-${MINIO_MC_IMAGE:-public.ecr.aws/aws-cli/aws-cli:latest}}"
+
+LOOPS_BE_SECURITY_ARGS=()
+case "${UNFATHOMABLY_SMOKE_NESTED_MEDIA:-0}" in
+    0) ;;
+    1)
+        # Only the disposable parent needs these namespace permissions. Media
+        # still runs through the application's confined decoder subprocess.
+        LOOPS_BE_SECURITY_ARGS=(
+            --security-opt seccomp=unconfined
+            --security-opt apparmor=unconfined
+            --security-opt systempaths=unconfined
+        )
+        ;;
+    *) fail "UNFATHOMABLY_SMOKE_NESTED_MEDIA must be 0 or 1" ;;
+esac
+
+loops_aws_cli() {
+    local aws_config="$WORK_DIR/aws-cli-config"
+
+    if [ ! -f "$aws_config" ]; then
+        (
+            umask 077
+            printf '[default]\nregion = us-east-1\ns3 =\n    addressing_style = path\n' \
+                >"$aws_config"
+        )
+    fi
+
+    docker run --rm \
+        --network "$NETWORK" \
+        -e "AWS_ACCESS_KEY_ID=$LOOPS_MINIO_USER" \
+        -e "AWS_SECRET_ACCESS_KEY=$LOOPS_MINIO_PASSWORD" \
+        -e AWS_DEFAULT_REGION=us-east-1 \
+        -e AWS_EC2_METADATA_DISABLED=true \
+        -v "$aws_config:/root/.aws/config:ro" \
+        "$AWS_CLI_IMAGE" \
+        --endpoint-url "http://$LOOPS_MINIO_CONTAINER:9000" \
+        "$@"
+}
 
 cleanup() {
     local status="$?"
@@ -104,7 +143,7 @@ cleanup() {
         exit "$status"
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$LOOPS_PROXY_CONTAINER" \
         "$LOOPS_HORIZON_CONTAINER" \
         "$LOOPS_APP_CONTAINER" \
@@ -163,21 +202,29 @@ EOF
 }
 
 start_be() {
+    # Keep the fixed Loops network address while retaining the shared source
+    # mounts and dependency/build cache used by the base smoke helpers.
+    prepare_be_run_root
+
     docker run -d \
         --name "$BE_CONTAINER" \
         --hostname "$BE_APP_HOST" \
         --network "$NETWORK" \
         --ip "$BE_APP_IP" \
         --network-alias "$BE_APP_HOST" \
+        "${LOOPS_BE_SECURITY_ARGS[@]}" \
         -e MIX_ENV=dev \
-        -e MIX_HOME=/tmp/mix \
-        -e HEX_HOME=/tmp/hex \
+        -e MIX_HOME="$SMOKE_MIX_HOME" \
+        -e HEX_HOME="$SMOKE_HEX_HOME" \
         -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
         -v "$SMOKE_CA_CERT:/usr/local/share/ca-certificates/unfathomably-smoke.crt:ro" \
-        -v "$BE_ROOT:/work" \
+        -v "$BE_RUN_ROOT:/work" \
+        "${BE_SOURCE_MOUNTS[@]}" \
+        -v "$BE_DEPS_CACHE:/work/deps" \
+        -v "$BE_BUILD_CACHE:/work/_build" \
         -v "$BE_SECRET:/work/config/dev.secret.exs:ro" \
         "$IMAGE" \
-        bash -lc 'set -euo pipefail; update-ca-certificates >/dev/null; cd /work; git config --global --add safe.directory /work >/dev/null 2>&1 || true; mix local.hex --force >/dev/null; mix local.rebar --force >/dev/null; mix deps.get >/dev/null; exec mix phx.server' \
+        bash -lc "set -euo pipefail; update-ca-certificates >/dev/null; cd /work; ${MIX_DEPENDENCY_SETUP}exec mix phx.server" \
         >/dev/null
 }
 
@@ -195,7 +242,7 @@ start_be_proxy() {
 }
 
 remove_old_stack() {
-    docker rm -f \
+    docker rm -f -v \
         "$LOOPS_PROXY_CONTAINER" \
         "$LOOPS_HORIZON_CONTAINER" \
         "$LOOPS_APP_CONTAINER" \
@@ -354,25 +401,38 @@ start_loops_dependencies() {
         --network "$NETWORK" \
         --ip "$LOOPS_MINIO_IP" \
         --network-alias "$LOOPS_MINIO_CONTAINER" \
-        -e MINIO_ROOT_USER="$LOOPS_MINIO_USER" \
-        -e MINIO_ROOT_PASSWORD="$LOOPS_MINIO_PASSWORD" \
+        -e "RUSTFS_ACCESS_KEY=$LOOPS_MINIO_USER" \
+        -e "RUSTFS_SECRET_KEY=$LOOPS_MINIO_PASSWORD" \
+        -e RUSTFS_ADDRESS=:9000 \
+        -e RUSTFS_CONSOLE_ADDRESS=:9001 \
+        -e RUSTFS_CONSOLE_ENABLE=true \
+        -e RUSTFS_OBS_LOGGER_LEVEL=error \
         -v "$LOOPS_MINIO_VOLUME:/data" \
-        "$MINIO_IMAGE" server /data --console-address :9001 >/dev/null
+        "$S3_IMAGE" /data >/dev/null
 
     wait_loops_mysql
 
+    local s3_ready=0
+
     for _ in $(seq 1 90); do
-        if docker run --rm --network "$NETWORK" "$MINIO_MC_IMAGE" \
-            alias set smoke "http://$LOOPS_MINIO_CONTAINER:9000" \
-            "$LOOPS_MINIO_USER" "$LOOPS_MINIO_PASSWORD" >/dev/null 2>&1; then
+        if loops_aws_cli s3api list-buckets >/dev/null 2>&1; then
+            s3_ready=1
             break
         fi
 
         sleep 1
     done
 
-    docker run --rm --network "$NETWORK" --entrypoint /bin/sh "$MINIO_MC_IMAGE" -c \
-        "mc alias set smoke http://$LOOPS_MINIO_CONTAINER:9000 '$LOOPS_MINIO_USER' '$LOOPS_MINIO_PASSWORD' >/dev/null && mc mb --ignore-existing smoke/loops >/dev/null && mc anonymous set download smoke/loops >/dev/null"
+    if [ "$s3_ready" -ne 1 ]; then
+        docker logs "$LOOPS_MINIO_CONTAINER" >&2 || true
+        fail "RustFS did not become ready within 90 seconds"
+    fi
+
+    loops_aws_cli s3api create-bucket --bucket loops >/dev/null
+    loops_aws_cli s3api put-bucket-policy \
+        --bucket loops \
+        --policy '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::loops/*"}]}' \
+        >/dev/null
 }
 
 start_loops_application() {
@@ -538,11 +598,33 @@ PY
 }
 
 create_video_fixture() {
-    ffmpeg -hide_banner -loglevel error -y \
-        -f lavfi -i 'testsrc2=size=640x360:rate=30' \
-        -f lavfi -i 'sine=frequency=880:sample_rate=44100' \
-        -t 6 -c:v libx264 -preset veryfast -b:v 900k -pix_fmt yuv420p \
-        -c:a aac -b:a 96k -movflags +faststart "$LOOPS_VIDEO"
+    local ffmpeg_image
+    local fixture_dir
+    local fixture_name
+
+    if command -v ffmpeg >/dev/null 2>&1; then
+        ffmpeg -hide_banner -loglevel error -y \
+            -f lavfi -i 'testsrc2=size=640x360:rate=30' \
+            -f lavfi -i 'sine=frequency=880:sample_rate=44100' \
+            -t 6 -c:v libx264 -preset veryfast -b:v 900k -pix_fmt yuv420p \
+            -c:a aac -b:a 96k -movflags +faststart "$LOOPS_VIDEO"
+    else
+        ffmpeg_image="${UNFATHOMABLY_SMOKE_IMAGE:-${SMOKE_IMAGE:-unfathomably-elixir-smoke:otp29}}"
+        fixture_dir="$(dirname "$LOOPS_VIDEO")"
+        fixture_name="$(basename "$LOOPS_VIDEO")"
+
+        docker image inspect "$ffmpeg_image" >/dev/null 2>&1 ||
+            fail "Host ffmpeg is unavailable and smoke image $ffmpeg_image is not built"
+
+        docker run --rm --entrypoint ffmpeg \
+            -v "$fixture_dir:/fixture" \
+            "$ffmpeg_image" \
+            -hide_banner -loglevel error -y \
+            -f lavfi -i 'testsrc2=size=640x360:rate=30' \
+            -f lavfi -i 'sine=frequency=880:sample_rate=44100' \
+            -t 6 -c:v libx264 -preset veryfast -b:v 900k -pix_fmt yuv420p \
+            -c:a aac -b:a 96k -movflags +faststart "/fixture/$fixture_name"
+    fi
 
     [ "$(wc -c <"$LOOPS_VIDEO")" -gt 250000 ] ||
         fail "Generated Loops fixture is too small to exercise normal video processing"
@@ -628,7 +710,6 @@ check_loops_jobs_and_logs() {
     check_logs "$BE_CONTAINER" Unfathomably
 }
 
-require_command ffmpeg
 require_command sed
 
 RUN_ID="$(date +%s)"
@@ -825,9 +906,9 @@ poll_mysql_count \
 sleep 5
 check_loops_jobs_and_logs
 
-printf 'supported: bidirectional Person discovery, follows, unfollows, video posts, comments, nested replies, likes, unlikes, deletes, and Unfathomably-origin reposts\n'
-printf 'supported: Loops processed real MP4 media and Unfathomably preserved Loops video attachments and reply ancestry\n'
-printf 'not_supported: stock Loops flattens a remote nested reply on an imported remote video into its top-level comments table\n'
+    printf '* supported: bidirectional Person discovery, follows, unfollows, video posts, comments, nested replies, likes, unlikes, deletes, and Unfathomably-origin reposts\n'
+    printf '* supported: Loops processed real MP4 media and Unfathomably preserved Loops video attachments and reply ancestry\n'
+    printf '* not_supported: stock Loops flattens a remote nested reply on an imported remote video into its top-level comments table\n'
 printf 'tested: Loops source revision %s completed the stock compatibility lane\n' "$LOOPS_REF"
 printf '\nLoops federation smoke passed.\n'
 

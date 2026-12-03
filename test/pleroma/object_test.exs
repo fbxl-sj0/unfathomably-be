@@ -53,6 +53,61 @@ defmodule Pleroma.ObjectTest do
     end
   end
 
+  test "decreasing reply counts handles missing and null legacy values" do
+    for initial_value <- [:missing, nil, 2] do
+      object = insert(:note)
+
+      data =
+        if initial_value == :missing do
+          Map.delete(object.data, "repliesCount")
+        else
+          Map.put(object.data, "repliesCount", initial_value)
+        end
+
+      object
+      |> Ecto.Changeset.change(data: data)
+      |> Repo.update!()
+
+      Object.decrease_replies_count(object.data["id"])
+
+      expected_count = if initial_value == 2, do: 1, else: 0
+      assert Repo.get!(Object, object.id).data["repliesCount"] == expected_count
+    end
+  end
+
+  test "reply count updates refresh an already cached object" do
+    object = insert(:note)
+    ap_id = object.data["id"]
+    initial_count = Object.get_cached_by_ap_id(ap_id).data["repliesCount"] || 0
+
+    Object.increase_replies_count(ap_id)
+
+    assert Object.get_cached_by_ap_id(ap_id).data["repliesCount"] == initial_count + 1
+
+    Object.decrease_replies_count(ap_id)
+
+    assert Object.get_cached_by_ap_id(ap_id).data["repliesCount"] == initial_count
+  end
+
+  test "increments missing and null reply counts from zero" do
+    object = insert(:note)
+    ap_id = object.data["id"]
+
+    for initial_count <- [:missing, nil] do
+      data =
+        if initial_count == :missing do
+          Map.delete(object.data, "repliesCount")
+        else
+          Map.put(object.data, "repliesCount", initial_count)
+        end
+
+      Repo.update!(Ecto.Changeset.change(object, data: data))
+      Object.increase_replies_count(ap_id)
+
+      assert Repo.get!(Object, object.id).data["repliesCount"] == 1
+    end
+  end
+
   describe "deletion function" do
     test "deletes an object" do
       object = insert(:note)
@@ -161,6 +216,37 @@ defmodule Pleroma.ObjectTest do
       assert Object.get_by_id(attachment.id) == nil
 
       assert {:ok, []} == File.ls("#{uploads_dir}/#{path}")
+    end
+
+    test "does not delete another actor's attachment reused by a post" do
+      clear_config([Pleroma.Upload, :uploader], Pleroma.Uploaders.Local)
+      clear_config([:instance, :cleanup_attachments], true)
+
+      file = %Plug.Upload{
+        content_type: "image/jpeg",
+        path: Path.absname("test/fixtures/image.jpg"),
+        filename: "an_image.jpg"
+      }
+
+      owner = insert(:user)
+      borrower = insert(:user)
+
+      {:ok, %Object{} = attachment} =
+        Pleroma.Web.ActivityPub.ActivityPub.upload(file, actor: owner.ap_id)
+
+      %{data: %{"url" => [%{"href" => href}]}} = attachment
+
+      note = insert(:note, %{user: borrower, data: %{"attachment" => [attachment.data]}})
+      uploads_dir = Pleroma.Config.get!([Pleroma.Uploaders.Local, :uploads])
+      path = href |> Path.dirname() |> Path.basename()
+
+      assert {:ok, ["an_image.jpg"]} == File.ls("#{uploads_dir}/#{path}")
+
+      Object.delete(note)
+      ObanHelpers.perform(all_enqueued(worker: Pleroma.Workers.AttachmentsCleanupWorker))
+
+      assert %Object{} = Object.get_by_id(attachment.id)
+      assert {:ok, ["an_image.jpg"]} == File.ls("#{uploads_dir}/#{path}")
     end
 
     test "with dedupe enabled" do

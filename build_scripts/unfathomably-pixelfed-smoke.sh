@@ -50,10 +50,9 @@ source "$NATIVE_BROWSER_HELPER"
 
 PREFIX="${SMOKE_PREFIX:-unfathomably-pixelfed-smoke}"
 NETWORK="${PREFIX}-net"
-# Stock Pixelfed rejects actors whose DNS resolves to a private address. This
-# isolated bridge therefore uses a globally classified subnet so its unmodified
-# SSRF validation can exercise both federation directions inside Docker.
-NETWORK_SUBNET="${PIXELFED_NETWORK_SUBNET:-11.241.0.0/24}"
+# Use Pixelfed's supported private-peer allowlist for the exact backend proxy.
+# Do not borrow public address space or disable its normal fetch validation.
+NETWORK_SUBNET="${PIXELFED_NETWORK_SUBNET:-172.30.241.0/24}"
 
 BE_DB_CONTAINER="${PREFIX}-be-db"
 BE_CONTAINER="${PREFIX}-be"
@@ -88,6 +87,10 @@ PIXELFED_IMAGE="${PIXELFED_IMAGE:-unfathomably-pixelfed-smoke:dev}"
 PIXELFED_GIT_URL="${PIXELFED_GIT_URL:-https://github.com/pixelfed/pixelfed.git}"
 PIXELFED_GIT_REF="${PIXELFED_GIT_REF:-dev}"
 PIXELFED_REBUILD="${PIXELFED_REBUILD:-0}"
+PIXELFED_SOURCE_ARCHIVE="${PIXELFED_SOURCE_ARCHIVE:-}"
+PIXELFED_ARCHIVE_SHA256="${PIXELFED_ARCHIVE_SHA256:-}"
+PIXELFED_SOURCE_REVISION="${PIXELFED_SOURCE_REVISION:-}"
+PIXELFED_BUILD_PROFILE="${PIXELFED_BUILD_PROFILE:-official}"
 
 PASSWORD="${SMOKE_PASSWORD:-SmokeTest_01}"
 KEEP_CONTAINERS="${KEEP_CONTAINERS:-0}"
@@ -125,6 +128,42 @@ PIXELFED_FE_BUILD_ROOT="$WORK_DIR/unfathomably-fe-build"
 PIXELFED_FE_DIST="$WORK_DIR/unfathomably-fe-dist"
 PIXELFED_FE_CONFIG="$WORK_DIR/unfathomably-fe-nginx.conf"
 PIXELFED_PLAYWRIGHT_VERSION="${PIXELFED_PLAYWRIGHT_VERSION:-1.62.1}"
+PIXELFED_BE_DOCKER_ARGS=()
+
+configure_pixelfed_media_runtime() {
+    PIXELFED_BE_DOCKER_ARGS=()
+    case "${UNFATHOMABLY_SMOKE_NESTED_MEDIA:-0}" in
+        0)
+            ;;
+        1)
+            # The QA parent must allow the decoder to build its own namespace
+            # boundary. The decoder still applies its seccomp filter, clears
+            # credentials, and isolates its network and filesystem grants.
+            PIXELFED_BE_DOCKER_ARGS=(
+                --security-opt seccomp=unconfined
+                --security-opt apparmor=unconfined
+                --security-opt systempaths=unconfined
+            )
+            ;;
+        *)
+            printf 'UNFATHOMABLY_SMOKE_NESTED_MEDIA must be 0 or 1\n' >&2
+            return 2
+            ;;
+    esac
+}
+
+probe_pixelfed_media_runtime() {
+    if [ "${#PIXELFED_BE_DOCKER_ARGS[@]}" -eq 0 ]; then
+        return 0
+    fi
+
+    docker run --rm --network none --cpus 1 --memory 256m \
+        "${PIXELFED_BE_DOCKER_ARGS[@]}" \
+        -v "$BE_ROOT/priv:/qa-media:ro" \
+        "$IMAGE" timeout --signal=KILL 20s \
+        python3 -I /qa-media/media_sandbox.py -- \
+        /usr/bin/ffprobe -v error -show_program_version >/dev/null
+}
 
 log() {
     printf '\n==> %s\n' "$*"
@@ -167,7 +206,7 @@ cleanup() {
 
     native_workflow_cleanup_frontend "$PIXELFED_FE_CONTAINER"
 
-    docker rm -f \
+    docker rm -f -v \
         "$PIXELFED_PROXY_CONTAINER" \
         "$PIXELFED_WORKER_CONTAINER" \
         "$PIXELFED_CONTAINER" \
@@ -620,6 +659,16 @@ wait_api() {
 }
 
 build_pixelfed_image() {
+    if [ -n "$PIXELFED_SOURCE_ARCHIVE" ]; then
+        PIXELFED_IMAGE="$PIXELFED_IMAGE" \
+        PIXELFED_REBUILD="$PIXELFED_REBUILD" \
+        PIXELFED_BUILD_PROFILE="$PIXELFED_BUILD_PROFILE" \
+            bash "$SCRIPT_DIR/unfathomably-pixelfed-stock-image.sh" \
+                "$PIXELFED_SOURCE_ARCHIVE" "$PIXELFED_ARCHIVE_SHA256" \
+                "$PIXELFED_SOURCE_REVISION" "$WORK_DIR/pixelfed-stock-source"
+        return
+    fi
+
     if [ "$PIXELFED_REBUILD" != "1" ] && docker image inspect "$PIXELFED_IMAGE" >/dev/null 2>&1; then
         return 0
     fi
@@ -914,6 +963,44 @@ server {
 EOF
 }
 
+validate_pixelfed_network() {
+    python3 - "$NETWORK_SUBNET" <<'PY'
+import ipaddress
+import sys
+
+network = ipaddress.ip_network(sys.argv[1])
+private = [ipaddress.ip_network(value) for value in
+           ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+if not isinstance(network, ipaddress.IPv4Network) or not any(
+    network.subnet_of(allowed) for allowed in private
+):
+    raise SystemExit("Pixelfed smoke requires an RFC1918 IPv4 network")
+PY
+}
+
+configure_pixelfed_private_peer() {
+    local address networks
+
+    networks="$(docker inspect --format '{{json .NetworkSettings.Networks}}' "$BE_PROXY_CONTAINER")"
+    address="$(NETWORKS="$networks" python3 - "$NETWORK" "$NETWORK_SUBNET" <<'PY'
+import ipaddress
+import json
+import os
+import sys
+
+networks = json.loads(os.environ["NETWORKS"])
+address = ipaddress.IPv4Address(networks[sys.argv[1]]["IPAddress"])
+network = ipaddress.IPv4Network(sys.argv[2])
+if address not in network or address in (network.network_address, network.broadcast_address):
+    raise SystemExit("Backend proxy address is outside the smoke network")
+print(address)
+PY
+    )"
+    # Upstream accepts individual addresses. Only this peer proxy is trusted,
+    # not the database, other containers, or all private networks.
+    printf '\nAP_ALLOWED_PRIVATE_ADDRESSES=%s\n' "$address" >>"$PIXELFED_ENV"
+}
+
 write_pixelfed_env() {
     local app_key
 
@@ -1022,6 +1109,7 @@ PY
 
 run_be_mix() {
     docker run --rm \
+        "${PIXELFED_BE_DOCKER_ARGS[@]}" \
         --name "${PREFIX}-be-run" \
         --network "$NETWORK" \
         -e MIX_ENV=dev \
@@ -1048,6 +1136,7 @@ migrate_be() {
 
 start_be() {
     docker run -d \
+        "${PIXELFED_BE_DOCKER_ARGS[@]}" \
         --name "$BE_CONTAINER" \
         --hostname "$BE_APP_HOST" \
         --network "$NETWORK" \
@@ -1171,7 +1260,9 @@ create_pixelfed_user() {
 create_pixelfed_token() {
     local raw token
 
-    raw="$(run_pixelfed_artisan tinker --execute='echo "TOKEN=" . App\User::where("username", "pixel")->first()->createToken("smoke", ["read", "write", "follow", "push"])->accessToken . PHP_EOL;')"
+    # Current stock releases moved models under App\Models; older peers still
+    # expose App\User. Resolve the model without patching either peer version.
+    raw="$(run_pixelfed_artisan tinker --execute='echo "TOKEN=" . (class_exists(\App\Models\User::class) ? \App\Models\User::class : \App\User::class)::where("username", "pixel")->first()->createToken("smoke", ["read", "write", "follow", "push"])->accessToken . PHP_EOL;')"
     token="$(printf '%s\n' "$raw" | sed -n 's/^TOKEN=//p' | tail -1)"
 
     if [ -z "$token" ]; then
@@ -1255,6 +1346,9 @@ probe_pixelfed_group_actor() {
     fi
 }
 
+configure_pixelfed_media_runtime
+probe_pixelfed_media_runtime
+
 log "Preparing Pixelfed stock image and smoke files"
 build_pixelfed_image
 mkdir -p "$WORK_DIR" "$BE_UPLOADS" "$BE_STATIC" "$PIXELFED_PUBLIC_STORAGE/avatars"
@@ -1266,7 +1360,7 @@ write_nginx_configs
 write_smoke_image
 cp "$SMOKE_IMAGE_FILE" "$PIXELFED_PUBLIC_STORAGE/avatars/default.jpg"
 
-docker rm -f \
+docker rm -f -v \
     "$PIXELFED_PROXY_CONTAINER" \
     "$PIXELFED_WORKER_CONTAINER" \
     "$PIXELFED_CONTAINER" \
@@ -1278,6 +1372,7 @@ docker rm -f \
 docker network rm "$NETWORK" >/dev/null 2>&1 || true
 
 log "Creating Docker network and databases"
+validate_pixelfed_network
 docker network create --subnet "$NETWORK_SUBNET" "$NETWORK" >/dev/null
 
 docker run -d \
@@ -1324,6 +1419,7 @@ start_proxy "$BE_PROXY_CONTAINER" "$BE_HOST" "$BE_PORT" "$BE_NGINX_CONF"
 wait_api "$BE_BASE" "" "Unfathomably"
 
 log "Migrating and starting stock Pixelfed"
+configure_pixelfed_private_peer
 migrate_pixelfed
 create_pixelfed_user
 start_pixelfed

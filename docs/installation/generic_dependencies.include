@@ -1,13 +1,25 @@
+<!--
+Project: Unfathomably source installation
+File: generic_dependencies.include
+Purpose: Shared dependency requirements for installation guides.
+Responsibilities: Point to the qualified toolchain and list system dependencies.
+Does not configure a production service or replace OS-specific instructions.
+-->
+
 ## Required dependencies
 
-* PostgreSQL >=9.6
-* Elixir >=1.11.0 <1.15
-* Erlang OTP >=22.2.0 <26
+* PostgreSQL >=11.0
+* Elixir and Erlang/OTP matching the repository's `.tool-versions` file
 * git
 * file / libmagic
 * gcc or clang
 * GNU make
 * CMake
+
+The qualified source toolchain currently uses Elixir 1.20 and Erlang/OTP 29.
+Older Pleroma or Rebased runtime ranges do not describe this release. If the
+operating system packages do not meet these requirements, follow
+[the source toolchain guide](installing_newer_elixir_erlang.md) before running Mix.
 
 ## Optional dependencies
 
@@ -15,3 +27,5 @@
 * libvips
 * FFmpeg
 * exiftool
+
+<!-- end of generic_dependencies.include -->

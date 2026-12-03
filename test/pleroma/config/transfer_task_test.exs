@@ -87,6 +87,31 @@ defmodule Pleroma.Config.TransferTaskTest do
       end)
     end
 
+    test "replaying older Oban settings keeps maintenance without repeated restarts" do
+      clear_config(Oban)
+      clear_config([Pleroma.Nostr, :enabled], true)
+      insert(:config, key: Oban, value: [queues: [background: 3], crontab: []])
+
+      assert :ok = TransferTask.load_and_update_env([], false)
+      assert Pleroma.Config.get([Oban, :queues])[:background] == 3
+      assert Pleroma.Config.get([Oban, :queues])[:media_warming] == 2
+
+      crontab = Pleroma.Config.get([Oban, :crontab])
+      assert {"*/5 * * * *", Pleroma.Workers.Cron.SharedRateLimitCleanupWorker} in crontab
+
+      assert {"29 * * * *", Pleroma.Workers.Cron.BlockSynchronizationStateCleanupWorker} in crontab
+
+      assert {"*/10 * * * *", Pleroma.Workers.NostrProfileSweepWorker} in crontab
+
+      log =
+        capture_log(fn ->
+          assert :ok = TransferTask.load_and_update_env([], true)
+          Restarter.Pleroma.rebooted?()
+        end)
+
+      refute log =~ "pleroma restarted"
+    end
+
     test "don't restart if no reboot time settings were changed" do
       clear_config(:emoji)
       insert(:config, key: :emoji, value: [groups: [a: 1, b: 2]])

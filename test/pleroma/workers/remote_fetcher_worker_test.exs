@@ -1,3 +1,9 @@
+# Unfathomably BE
+# File: remote_fetcher_worker_test.exs
+# Purpose: Qualify remote hydration result and retry contracts.
+# Responsibilities: Private mocks, terminal outcomes and bounded recovery.
+# Does not contact live peers or alter production queues.
+
 # Pleroma: A lightweight social networking server
 # Copyright (C) 2017-2026 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -102,13 +108,31 @@ defmodule Pleroma.Workers.RemoteFetcherWorkerTest do
     end
   end
 
-  test "cancels unresolvable remote fetches instead of retrying dead DNS names" do
+  test "retries recoverable DNS failures only within the bounded attempt window" do
     with_mock Fetcher, fetch_object_from_id: fn _, _ -> {:error, :unresolvable_address} end do
-      assert {:cancel, :unresolvable_address} =
+      job = %Oban.Job{
+        attempt: 1,
+        max_attempts: 3,
+        args: %{
+          "op" => "fetch_remote",
+          "id" => "https://gone.invalid/objects/1"
+        }
+      }
+
+      assert {:error, :unresolvable_address} = RemoteFetcherWorker.perform(job)
+
+      assert {:cancel, {:transport_retries_exhausted, :unresolvable_address}} =
+               RemoteFetcherWorker.perform(%{job | attempt: 3})
+    end
+  end
+
+  test "cancels remote objects with JSONB-unsafe values instead of retrying them" do
+    with_mock Fetcher, fetch_object_from_id: fn _, _ -> {:error, :invalid_json_value} end do
+      assert {:cancel, :invalid_json_value} =
                RemoteFetcherWorker.perform(%Oban.Job{
                  args: %{
                    "op" => "fetch_remote",
-                   "id" => "https://gone.invalid/objects/1"
+                   "id" => "https://remote.example/objects/nul-content"
                  }
                })
     end
@@ -339,3 +363,5 @@ defmodule Pleroma.Workers.RemoteFetcherWorkerTest do
     }
   end
 end
+
+# End of remote_fetcher_worker_test.exs

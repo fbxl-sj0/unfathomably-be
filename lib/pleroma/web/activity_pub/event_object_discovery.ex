@@ -83,6 +83,18 @@ defmodule Pleroma.Web.ActivityPub.EventObjectDiscovery do
     )
     |> where([activity, _object], fragment("?->>'type' = 'Create'", activity.data))
     |> where([_activity, object], fragment("?->>'type' = 'Event'", object.data))
+    # Both stored audiences must admit anonymous readers. The event can be
+    # public even when the enclosing Create was addressed to a private audience.
+    |> where(
+      [activity, _object],
+      fragment(
+        "jsonb_exists(?->'to', ?) OR jsonb_exists(?->'cc', ?)",
+        activity.data,
+        ^public_recipient,
+        activity.data,
+        ^public_recipient
+      )
+    )
     |> where(
       [_activity, object],
       fragment(
@@ -123,6 +135,14 @@ defmodule Pleroma.Web.ActivityPub.EventObjectDiscovery do
     |> order_by([activity, _object], desc: activity.id)
     |> limit(^limit)
     |> offset(^offset)
+    |> where(
+      [activity, object],
+      fragment(
+        "NOT EXISTS (SELECT 1 FROM activities newer WHERE newer.data->>'type' = 'Create' AND associated_object_id(newer.data) = ?->>'id' AND newer.id > ?)",
+        object.data,
+        activity.id
+      )
+    )
     |> select([activity, object], {activity, object})
   end
 
@@ -148,6 +168,7 @@ defmodule Pleroma.Web.ActivityPub.EventObjectDiscovery do
     source_url = reference_url(data["url"]) || activitypub_url
     actor = data["attributedTo"] || data["actor"] || activity.data["actor"]
     actor_url = reference_url(actor)
+    organizers = event_organizers(data["organizers"], actor_url)
     status = event_status(data)
     attendance_mode = attendance_mode(data, actor_url)
 
@@ -182,8 +203,8 @@ defmodule Pleroma.Web.ActivityPub.EventObjectDiscovery do
         "replies_url" => reference_url(data["replies"]),
         "status" => status,
         "lifecycle" =>
-          event_lifecycle(
-            status,
+          Pleroma.EventStatus.lifecycle(
+            Pleroma.EventStatus.from_object(data),
             begins_at,
             first_present(data, ["endTime", "endsOn", "end"])
           ),
@@ -191,6 +212,7 @@ defmodule Pleroma.Web.ActivityPub.EventObjectDiscovery do
         "tags" => hashtag_names(data["tag"]),
         "location" => location(data["location"]),
         "organizer" => organizer(actor, actor_url),
+        "organizers" => organizers,
         "contacts" => event_contacts(data["contacts"]),
         "published_at" => first_present(data, ["published"]),
         "local_action" => "resolve"
@@ -207,6 +229,7 @@ defmodule Pleroma.Web.ActivityPub.EventObjectDiscovery do
       items
       |> Enum.flat_map(fn item ->
         [get_in(item, ["organizer", "url"])] ++
+          Enum.map(item["organizers"] || [], & &1["url"]) ++
           Enum.map(item["contacts"] || [], & &1["url"])
       end)
       |> Enum.reject(&is_nil/1)
@@ -229,6 +252,9 @@ defmodule Pleroma.Web.ActivityPub.EventObjectDiscovery do
     Enum.map(items, fn item ->
       item
       |> Map.update!("organizer", &hydrate_event_actor(&1, actors))
+      |> Map.update!("organizers", fn organizers ->
+        Enum.map(organizers, &hydrate_event_actor(&1, actors))
+      end)
       |> Map.update!("contacts", fn contacts ->
         Enum.map(contacts, &hydrate_event_actor(&1, actors))
       end)
@@ -300,6 +326,37 @@ defmodule Pleroma.Web.ActivityPub.EventObjectDiscovery do
         nil
     end
   end
+
+  defp event_organizers(value, primary_actor_url) do
+    value
+    |> organizer_collection_items()
+    |> Enum.take(8)
+    |> Enum.map(fn actor ->
+      case reference_url(actor) do
+        url when is_binary(url) ->
+          if url == primary_actor_url, do: nil, else: organizer(actor, url)
+
+        _ ->
+          nil
+      end
+    end)
+    |> Enum.reject(&is_nil/1)
+    |> Enum.uniq_by(& &1["url"])
+  end
+
+  # Do not dereference collection pages during rendering. Only embedded actor
+  # records already present on the event are safe to use in this projection.
+  defp organizer_collection_items(%{"type" => type} = collection)
+       when type in ["OrganizersCollection", "Collection", "OrderedCollection"] do
+    case collection["orderedItems"] || collection["items"] do
+      items when is_list(items) -> items
+      item when is_map(item) -> [item]
+      _ -> []
+    end
+  end
+
+  defp organizer_collection_items(items) when is_list(items), do: items
+  defp organizer_collection_items(_), do: []
 
   defp event_contacts(contacts) do
     contacts
@@ -386,46 +443,6 @@ defmodule Pleroma.Web.ActivityPub.EventObjectDiscovery do
   end
 
   defp online_attendance_mode?(_mode), do: false
-
-  defp event_lifecycle(status, begins_at, ends_at) do
-    normalized = status |> to_string_value() |> String.downcase()
-
-    cond do
-      String.contains?(normalized, "cancel") -> "cancelled"
-      String.contains?(normalized, "postpon") -> "postponed"
-      String.contains?(normalized, "reschedul") -> "rescheduled"
-      String.contains?(normalized, "tentative") -> "tentative"
-      true -> schedule_lifecycle(begins_at, ends_at)
-    end
-  end
-
-  defp schedule_lifecycle(begins_at, ends_at) do
-    now = DateTime.utc_now()
-
-    case {parse_datetime(begins_at), parse_datetime(ends_at)} do
-      {{:ok, begins}, {:ok, ends}} ->
-        cond do
-          DateTime.compare(ends, now) == :lt -> "past"
-          DateTime.compare(begins, now) in [:lt, :eq] -> "ongoing"
-          true -> "upcoming"
-        end
-
-      {{:ok, begins}, :error} ->
-        if DateTime.compare(begins, now) == :gt, do: "upcoming", else: "ongoing"
-
-      _ ->
-        "unknown"
-    end
-  end
-
-  defp parse_datetime(value) when is_binary(value) do
-    case DateTime.from_iso8601(value) do
-      {:ok, datetime, _offset} -> {:ok, datetime}
-      _ -> :error
-    end
-  end
-
-  defp parse_datetime(_value), do: :error
 
   defp coordinate(value, minimum, maximum) when is_number(value) do
     if value >= minimum and value <= maximum, do: value

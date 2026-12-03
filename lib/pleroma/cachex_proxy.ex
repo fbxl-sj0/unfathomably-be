@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: cachex_proxy.ex
+# Purpose: implement the application's cache adapter using Cachex.
+# Responsibilities: cache delegation and sandbox-safe test fallback execution.
+# Does not contain relationship policy or account lifecycle decisions.
 
 defmodule Pleroma.CachexProxy do
   @behaviour Pleroma.Caching
@@ -10,6 +14,9 @@ defmodule Pleroma.CachexProxy do
 
   @impl true
   defdelegate stream!(cache, key), to: Cachex
+
+  @impl true
+  defdelegate stream(cache, query, options), to: Cachex
 
   @impl true
   defdelegate put(cache, key, value, options), to: Cachex
@@ -95,3 +102,5 @@ defmodule Pleroma.CachexProxy do
     end
   end
 end
+
+# end of cachex_proxy.ex

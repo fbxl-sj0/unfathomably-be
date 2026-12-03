@@ -1,6 +1,9 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: list_controller.ex
+# Purpose: Authorize list API requests and submit complete membership batches.
+# Membership serialization belongs to Pleroma.List, not the HTTP controller.
 
 defmodule Pleroma.Web.MastodonAPI.ListController do
   use Pleroma.Web, :controller
@@ -67,13 +70,9 @@ defmodule Pleroma.Web.MastodonAPI.ListController do
 
   # POST /api/v1/lists/:id/accounts
   def add_to_list(%{assigns: %{list: list}, body_params: %{account_ids: account_ids}} = conn, _) do
-    Enum.each(account_ids, fn account_id ->
-      with %User{} = followed <- User.get_cached_by_id(account_id) do
-        Pleroma.List.follow(list, followed)
-      end
-    end)
-
-    json(conn, %{})
+    with {:ok, _list} <- Pleroma.List.follow_many(list, resolve_members(account_ids)) do
+      json(conn, %{})
+    end
   end
 
   # DELETE /api/v1/lists/:id/accounts
@@ -81,13 +80,9 @@ defmodule Pleroma.Web.MastodonAPI.ListController do
         %{assigns: %{list: list}, params: %{account_ids: account_ids}} = conn,
         _
       ) do
-    Enum.each(account_ids, fn account_id ->
-      with %User{} = followed <- User.get_cached_by_id(account_id) do
-        Pleroma.List.unfollow(list, followed)
-      end
-    end)
-
-    json(conn, %{})
+    with {:ok, _list} <- Pleroma.List.unfollow_many(list, resolve_members(account_ids)) do
+      json(conn, %{})
+    end
   end
 
   def remove_from_list(%{body_params: params} = conn, _) do
@@ -98,6 +93,14 @@ defmodule Pleroma.Web.MastodonAPI.ListController do
     Map.new(params, fn {key, value} -> {to_string(key), value} end)
   end
 
+  # Preserve the existing API's treatment of unresolved accounts as no-ops.
+  # Resolve the whole request before changing any persisted memberships.
+  defp resolve_members(account_ids) do
+    account_ids
+    |> Enum.map(&User.get_cached_by_id/1)
+    |> Enum.filter(&match?(%User{}, &1))
+  end
+
   defp list_by_id_and_user(%{assigns: %{user: user}, params: %{id: id}} = conn, _) do
     case Pleroma.List.get(id, user) do
       %Pleroma.List{} = list -> assign(conn, :list, list)
@@ -105,3 +108,5 @@ defmodule Pleroma.Web.MastodonAPI.ListController do
     end
   end
 end
+
+# end of list_controller.ex

@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: announce_handling_test.exs
+# Purpose: Exercise boosts and authenticated Threadiverse group distribution.
+# Responsibilities: Serve canonical author-owned fixtures for forwarded activities.
+# This file intentionally does NOT trust another actor solely because a group embeds it.
+
 defmodule Pleroma.Web.ActivityPub.Transmogrifier.AnnounceHandlingTest do
   use Pleroma.DataCase
 
@@ -15,6 +20,20 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.AnnounceHandlingTest do
   require Pleroma.Constants
 
   setup_all do: clear_config([:instance, :federating], true)
+
+  defp mock_canonical_activity(%{"id" => activity_id} = activity) do
+    Tesla.Mock.mock(fn
+      %{method: :get, url: ^activity_id} ->
+        %Tesla.Env{
+          status: 200,
+          body: Jason.encode!(activity),
+          headers: HttpRequestMock.activitypub_object_headers()
+        }
+
+      env ->
+        HttpRequestMock.request(env)
+    end)
+  end
 
   test "it works for incoming honk announces" do
     user = insert(:user, ap_id: "https://honktest/u/test", local: false)
@@ -85,6 +104,34 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.AnnounceHandlingTest do
              "http://mastodon.example.org/users/admin/statuses/99541947525187367"
 
     assert(Activity.get_create_by_object_ap_id(data["object"]))
+  end
+
+  test "a failed Announce target lookup uses one fetch before worker retry" do
+    owner = self()
+    target = "https://remote.example/activities/temporarily-unavailable"
+    actor = insert(:user, local: false, ap_id: "https://remote.example/u/alice")
+
+    Tesla.Mock.mock(fn
+      %{method: :get, url: ^target} ->
+        send(owner, :target_requested)
+        {:error, :timeout}
+
+      env ->
+        HttpRequestMock.request(env)
+    end)
+
+    announce = %{
+      "type" => "Announce",
+      "id" => actor.ap_id <> "/announces/1",
+      "actor" => actor.ap_id,
+      "object" => target,
+      "to" => [Pleroma.Constants.as_public()]
+    }
+
+    assert {:error, {:error, :timeout}} = Transmogrifier.handle_incoming(announce)
+    assert_receive :target_requested
+    refute_received :target_requested
+    refute Object.get_cached_by_ap_id(target)
   end
 
   @tag capture_log: true
@@ -166,6 +213,7 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.AnnounceHandlingTest do
 
   test "it handles Lemmy-style announces of delete activities" do
     actor = insert(:user, local: false, ap_id: "http://lemmy.example/u/admin")
+    group = insert(:user, local: false, actor_type: "Group", ap_id: "http://lemmy.example/c/main")
 
     create = %{
       "id" => "http://lemmy.example/activities/create/1",
@@ -190,7 +238,7 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.AnnounceHandlingTest do
 
     announce = %{
       "id" => "http://lemmy.example/activities/announce/delete/1",
-      "actor" => "http://lemmy.example/c/main",
+      "actor" => group.ap_id,
       "to" => ["https://www.w3.org/ns/activitystreams#Public"],
       "cc" => ["http://lemmy.example/c/main/followers"],
       "type" => "Announce",
@@ -204,6 +252,8 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.AnnounceHandlingTest do
         "audience" => "http://lemmy.example/c/main"
       }
     }
+
+    mock_canonical_activity(announce["object"])
 
     {:ok, %Activity{data: %{"type" => "Delete"}}} = Transmogrifier.handle_incoming(announce)
 
@@ -252,6 +302,9 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.AnnounceHandlingTest do
   test "it handles threadiverse announces of create activities" do
     actor = insert(:user, local: false, ap_id: "http://piefed.example/u/admin")
 
+    group =
+      insert(:user, local: false, actor_type: "Group", ap_id: "http://piefed.example/c/main")
+
     create = %{
       "id" => "http://piefed.example/activities/create/1",
       "actor" => actor.ap_id,
@@ -273,12 +326,14 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.AnnounceHandlingTest do
 
     announce = %{
       "id" => "http://piefed.example/activities/announce/create/1",
-      "actor" => "http://piefed.example/c/main",
+      "actor" => group.ap_id,
       "to" => ["https://www.w3.org/ns/activitystreams#Public"],
       "cc" => ["http://piefed.example/c/main/followers"],
       "type" => "Announce",
       "object" => create
     }
+
+    mock_canonical_activity(create)
 
     {:ok, %Activity{data: %{"type" => "Create"}}} = Transmogrifier.handle_incoming(announce)
 
@@ -369,12 +424,14 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.AnnounceHandlingTest do
       "id" => "https://mbin.example/activities/announce/update/1",
       "type" => "Announce",
       "actor" => group.ap_id,
-      "object" => update,
+      "object" => put_in(update, ["object", "content"], "<p>forged body</p>"),
       "to" => [Pleroma.Constants.as_public()],
       "cc" => [group.follower_address],
       "published" => "2026-06-24T00:00:01Z",
       "audience" => group.ap_id
     }
+
+    mock_canonical_activity(update)
 
     assert {:ok, %Activity{data: %{"type" => "Update"}}} =
              Transmogrifier.handle_incoming(announce)
@@ -436,6 +493,8 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.AnnounceHandlingTest do
       "type" => "Announce"
     }
 
+    mock_canonical_activity(create)
+
     assert {:ok, %Activity{data: %{"type" => "Create"}}} =
              Transmogrifier.handle_incoming(announce)
 
@@ -444,8 +503,6 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.AnnounceHandlingTest do
     assert Pleroma.Constants.as_public() in stored_note["to"]
   end
 
-  # Ignore inlined activities for now
-  @tag skip: true
   test "it works for incoming announces with an inlined activity" do
     data =
       File.read!("test/fixtures/mastodon-announce-private.json")
@@ -457,6 +514,8 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.AnnounceHandlingTest do
         ap_id: data["actor"],
         follower_address: data["actor"] <> "/followers"
       )
+
+    mock_canonical_activity(data["object"])
 
     {:ok, %Activity{data: data, local: false}} = Transmogrifier.handle_incoming(data)
 
@@ -470,6 +529,10 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.AnnounceHandlingTest do
 
     assert object.data["id"] == "http://mastodon.example.org/@admin/99541947525187368"
     assert object.data["content"] == "this is a private toot"
+
+    assert Pleroma.Web.MastodonAPI.StatusView.render("show.json",
+             activity: Activity.get_by_ap_id(data["id"])
+           ) == nil
   end
 
   @tag capture_log: true

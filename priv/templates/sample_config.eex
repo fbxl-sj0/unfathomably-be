@@ -41,6 +41,28 @@ config :pleroma, :database, rum_enabled: <%= rum_enabled %>
 config :pleroma, :instance, static_dir: "<%= static_dir %>"
 config :pleroma, Pleroma.Uploaders.Local, uploads: "<%= uploads_dir %>"
 
+# High availability remains disabled for a one-node installation. Before
+# enabling it, complete docs/administration/high_availability.md and configure
+# a unique node_id, Erlang distribution, peer nodes, and redundant media.
+config :pleroma, Pleroma.HighAvailability,
+  enabled: false,
+  node_id: "node-a",
+  drain_file: "/var/lib/pleroma/node.draining",
+  expected_nodes: 1,
+  media_storage: :single_node
+
+config :pleroma, Pleroma.ClusterConnector, nodes: []
+
+# HA alert monitors remain disabled until the complete HA guide has been
+# followed. Keep the infrastructure token in this protected secret file.
+config :pleroma, Pleroma.ClusterHealthMonitor, enabled: false
+config :pleroma, Pleroma.DatabaseAuthorityMonitor, enabled: false
+
+config :pleroma, Pleroma.AdminAlertNotifier,
+  infrastructure_token: nil,
+  infrastructure_sources: [],
+  infrastructure_nodes: []
+
 # Enable Strict-Transport-Security once SSL is working:
 # config :pleroma, :http_security,
 #   sts: true

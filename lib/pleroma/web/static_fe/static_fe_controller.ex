@@ -44,14 +44,18 @@ defmodule Pleroma.Web.StaticFE.StaticFEController do
       render(conn, "conversation.html", %{activities: timeline, meta: meta})
     else
       %Activity{} = activity ->
-        if frontend_remote_notice_path?(conn) do
-          frontend_notice(conn, activity)
-        else
-          %Object{data: data} = activity.object
+        if Visibility.visible_for_user?(activity, nil) do
+          if frontend_remote_notice_path?(conn) do
+            frontend_notice(conn, activity)
+          else
+            %Object{data: data} = activity.object
 
-          conn
-          |> put_status(:found)
-          |> redirect(external: data["url"] || data["external_url"] || data["id"])
+            conn
+            |> put_status(:found)
+            |> redirect(external: data["url"] || data["external_url"] || data["id"])
+          end
+        else
+          not_found(conn, "Post not found.")
         end
 
       _ ->

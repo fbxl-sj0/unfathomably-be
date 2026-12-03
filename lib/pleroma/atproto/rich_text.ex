@@ -4,27 +4,34 @@
 # File: atproto/rich_text.ex
 #
 # Purpose:
-#   Translate AT Protocol rich-text mentions at the ActivityPub boundary.
+#   Translate supported AT Protocol rich-text metadata at the ActivityPub boundary.
 #
 # Responsibilities:
 #   - validate UTF-8 byte ranges supplied by Bluesky facets
 #   - resolve mention DIDs to local projection actors
-#   - rewrite imported mentions through the normal ActivityPub formatter
+#   - convert validated Bluemoji facets to per-status emoji metadata
 #   - emit AT Protocol mention facets for linked local accounts
 #
-# This file intentionally does NOT render arbitrary HTML, fetch post threads,
-# or handle non-mention rich-text features.
+# This file intentionally does NOT render arbitrary HTML, download blobs, fetch
+# post threads, or interpret unrecognized rich-text feature types.
 
 defmodule Pleroma.ATProto.RichText do
   alias Pleroma.ATProto.Identities
   alias Pleroma.ATProto.Identity
+  alias Pleroma.ATProto.URL
   alias Pleroma.Formatter
   alias Pleroma.User
 
   @mention_type "app.bsky.richtext.facet#mention"
   @link_type "app.bsky.richtext.facet#link"
   @tag_type "app.bsky.richtext.facet#tag"
+  @bluemoji_feature_type "blue.moji.richtext.facet"
   @maximum_facets 64
+  @maximum_bluemojis 50
+  @bluemoji_name_pattern ~r/^:[A-Za-z0-9_+-]{1,100}:$/
+  @bluemoji_did_pattern ~r/^did:[a-z]+:[A-Za-z0-9._:%-]+$/
+  @bluemoji_cid_pattern ~r/^[a-z0-9]{10,200}$/
+  @bluemoji_format_preference ~w[webp_128 gif_128 apng_128 png_128]
 
   @doc "Rewrites valid Bluesky mention facets to local ActivityPub nicknames."
   def inbound(record, resolver \\ &resolve_did/1)
@@ -57,6 +64,36 @@ defmodule Pleroma.ATProto.RichText do
   end
 
   def put_inbound_mentions(object, _record, _resolver), do: object
+
+  @doc "Adds validated WAFRN Bluemoji facets as per-status ActivityPub emoji metadata."
+  def put_inbound_bluemojis(object, record, author_did, pds_resolver \\ &resolve_pds_url/1)
+
+  def put_inbound_bluemojis(object, record, author_did, pds_resolver)
+      when is_map(object) and is_binary(author_did) and is_function(pds_resolver, 1) do
+    with true <- Regex.match?(@bluemoji_did_pattern, author_did),
+         [_ | _] = bluemojis <- inbound_bluemojis(record, author_did),
+         {:ok, pds_url} <- safe_resolve(pds_resolver, author_did),
+         {:ok, pds_origin} <- URL.normalize_origin(pds_url) do
+      emoji_map =
+        Map.new(bluemojis, fn %{did: did, cid: cid, name: name} ->
+          url =
+            pds_origin <>
+              "/xrpc/com.atproto.sync.getBlob?" <>
+              URI.encode_query(%{"did" => did, "cid" => cid})
+
+          {name, url}
+        end)
+
+      Map.update(object, "emoji", emoji_map, fn
+        existing when is_map(existing) -> Map.merge(emoji_map, existing)
+        _existing -> emoji_map
+      end)
+    else
+      _reason -> object
+    end
+  end
+
+  def put_inbound_bluemojis(object, _record, _author_did, _pds_resolver), do: object
 
   @doc "Adds native mention facets for ActivityPub mentions of AT Protocol identities."
   def outbound(text, tags, resolver \\ &resolve_ap_actor/1)
@@ -114,6 +151,56 @@ defmodule Pleroma.ATProto.RichText do
     |> Enum.flat_map(&inbound_mention(text, &1, resolver))
     |> non_overlapping_mentions()
   end
+
+  defp inbound_bluemojis(%{"text" => text, "facets" => facets}, author_did)
+       when is_binary(text) and is_list(facets) do
+    facets
+    |> Enum.take(@maximum_facets)
+    |> Enum.flat_map(fn facet -> inbound_bluemoji(text, author_did, facet) end)
+    |> Enum.uniq_by(& &1.name)
+    |> Enum.take(@maximum_bluemojis)
+  end
+
+  defp inbound_bluemojis(_record, _author_did), do: []
+
+  defp inbound_bluemoji(text, author_did, %{"index" => index, "features" => features})
+       when is_map(index) and is_list(features) do
+    start = index["byteStart"]
+    stop = index["byteEnd"]
+
+    feature =
+      Enum.find(features, fn
+        %{"$type" => @bluemoji_feature_type} -> true
+        _feature -> false
+      end)
+
+    with true <- valid_range?(text, start, stop),
+         name_in_text <- binary_part(text, start, stop - start),
+         %{"did" => did, "name" => name, "formats" => formats} <- feature,
+         true <- did == author_did and Regex.match?(@bluemoji_did_pattern, did),
+         true <- name == name_in_text and Regex.match?(@bluemoji_name_pattern, name),
+         cid when is_binary(cid) <- bluemoji_cid(formats) do
+      [%{did: did, cid: cid, name: name}]
+    else
+      _reason -> []
+    end
+  end
+
+  defp inbound_bluemoji(_text, _author_did, _facet), do: []
+
+  defp bluemoji_cid(formats) when is_map(formats) do
+    Enum.find_value(@bluemoji_format_preference, fn format ->
+      case formats[format] do
+        cid when is_binary(cid) ->
+          if Regex.match?(@bluemoji_cid_pattern, cid), do: cid
+
+        _value ->
+          nil
+      end
+    end)
+  end
+
+  defp bluemoji_cid(_formats), do: nil
 
   defp mention_did(features) do
     Enum.find_value(features, fn
@@ -322,6 +409,13 @@ defmodule Pleroma.ATProto.RichText do
     case Identities.get_by_did(did) do
       %Identity{user: %User{} = user} -> {:ok, user}
       _identity -> Identities.resolve(did)
+    end
+  end
+
+  defp resolve_pds_url(did) do
+    case Identities.get_by_did(did) do
+      %Identity{pds_url: pds_url} when is_binary(pds_url) -> {:ok, pds_url}
+      _identity -> :error
     end
   end
 

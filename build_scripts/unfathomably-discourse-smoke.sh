@@ -32,6 +32,8 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 IMAGE="${UNFATHOMABLY_SMOKE_IMAGE:-${SMOKE_IMAGE:-unfathomably-elixir-smoke:otp29}}"
 DISCOURSE_IMAGE="${DISCOURSE_IMAGE:-discourse/discourse_dev:release}"
 NGINX_IMAGE="${NGINX_IMAGE:-nginx:1.27-alpine}"
@@ -39,10 +41,24 @@ NGINX_IMAGE="${NGINX_IMAGE:-nginx:1.27-alpine}"
 PREFIX="${SMOKE_PREFIX:-unfathomably-discourse-smoke}"
 NETWORK="${SMOKE_NETWORK:-$PREFIX-net}"
 BE_PREFIX="$PREFIX-be"
-DISCOURSE_SMOKE_NETWORK_SUBNET="${DISCOURSE_SMOKE_NETWORK_SUBNET:-45.67.89.0/24}"
+DISCOURSE_SMOKE_NETWORK_SUBNET="${DISCOURSE_SMOKE_NETWORK_SUBNET:-172.30.242.0/24}"
+DISCOURSE_SOURCE_ARCHIVE="${DISCOURSE_SOURCE_ARCHIVE:-}"
+DISCOURSE_ARCHIVE_SHA256="${DISCOURSE_ARCHIVE_SHA256:-}"
+DISCOURSE_SOURCE_REVISION="${DISCOURSE_SOURCE_REVISION:-}"
+DISCOURSE_PLUGIN_ARCHIVE="${DISCOURSE_PLUGIN_ARCHIVE:-}"
+DISCOURSE_PLUGIN_ARCHIVE_SHA256="${DISCOURSE_PLUGIN_ARCHIVE_SHA256:-}"
+DISCOURSE_PLUGIN_REVISION="${DISCOURSE_PLUGIN_REVISION:-}"
 
 A_HOST="${SMOKE_A_HOST:-smoke-a}"
 B_HOST="${SMOKE_B_HOST:-smoke-b}"
+A_ORIGIN="${SMOKE_A_ORIGIN:-http://$A_HOST:4000}"
+B_ORIGIN="${SMOKE_B_ORIGIN:-http://$B_HOST:4000}"
+IFS=$'\t' read -r A_PUBLIC_SCHEME A_PUBLIC_HOST A_PUBLIC_PORT A_ORIGIN < <(
+    python3 "$SCRIPT_DIR/unfathomably-smoke-origin.py" "$A_ORIGIN"
+)
+IFS=$'\t' read -r B_PUBLIC_SCHEME B_PUBLIC_HOST B_PUBLIC_PORT B_ORIGIN < <(
+    python3 "$SCRIPT_DIR/unfathomably-smoke-origin.py" "$B_ORIGIN"
+)
 A_PORT="${SMOKE_A_PORT:-4831}"
 B_PORT="${SMOKE_B_PORT:-4832}"
 DISCOURSE_HOST="${DISCOURSE_HOST:-discourse-smoke}"
@@ -50,7 +66,12 @@ DISCOURSE_APP_HOST="$PREFIX-discourse"
 DISCOURSE_PORT="${DISCOURSE_PORT:-4833}"
 DISCOURSE_DB="${DISCOURSE_DB:-discourse_smoke}"
 DISCOURSE_REQUIRE_SIGNED="${DISCOURSE_REQUIRE_SIGNED:-1}"
-DISCOURSE_ALLOWED_INTERNAL_HOSTS="${DISCOURSE_ALLOWED_INTERNAL_HOSTS:-$A_HOST|$B_HOST}"
+PUBLIC_ORIGINS="${DISCOURSE_PUBLIC_ORIGINS:-0}"
+if [ "$PUBLIC_ORIGINS" = "1" ]; then
+    DISCOURSE_ALLOWED_INTERNAL_HOSTS="${DISCOURSE_ALLOWED_INTERNAL_HOSTS-}"
+else
+    DISCOURSE_ALLOWED_INTERNAL_HOSTS="${DISCOURSE_ALLOWED_INTERNAL_HOSTS:-$A_HOST|$B_HOST}"
+fi
 
 PASSWORD="${SMOKE_USER_PASSWORD:-SmokeTest_01}"
 KEEP_SMOKE="${KEEP_SMOKE:-0}"
@@ -65,6 +86,7 @@ BASE_URL="http://127.0.0.1:$A_PORT"
 DISCOURSE_URL="http://127.0.0.1:$DISCOURSE_PORT"
 DISCOURSE_SOURCE_DIR="${DISCOURSE_SOURCE_DIR:-$WORK_DIR/discourse}"
 DISCOURSE_CERT_DIR="$WORK_DIR/discourse-certs"
+DISCOURSE_BE_CA_BUNDLE=""
 
 log() {
     printf '\n==> %s\n' "$*"
@@ -105,6 +127,13 @@ remove_work_dir() {
 }
 
 cleanup() {
+    local smoke_status=$?
+
+    if [ "$smoke_status" -ne 0 ] && [ -s "$DISCOURSE_SOURCE_DIR/logs/activity_pub.log" ]; then
+        printf '\n--- Discourse ActivityPub object log (last 512 KiB) ---\n' >&2
+        tail -c 524288 "$DISCOURSE_SOURCE_DIR/logs/activity_pub.log" >&2 || true
+    fi
+
     if [ "$KEEP_SMOKE" = "1" ]; then
         cat <<EOF
 
@@ -116,7 +145,7 @@ EOF
         return
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$PREFIX-discourse-proxy" \
         "$PREFIX-discourse" \
         "$BE_PREFIX-a" \
@@ -473,7 +502,30 @@ poll_be_object_unliked() {
     fail "$message: backend object still shows like state $result"
 }
 
+validate_discourse_network() {
+    python3 - "$DISCOURSE_SMOKE_NETWORK_SUBNET" <<'PY'
+import ipaddress
+import sys
+
+network = ipaddress.ip_network(sys.argv[1])
+private = [ipaddress.ip_network(value) for value in
+           ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+if not isinstance(network, ipaddress.IPv4Network) or not any(
+    network.subnet_of(allowed) for allowed in private
+):
+    raise SystemExit("Discourse smoke requires an RFC1918 IPv4 network")
+PY
+}
+
 prepare_discourse_source() {
+    if [ -n "$DISCOURSE_SOURCE_ARCHIVE" ] || [ -n "$DISCOURSE_PLUGIN_ARCHIVE" ]; then
+        python3 "$SCRIPT_DIR/unfathomably-discourse-stock-source.py" \
+            "$DISCOURSE_SOURCE_DIR" \
+            "$DISCOURSE_SOURCE_ARCHIVE" "$DISCOURSE_ARCHIVE_SHA256" "$DISCOURSE_SOURCE_REVISION" \
+            "$DISCOURSE_PLUGIN_ARCHIVE" "$DISCOURSE_PLUGIN_ARCHIVE_SHA256" "$DISCOURSE_PLUGIN_REVISION"
+        return
+    fi
+
     if [ -d "$DISCOURSE_SOURCE_DIR/.git" ]; then
         return
     fi
@@ -487,7 +539,55 @@ prepare_discourse_source() {
         "$DISCOURSE_SOURCE_DIR/plugins/discourse-activity-pub" >/dev/null 2>&1
 }
 
+validate_discourse_public_origins() {
+    case "$PUBLIC_ORIGINS" in
+        0) return 0 ;;
+        1) ;;
+        *) fail "DISCOURSE_PUBLIC_ORIGINS must be 0 or 1" ;;
+    esac
+
+    [ "$A_PUBLIC_SCHEME" = "https" ] && [ "$A_PUBLIC_PORT" = "443" ] &&
+        [ "$A_PUBLIC_HOST" != "$A_HOST" ] ||
+        fail "Public Discourse requires HTTPS backend A and a separate private alias"
+    [ "$B_PUBLIC_SCHEME" = "https" ] && [ "$B_PUBLIC_PORT" = "443" ] &&
+        [ "$B_PUBLIC_HOST" != "$B_HOST" ] ||
+        fail "Public Discourse requires HTTPS backend B and a separate private alias"
+    [[ "$DISCOURSE_HOST" == *.* ]] && [ "$DISCOURSE_HOST" != "$DISCOURSE_APP_HOST" ] ||
+        fail "Public Discourse requires its public hostname"
+    [ -z "$DISCOURSE_ALLOWED_INTERNAL_HOSTS" ] ||
+        fail "Public Discourse must retain native private-address protection"
+    [ -z "${SMOKE_EXTRA_CA_CERT:-}" ] ||
+        fail "Public Discourse must use system-trusted TLS"
+}
+
 write_discourse_proxy_config() {
+    if [ "$PUBLIC_ORIGINS" = "1" ]; then
+        # An operator-owned public TLS edge forwards to this loopback-only
+        # management port. Advertised names keep real DNS; neither this proxy
+        # nor the stock application gets a private alias for a public hostname.
+        cat >"$WORK_DIR/discourse-nginx.conf" <<EOF
+events {}
+http {
+  server {
+    listen 80;
+    client_max_body_size 100m;
+    location / {
+      proxy_pass http://$DISCOURSE_APP_HOST:3000;
+      proxy_http_version 1.1;
+      proxy_set_header Host $DISCOURSE_HOST;
+      proxy_set_header X-Forwarded-Host $DISCOURSE_HOST;
+      proxy_set_header X-Forwarded-Proto https;
+      proxy_set_header X-Real-IP \$remote_addr;
+      proxy_set_header X-Forwarded-For \$remote_addr;
+      proxy_set_header Upgrade \$http_upgrade;
+      proxy_set_header Connection "upgrade";
+    }
+  }
+}
+EOF
+        return
+    fi
+
     mkdir -p "$DISCOURSE_CERT_DIR"
 
     cat >"$DISCOURSE_CERT_DIR/openssl.cnf" <<EOF
@@ -532,6 +632,7 @@ EOF
 
     cat "$DISCOURSE_CERT_DIR/ca.crt" /etc/ssl/certs/ca-certificates.crt \
         >"$DISCOURSE_CERT_DIR/be-ca-bundle.pem"
+    DISCOURSE_BE_CA_BUNDLE="$DISCOURSE_CERT_DIR/be-ca-bundle.pem"
 
     cat >"$WORK_DIR/discourse-nginx.conf" <<EOF
 events {}
@@ -577,6 +678,7 @@ EOF
 }
 
 trust_discourse_ca_in_be() {
+    [ "$PUBLIC_ORIGINS" = "0" ] || return 0
     for container in "$BE_PREFIX-a" "$BE_PREFIX-b"; do
         docker cp "$DISCOURSE_CERT_DIR/ca.crt" \
             "$container:/usr/local/share/ca-certificates/unfathomably-discourse-smoke-ca.crt"
@@ -584,14 +686,33 @@ trust_discourse_ca_in_be() {
     done
 }
 
-start_discourse() {
-    prepare_discourse_source
-    write_discourse_proxy_config
+probe_discourse_runtime() {
+    # The development image's entrypoint can itself be bash. Own the shell
+    # explicitly so image defaults cannot turn "bash -lc" into "bash bash".
+    docker run --rm --network none --entrypoint bash "$DISCOURSE_IMAGE" -lc '
+        set -euo pipefail
+        command -v runsvdir >/dev/null
+        command -v pg_isready >/dev/null
+        test -d /etc/service
+        test -d /shared/postgres_data || test -d /shared/postgres_data_orig
+    '
+}
 
-    docker rm -f "$PREFIX-discourse-proxy" "$PREFIX-discourse" >/dev/null 2>&1 || true
+start_discourse() {
+    write_discourse_proxy_config
+    local proxy_args=()
+    if [ "$PUBLIC_ORIGINS" = "0" ]; then
+        proxy_args+=(
+            --network-alias "$DISCOURSE_HOST"
+            -v "$DISCOURSE_CERT_DIR:/etc/nginx/smoke-certs:ro"
+        )
+    fi
+
+    docker rm -f -v "$PREFIX-discourse-proxy" "$PREFIX-discourse" >/dev/null 2>&1 || true
 
     docker run -d \
         --name "$PREFIX-discourse" \
+        --entrypoint bash \
         --network "$NETWORK" \
         --network-alias "$DISCOURSE_APP_HOST" \
         -e RAILS_ENV=development \
@@ -602,7 +723,7 @@ start_discourse() {
         -e DISCOURSE_ACTIVITY_PUB_DELIVERY_DELAY=0 \
         -v "$DISCOURSE_SOURCE_DIR:/src" \
         "$DISCOURSE_IMAGE" \
-        bash -lc '
+        -lc '
             if [ ! -d /shared/postgres_data ]; then
                 cp -a /shared/postgres_data_orig /shared/postgres_data
             fi
@@ -613,6 +734,9 @@ start_discourse() {
 
     log "Waiting for Discourse services"
     for _ in $(seq 1 120); do
+        if [ "$(docker inspect --format '{{.State.Running}}' "$PREFIX-discourse")" != "true" ]; then
+            fail "Discourse exited before PostgreSQL readiness"
+        fi
         if docker exec "$PREFIX-discourse" pg_isready -U postgres >/dev/null 2>&1; then
             break
         fi
@@ -622,18 +746,20 @@ start_discourse() {
         fail "Timed out waiting for Discourse PostgreSQL"
 
     docker exec "$PREFIX-discourse" bash -lc 'sudo -u postgres createuser root -s 2>/dev/null || true'
-    docker exec "$PREFIX-discourse" bash -lc 'git config --global --add safe.directory /src'
+    if [ -d "$DISCOURSE_SOURCE_DIR/.git" ]; then
+        docker exec "$PREFIX-discourse" bash -lc 'git config --global --add safe.directory /src'
+    fi
 
     log "Installing Discourse frontend dependencies"
     docker exec "$PREFIX-discourse" bash -lc \
-        'cd /src && pnpm install --frozen-lockfile >/tmp/discourse-pnpm.log 2>&1' || {
+        'cd /src && corepack enable pnpm && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm install --frozen-lockfile >/tmp/discourse-pnpm.log 2>&1' || {
             docker exec "$PREFIX-discourse" cat /tmp/discourse-pnpm.log >&2 || true
             fail "Discourse pnpm install failed"
         }
 
     log "Installing Discourse Ruby dependencies"
     docker exec "$PREFIX-discourse" bash -lc \
-        'cd /src && bundle install >/tmp/discourse-bundle.log 2>&1' || {
+        'cd /src && BUNDLE_FROZEN=true bundle install >/tmp/discourse-bundle.log 2>&1' || {
             docker exec "$PREFIX-discourse" cat /tmp/discourse-bundle.log >&2 || true
             fail "Discourse bundle install failed"
         }
@@ -646,17 +772,16 @@ start_discourse() {
         }
 
     docker exec -d "$PREFIX-discourse" bash -lc \
-        'cd /src && bundle exec rails server -b 0.0.0.0 -p 3000 >/tmp/discourse-web.log 2>&1'
+        'cd /src && pid_dir="$(mktemp -d /tmp/unfathomably-discourse-puma.XXXXXX)" && exec bundle exec rails server -b 0.0.0.0 -p 3000 --pid "$pid_dir/server.pid" >/tmp/discourse-web.log 2>&1'
     docker exec -d "$PREFIX-discourse" bash -lc \
         'cd /src && bundle exec sidekiq >/tmp/discourse-sidekiq.log 2>&1'
 
     docker run -d \
         --name "$PREFIX-discourse-proxy" \
         --network "$NETWORK" \
-        --network-alias "$DISCOURSE_HOST" \
+        "${proxy_args[@]}" \
         -p "127.0.0.1:$DISCOURSE_PORT:80" \
         -v "$WORK_DIR/discourse-nginx.conf:/etc/nginx/nginx.conf:ro" \
-        -v "$DISCOURSE_CERT_DIR:/etc/nginx/smoke-certs:ro" \
         "$NGINX_IMAGE" >/dev/null
 
     wait_http "$DISCOURSE_URL/srv/status" "Discourse"
@@ -675,40 +800,32 @@ setup_discourse_site() {
         -e SMOKE_PASSWORD="$PASSWORD" \
         -e DISCOURSE_HOST="$DISCOURSE_HOST" \
         -e DISCOURSE_REQUIRE_SIGNED="$DISCOURSE_REQUIRE_SIGNED" \
+        -e DISCOURSE_PUBLIC_ORIGINS="$PUBLIC_ORIGINS" \
         -e DISCOURSE_ALLOWED_INTERNAL_HOSTS="$DISCOURSE_ALLOWED_INTERNAL_HOSTS" \
         "$PREFIX-discourse" \
         bash -lc 'cd /src && bundle exec rails runner -' <<'RUBY' | tail -n 1
 require "json"
 
-def force_http_activity_pub_urls!(record)
-  host = ENV.fetch("DISCOURSE_HOST")
+def assert_native_activity_pub_origin!(record)
+  ap_id = record&.ap_id
+  expected = "https://#{ENV.fetch("DISCOURSE_HOST")}/"
 
-  record.attributes.each do |attribute, value|
-    next unless value.is_a?(String)
-    next unless value.start_with?("https://#{host}")
-    next unless record.respond_to?("#{attribute}=")
-
-    record.public_send("#{attribute}=", value.sub(/\Ahttps:/, "http:"))
+  unless ap_id.is_a?(String) && ap_id.start_with?(expected)
+    raise "Stock Discourse generated an unexpected ActivityPub origin: #{ap_id.inspect}"
   end
 
-  record.save!(validate: false) if record.changed?
-  record.reload
-end
-
-def force_http_activity_pub_actor_urls!
-  host = ENV.fetch("DISCOURSE_HOST")
-  actor_class = defined?(DiscourseActivityPubActor) ? DiscourseActivityPubActor : nil
-  return unless actor_class&.respond_to?(:where)
-
-  actor_class
-    .where("ap_id LIKE ?", "https://#{host}%")
-    .find_each { |actor| force_http_activity_pub_urls!(actor) }
+  record
 end
 
 SiteSetting.title = "Discourse Smoke"
 SiteSetting.login_required = false
-SiteSetting.force_https = false
+SiteSetting.force_https = ENV["DISCOURSE_PUBLIC_ORIGINS"] == "1"
+# The stock author-deletion grace period is 24 hours. Exercise the real
+# immediate-deletion workflow rather than mistaking its pending stub for a
+# federation limitation or waiting a day for the scheduled finalizer.
+SiteSetting.delete_removed_posts_after = 0
 SiteSetting.activity_pub_enabled = true
+SiteSetting.activity_pub_verbose_logging = true
 SiteSetting.activity_pub_require_signed_requests = ENV["DISCOURSE_REQUIRE_SIGNED"] == "1"
 SiteSetting.allowed_internal_hosts = ENV.fetch("DISCOURSE_ALLOWED_INTERNAL_HOSTS")
 
@@ -761,9 +878,8 @@ user_actor =
       enabled: true
     )
 
-category_actor = force_http_activity_pub_urls!(category_actor)
-user_actor = force_http_activity_pub_urls!(user_actor)
-force_http_activity_pub_actor_urls!
+assert_native_activity_pub_origin!(category_actor)
+assert_native_activity_pub_origin!(user_actor)
 
 puts JSON.generate(
   user_id: user.id,
@@ -893,29 +1009,15 @@ discourse_create_topic() {
         bash -lc 'cd /src && bundle exec rails runner -' <<'RUBY' | tail -n 1
 require "json"
 
-def force_http_activity_pub_urls!(record)
-  host = ENV.fetch("DISCOURSE_HOST")
+def assert_native_activity_pub_origin!(record)
+  ap_id = record&.ap_id
+  expected = "https://#{ENV.fetch("DISCOURSE_HOST")}/"
 
-  record.attributes.each do |attribute, value|
-    next unless value.is_a?(String)
-    next unless value.start_with?("https://#{host}")
-    next unless record.respond_to?("#{attribute}=")
-
-    record.public_send("#{attribute}=", value.sub(/\Ahttps:/, "http:"))
+  unless ap_id.is_a?(String) && ap_id.start_with?(expected)
+    raise "Stock Discourse generated an unexpected ActivityPub origin: #{ap_id.inspect}"
   end
 
-  record.save!(validate: false) if record.changed?
-  record.reload
-end
-
-def force_http_activity_pub_actor_urls!
-  host = ENV.fetch("DISCOURSE_HOST")
-  actor_class = defined?(DiscourseActivityPubActor) ? DiscourseActivityPubActor : nil
-  return unless actor_class&.respond_to?(:where)
-
-  actor_class
-    .where("ap_id LIKE ?", "https://#{host}%")
-    .find_each { |actor| force_http_activity_pub_urls!(actor) }
+  record
 end
 
 user = User.find(ENV.fetch("DISCOURSE_USER_ID"))
@@ -928,9 +1030,8 @@ post =
   )
 
 post.activity_pub_publish! unless post.activity_pub_object
-force_http_activity_pub_urls!(post.activity_pub_object)
-force_http_activity_pub_urls!(post.activity_pub_activity) if post.respond_to?(:activity_pub_activity) && post.activity_pub_activity
-force_http_activity_pub_actor_urls!
+assert_native_activity_pub_origin!(post.activity_pub_object)
+assert_native_activity_pub_origin!(post.activity_pub_activity) if post.respond_to?(:activity_pub_activity) && post.activity_pub_activity
 post.activity_pub_deliver!
 
 puts JSON.generate(
@@ -957,29 +1058,15 @@ discourse_create_reply() {
         bash -lc 'cd /src && bundle exec rails runner -' <<'RUBY' | tail -n 1
 require "json"
 
-def force_http_activity_pub_urls!(record)
-  host = ENV.fetch("DISCOURSE_HOST")
+def assert_native_activity_pub_origin!(record)
+  ap_id = record&.ap_id
+  expected = "https://#{ENV.fetch("DISCOURSE_HOST")}/"
 
-  record.attributes.each do |attribute, value|
-    next unless value.is_a?(String)
-    next unless value.start_with?("https://#{host}")
-    next unless record.respond_to?("#{attribute}=")
-
-    record.public_send("#{attribute}=", value.sub(/\Ahttps:/, "http:"))
+  unless ap_id.is_a?(String) && ap_id.start_with?(expected)
+    raise "Stock Discourse generated an unexpected ActivityPub origin: #{ap_id.inspect}"
   end
 
-  record.save!(validate: false) if record.changed?
-  record.reload
-end
-
-def force_http_activity_pub_actor_urls!
-  host = ENV.fetch("DISCOURSE_HOST")
-  actor_class = defined?(DiscourseActivityPubActor) ? DiscourseActivityPubActor : nil
-  return unless actor_class&.respond_to?(:where)
-
-  actor_class
-    .where("ap_id LIKE ?", "https://#{host}%")
-    .find_each { |actor| force_http_activity_pub_urls!(actor) }
+  record
 end
 
 user = User.find(ENV.fetch("DISCOURSE_USER_ID"))
@@ -992,9 +1079,8 @@ post =
   )
 
 post.activity_pub_publish! unless post.activity_pub_object
-force_http_activity_pub_urls!(post.activity_pub_object)
-force_http_activity_pub_urls!(post.activity_pub_activity) if post.respond_to?(:activity_pub_activity) && post.activity_pub_activity
-force_http_activity_pub_actor_urls!
+assert_native_activity_pub_origin!(post.activity_pub_object)
+assert_native_activity_pub_origin!(post.activity_pub_activity) if post.respond_to?(:activity_pub_activity) && post.activity_pub_activity
 post.activity_pub_deliver!
 
 puts JSON.generate(
@@ -1018,54 +1104,103 @@ require "json"
 
 user = User.find(ENV.fetch("DISCOURSE_USER_ID"))
 post = Post.with_deleted.find(ENV.fetch("POST_ID"))
+actor = post.activity_pub_actor
+object = post.activity_pub_object
+raise "Delete fixture has no local actor/object" unless actor&.local? && object&.local?
+raise "Delete fixture is not owned by the author" unless post.user_id == user.id
+previous_activity_id = DiscourseActivityPubActivity.unscoped.maximum(:id) || 0
 
 PostDestroyer.new(user, post, context: "ActivityPub smoke delete").destroy unless post.trashed?
 
 post = Post.with_deleted.find(post.id)
-actor = post.respond_to?(:activity_pub_actor) ? post.activity_pub_actor : nil
+raise "Stock Discourse did not delete the requested post" unless post.trashed?
+
+# Capture identity before deletion can alter model associations. An unscoped
+# association loses its actor filter, so spell out every ownership constraint.
 delete_activity =
-  actor
-    &.activities
-    &.unscoped
-    &.where(ap_type: "Delete")
-    &.order(:created_at)
-    &.last
+  DiscourseActivityPubActivity
+    .unscoped
+    .where(local: true, actor_id: actor.id, object_type: object.class.name,
+           object_id: object.id, ap_type: "Delete")
+    .where("id > ?", previous_activity_id)
+    .order(:id)
+    .last
+raise "Stock Discourse generated no Delete for the requested object" unless delete_activity
 
-delete_json =
-  begin
-    delete_activity ? delete_activity.ap.json : {}
-  rescue StandardError
-    {}
-  end
-
-delete_object = delete_json.is_a?(Hash) ? delete_json["object"] : nil
-delete_object_present = !(delete_object.nil? || delete_object == "")
+# Serialization failures are test failures, not proof of unsupported federation.
+delete_json = JSON.parse(JSON.generate(delete_activity.ap.json))
+delete_object = delete_json.fetch("object")
+delete_object_id = delete_object.is_a?(Hash) ? delete_object["id"] : delete_object
+hidden_object = DiscourseActivityPubObject.unscoped.find(object.id)
+stock_scope_defect =
+  delete_object.nil? && hidden_object.local? && hidden_object.tombstoned? &&
+    hidden_object.ap_id == object.ap_id && delete_activity.object.nil? &&
+    !delete_activity.ready? && !delete_activity.publish?
+unless delete_object_id == object.ap_id || stock_scope_defect
+  raise "Stock Discourse Delete targets another object"
+end
 
 puts JSON.generate(
-  deleted: post.trashed? || post.deleted_at.present? || post.raw == "(post deleted by author)",
-  delete_activity_ap_id: delete_activity&.ap_id,
-  delete_activity_publishable: delete_activity ? delete_activity.publish? : false,
-  delete_activity_ready: delete_activity ? !!delete_activity.ready? : false,
-  delete_object_present: delete_object_present
+  deleted: post.trashed?,
+  delete_activity_ap_id: delete_activity.ap_id,
+  delete_object_ap_id: delete_object_id,
+  expected_object_ap_id: object.ap_id,
+  stock_delete_scope_defect: stock_scope_defect
 )
 RUBY
 }
 
-discourse_delete_is_deliverable() {
+confirm_discourse_delete() {
     local result="$1"
+    local status_id="$2"
+    local subject="$3"
 
-    json_matches \
-        "$result" \
-        'data.get("delete_object_present") is True and data.get("delete_activity_publishable") is True' \
-        >/dev/null 2>&1
-}
+    if ! json_matches "$result" 'data.get("stock_delete_scope_defect") is True'; then
+        poll_http_status GET "$BASE_URL/api/v1/statuses/$status_id" "$ALICE_TOKEN" 404 "$subject"
+        printf '* supported: %s\n' "$subject"
+        return
+    fi
 
-log_discourse_delete_not_supported() {
-    local subject="$1"
-    local result="$2"
-
-    log "Stock Discourse generated a non-deliverable ActivityPub Delete for $subject; marking that delete direction not_supported"
+    # A queued payload could have been serialized before the peer tombstoned
+    # its object. Prefer actual receiver removal over a later ORM snapshot.
+    # Otherwise observe for twenty seconds after proving that this exact
+    # actor/object Delete is now hidden and cannot be published by stock code.
+    local tmp code body expected_uri actual_uri
+    expected_uri="$(json_get "$result" expected_object_ap_id)"
+    tmp="$(mktemp)"
+    for _ in $(seq 1 10); do
+        code="$(curl -sS -H "Authorization: Bearer $ALICE_TOKEN" \
+            -o "$tmp" -w '%{http_code}' "$BASE_URL/api/v1/statuses/$status_id")" || {
+            rm -f "$tmp"
+            fail "Could not observe $subject"
+        }
+        case "$code" in
+            404)
+                rm -f "$tmp"
+                printf '* supported: %s\n' "$subject"
+                return
+                ;;
+            200)
+                body="$(cat "$tmp")"
+                actual_uri="$(json_get "$body" uri)" || {
+                    rm -f "$tmp"
+                    fail "Invalid receiver response while observing $subject"
+                }
+                if [ "$actual_uri" != "$expected_uri" ]; then
+                    rm -f "$tmp"
+                    fail "Receiver returned another object while observing $subject"
+                fi
+                ;;
+            *)
+                rm -f "$tmp"
+                fail "Unexpected HTTP $code while observing $subject"
+                ;;
+        esac
+        sleep 2
+    done
+    rm -f "$tmp"
     printf '%s\n' "$result" >&2
+    printf '* stock_limitation: %s blocked by the verified stock Discourse tombstoned-object association scope\n' "$subject"
 }
 
 discourse_like_post() {
@@ -1213,22 +1348,32 @@ RUBY
     fail "$message"
 }
 
-docker rm -f "$PREFIX-discourse-proxy" "$PREFIX-discourse" >/dev/null 2>&1 || true
+validate_discourse_public_origins
+docker rm -f -v "$PREFIX-discourse-proxy" "$PREFIX-discourse" >/dev/null 2>&1 || true
 write_discourse_proxy_config
 
+prepare_discourse_source
+probe_discourse_runtime
+
 log "Bootstrapping Unfathomably smoke pair"
+validate_discourse_network
 KEEP_SMOKE=1 \
+SMOKE_PUBLIC_ORIGINS="$PUBLIC_ORIGINS" \
 SMOKE_PREFIX="$BE_PREFIX" \
 SMOKE_NETWORK="$NETWORK" \
 SMOKE_NETWORK_SUBNET="$DISCOURSE_SMOKE_NETWORK_SUBNET" \
 SMOKE_A_HOST="$A_HOST" \
 SMOKE_B_HOST="$B_HOST" \
+SMOKE_A_ORIGIN="$A_ORIGIN" \
+SMOKE_B_ORIGIN="$B_ORIGIN" \
+SMOKE_BIND_ADDRESS="${SMOKE_BIND_ADDRESS:-127.0.0.1}" \
 SMOKE_A_PORT="$A_PORT" \
 SMOKE_B_PORT="$B_PORT" \
 SMOKE_IMAGE="$IMAGE" \
 SMOKE_USER_PASSWORD="$PASSWORD" \
-SMOKE_EXTRA_CA_CERT="$DISCOURSE_CERT_DIR/be-ca-bundle.pem" \
-bash build_scripts/two-instance-federation-smoke.sh >/tmp/unfathomably-discourse-bootstrap.log 2>&1 || {
+SMOKE_EXTRA_CA_CERT="$DISCOURSE_BE_CA_BUNDLE" \
+SMOKE_TEST_PRIVATE_FEDERATION_PEER_ORIGINS="$A_ORIGIN,$B_ORIGIN,https://$DISCOURSE_HOST" \
+bash "$SCRIPT_DIR/two-instance-federation-smoke.sh" >/tmp/unfathomably-discourse-bootstrap.log 2>&1 || {
     cat /tmp/unfathomably-discourse-bootstrap.log >&2 || true
     fail "Unfathomably bootstrap smoke failed"
 }
@@ -1254,9 +1399,9 @@ BE_GROUP="$(
 )"
 BE_GROUP_ID="$(json_get "$BE_GROUP" id)"
 BE_GROUP_AP_ID="$(json_get "$BE_GROUP" ap_id)"
-BE_GROUP_HANDLE="$BE_GROUP_NAME@$A_HOST"
-ALICE_HANDLE="alice@$A_HOST"
-ALICE_AP_ID="http://$A_HOST:4000/users/alice"
+BE_GROUP_HANDLE="$BE_GROUP_NAME@$A_PUBLIC_HOST"
+ALICE_HANDLE="alice@$A_PUBLIC_HOST"
+ALICE_AP_ID="$A_ORIGIN/users/alice"
 
 log "Following groups in both directions"
 BE_REMOTE_DISCOURSE_GROUP="$(
@@ -1297,39 +1442,6 @@ DISCOURSE_POST_ID="$(json_get "$DISCOURSE_POST" post_id)"
 DISCOURSE_POST_AP_ID="$(json_get "$DISCOURSE_POST" object_ap_id)"
 BE_VIEW_OF_DISCOURSE_POST_ID="$(resolve_be_status_id "$DISCOURSE_POST_AP_ID" "$ALICE_TOKEN" "Unfathomably resolves Discourse category post")"
 
-BE_LIKE_DISCOURSE="$(
-    http_form POST "$BASE_URL/api/v1/statuses/$BE_VIEW_OF_DISCOURSE_POST_ID/favourite" "$ALICE_TOKEN" 200
-)"
-json_assert "$BE_LIKE_DISCOURSE" 'data.get("favourited") is True' "Unfathomably could not like Discourse post"
-poll_discourse_like_count \
-    "$DISCOURSE_POST_ID" \
-    'int(data.get("like_count") or 0) >= 1' \
-    "Discourse sees Unfathomably like on Discourse post" >/dev/null
-
-BE_UNLIKE_DISCOURSE="$(
-    http_form POST "$BASE_URL/api/v1/statuses/$BE_VIEW_OF_DISCOURSE_POST_ID/unfavourite" "$ALICE_TOKEN" 200
-)"
-json_assert "$BE_UNLIKE_DISCOURSE" 'data.get("favourited") is False' "Unfathomably could not unlike Discourse post"
-poll_discourse_like_count \
-    "$DISCOURSE_POST_ID" \
-    'int(data.get("like_count") or 0) == 0' \
-    "Discourse sees Unfathomably unlike on Discourse post" >/dev/null
-
-BE_REPLY_TEXT="Unfathomably reply to Discourse $(basename "$WORK_DIR")"
-BE_REPLY="$(
-    http_form POST "$BASE_URL/api/v1/statuses" "$ALICE_TOKEN" 200 \
-        "status=$BE_REPLY_TEXT" \
-        "in_reply_to_id=$BE_VIEW_OF_DISCOURSE_POST_ID"
-)"
-BE_REPLY_ID="$(json_get "$BE_REPLY" id)"
-DISCOURSE_VIEW_OF_BE_REPLY="$(poll_discourse_post_text "$BE_REPLY_TEXT" "Discourse receives Unfathomably reply under Discourse post")"
-DISCOURSE_VIEW_OF_BE_REPLY_ID="$(json_get "$DISCOURSE_VIEW_OF_BE_REPLY" post_id)"
-
-http_form DELETE "$BASE_URL/api/v1/statuses/$BE_REPLY_ID" "$ALICE_TOKEN" 200 >/dev/null
-poll_discourse_post_deleted \
-    "$DISCOURSE_VIEW_OF_BE_REPLY_ID" \
-    "Discourse sees Unfathomably deleted reply"
-
 log "Testing Unfathomably post delivery into Discourse"
 BE_TO_DISCOURSE_TEXT="Unfathomably to Discourse post $(basename "$WORK_DIR")"
 BE_TO_DISCOURSE_POST="$(
@@ -1368,17 +1480,9 @@ poll_json_assert GET \
     "Unfathomably sees Discourse reply under Unfathomably post" >/dev/null
 
 DISCOURSE_DELETE_REPLY="$(discourse_delete_post "$DISCOURSE_REPLY_ID")"
-if discourse_delete_is_deliverable "$DISCOURSE_DELETE_REPLY"; then
-    poll_http_status GET \
-        "$BASE_URL/api/v1/statuses/$BE_VIEW_OF_DISCOURSE_REPLY_ID" \
-        "$ALICE_TOKEN" \
-        404 \
-        "Unfathomably sees Discourse deleted reply"
-    DISCOURSE_REPLY_DELETE_SUMMARY="* supported: Discourse-origin reply Delete propagation"
-else
-    log_discourse_delete_not_supported "the Discourse reply" "$DISCOURSE_DELETE_REPLY"
-    DISCOURSE_REPLY_DELETE_SUMMARY="* not_supported: stock Discourse generated a non-deliverable Delete for its reply"
-fi
+DISCOURSE_REPLY_DELETE_SUMMARY="$(confirm_discourse_delete \
+    "$DISCOURSE_DELETE_REPLY" "$BE_VIEW_OF_DISCOURSE_REPLY_ID" \
+    "Discourse-origin reply Delete propagation")"
 
 DISCOURSE_LIKE_BE="$(discourse_like_post "$DISCOURSE_VIEW_OF_BE_POST_ID")"
 json_assert "$DISCOURSE_LIKE_BE" 'data.get("success") is True and int(data.get("like_count") or 0) >= 1' \
@@ -1398,30 +1502,60 @@ poll_be_object_unliked \
     "$DISCOURSE_USER_ACTOR_AP_ID" \
     "Unfathomably sees Discourse unlike on Unfathomably post"
 
-log "Deleting posts and unfollowing groups"
-DISCOURSE_DELETE_POST="$(discourse_delete_post "$DISCOURSE_POST_ID")"
-if discourse_delete_is_deliverable "$DISCOURSE_DELETE_POST"; then
-    poll_http_status GET \
-        "$BASE_URL/api/v1/statuses/$BE_VIEW_OF_DISCOURSE_POST_ID" \
-        "$ALICE_TOKEN" \
-        404 \
-        "Unfathomably sees deleted Discourse post"
-    DISCOURSE_POST_DELETE_SUMMARY="* supported: Discourse-origin top-level post Delete propagation"
-else
-    log_discourse_delete_not_supported "the Discourse top-level post" "$DISCOURSE_DELETE_POST"
-    DISCOURSE_POST_DELETE_SUMMARY="* not_supported: stock Discourse generated a non-deliverable Delete for its top-level post"
-fi
-
 http_form DELETE "$BASE_URL/api/v1/statuses/$BE_TO_DISCOURSE_POST_ID" "$ALICE_TOKEN" 200 >/dev/null
 poll_discourse_post_deleted \
     "$DISCOURSE_VIEW_OF_BE_POST_ID" \
     "Discourse sees deleted Unfathomably post"
+
+BE_LIKE_DISCOURSE="$(
+    http_form POST "$BASE_URL/api/v1/statuses/$BE_VIEW_OF_DISCOURSE_POST_ID/favourite" "$ALICE_TOKEN" 200
+)"
+json_assert "$BE_LIKE_DISCOURSE" 'data.get("favourited") is True' "Unfathomably could not like Discourse post"
+poll_discourse_like_count \
+    "$DISCOURSE_POST_ID" \
+    'int(data.get("like_count") or 0) >= 1' \
+    "Discourse sees Unfathomably like on Discourse post" >/dev/null
+
+BE_UNLIKE_DISCOURSE="$(
+    http_form POST "$BASE_URL/api/v1/statuses/$BE_VIEW_OF_DISCOURSE_POST_ID/unfavourite" "$ALICE_TOKEN" 200
+)"
+json_assert "$BE_UNLIKE_DISCOURSE" 'data.get("favourited") is False' "Unfathomably could not unlike Discourse post"
+poll_discourse_like_count \
+    "$DISCOURSE_POST_ID" \
+    'int(data.get("like_count") or 0) == 0' \
+    "Discourse sees Unfathomably unlike on Discourse post" >/dev/null
+
+BE_REPLY_TEXT="Unfathomably reply to Discourse $(basename "$WORK_DIR")"
+BE_REPLY="$(
+    http_form POST "$BASE_URL/api/v1/statuses" "$ALICE_TOKEN" 200 \
+        "status=$BE_REPLY_TEXT" \
+        "in_reply_to_id=$BE_VIEW_OF_DISCOURSE_POST_ID"
+)"
+BE_REPLY_ID="$(json_get "$BE_REPLY" id)"
+DISCOURSE_VIEW_OF_BE_REPLY="$(poll_discourse_post_text "$BE_REPLY_TEXT" "Discourse receives Unfathomably reply under Discourse post")"
+DISCOURSE_VIEW_OF_BE_REPLY_ID="$(json_get "$DISCOURSE_VIEW_OF_BE_REPLY" post_id)"
+
+http_form DELETE "$BASE_URL/api/v1/statuses/$BE_REPLY_ID" "$ALICE_TOKEN" 200 >/dev/null
+poll_discourse_post_deleted \
+    "$DISCOURSE_VIEW_OF_BE_REPLY_ID" \
+    "Discourse sees Unfathomably deleted reply"
+
+log "Deleting posts and unfollowing groups"
+DISCOURSE_DELETE_POST="$(discourse_delete_post "$DISCOURSE_POST_ID")"
+DISCOURSE_POST_DELETE_SUMMARY="$(confirm_discourse_delete \
+    "$DISCOURSE_DELETE_POST" "$BE_VIEW_OF_DISCOURSE_POST_ID" \
+    "Discourse-origin top-level post Delete propagation")"
 
 BE_LEAVE_DISCOURSE="$(
     http_form POST "$BASE_URL/api/v1/groups/$BE_REMOTE_DISCOURSE_GROUP_ID/leave" "$ALICE_TOKEN" 200
 )"
 json_assert "$BE_LEAVE_DISCOURSE" 'data.get("member") is False and data.get("requested") is False' \
     "Unfathomably could not unfollow Discourse category actor"
+poll_discourse_following \
+    "$DISCOURSE_REMOTE_ALICE_ID" \
+    "$DISCOURSE_CATEGORY_ACTOR_ID" \
+    false \
+    "Discourse removes Unfathomably follower after Undo Follow" >/dev/null
 
 DISCOURSE_UNFOLLOW_BE_GROUP="$(discourse_unfollow_remote_actor "$DISCOURSE_CATEGORY_ACTOR_ID" "$DISCOURSE_REMOTE_BE_GROUP_ID")"
 poll_discourse_following \

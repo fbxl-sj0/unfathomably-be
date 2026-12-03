@@ -2,6 +2,12 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably ActivityPub
+# File: transmogrifier_test.exs
+# Purpose: Check inbound and outbound ActivityPub representation conversion.
+# Responsibilities: Cover supported wire forms and resulting pipeline effects.
+# Does not contact external federation peers.
+
 defmodule Pleroma.Web.ActivityPub.TransmogrifierTest do
   use Oban.Testing, repo: Pleroma.Repo
   use Pleroma.DataCase
@@ -195,6 +201,20 @@ defmodule Pleroma.Web.ActivityPub.TransmogrifierTest do
         "published" => object.data["published"]
       }
 
+      create_id = create.data["id"]
+
+      Tesla.Mock.mock(fn
+        %{method: :get, url: ^create_id} ->
+          %Tesla.Env{
+            status: 200,
+            body: Jason.encode!(Map.put(create.data, "object", object.data)),
+            headers: HttpRequestMock.activitypub_object_headers()
+          }
+
+        env ->
+          HttpRequestMock.request(env)
+      end)
+
       assert {:ok, %Activity{data: data}} = Transmogrifier.handle_incoming(announce)
       assert data["type"] == "Announce"
       assert data["actor"] == group.ap_id
@@ -236,6 +256,7 @@ defmodule Pleroma.Web.ActivityPub.TransmogrifierTest do
 
       flag = %{
         "@context" => "https://www.w3.org/ns/activitystreams",
+        "id" => reporter.ap_id <> "/reports/1",
         "actor" => reporter.ap_id,
         "content" => "reported from a magazine",
         "object" => [user.ap_id, reported_activity.data["id"]],
@@ -253,6 +274,20 @@ defmodule Pleroma.Web.ActivityPub.TransmogrifierTest do
         "cc" => [group.follower_address],
         "type" => "Announce"
       }
+
+      flag_id = flag["id"]
+
+      Tesla.Mock.mock(fn
+        %{method: :get, url: ^flag_id} ->
+          %Tesla.Env{
+            status: 200,
+            body: Jason.encode!(flag),
+            headers: HttpRequestMock.activitypub_object_headers()
+          }
+
+        env ->
+          HttpRequestMock.request(env)
+      end)
 
       assert {:ok, activity} = Transmogrifier.handle_incoming(announce)
 
@@ -424,6 +459,74 @@ defmodule Pleroma.Web.ActivityPub.TransmogrifierTest do
       assert activity.data["object"] == old_user.ap_id
       assert activity.data["target"] == new_user.ap_id
       assert activity.data["type"] == "Move"
+    end
+
+    test "an inbound Move refreshes a cached target that lacks the source alias" do
+      origin = insert(:user, local: false)
+      target = insert(:user, local: false, also_known_as: [])
+      refreshed_target = %{target | also_known_as: [origin.ap_id]}
+
+      message = %{
+        "type" => "Move",
+        "actor" => origin.ap_id,
+        "object" => origin.ap_id,
+        "target" => target.ap_id
+      }
+
+      with_mock User, [:passthrough], fetch_by_ap_id: fn _ -> {:ok, refreshed_target} end do
+        assert {:ok, %Activity{local: false}} = Transmogrifier.handle_incoming(message)
+        assert called(User.fetch_by_ap_id(target.ap_id))
+      end
+    end
+
+    test "an inbound remote Move transfers only opted-in local followers to a local target" do
+      origin = insert(:user, local: false)
+      target = insert(:user)
+      following_user = insert(:user, allow_following_move: true)
+      opted_out_user = insert(:user, allow_following_move: false)
+
+      assert {:ok, _, _} = User.follow(following_user, origin)
+      assert {:ok, _, _} = User.follow(opted_out_user, origin)
+      assert {:ok, _target} = User.update_and_set_cache(target, %{also_known_as: [origin.ap_id]})
+
+      message = %{
+        "@context" => "https://www.w3.org/ns/activitystreams",
+        "type" => "Move",
+        "actor" => origin.ap_id,
+        "object" => origin.ap_id,
+        "target" => target.ap_id
+      }
+
+      assert {:ok, %Activity{local: false}} = Transmogrifier.handle_incoming(message)
+
+      move_args = %{
+        "op" => "move_following",
+        "origin_id" => origin.id,
+        "target_id" => target.id
+      }
+
+      assert_enqueued(worker: Pleroma.Workers.BackgroundWorker, args: move_args)
+      assert :ok = Pleroma.Workers.BackgroundWorker.perform(%Oban.Job{args: move_args})
+
+      refute User.following?(following_user, origin)
+      assert User.following?(following_user, target)
+      assert User.following?(opted_out_user, origin)
+      refute User.following?(opted_out_user, target)
+    end
+
+    test "it rejects a Move to the same actor" do
+      user = insert(:user)
+      assert {:ok, _user} = Pleroma.User.add_alias(user, user)
+
+      message = %{
+        "@context" => "https://www.w3.org/ns/activitystreams",
+        "type" => "Move",
+        "actor" => user.ap_id,
+        "object" => user.ap_id,
+        "target" => user.ap_id
+      }
+
+      assert :error = Transmogrifier.handle_incoming(message)
     end
 
     test "it fixes both the Create and object contexts in a reply" do
@@ -1159,6 +1262,61 @@ defmodule Pleroma.Web.ActivityPub.TransmogrifierTest do
   end
 
   describe "fix_attachments/1" do
+    test "normalizes a singleton attachment map" do
+      object = %{
+        "attachment" => %{
+          "type" => "Document",
+          "name" => "Map preview",
+          "url" => "https://media.example.tld/map.jpg",
+          "mediaType" => "image/jpeg"
+        }
+      }
+
+      assert [
+               %{
+                 "type" => "Document",
+                 "url" => [%{"href" => "https://media.example.tld/map.jpg"}]
+               }
+             ] =
+               object
+               |> Transmogrifier.fix_attachments()
+               |> Map.fetch!("attachment")
+    end
+
+    test "preserves ordered PieFed gallery documents and alt text" do
+      first_url = "https://media.example.tld/gallery/first.jpg"
+      second_url = "https://media.example.tld/gallery/second.jpg"
+
+      object = %{
+        "attachment" => [
+          %{
+            "type" => "Document",
+            "url" => first_url,
+            "name" => "First gallery image",
+            "width" => 1200,
+            "height" => 800
+          },
+          %{
+            "type" => "Document",
+            "url" => second_url,
+            "name" => "Second gallery image",
+            "width" => 800,
+            "height" => 1200
+          }
+        ]
+      }
+
+      normalized = Transmogrifier.fix_attachments(object)
+
+      assert Enum.map(normalized["attachment"], fn attachment ->
+               {List.first(attachment["url"])["href"], attachment["name"]}
+             end) ==
+               [
+                 {first_url, "First gallery image"},
+                 {second_url, "Second gallery image"}
+               ]
+    end
+
     test "normalizes language-tagged attachment descriptions" do
       object = %{
         "attachment" => [
@@ -1412,3 +1570,5 @@ defmodule Pleroma.Web.ActivityPub.TransmogrifierTest do
     end
   end
 end
+
+# end of transmogrifier_test.exs

@@ -9,7 +9,7 @@
 #
 # Responsibilities:
 #
-#   * validate canonical book URIs, shelves, and reading progress
+#   * validate bounded book URIs, shelf metadata, and reading progress
 #   * provide duplicate-safe shelf moves
 #   * render stable BookWyrm Shelf and ShelfItem identifiers
 #   * keep library bookkeeping separate from publishable reading activity
@@ -24,15 +24,22 @@ defmodule Pleroma.BookShelfEntry do
 
   alias Pleroma.BookShelfEntry
   alias Pleroma.Config
+  alias Pleroma.ISBN
   alias Pleroma.Object
   alias Pleroma.Repo
   alias Pleroma.User
+  alias Pleroma.Web.ActivityPub.IndexedId
+  alias Pleroma.Web.ActivityPub.JSONSafety
 
   @shelves ["to-read", "reading", "read", "stopped-reading"]
   @progress_modes ["page", "percent"]
+  @max_presentation_text_bytes 2_048
   # The existing progress column is PostgreSQL int4; reject overflow in the API.
   @max_progress 2_147_483_647
   @book_object_types ["Book", "Edition", "Work"]
+  # Catalogue pages are small; reject oversized work before touching the database.
+  @max_kind_lookup_urls 100
+  @kind_lookup_timeout 5_000
 
   schema "book_shelf_entries" do
     belongs_to(:user, User, type: FlakeId.Ecto.CompatType)
@@ -58,16 +65,51 @@ defmodule Pleroma.BookShelfEntry do
   an ActivityPub Book. Cached Book/Edition/Work objects and book routes on an
   explicitly configured BookWyrm service are the bounded trust boundary.
   """
-  def federatable_book_uri?(book_uri) when is_binary(book_uri) do
-    book_uri = String.trim(book_uri)
+  def federatable_book_uri?(book_uri), do: is_binary(federatable_book_kind(book_uri))
 
-    case Object.get_cached_by_ap_id(book_uri) do
-      %Object{data: %{"type" => type}} -> book_object_type?(type)
-      _ -> configured_bookwyrm_uri?(book_uri)
+  @doc "Returns the cached ActivityPub book kind, or a generic book for a configured BookWyrm route."
+  def federatable_book_kind(book_uri) when is_binary(book_uri) do
+    book_uri = safe_trim_book_uri(book_uri)
+
+    if IndexedId.valid?(book_uri) do
+      case Object.get_cached_by_ap_id(book_uri) do
+        %Object{data: %{"type" => type}} -> book_object_kind(type)
+        _ -> if(configured_bookwyrm_uri?(book_uri), do: "book")
+      end
+    else
+      nil
     end
   end
 
-  def federatable_book_uri?(_book_uri), do: false
+  def federatable_book_kind(_book_uri), do: nil
+
+  @doc """
+  Classifies a bounded catalogue page in one database lookup.
+
+  Returned keys are trimmed URIs. A stored explicit type, including nil or a
+  Tombstone, takes precedence over configured-host fallback. Missing objects
+  may still use the existing explicitly configured BookWyrm trust boundary.
+  Oversized pages fail closed without querying or traversing the whole input.
+  """
+  @spec federatable_book_kinds(term()) :: map()
+  def federatable_book_kinds(book_uris) when is_list(book_uris) do
+    page = Enum.take(book_uris, @max_kind_lookup_urls + 1)
+
+    if length(page) > @max_kind_lookup_urls do
+      %{}
+    else
+      page
+      |> Enum.filter(fn value ->
+        IndexedId.valid?(value)
+      end)
+      |> Enum.map(&String.trim/1)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.uniq()
+      |> lookup_book_kinds()
+    end
+  end
+
+  def federatable_book_kinds(_book_uris), do: %{}
 
   def changeset(entry, attrs) do
     entry
@@ -81,7 +123,7 @@ defmodule Pleroma.BookShelfEntry do
       :started_at,
       :finished_at
     ])
-    |> update_change(:book_uri, &String.trim/1)
+    |> update_change(:book_uri, &safe_trim_book_uri/1)
     |> validate_required([:user_id, :book_uri, :shelf])
     |> validate_inclusion(:shelf, @shelves)
     |> validate_inclusion(:progress_mode, @progress_modes)
@@ -110,9 +152,25 @@ defmodule Pleroma.BookShelfEntry do
 
   def put(%User{} = user, attrs) when is_map(attrs) do
     attrs = stringify_keys(attrs)
-    book_uri = Map.get(attrs, "book_uri")
+    book_uri = safe_trim_book_uri(Map.get(attrs, "book_uri"))
+
+    if valid_book_uri?(book_uri) do
+      put_valid_book_uri(user, attrs, book_uri)
+    else
+      {:error,
+       changeset(%BookShelfEntry{}, %{
+         user_id: user.id,
+         book_uri: Map.get(attrs, "book_uri"),
+         shelf: Map.get(attrs, "shelf")
+       })}
+    end
+  end
+
+  defp put_valid_book_uri(%User{} = user, attrs, book_uri) do
+    attrs = Map.put(attrs, "book_uri", book_uri)
 
     Repo.transaction(fn ->
+      lock_user_book(user, book_uri)
       previous = get_for_update(user, book_uri)
 
       with :ok <- validate_expected_updated_at(previous, attrs) do
@@ -143,33 +201,54 @@ defmodule Pleroma.BookShelfEntry do
   def remove(user, book_uri, expected_updated_at \\ nil)
 
   def remove(%User{} = user, book_uri, expected_updated_at) when is_binary(book_uri) do
-    Repo.transaction(fn ->
-      entry = get_for_update(user, book_uri)
+    book_uri = safe_trim_book_uri(book_uri)
 
-      with :ok <- validate_expected_updated_at(entry, expected_updated_at) do
-        case entry do
-          %BookShelfEntry{} ->
-            case Repo.delete(entry) do
-              {:ok, deleted} -> deleted
-              {:error, reason} -> Repo.rollback(reason)
-            end
+    if IndexedId.valid?(book_uri) do
+      Repo.transaction(fn ->
+        lock_user_book(user, book_uri)
+        entry = get_for_update(user, book_uri)
 
-          nil ->
-            nil
+        with :ok <- validate_expected_updated_at(entry, expected_updated_at) do
+          case entry do
+            %BookShelfEntry{} ->
+              case Repo.delete(entry) do
+                {:ok, deleted} -> deleted
+                {:error, reason} -> Repo.rollback(reason)
+              end
+
+            nil ->
+              nil
+          end
+        else
+          {:error, reason} -> Repo.rollback(reason)
         end
-      else
-        {:error, reason} -> Repo.rollback(reason)
-      end
-    end)
+      end)
+    else
+      {:error, :invalid_book_uri}
+    end
   end
 
   def remove(%User{}, _, _), do: {:error, :invalid_book_uri}
 
   def get(%User{id: user_id}, book_uri) when is_binary(book_uri) do
-    Repo.get_by(BookShelfEntry, user_id: user_id, book_uri: String.trim(book_uri))
+    book_uri = safe_trim_book_uri(book_uri)
+
+    if IndexedId.valid?(book_uri),
+      do: Repo.get_by(BookShelfEntry, user_id: user_id, book_uri: book_uri),
+      else: nil
   end
 
   def get(%User{}, _), do: nil
+
+  # Row locks cannot serialize two inserts while neither transaction can see
+  # an existing row. Use one transaction-scoped key for both shelf operations.
+  defp lock_user_book(%User{id: user_id}, book_uri) when is_binary(book_uri) do
+    key = "book_shelf_entry:#{user_id}:#{String.trim(book_uri)}"
+    Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [key])
+    :ok
+  end
+
+  defp lock_user_book(_, _), do: :ok
 
   defp get_for_update(%User{id: user_id}, book_uri) when is_binary(book_uri) do
     BookShelfEntry
@@ -218,15 +297,40 @@ defmodule Pleroma.BookShelfEntry do
 
   defp validate_book_uri(changeset) do
     validate_change(changeset, :book_uri, fn :book_uri, value ->
-      case URI.parse(value) do
-        %URI{scheme: scheme, host: host} when scheme in ["http", "https"] and is_binary(host) ->
+      cond do
+        not IndexedId.valid?(value) ->
+          [book_uri: "must contain valid text within the 2048-byte index limit"]
+
+        valid_book_uri?(value) ->
           []
 
-        _ ->
+        true ->
           [book_uri: "must be an absolute HTTP or HTTPS URL"]
       end
     end)
   end
+
+  defp valid_book_uri?(book_uri) when is_binary(book_uri) do
+    IndexedId.valid?(book_uri) and
+      case URI.parse(book_uri) do
+        %URI{scheme: scheme, host: host} when scheme in ["http", "https"] and is_binary(host) ->
+          true
+
+        _ ->
+          false
+      end
+  rescue
+    URI.Error -> false
+    ArgumentError -> false
+  end
+
+  defp valid_book_uri?(_book_uri), do: false
+
+  defp safe_trim_book_uri(book_uri) when is_binary(book_uri) do
+    if JSONSafety.text?(book_uri), do: String.trim(book_uri), else: book_uri
+  end
+
+  defp safe_trim_book_uri(book_uri), do: book_uri
 
   defp validate_percent_progress(changeset) do
     case {get_field(changeset, :progress_mode), get_field(changeset, :progress)} do
@@ -274,7 +378,8 @@ defmodule Pleroma.BookShelfEntry do
   defp supplied_or_existing(attrs, key, nil), do: Map.get(attrs, key)
 
   defp merged_presentation(previous, attrs) do
-    previous_presentation = if previous, do: previous.presentation || %{}, else: %{}
+    previous_presentation =
+      if previous, do: sanitize_presentation(previous.presentation || %{}), else: %{}
 
     case Map.fetch(attrs, "presentation") do
       {:ok, presentation} -> Map.merge(previous_presentation, sanitize_presentation(presentation))
@@ -309,16 +414,63 @@ defmodule Pleroma.BookShelfEntry do
     presentation
     |> stringify_keys()
     |> Map.take(["title", "subtitle", "author", "image", "isbn", "published_at"])
-    |> Enum.reject(fn {_key, value} -> not is_binary(value) or byte_size(value) > 2_048 end)
+    |> Enum.reject(fn
+      {"isbn", value} when is_binary(value) ->
+        byte_size(value) > @max_presentation_text_bytes or
+          not JSONSafety.text?(value) or not ISBN.valid?(value)
+
+      {_key, value} ->
+        not JSONSafety.text?(value) or byte_size(value) > @max_presentation_text_bytes
+    end)
     |> Map.new()
   end
 
   defp sanitize_presentation(_), do: %{}
   defp stringify_keys(map), do: Map.new(map, fn {key, value} -> {to_string(key), value} end)
 
-  defp book_object_type?(type) when type in @book_object_types, do: true
-  defp book_object_type?(types) when is_list(types), do: Enum.any?(types, &book_object_type?/1)
-  defp book_object_type?(_type), do: false
+  defp lookup_book_kinds([]), do: %{}
+
+  defp lookup_book_kinds(book_uris) do
+    known_kinds =
+      Object
+      |> where([object], fragment("?->>'id'", object.data) in ^book_uris)
+      |> select([object], {
+        fragment("?->>'id'", object.data),
+        fragment("?->'type'", object.data),
+        fragment("jsonb_exists(?, 'type')", object.data)
+      })
+      |> Repo.all(timeout: @kind_lookup_timeout)
+      |> Map.new(fn {uri, type, explicit_type?} ->
+        kind =
+          if explicit_type?,
+            do: book_object_kind(type),
+            else: if(configured_bookwyrm_uri?(uri), do: "book")
+
+        {uri, kind}
+      end)
+
+    Map.new(book_uris, fn uri ->
+      # Map.fetch distinguishes a known rejection from an uncached URI. An
+      # or/fallback expression would resurrect deleted or non-book rows.
+      kind =
+        case Map.fetch(known_kinds, uri) do
+          {:ok, kind} -> kind
+          :error -> if(configured_bookwyrm_uri?(uri), do: "book")
+        end
+
+      {uri, kind}
+    end)
+  end
+
+  defp book_object_kind(type) when type in @book_object_types, do: String.downcase(type)
+
+  defp book_object_kind(types) when is_list(types) do
+    Enum.find_value(["Edition", "Work", "Book"], fn type ->
+      if type in types, do: book_object_kind(type)
+    end)
+  end
+
+  defp book_object_kind(_type), do: nil
 
   defp configured_bookwyrm_uri?(book_uri) do
     uri = URI.parse(book_uri)

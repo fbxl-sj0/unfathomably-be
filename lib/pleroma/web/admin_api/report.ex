@@ -2,6 +2,10 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: report.ex
+# Purpose: Extract report-owned evidence independently of the live object lifecycle.
+# Does not authorize staff access or restore deleted objects to public storage.
+
 defmodule Pleroma.Web.AdminAPI.Report do
   alias Pleroma.Activity
   alias Pleroma.Object
@@ -23,8 +27,9 @@ defmodule Pleroma.Web.AdminAPI.Report do
       |> Enum.reject(&is_nil(&1))
       |> Enum.map(fn
         act when is_map(act) ->
-          Activity.get_create_by_object_ap_id_with_object(act["id"]) ||
-            Activity.get_by_ap_id_with_object(act["id"]) || make_fake_activity(act, user)
+          # A report snapshot describes what was reported, not the latest edit
+          # or Tombstone. Keep it private and independent of live object lookup.
+          make_fake_activity(act, account_ap_id)
 
         act when is_binary(act) ->
           Activity.get_create_by_object_ap_id_with_object(act) ||
@@ -40,11 +45,12 @@ defmodule Pleroma.Web.AdminAPI.Report do
     }
   end
 
-  defp make_fake_activity(act, user) do
+  defp make_fake_activity(act, actor) do
     %Activity{
+      actor: actor,
       id: "pleroma:fake:#{act["id"]}",
       data: %{
-        "actor" => user.ap_id,
+        "actor" => actor,
         "type" => "Create",
         "to" => [],
         "cc" => [],
@@ -53,10 +59,10 @@ defmodule Pleroma.Web.AdminAPI.Report do
         "id" => act["id"],
         "context" => "pleroma:fake"
       },
-      recipients: [user.ap_id],
+      recipients: [actor],
       object: %Object{
         data: %{
-          "actor" => user.ap_id,
+          "actor" => actor,
           "type" => "Note",
           "content" => act["content"],
           "published" => act["published"],
@@ -69,3 +75,5 @@ defmodule Pleroma.Web.AdminAPI.Report do
     }
   end
 end
+
+# end of report.ex

@@ -87,7 +87,13 @@ defmodule Pleroma.Web.ApiSpec.Admin.MediaProxyCacheOperation do
         ),
       responses: %{
         200 => empty_object_response(),
-        400 => Operation.response("Error", "application/json", ApiError)
+        400 => Operation.response("Error", "application/json", ApiError),
+        503 =>
+          Operation.response(
+            "Cache invalidation failed",
+            "application/json",
+            ApiError
+          )
       }
     }
   end
@@ -114,7 +120,13 @@ defmodule Pleroma.Web.ApiSpec.Admin.MediaProxyCacheOperation do
         ),
       responses: %{
         200 => empty_object_response(),
-        400 => Operation.response("Error", "application/json", ApiError)
+        400 => Operation.response("Error", "application/json", ApiError),
+        503 =>
+          Operation.response(
+            "Cache invalidation failed",
+            "application/json",
+            ApiError
+          )
       }
     }
   end

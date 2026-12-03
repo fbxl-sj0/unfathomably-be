@@ -15,9 +15,10 @@
 # attachment rendering; those behaviors belong to their subsystem tests.
 
 defmodule Mix.Tasks.Pleroma.NostrTest do
-  use Pleroma.DataCase, async: true
+  # Mix.shell is VM-global. Serialize task tests and restore its previous
+  # owner rather than racing another task's process-based output capture.
+  use Pleroma.DataCase, async: false
 
-  import ExUnit.CaptureIO, only: [capture_io: 1]
   import Pleroma.Factory
 
   alias Mix.Tasks.Pleroma.Nostr, as: NostrTask
@@ -29,6 +30,12 @@ defmodule Mix.Tasks.Pleroma.NostrTest do
   @third_id String.duplicate("3", 64)
   @fourth_id String.duplicate("4", 64)
   @pubkey String.duplicate("a", 64)
+
+  setup do
+    previous_shell = Mix.shell()
+    Mix.shell(Mix.Shell.Process)
+    on_exit(fn -> Mix.shell(previous_shell) end)
+  end
 
   test "media_backfill_query exposes only mapped content events after the cursor" do
     activity = insert(:note_activity)
@@ -47,7 +54,8 @@ defmodule Mix.Tasks.Pleroma.NostrTest do
     insert_event(@first_id, 1, activity.id)
     insert_event(@second_id, 1, activity.id)
 
-    output = capture_io(fn -> NostrTask.run(["backfill_media", "--limit", "1"]) end)
+    NostrTask.run(["backfill_media", "--limit", "1"])
+    assert_received {:mix_shell, :info, ["Nostr media backfill: " <> output]}
 
     assert output =~ "scanned=1"
     assert output =~ "complete=false"

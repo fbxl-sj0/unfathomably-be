@@ -21,6 +21,7 @@
 #     comment, comment delete, video delete, and follow cleanup paths
 #   * record PeerTube stock limitations around local-video rates and
 #     non-video group posts
+#   * opt into nested QA namespaces without disabling the media sandbox
 #   * fail loudly if either server logs obvious 500/crash output
 #
 # This file intentionally does NOT contain:
@@ -77,6 +78,53 @@ BE_DB_NAME="${BE_DB_NAME:-unfathomably_peertube_smoke_be}"
 KEEP_SMOKE="${KEEP_SMOKE:-0}"
 POLL_ATTEMPTS="${SMOKE_POLL_ATTEMPTS:-100}"
 
+configure_peertube_origins() {
+    PEERTUBE_PUBLIC_ORIGINS="${PEERTUBE_PUBLIC_ORIGINS:-0}"
+    PEERTUBE_RUN_PUBLIC_AUDIT="${PEERTUBE_RUN_PUBLIC_AUDIT:-0}"
+    case "$PEERTUBE_PUBLIC_ORIGINS:$PEERTUBE_RUN_PUBLIC_AUDIT" in
+        0:0|1:0|1:1) ;;
+        *) printf 'Public audit requires PEERTUBE_PUBLIC_ORIGINS=1; both flags must be 0 or 1\n' >&2; return 1 ;;
+    esac
+
+    if [ "$PEERTUBE_PUBLIC_ORIGINS" = 1 ]; then
+        local be_fields peer_fields alias
+        be_fields="$(python3 "$SCRIPT_DIR/unfathomably-smoke-origin.py" --public-https "${SMOKE_BE_ORIGIN:?SMOKE_BE_ORIGIN is required}")" || return 1
+        peer_fields="$(python3 "$SCRIPT_DIR/unfathomably-smoke-origin.py" --public-https "${PEERTUBE_ORIGIN:?PEERTUBE_ORIGIN is required}")" || return 1
+        IFS=$'\t' read -r _ BE_HOST _ BE_ORIGIN <<<"$be_fields"
+        IFS=$'\t' read -r _ PEERTUBE_HOST _ PEERTUBE_ORIGIN <<<"$peer_fields"
+        [ "$BE_ORIGIN" != "$PEERTUBE_ORIGIN" ] || { printf 'PeerTube smoke origins must differ\n' >&2; return 1; }
+        SMOKE_BIND_ADDRESS="$(python3 "$SCRIPT_DIR/unfathomably-smoke-origin.py" --bind "${SMOKE_BIND_ADDRESS:?An explicit LAN bind is required}")" || return 1
+        case "$SMOKE_BIND_ADDRESS" in 127.*) printf 'Public origins require an RFC1918 LAN bind\n' >&2; return 1 ;; esac
+        BE_PROXY_ALIAS="${BE_PROXY_ALIAS:-$PREFIX-be-http}"
+        PEERTUBE_PROXY_ALIAS="${PEERTUBE_PROXY_ALIAS:-$PREFIX-peertube-http}"
+        for alias in "$BE_PROXY_ALIAS" "$PEERTUBE_PROXY_ALIAS"; do
+            if [[ ! "$alias" =~ ^[a-z][a-z0-9.-]*$ ]] || [ "$alias" = "$BE_HOST" ] || [ "$alias" = "$PEERTUBE_HOST" ]; then
+                printf 'Docker proxy aliases must be private names, not public origins\n' >&2
+                return 1
+            fi
+        done
+        [ "$BE_PROXY_ALIAS" != "$PEERTUBE_PROXY_ALIAS" ] || return 1
+        PEERTUBE_PREVENT_SSRF=true
+        PEERTUBE_BE_ALLOWLIST='[]'
+    else
+        BE_ORIGIN="https://$BE_HOST"
+        PEERTUBE_ORIGIN="https://$PEERTUBE_HOST"
+        SMOKE_BIND_ADDRESS=127.0.0.1
+        BE_PROXY_ALIAS="$BE_HOST"
+        PEERTUBE_PROXY_ALIAS="$PEERTUBE_HOST"
+        PEERTUBE_PREVENT_SSRF=false
+        PEERTUBE_BE_ALLOWLIST="[\"$PEERTUBE_HOST\"]"
+    fi
+}
+
+# Keep validation ahead of work-directory allocation, traps and all Docker calls.
+configure_peertube_origins || exit 1
+if [ "${PEERTUBE_SMOKE_VALIDATE_ORIGINS:-0}" = 1 ]; then
+    printf '{"public":%s,"be_host":"%s","peer_host":"%s","bind":"%s","be_alias":"%s","peer_alias":"%s","ssrf":%s}\n' \
+        "$PEERTUBE_PUBLIC_ORIGINS" "$BE_HOST" "$PEERTUBE_HOST" "$SMOKE_BIND_ADDRESS" "$BE_PROXY_ALIAS" "$PEERTUBE_PROXY_ALIAS" "$PEERTUBE_PREVENT_SSRF"
+    exit 0
+fi
+
 WORK_DIR="${SMOKE_WORK_DIR:-}"
 if [ -z "$WORK_DIR" ]; then
     WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/unfathomably-peertube-smoke.XXXXXX")"
@@ -84,6 +132,10 @@ fi
 
 BE_BASE="http://127.0.0.1:$BE_PORT"
 PEERTUBE_BASE="http://127.0.0.1:$PEERTUBE_PORT"
+if [ "$PEERTUBE_PUBLIC_ORIGINS" = 1 ]; then
+    BE_BASE="$BE_ORIGIN"
+    PEERTUBE_BASE="$PEERTUBE_ORIGIN"
+fi
 
 BE_SECRET="$WORK_DIR/be/dev.secret.exs"
 BE_NGINX_CONF="$WORK_DIR/be-nginx/default.conf"
@@ -102,6 +154,42 @@ PEERTUBE_FE_BUILD_ROOT="$WORK_DIR/unfathomably-fe-build"
 PEERTUBE_FE_DIST="$WORK_DIR/unfathomably-fe-dist"
 PEERTUBE_FE_CONFIG="$WORK_DIR/unfathomably-fe-nginx.conf"
 PEERTUBE_PLAYWRIGHT_VERSION="${PEERTUBE_PLAYWRIGHT_VERSION:-1.62.1}"
+PEERTUBE_BE_DOCKER_ARGS=()
+
+configure_peertube_media_runtime() {
+    PEERTUBE_BE_DOCKER_ARGS=()
+    case "${UNFATHOMABLY_SMOKE_NESTED_MEDIA:-0}" in
+        0)
+            ;;
+        1)
+            # A private QA parent must permit the decoder to create its own
+            # namespaces and private /proc. The decoder's grants, seccomp,
+            # credential clearing, and network isolation remain unchanged.
+            PEERTUBE_BE_DOCKER_ARGS=(
+                --security-opt seccomp=unconfined
+                --security-opt apparmor=unconfined
+                --security-opt systempaths=unconfined
+            )
+            ;;
+        *)
+            printf 'UNFATHOMABLY_SMOKE_NESTED_MEDIA must be 0 or 1\n' >&2
+            return 2
+            ;;
+    esac
+}
+
+probe_peertube_media_runtime() {
+    if [ "${#PEERTUBE_BE_DOCKER_ARGS[@]}" -eq 0 ]; then
+        return 0
+    fi
+
+    docker run --rm --network none --cpus 1 --memory 256m \
+        "${PEERTUBE_BE_DOCKER_ARGS[@]}" \
+        -v "$BE_ROOT/priv:/qa-media:ro" \
+        "$IMAGE" timeout --signal=KILL 20s \
+        python3 -I /qa-media/media_sandbox.py -- \
+        /usr/bin/ffprobe -v error -show_program_version >/dev/null
+}
 
 log() {
     printf '\n==> %s\n' "$*"
@@ -143,7 +231,7 @@ EOF
 
     native_workflow_cleanup_frontend "$PEERTUBE_FE_CONTAINER"
 
-    docker rm -f \
+    docker rm -f -v \
         "$PEERTUBE_PROXY_CONTAINER" \
         "$PEERTUBE_CONTAINER" \
         "$BE_PROXY_CONTAINER" \
@@ -169,6 +257,7 @@ run_peertube_browser() {
         "$PEERTUBE_BROWSER_DRIVER" \
         "$PEERTUBE_PLAYWRIGHT_VERSION" \
         "mcr.microsoft.com/playwright:v${PEERTUBE_PLAYWRIGHT_VERSION}-noble" \
+        -e "PEERTUBE_VERIFY_PUBLIC_TLS=$PEERTUBE_PUBLIC_ORIGINS" \
         "$@"
 }
 
@@ -263,7 +352,10 @@ expr = sys.argv[1]
 data = json.loads(os.environ["JSON_PAYLOAD"])
 helpers = {"any": any, "all": all, "len": len, "str": str, "int": int}
 
-if not eval(expr, {"__builtins__": {}}, {"data": data, **helpers}):
+# Comprehensions resolve names in the expression's globals, not eval's locals.
+# Keep the same explicit helper set while making data visible in nested scopes.
+namespace = {"__builtins__": {}, "data": data, **helpers}
+if not eval(expr, namespace):
     raise SystemExit(1)
 PY
 }
@@ -273,7 +365,7 @@ json_assert() {
     local expr="$2"
     local message="$3"
 
-    if ! json_matches "$json" "$expr" >/dev/null 2>&1; then
+    if ! json_matches "$json" "$expr" >/dev/null; then
         printf '%s\n' "$json" >&2
         fail "$message"
     fi
@@ -330,6 +422,8 @@ http_status() {
     args+=("$url")
 
     code="$(curl "${args[@]}")" || code="000"
+    HTTP_STATUS_CODE="$code"
+    HTTP_STATUS_BODY="$(head -c 512 "$tmp" | tr '\n' ' ')"
 
     if [ "$code" != "$expected" ]; then
         cat "$tmp" >&2 || true
@@ -566,16 +660,19 @@ poll_http_status() {
     local message="$5"
     local attempts="${6:-$POLL_ATTEMPTS}"
     local delay="${7:-2}"
+    local last_status="unknown"
 
     for _ in $(seq 1 "$attempts"); do
         if http_status "$method" "$url" "$token" "$expected" >/dev/null 2>&1; then
             return 0
         fi
 
+        last_status="${HTTP_STATUS_CODE:-unknown}"
+
         sleep "$delay"
     done
 
-    fail "Polling timed out: $message"
+    fail "Polling timed out: $message (expected HTTP $expected, last response HTTP $last_status; body=${HTTP_STATUS_BODY:-<empty>})"
 }
 
 poll_peertube_comment_id_by_text() {
@@ -829,15 +926,7 @@ config :pleroma, Pleroma.Repo,
 config :pleroma, :media_proxy, enabled: false
 config :pleroma, Pleroma.Uploaders.Local, uploads: "$WORK_DIR/be/uploads"
 config :pleroma, :instance, static_dir: "$WORK_DIR/be/static"
-config :pleroma, :http,
-  private_address_allowlist: ["$PEERTUBE_HOST"],
-  adapter: [
-    insecure: true,
-    ssl_options: [
-      insecure: true,
-      verify: :verify_none
-    ]
-  ]
+config :pleroma, :http, private_address_allowlist: $PEERTUBE_BE_ALLOWLIST
 config :pleroma, :frontend_configurations, soapbox_fe: %{}
 config :pleroma, :database, rum_enabled: false
 config :pleroma, configurable_from_database: false
@@ -921,7 +1010,7 @@ PEERTUBE_SMTP_DISABLE_STARTTLS=true
 
 PEERTUBE_SIGNUP_ENABLED=false
 PEERTUBE_FEDERATION_ENABLED=true
-PEERTUBE_FEDERATION_PREVENT_SSRF=false
+PEERTUBE_FEDERATION_PREVENT_SSRF=$PEERTUBE_PREVENT_SSRF
 PEERTUBE_FEDERATION_VIDEOS_FEDERATE_UNLISTED=true
 PEERTUBE_PEERTUBE_CHECK_LATEST_VERSION_ENABLED=false
 PEERTUBE_TRANSCODING_ENABLED=false
@@ -1020,7 +1109,7 @@ create_be_token() {
         http_form POST "$BE_BASE/api/v1/apps" "" 200 \
             "client_name=peertube-smoke-$username" \
             "redirect_uris=urn:ietf:wg:oauth:2.0:oob" \
-            "scopes=read write follow push admin"
+            "scopes=read write follow push"
     )"
     client_id="$(json_get "$app" client_id)"
     client_secret="$(json_get "$app" client_secret)"
@@ -1032,7 +1121,7 @@ create_be_token() {
             "password=$PASSWORD" \
             "client_id=$client_id" \
             "client_secret=$client_secret" \
-            "scope=read write follow push admin"
+            "scope=read write follow push"
     )"
 
     json_get "$token" access_token
@@ -1126,6 +1215,7 @@ create_peertube_token() {
 
 start_be() {
     docker run -d \
+        "${PEERTUBE_BE_DOCKER_ARGS[@]}" \
         --name "$BE_CONTAINER" \
         --hostname "$BE_APP_HOST" \
         --network "$NETWORK" \
@@ -1147,33 +1237,40 @@ start_be_proxy() {
         --name "$BE_PROXY_CONTAINER" \
         --hostname "$BE_PROXY_CONTAINER" \
         --network "$NETWORK" \
-        --network-alias "$BE_HOST" \
-        -p "127.0.0.1:$BE_PORT:80" \
+        --network-alias "$BE_PROXY_ALIAS" \
+        -p "$SMOKE_BIND_ADDRESS:$BE_PORT:80" \
         -v "$BE_NGINX_CONF:/etc/nginx/conf.d/default.conf:ro" \
         -v "$BE_CERT_DIR:/etc/nginx/certs:ro" \
         "$NGINX_IMAGE" >/dev/null
 }
 
 start_peertube() {
+    local peer_tls_args=()
+    if [ "$PEERTUBE_PUBLIC_ORIGINS" = 0 ]; then
+        peer_tls_args=(
+            -e NODE_EXTRA_CA_CERTS=/certs/unfathomably-smoke-ca.crt
+            -e SSL_CERT_FILE=/certs/unfathomably-smoke-ca.crt
+            -v "$SMOKE_CA_CERT:/certs/unfathomably-smoke-ca.crt:ro"
+        )
+    fi
+
     docker run -d \
         --name "$PEERTUBE_CONTAINER" \
         --hostname "$PEERTUBE_APP_HOST" \
         --network "$NETWORK" \
         --network-alias "$PEERTUBE_APP_HOST" \
         --env-file "$PEERTUBE_ENV" \
-        -e NODE_EXTRA_CA_CERTS=/certs/unfathomably-smoke-ca.crt \
-        -e SSL_CERT_FILE=/certs/unfathomably-smoke-ca.crt \
+        "${peer_tls_args[@]}" \
         -v "$PEERTUBE_DATA_DIR:/data" \
         -v "$PEERTUBE_CONFIG_DIR:/config" \
-        -v "$SMOKE_CA_CERT:/certs/unfathomably-smoke-ca.crt:ro" \
         "$PEERTUBE_IMAGE" >/dev/null
 
     docker run -d \
         --name "$PEERTUBE_PROXY_CONTAINER" \
         --hostname "$PEERTUBE_PROXY_CONTAINER" \
         --network "$NETWORK" \
-        --network-alias "$PEERTUBE_HOST" \
-        -p "127.0.0.1:$PEERTUBE_PORT:80" \
+        --network-alias "$PEERTUBE_PROXY_ALIAS" \
+        -p "$SMOKE_BIND_ADDRESS:$PEERTUBE_PORT:80" \
         -v "$PEERTUBE_NGINX_CONF:/etc/nginx/conf.d/default.conf:ro" \
         -v "$PEERTUBE_CERT_DIR:/etc/nginx/certs:ro" \
         "$NGINX_IMAGE" >/dev/null
@@ -1233,6 +1330,9 @@ try_peertube_follow_be_group() {
     printf 'PeerTube did not follow Unfathomably Group handle %s through the stock server-follow API. HTTP %s: %s\n' "$handle" "$code" "$body" >&2
     return 0
 }
+
+configure_peertube_media_runtime || exit "$?"
+probe_peertube_media_runtime || fail "The nested QA media sandbox preflight failed"
 
 log "Cleaning any previous PeerTube smoke containers"
 cleanup
@@ -1386,6 +1486,48 @@ if [ "$PEERTUBE_FOLLOWED_BE_GROUP" = "followed" ]; then
         "any(item.get('name') == '$BE_VIDEO_NAME' and (item.get('channel') or {}).get('url') == '$BE_GROUP_AP_ID' for item in (data.get('data') or []))" \
         "PeerTube did not retain native channel attribution for the Unfathomably video"
     PEERTUBE_ORIGIN_STOCK_STATE="passed"
+
+    log "Testing PeerTube Like and Undo Like on the imported Unfathomably video"
+    PEERTUBE_VIEW_OF_BE_VIDEO_ID="$(JSON_PAYLOAD="$PEERTUBE_VIEW_OF_BE_VIDEO" VIDEO_NAME="$BE_VIDEO_NAME" python3 - <<'PY'
+import json
+import os
+rows = json.loads(os.environ["JSON_PAYLOAD"]).get("data", [])
+matches = [row for row in rows if row.get("name") == os.environ["VIDEO_NAME"]]
+if len(matches) != 1 or not matches[0].get("id"):
+    raise SystemExit("Expected exactly one imported local video")
+print(matches[0]["id"])
+PY
+)"
+    peertube_request PUT "/api/v1/videos/$PEERTUBE_VIEW_OF_BE_VIDEO_ID/rate" \
+        "$PEERTUBE_TOKEN" 204 '{"rating":"like"}' >/dev/null
+    poll_json_assert GET "$BE_BASE/api/v1/statuses/$BE_VIDEO_ID" "$ALICE_TOKEN" 200 \
+        'int(data.get("favourites_count") or 0) >= 1' \
+        "Unfathomably receives PeerTube Like on its authored video" >/dev/null
+    peertube_request PUT "/api/v1/videos/$PEERTUBE_VIEW_OF_BE_VIDEO_ID/rate" \
+        "$PEERTUBE_TOKEN" 204 '{"rating":"none"}' >/dev/null
+    poll_json_assert GET "$BE_BASE/api/v1/statuses/$BE_VIDEO_ID" "$ALICE_TOKEN" 200 \
+        'int(data.get("favourites_count") or 0) == 0' \
+        "Unfathomably receives PeerTube Undo Like on its authored video" >/dev/null
+
+    log "Testing PeerTube comment and Delete on the imported Unfathomably video"
+    PEERTUBE_ORIGIN_COMMENT="$(peertube_request POST \
+        "/api/v1/videos/$PEERTUBE_VIEW_OF_BE_VIDEO_ID/comment-threads" \
+        "$PEERTUBE_TOKEN" 200 \
+        "{\"text\":\"PeerTube reply on the authored Unfathomably video $(basename "$WORK_DIR")\"}")"
+    PEERTUBE_ORIGIN_COMMENT_ID="$(json_get "$PEERTUBE_ORIGIN_COMMENT" comment.id)"
+    PEERTUBE_ORIGIN_COMMENT_URL="$(json_get "$PEERTUBE_ORIGIN_COMMENT" comment.url)"
+    BE_ORIGIN_COMMENT_ID="$(resolve_be_context_status_id "$BE_VIDEO_ID" \
+        "$PEERTUBE_ORIGIN_COMMENT_URL" "$ALICE_TOKEN" \
+        "Unfathomably receives PeerTube comment under its authored video")"
+    BE_ORIGIN_COMMENT="$(http_form GET "$BE_BASE/api/v1/statuses/$BE_ORIGIN_COMMENT_ID" "$ALICE_TOKEN" 200)"
+    json_assert "$BE_ORIGIN_COMMENT" \
+        'data.get("in_reply_to_id") == "'$BE_VIDEO_ID'"' \
+        "PeerTube comment did not retain the locally authored video parent"
+    peertube_request DELETE \
+        "/api/v1/videos/$PEERTUBE_VIEW_OF_BE_VIDEO_ID/comments/$PEERTUBE_ORIGIN_COMMENT_ID" \
+        "$PEERTUBE_TOKEN" 204 >/dev/null
+    poll_http_status GET "$BE_BASE/api/v1/statuses/$BE_ORIGIN_COMMENT_ID" \
+        "$ALICE_TOKEN" 404 "Unfathomably receives Delete of PeerTube's comment on its video"
 fi
 
 log "Editing browser-authored video through visible metadata controls"
@@ -1405,8 +1547,8 @@ BE_VIDEO_EDITING="$(
         -e "PEERTUBE_PROVE_CONCURRENT_EDIT=1"
 )"
 json_assert "$BE_VIDEO_EDITING" \
-    "data.get('localVideoId') == '$BE_VIDEO_ID' and data.get('editedTitle') == '$BE_VIDEO_EDITED_NAME' and data.get('concurrentStatuses') == [200, 200] and data.get('expectedError') == 'This video changed elsewhere. Review it and try again.'" \
-    "The visible Unfathomably video editor did not recover from a stale edit and converge across simultaneous tabs"
+    "data.get('localVideoId') == '$BE_VIDEO_ID' and data.get('editedTitle') == '$BE_VIDEO_EDITED_NAME' and data.get('concurrentStatuses') == [200, 409] and data.get('staleEditStatus') == 409 and data.get('expectedError') == 'This video changed elsewhere. Review it and try again.'" \
+    "The visible Unfathomably video editor did not retain its successful write and safely reject the stale tab"
 BE_VIDEO_EDITED_STATUS="$(http_form GET "$BE_BASE/api/v1/statuses/$BE_VIDEO_ID" "$ALICE_TOKEN" 200)"
 json_assert "$BE_VIDEO_EDITED_STATUS" \
     "'$BE_VIDEO_EDITED_NAME' in str(data) and '$BE_VIDEO_EDITED_CATEGORY' in str(data)" \
@@ -1472,6 +1614,18 @@ BE_VIEW_OF_PEERTUBE_VIDEO="$(
 )"
 BE_VIEW_OF_PEERTUBE_VIDEO_ACCT="$(json_get "$BE_VIEW_OF_PEERTUBE_VIDEO" account.acct)"
 BE_REPLY_TEXT="Unfathomably comment to PeerTube $(basename "$WORK_DIR")"
+
+if [ "$PEERTUBE_RUN_PUBLIC_AUDIT" = 1 ]; then
+    log "Auditing the owned public PeerTube channel while its video is live"
+    FEDERATION_AUDIT_TOKEN="$ALICE_TOKEN" python3 "$SCRIPT_DIR/live-federation-compat-audit.py" \
+        --base-url "$BE_ORIGIN" --only-lane group --only-platform peertube \
+        --identifier "$PEERTUBE_CHANNEL_AP_ID" --allow-reply --actions --replies \
+        --public-replies --cleanup-follow --report "$WORK_DIR/public-peertube.json"
+    PUBLIC_PEERTUBE_REPORT="$(cat "$WORK_DIR/public-peertube.json")"
+    json_assert "$PUBLIC_PEERTUBE_REPORT" \
+        'len(data.get("rows", [])) == 1 and data["rows"][0].get("ap_id") == "'$PEERTUBE_CHANNEL_AP_ID'" and data["rows"][0].get("ok") is True and data["rows"][0].get("follow_cleanup_mode") == "preserved_preexisting" and all(data["rows"][0].get("actions", {}).get(key) == "ok" for key in ["favourite", "unfavourite", "reply", "delete_reply"])' \
+        "The controlled public audit did not preserve the native fixture relationship"
+fi
 
 log "Testing visible PeerTube discovery, playback, Like, and reply workflows"
 PEERTUBE_BROWSER_INTERACTION="$(
@@ -1635,6 +1789,9 @@ poll_http_status GET \
 
 log "Testing PeerTube delete of uploaded video"
 peertube_request DELETE "/api/v1/videos/$PEERTUBE_VIDEO_UUID" "$PEERTUBE_TOKEN" 204 >/dev/null
+printf 'PeerTube delete verification: status_id=%s video_uuid=%s\n' \
+    "$BE_VIEW_OF_PEERTUBE_VIDEO_ID" \
+    "$PEERTUBE_VIDEO_UUID"
 poll_http_status GET \
     "$BE_BASE/api/v1/statuses/$BE_VIEW_OF_PEERTUBE_VIDEO_ID" \
     "$ALICE_TOKEN" \
@@ -1667,6 +1824,10 @@ if [ "$PEERTUBE_FOLLOWED_BE_GROUP" = "followed" ]; then
             ;;
     esac
 
+    poll_json_assert GET "$BE_BASE/users/$BE_GROUP_NAME/followers?page=1" "$ALICE_TOKEN" 200 \
+        'all(actor not in ["'$PEERTUBE_SERVER_AP_ID'", "'$PEERTUBE_CHANNEL_AP_ID'"] for actor in ((data.get("orderedItems") or []) + (data.get("items") or []) + (data.get("results") or [])))' \
+        "PeerTube unfollow removes its actor from the local channel followers" >/dev/null
+
     log "PeerTube followed and unfollowed the Unfathomably Group actor, but stock PeerTube has no text group-post surface to validate imported non-video posts"
 else
     log "Skipping PeerTube remote text group post checks: stock PeerTube did not follow the non-PeerTube Group actor through its server-follow API"
@@ -1684,6 +1845,24 @@ done
 printf '%s\n' 'NATIVE_WORKFLOW_RESULT platform=peertube wire=passed remote_application_state=passed human_workflow=passed lifecycle=passed'
 printf '%s\n' 'NATIVE_LIFECYCLE_RESULT platform=peertube streaming=passed edits=passed errors=passed retries=passed deletes=passed concurrency=passed'
 printf '%s\n' "NATIVE_ORIGINATION_RESULT platform=peertube local_authoring=passed stock_application_state=$PEERTUBE_ORIGIN_STOCK_STATE lifecycle=$PEERTUBE_ORIGIN_LIFECYCLE"
+
+if [ "$PEERTUBE_PUBLIC_ORIGINS" = 1 ] && [ "$PEERTUBE_RUN_PUBLIC_AUDIT" = 1 ] && \
+    [ "$PEERTUBE_ORIGIN_STOCK_STATE" = passed ] && [ "$PEERTUBE_ORIGIN_LIFECYCLE" = passed ] && \
+    [ -n "${FEDERATION_SMOKE_CANDIDATE_SHA256:-}" ]; then
+    printf 'PUBLIC_COMPANION_RESULT platform=peertube public_tls=verified stock=1 be_origin=%s ap_id=%s candidate_sha256=%s peer_image=%s\n' \
+        "$BE_ORIGIN" "$PEERTUBE_CHANNEL_AP_ID" "$FEDERATION_SMOKE_CANDIDATE_SHA256" "$PEERTUBE_IMAGE"
+    for capability in local_unfollow_remote remote_resolve_local_group \
+        remote_follow_local_group remote_receive_local_post remote_comment_local_post \
+        local_receive_remote_comment remote_delete_comment local_receive_remote_comment_delete \
+        remote_like_local_post local_receive_remote_like remote_unlike_local_post \
+        local_receive_remote_unlike local_delete_post remote_receive_local_post_delete \
+        remote_unfollow_local_group; do
+        printf 'PUBLIC_CAPABILITY_RESULT platform=peertube capability=%s result=passed\n' "$capability"
+    done
+    for capability in local_post_remote_group remote_moderation_local_group remote_modlog_visible; do
+        printf 'PUBLIC_CAPABILITY_RESULT platform=peertube capability=%s result=unsupported\n' "$capability"
+    done
+fi
 
 cat <<EOF
 

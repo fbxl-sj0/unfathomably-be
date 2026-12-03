@@ -2,7 +2,19 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably backend
+# File: application.ex
+# Purpose: Start the backend's supervised services and runtime helpers.
+# Responsibilities: Service ordering, supervision and application identity.
+# Does not perform timezone-data downloads or manage deployment artifacts.
+
 defmodule Pleroma.Application do
+  @moduledoc """
+  Starts and supervises the backend's configured runtime services.
+
+  Cache processes precede their recovery barrier; request handlers and workers
+  start only after the infrastructure they depend on has been initialized.
+  """
   use Application
 
   import Cachex.Spec
@@ -56,7 +68,6 @@ defmodule Pleroma.Application do
     Pleroma.Telemetry.Logger.attach()
     Config.Holder.save_default()
     Pleroma.HTML.compile_scrubbers()
-    Pleroma.Config.Oban.warn()
     Config.DeprecationWarnings.warn()
 
     if Config.get([Pleroma.Web.Plugs.HTTPSecurityPlug, :enable], true) do
@@ -70,7 +81,7 @@ defmodule Pleroma.Application do
 
     adapter = Application.get_env(:tesla, :adapter)
 
-    if match?({Tesla.Adapter.Finch, _}, adapter) do
+    if adapter == Tesla.Adapter.Finch or match?({Tesla.Adapter.Finch, _}, adapter) do
       Logger.info("Starting Finch")
       Finch.start_link(name: MyFinch)
     end
@@ -98,33 +109,45 @@ defmodule Pleroma.Application do
     end
 
     # Define workers and child supervisors to be supervised
+    # A peer can request recovery as soon as this process registers. Start
+    # its caches first so boot-time repair cannot clear nonexistent caches.
     children =
       [
         Pleroma.PromEx,
         Pleroma.Repo,
+        Pleroma.HTTP.Adapter.FinchPools,
         Config.TransferTask,
         Pleroma.Emoji,
         Pleroma.Web.Plugs.RateLimiter.Supervisor,
-        {Task.Supervisor, name: Pleroma.TaskSupervisor}
+        {Task.Supervisor, name: Pleroma.TaskSupervisor},
+        # Load the boundary index before workers or HTTP requests can query it.
+        # The supported backend reads TZW1 directly, without a DETS cache or a
+        # shared lookup mailbox; its synchronous load finishes before returning.
+        TzWorld.Backend.SpatialIndex
       ] ++
         cachex_children() ++
+        [Pleroma.CacheRecovery] ++
         http_children(adapter) ++
+        streamer_runtime_children() ++
         [
           Pleroma.SystemMemoryMonitor,
           Pleroma.Stats,
           Pleroma.Instances.Cache,
           Pleroma.JobQueueMonitor,
           {Majic.Pool, [name: Pleroma.MajicPool, pool_size: Config.get([:majic_pool, :size], 2)]},
-          {Oban, Config.get(Oban)},
+          # Resolve queue options after ConfigDB transfer, including required
+          # maintenance and limits absent from older persisted configuration.
+          Supervisor.child_spec({Oban, []}, start: {Pleroma.Config.Oban, :start_link, []}),
+          Pleroma.AdminAlertNotifier,
+          Pleroma.ClusterHealthMonitor,
+          Pleroma.DatabaseAuthorityMonitor,
           Pleroma.Nostr.Supervisor,
           Pleroma.AutomatedSourcePacer,
           Pleroma.Web.ActivityPub.FediBuzzConnector,
-          Pleroma.Web.Endpoint,
-          TzWorld.Backend.DetsWithIndexCache
+          Pleroma.Web.Endpoint
         ] ++
         shout_child(Config.get([:shout, :enabled])) ++
         task_children() ++
-        streamer_registry() ++
         background_migrators() ++
         [Pleroma.Gopher.Server] ++
         search_healthcheck()
@@ -174,7 +197,12 @@ defmodule Pleroma.Application do
       build_cachex("emoji_packs", expiration: emoji_packs_expiration(), limit: 10),
       build_cachex("failed_proxy_url", limit: 2500),
       build_cachex("failed_media_helper", default_ttl: :timer.minutes(15), limit: 2_500),
-      build_cachex("failed_featured_collection", default_ttl: :timer.minutes(15), limit: 2_500),
+      build_cachex("failed_featured_collection",
+        expiration: expiration(default: :timer.minutes(15)),
+        hooks: [hook(module: Cachex.Limit.Evented, args: {2_500, []})]
+      ),
+      build_cachex("actor_dns_failure", limit: 2_500),
+      build_cachex("dns_negative", limit: 2_500),
       build_cachex("media_preview", default_ttl: :timer.hours(24), limit: 500),
       build_cachex("banned_urls", default_ttl: :timer.hours(24 * 30), limit: 5_000),
       build_cachex("chat_message_id_idempotency_key",
@@ -192,6 +220,12 @@ defmodule Pleroma.Application do
       build_cachex("nostr_relay_info", default_ttl: :timer.hours(6), limit: 128),
       build_cachex("nostr_search", default_ttl: :timer.minutes(5), limit: 500),
       build_cachex("http_signature_format", default_ttl: :timer.hours(24), limit: 5_000),
+      build_cachex("block_synchronization_hint",
+        expiration: expiration(default: :timer.seconds(60), interval: 5_000)
+      ),
+      build_cachex("block_synchronization_intake",
+        expiration: expiration(default: :timer.minutes(10), interval: :timer.seconds(60))
+      ),
       build_cachex("shared_signature_key", default_ttl: :timer.seconds(30), limit: 5_000),
       build_cachex("host_meta", default_ttl: :timer.minutes(120), limit: 5000)
     ]
@@ -229,6 +263,19 @@ defmodule Pleroma.Application do
       ]
     else
       []
+    end
+  end
+
+  defp streamer_runtime_children do
+    base_children = [
+      {Phoenix.PubSub, name: Pleroma.PubSub},
+      Pleroma.ClusterConnector
+    ]
+
+    if application_config(:streamer_registry, true) do
+      base_children ++ streamer_registry() ++ [Pleroma.Web.Streamer.ClusterSubscriber]
+    else
+      base_children
     end
   end
 
@@ -290,10 +337,7 @@ defmodule Pleroma.Application do
   end
 
   defp shout_child(true) do
-    [
-      Pleroma.Web.ShoutChannel.ShoutChannelState,
-      {Phoenix.PubSub, name: Pleroma.PubSub}
-    ]
+    [Pleroma.Web.ShoutChannel.ShoutChannelState]
   end
 
   defp shout_child(_), do: []
@@ -336,6 +380,7 @@ defmodule Pleroma.Application do
     config = Config.get(ConcurrentLimiter, [])
 
     [
+      Pleroma.Helpers.MediaHelper,
       Pleroma.Search,
       Pleroma.Webhook.Notify
     ]
@@ -349,3 +394,5 @@ defmodule Pleroma.Application do
     end)
   end
 end
+
+# end of application.ex

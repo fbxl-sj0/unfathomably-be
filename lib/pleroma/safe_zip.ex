@@ -1,6 +1,11 @@
 # Akkoma: Magically expressive social media
 # Copyright (c) 2024 Akkoma Authors <https://akkoma.dev/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# Project: Unfathomably BE
+# File: safe_zip.ex
+# Purpose: Wrap Erlang ZIP operations with safe paths and bounded extraction.
+# Responsibilities: validate archive names, file types, and expanded-size budgets.
+# Does not manage archive ownership, retention, or storage lifecycle.
 
 defmodule Pleroma.SafeZip do
   @moduledoc """
@@ -23,12 +28,31 @@ defmodule Pleroma.SafeZip do
   @type text() :: String.t() | [char()]
 
   defp safe_path?(path) do
-    # Path accepts elixir's chardata()
-    case Path.safe_relative(path) do
-      {:ok, _} -> true
-      _ -> false
-    end
+    path = to_string(path)
+
+    portable_path? =
+      path != "" and not String.contains?(path, "\\") and
+        not windows_drive_path?(path) and not contains_control_character?(path)
+
+    # ZIP readers on other operating systems may treat backslashes or drive
+    # prefixes as path syntax even when the host treats them as filename bytes.
+    portable_path? and match?({:ok, _}, Path.safe_relative(path))
   end
+
+  defp windows_drive_path?(<<drive, ?:, _rest::binary>>)
+       when drive in ?A..?Z or drive in ?a..?z,
+       do: true
+
+  defp windows_drive_path?(_), do: false
+
+  # Control bytes can make archive names ambiguous to extractors and shells.
+  defp contains_control_character?(<<byte, _rest::binary>>) when byte < 0x20 or byte == 0x7F,
+    do: true
+
+  defp contains_control_character?(<<_byte, rest::binary>>),
+    do: contains_control_character?(rest)
+
+  defp contains_control_character?(<<>>), do: false
 
   defp safe_type?(file_type) do
     if file_type in [:regular, :directory] do
@@ -140,7 +164,7 @@ defmodule Pleroma.SafeZip do
 
   defp check_safe_file_list([path | tail], cwd) do
     with {_, true} <- {:path, safe_path?(path)},
-         {_, {:ok, fstat}} <- {:stat, File.stat(Path.expand(path, cwd))},
+         {_, {:ok, fstat}} <- {:stat, lstat_path_without_symlinks(path, cwd)},
          {_, true} <- {:type, safe_type?(fstat.type)} do
       check_safe_file_list(tail, cwd)
     else
@@ -156,6 +180,44 @@ defmodule Pleroma.SafeZip do
   end
 
   defp check_safe_file_list(_, _), do: {:error, "Malformed file_list"}
+
+  defp lstat_path_without_symlinks(path, cwd) do
+    components = path |> to_string() |> Path.split()
+    lstat_path_components(components, Path.expand(cwd))
+  end
+
+  defp lstat_path_components([component], parent) do
+    case File.lstat(Path.join(parent, component)) do
+      {:ok, %{type: :symlink}} -> {:error, :symlink}
+      result -> result
+    end
+  end
+
+  defp lstat_path_components([component | rest], parent) do
+    case File.lstat(Path.join(parent, component)) do
+      {:ok, %{type: :directory}} ->
+        lstat_path_components(rest, Path.join(parent, component))
+
+      {:ok, _} ->
+        {:error, :unsafe_parent}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp lstat_path_components([], _parent), do: {:error, :invalid_path}
+
+  defp check_zip_destination(_name, true), do: :ok
+
+  defp check_zip_destination(name, false) do
+    case File.lstat(name) do
+      {:ok, %{type: :regular}} -> :ok
+      {:error, :enoent} -> :ok
+      {:ok, _} -> {:error, "Unsafe ZIP destination type"}
+      {:error, reason} -> {:error, "Unable to check ZIP destination: #{inspect(reason)}"}
+    end
+  end
 
   @doc """
   Checks whether the archive data contais file entries for all paths from fset
@@ -209,7 +271,8 @@ defmodule Pleroma.SafeZip do
     opts = [{:cwd, to_charlist(cwd)}]
     opts = if memory, do: [:memory | opts], else: opts
 
-    with :ok <- check_safe_file_list(file_list, cwd) do
+    with :ok <- check_safe_file_list(file_list, cwd),
+         :ok <- check_zip_destination(name, memory) do
       file_list = for f <- file_list, do: to_charlist(f)
       name = to_charlist(name)
       stringify_zip(:zip.zip(name, file_list, opts))
@@ -261,3 +324,5 @@ defmodule Pleroma.SafeZip do
     end
   end
 end
+
+# end of safe_zip.ex

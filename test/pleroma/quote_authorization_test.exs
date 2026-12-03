@@ -10,7 +10,52 @@ defmodule Pleroma.QuoteAuthorizationTest do
 
   alias Pleroma.QuoteAuthorization
   alias Pleroma.Repo
+  alias Pleroma.Workers.QuoteAuthorizationTargetDeleteWorker
   alias Pleroma.Workers.QuoteAuthorizationWorker
+
+  test "deleting a quoted post queues accepted local grant revocation" do
+    author = insert(:user)
+    quoter = insert(:user, local: false)
+
+    target =
+      insert(:note,
+        data: %{
+          "id" => author.ap_id <> "/posts/target",
+          "type" => "Note",
+          "actor" => author.ap_id
+        }
+      )
+
+    quote =
+      insert(:note,
+        data: %{
+          "id" => quoter.ap_id <> "/posts/quote",
+          "type" => "Note",
+          "actor" => quoter.ap_id,
+          "quoteUrl" => target.data["id"]
+        }
+      )
+
+    Repo.insert!(
+      QuoteAuthorization.changeset(%QuoteAuthorization{}, %{
+        quote_object_id: quote.id,
+        quoted_object_id: target.id,
+        quote_actor: quoter.ap_id,
+        quoted_actor: author.ap_id,
+        authorization_ap_id: QuoteAuthorization.authorization_uri(quote),
+        state: "accepted",
+        policy: "manual",
+        local: false
+      })
+    )
+
+    assert :ok = QuoteAuthorization.enqueue_target_revocations(target)
+
+    assert_enqueued(
+      worker: QuoteAuthorizationTargetDeleteWorker,
+      args: %{"quoted_object_id" => target.id}
+    )
+  end
 
   test "first import enqueues verification for a remote quote authorization" do
     quoted_actor = insert(:user)
@@ -232,6 +277,68 @@ defmodule Pleroma.QuoteAuthorizationTest do
 
     assert :ok = QuoteAuthorization.reconcile_implicit_update(quote_object, updated_data)
     refute_enqueued(worker: QuoteAuthorizationWorker)
+  end
+
+  test "withdrawing a quote retires its grant and clears stale quote state" do
+    quoted_object = insert(:note)
+    quote_object = insert(:note)
+
+    quote_data =
+      quote_object.data
+      |> Map.put("quoteUrl", quoted_object.data["id"])
+      |> Map.put("quoteState", "accepted")
+
+    {:ok, quote_object} =
+      quote_object
+      |> Pleroma.Object.change(%{data: quote_data})
+      |> Pleroma.Object.update_and_set_cache()
+
+    authorization = QuoteAuthorization.authorization_uri(quote_object)
+    _ = Pleroma.Object.increase_quotes_count(quoted_object.data["id"])
+
+    Pleroma.Repo.insert!(
+      QuoteAuthorization.changeset(%QuoteAuthorization{}, %{
+        quote_object_id: quote_object.id,
+        quoted_object_id: quoted_object.id,
+        quote_actor: quote_object.data["actor"],
+        quoted_actor: quoted_object.data["actor"],
+        authorization_ap_id: authorization,
+        state: "accepted",
+        policy: "legacy",
+        local: false
+      })
+    )
+
+    {:ok, _quote_object} =
+      quote_object
+      |> Pleroma.Object.change(%{data: Map.delete(quote_object.data, "quoteUrl")})
+      |> Pleroma.Object.update_and_set_cache()
+
+    assert :ok = QuoteAuthorization.reconcile_withdrawn_quote(quote_object, %{"quoteUrl" => nil})
+
+    record = QuoteAuthorization.get_by_quote_object(quote_object)
+    assert record.state == "revoked"
+    assert is_nil(record.authorization_ap_id)
+
+    updated_quote = Pleroma.Object.get_by_ap_id(quote_object.data["id"])
+    refute Map.has_key?(updated_quote.data, "quoteState")
+    refute Map.has_key?(updated_quote.data, "quoteRequest")
+    assert {:error, :not_found} = QuoteAuthorization.authorization_document(updated_quote)
+
+    document = %{
+      "type" => "QuoteAuthorization",
+      "id" => authorization,
+      "attributedTo" => quoted_object.data["actor"],
+      "interactingObject" => quote_object.data["id"],
+      "interactionTarget" => quoted_object.data["id"]
+    }
+
+    refute Pleroma.Web.ActivityPub.QuotePolicy.valid_authorization?(
+             document,
+             authorization,
+             updated_quote,
+             quoted_object
+           )
   end
 
   test "private authorization documents are limited to the quote participants" do

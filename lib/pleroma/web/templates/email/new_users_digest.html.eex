@@ -1,3 +1,4 @@
+<% # Unfathomably: new_users_digest.html.eex. Render account/post summaries, not delivery or authorization. %>
 <%= for {user, total_statuses, latest_status} <- @users_and_statuses do %>
 	<% # user card START %>
 						<div style="background-color:transparent;">
@@ -81,7 +82,7 @@
 										style="color:<%= @styling.text_color %>;font-family:Arial, 'Helvetica Neue', Helvetica, sans-serif;line-height:120%;padding-top:10px;padding-right:10px;padding-bottom:10px;padding-left:10px;">
 										<div
 											style="font-family: Arial, 'Helvetica Neue', Helvetica, sans-serif; font-size: 12px; line-height: 14px; color: <%= @styling.text_color %>;">
-											<span style="font-size: 16px; line-height: 19px;"><%= raw latest_status.object.data["content"] %></span></div>
+											<span style="font-size: 16px; line-height: 19px;"><%= raw Pleroma.EventText.html(latest_status.object.data, latest_status.object.data["content"]) %></span></div>
 									</div>
 									<!--[if mso]></td></tr></table><![endif]-->
 									<!--[if mso]><table width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td style="padding-right: 10px; padding-left: 15px; padding-top: 10px; padding-bottom: 10px; font-family: Arial, sans-serif"><![endif]-->
@@ -156,3 +157,4 @@
           <% # divider end %>
 	<% # user card END %>
 <% end %>
+<% # end of new_users_digest.html.eex %>

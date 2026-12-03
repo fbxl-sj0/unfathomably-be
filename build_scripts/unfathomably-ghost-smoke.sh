@@ -41,6 +41,12 @@ if [ ! -f "$FAMILY_HARNESS" ] || [ ! -f "$NATIVE_BROWSER_HELPER" ] || \
 fi
 
 export SMOKE_PREFIX="${SMOKE_PREFIX:-unfathomably-ghost-smoke}"
+case "$SMOKE_PREFIX" in
+    ''|*[!A-Za-z0-9_.-]*)
+        printf 'SMOKE_PREFIX may contain only letters, numbers, dots, underscores, and hyphens\n' >&2
+        exit 2
+        ;;
+esac
 export BE_HOST="${BE_HOST:-unfathomably-ghost.test}"
 export BE_PORT="${BE_PORT:-5061}"
 export BE_DB_NAME="${BE_DB_NAME:-unfathomably_ghost_smoke_be}"
@@ -67,9 +73,12 @@ source "$NATIVE_BROWSER_HELPER"
 GHOST_DB_IMAGE="${GHOST_DB_IMAGE:-mysql:8.0.44}"
 GHOST_AP_IMAGE="${GHOST_AP_IMAGE:-ghcr.io/tryghost/activitypub:1.2.8}"
 GHOST_AP_MIGRATION_IMAGE="${GHOST_AP_MIGRATION_IMAGE:-ghcr.io/tryghost/activitypub-migrations:1.2.8}"
+GHOST_MAIL_IMAGE="${GHOST_MAIL_IMAGE:-axllent/mailpit:latest}"
 GHOST_DB_CONTAINER="${PREFIX}-ghost-db"
 GHOST_AP_CONTAINER="${PREFIX}-ghost-activitypub"
+GHOST_MAIL_CONTAINER="${PREFIX}-ghost-mail"
 GHOST_AP_APP_HOST="${PREFIX}-ghost-activitypub-app"
+STACK_STARTED=0
 GHOST_DB_NAME=ghost
 GHOST_AP_DB_NAME=activitypub
 GHOST_DB_USER=ghost
@@ -98,10 +107,11 @@ cleanup() {
 
     native_workflow_cleanup_frontend "$GHOST_FE_CONTAINER"
 
-    docker rm -f \
+    docker rm -f -v \
         "$GTS_PROXY_CONTAINER" \
         "$GHOST_AP_CONTAINER" \
         "$GTS_CONTAINER" \
+        "$GHOST_MAIL_CONTAINER" \
         "$GHOST_DB_CONTAINER" \
         "$BE_PROXY_CONTAINER" \
         "$BE_CONTAINER" \
@@ -109,16 +119,24 @@ cleanup() {
     docker network rm "$NETWORK" >/dev/null 2>&1 || true
     docker volume rm "$GTS_VOLUME" >/dev/null 2>&1 || true
     case "$WORK_DIR" in
-        /tmp/unfathomably-gotosocial-smoke.*)
+        /tmp/"$SMOKE_PREFIX".*|/var/tmp/"$SMOKE_PREFIX".*|\
+        /tmp/unfathomably-gotosocial-smoke.*|/var/tmp/unfathomably-gotosocial-smoke.*|/tmp/unfathomably-wide-ghost-smoke.*|/var/tmp/unfathomably-wide-ghost-smoke.*|/tmp/unfathomably-ghost-smoke.*|/var/tmp/unfathomably-ghost-smoke.*|/tmp/unfathomably-ghost-work-*|/var/tmp/unfathomably-ghost-work-*)
             # Containerized Mix builds can leave root-owned artifacts behind.
             # Remove only this harness's mktemp directory through a container
             # that already belongs to the test stack, then remove the empty
             # top-level directory as the invoking user.
-            docker run --rm --entrypoint /bin/sh \
-                -v "$WORK_DIR:/work" \
-                "$IMAGE" \
-                -c 'find /work -mindepth 1 -delete' >/dev/null 2>&1 || true
-            rmdir "$WORK_DIR" >/dev/null 2>&1 || true
+            work_dir_real="$(cd "$WORK_DIR" 2>/dev/null && pwd -P)" || work_dir_real=""
+            if [ -d "$WORK_DIR" ] && [ ! -L "$WORK_DIR" ] && [ "$work_dir_real" = "$WORK_DIR" ]; then
+                if [ "$STACK_STARTED" = "1" ]; then
+                    docker run --rm --entrypoint /bin/sh \
+                        -v "$WORK_DIR:/work" \
+                        "$IMAGE" \
+                        -c 'find /work -mindepth 1 -delete' >/dev/null 2>&1 || true
+                fi
+                rmdir "$WORK_DIR" >/dev/null 2>&1 || true
+            else
+                printf 'Refusing to remove unsafe work directory: %s\n' "$WORK_DIR" >&2
+            fi
             ;;
         *)
             printf 'Refusing to remove unexpected work directory: %s\n' "$WORK_DIR" >&2
@@ -128,6 +146,27 @@ cleanup() {
 }
 
 trap cleanup EXIT
+
+require_ghost_build_space() {
+    # A supplied frontend artifact is validated by the shared helper and does
+    # not need the temporary space reserved for a source build.
+    if [[ -n "${UNFATHOMABLY_SMOKE_FE_DIST:-}" ]]; then
+        return 0
+    fi
+
+    local available_kb
+    local required_kb=6291456
+
+    available_kb="$(df -Pk "$WORK_DIR" | awk 'NR == 2 {print $4}')"
+    if [[ ! "$available_kb" =~ ^[0-9]+$ ]] || (( available_kb < required_kb )); then
+        printf 'Ghost smoke requires at least 6 GiB free for the FE build; found %s KiB on the work filesystem.\n' \
+            "${available_kb:-unknown}" >&2
+        exit 1
+    fi
+}
+
+require_ghost_build_space
+STACK_STARTED=1
 
 write_ghost_proxy_config() {
     cat >"$GTS_NGINX_CONF" <<EOF
@@ -554,6 +593,11 @@ start_ghost_stack() {
         >/dev/null
 
     docker run -d \
+        --name "$GHOST_MAIL_CONTAINER" \
+        --network "$NETWORK" \
+        "$GHOST_MAIL_IMAGE" >/dev/null
+
+    docker run -d \
         --name "$GHOST_DB_CONTAINER" \
         --network "$NETWORK" \
         -e MYSQL_DATABASE="$GHOST_DB_NAME" \
@@ -603,7 +647,9 @@ start_ghost_stack() {
         -e database__connection__database="$GHOST_DB_NAME" \
         -e database__connection__user="$GHOST_DB_USER" \
         -e database__connection__password="$GHOST_DB_PASSWORD" \
-        -e mail__transport=Direct \
+        -e mail__transport=SMTP \
+        -e "mail__options__host=$GHOST_MAIL_CONTAINER" \
+        -e mail__options__port=1025 \
         -e "mail__from=Ghost Smoke <noreply@$GTS_HOST>" \
         -e explore__update_url= \
         -e privacy__useUpdateCheck=false \
@@ -626,7 +672,7 @@ write_proxy_configs
 write_ghost_proxy_config
 
 log "Creating Docker network"
-docker rm -f \
+docker rm -f -v \
     "$GHOST_FE_CONTAINER" \
     "$GTS_PROXY_CONTAINER" \
     "$GHOST_AP_CONTAINER" \

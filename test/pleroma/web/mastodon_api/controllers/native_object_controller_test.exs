@@ -58,6 +58,41 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectControllerTest do
   describe "GET /api/v1/discovery/native-objects/resolve" do
     setup do: oauth_access(["read:search"])
 
+    test "reopens a locally authored public offer by its object URL", %{
+      conn: conn,
+      user: user
+    } do
+      token = insert(:oauth_token, user: user, scopes: ["read:search", "write:statuses"])
+
+      created =
+        conn
+        |> assign(:token, token)
+        |> post("/api/v1/discovery/native-objects", %{
+          "content" => "A spare drill is available for a local loan.",
+          "fields" => %{
+            "flow_action" => "use",
+            "purpose" => "offer",
+            "resource" => "Spare drill"
+          },
+          "template" => "coordination",
+          "title" => "Share a spare drill",
+          "visibility" => "public"
+        })
+        |> json_response(200)
+
+      resolved =
+        conn
+        |> recycle()
+        |> assign(:user, user)
+        |> assign(:token, token)
+        |> get("/api/v1/discovery/native-objects/resolve", %{"q" => created["uri"]})
+        |> json_response(200)
+
+      assert resolved["result_type"] == "status"
+      assert resolved["status"]["id"] == created["id"]
+      assert resolved["status"]["uri"] == created["uri"]
+    end
+
     test "resolves a public native resource stored as a remote actor", %{conn: conn} do
       model_url = "https://manyfold.example/federation/actors/pocket-robot"
 
@@ -106,9 +141,12 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectControllerTest do
         nickname: "private-model@manyfold.example"
       )
 
-      conn
-      |> get("/api/v1/discovery/native-objects/resolve", %{"q" => model_url})
-      |> json_response(404)
+      response =
+        conn
+        |> get("/api/v1/discovery/native-objects/resolve", %{"q" => model_url})
+        |> json_response(200)
+
+      assert response == %{"result_type" => "not_found"}
     end
   end
 
@@ -119,7 +157,7 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectControllerTest do
       conn: conn,
       user: user
     } do
-      stream_token = insert(:oauth_token, user: user, scopes: ["read:statuses"])
+      stream_token = insert(:oauth_token, user: user, scopes: ["read"])
 
       assert {:ok, _topic} =
                Pleroma.Web.Streamer.get_topic_and_add_socket("user", user, stream_token)
@@ -158,7 +196,7 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectControllerTest do
       conn: conn,
       user: user
     } do
-      stream_token = insert(:oauth_token, user: user, scopes: ["read:statuses"])
+      stream_token = insert(:oauth_token, user: user, scopes: ["read"])
 
       assert {:ok, _topic} =
                Pleroma.Web.Streamer.get_topic_and_add_socket("user", user, stream_token)
@@ -228,6 +266,75 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectControllerTest do
       assert object.data["https://unfathomably.social/ns#kind"] == "photo_story"
       assert [_attachment | _rest] = object.data["attachment"]
       refute Map.has_key?(object.data, "url")
+    end
+
+    test "publishes Smithereen albums with explicit public privacy", %{conn: conn} do
+      response =
+        conn
+        |> post("/api/v1/discovery/native-objects", %{
+          "content" => "A federated photo album.",
+          "fields" => %{"smithereen_kind" => "album"},
+          "template" => "smithereen_album",
+          "title" => "Smithereen album",
+          "visibility" => "public"
+        })
+        |> json_response(200)
+
+      object = Pleroma.Object.get_by_ap_id(response["uri"])
+      public_privacy = %{"allowedTo" => [Pleroma.Constants.as_public()]}
+
+      assert object.data["type"] == "PhotoAlbum"
+      assert object.data["viewPrivacy"] == public_privacy
+      assert object.data["commentPrivacy"] == public_privacy
+      assert object.data["displayOrder"] == 0
+    end
+
+    test "creates a Smithereen board topic request for a cached remote group", %{conn: conn} do
+      group =
+        insert(:user,
+          local: false,
+          actor_type: "Group",
+          ap_id: "https://smithereen.example/groups/1",
+          inbox: "https://smithereen.example/groups/1/inbox"
+        )
+
+      response =
+        conn
+        |> post("/api/v1/discovery/native-objects", %{
+          "content" => "The opening board-topic message.",
+          "fields" => %{"target_group" => group.ap_id},
+          "template" => "smithereen_topic",
+          "title" => "A federated board topic",
+          "visibility" => "public"
+        })
+        |> json_response(200)
+
+      object = Pleroma.Object.get_by_ap_id(response["uri"])
+
+      assert object.data["type"] == "Note"
+      assert object.data["https://unfathomably.social/ns#family"] == "groups"
+      assert object.data["https://unfathomably.social/ns#kind"] == "smithereen_board_topic"
+
+      request =
+        Pleroma.Repo.all(Pleroma.Activity)
+        |> Enum.find(&(&1.data["type"] == "TopicCreationRequest"))
+
+      assert request.data["to"] == [group.ap_id]
+      assert request.data["object"]["type"] == "Note"
+      assert request.data["object"]["id"] == object.data["id"]
+      assert request.data["object"]["to"] == [group.ap_id]
+
+      assert {:ok, prepared} =
+               Pleroma.Web.ActivityPub.Transmogrifier.prepare_outgoing(request.data)
+
+      assert prepared["@context"] == [
+               "https://www.w3.org/ns/activitystreams",
+               "https://w3id.org/security/v1",
+               %{
+                 "sm" => "http://smithereen.software/ns#",
+                 "TopicCreationRequest" => "sm:TopicCreationRequest"
+               }
+             ]
     end
 
     test "publishes coordination records for ValueFlows and Mutual Aid consumers", %{conn: conn} do
@@ -575,6 +682,82 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectControllerTest do
              |> Enum.sort() == ["#enclosure", "#radio"]
     end
 
+    test "uses the model file rather than its cover image as the resource", %{
+      conn: conn,
+      user: user
+    } do
+      image_url = "https://media.example/model-cover.png"
+      model_url = "https://media.example/enclosure.stl"
+
+      image =
+        insert(:attachment,
+          user: user,
+          data: %{
+            "actor" => user.ap_id,
+            "id" => image_url,
+            "mediaType" => "image/png",
+            "type" => "Document",
+            "url" => [%{"href" => image_url, "mediaType" => "image/png", "type" => "Link"}]
+          }
+        )
+
+      model =
+        insert(:attachment,
+          user: user,
+          data: %{
+            "actor" => user.ap_id,
+            "id" => model_url,
+            "mediaType" => "model/stl",
+            "type" => "Document",
+            "url" => [%{"href" => model_url, "mediaType" => "model/stl", "type" => "Link"}]
+          }
+        )
+
+      response =
+        conn
+        |> post("/api/v1/discovery/native-objects", %{
+          "content" => "A printable enclosure with cover art.",
+          "media_ids" => [to_string(image.id), to_string(model.id)],
+          "template" => "models",
+          "title" => "Enclosure with cover",
+          "visibility" => "public"
+        })
+        |> json_response(200)
+
+      object = Pleroma.Object.get_by_ap_id(response["uri"])
+      actor = Pleroma.User.get_cached_by_ap_id(object.data["modelActor"])
+
+      assert object.data["resourceUrl"] == model_url
+      assert object.data["fileFormat"] == "STL"
+      assert actor.actor_extensions["resourceUrl"] == model_url
+    end
+
+    test "rejects a cover image without a model file or reference", %{conn: conn, user: user} do
+      image_url = "https://media.example/image-only.png"
+
+      image =
+        insert(:attachment,
+          user: user,
+          data: %{
+            "actor" => user.ap_id,
+            "id" => image_url,
+            "mediaType" => "image/png",
+            "type" => "Document",
+            "url" => [%{"href" => image_url, "mediaType" => "image/png", "type" => "Link"}]
+          }
+        )
+
+      conn
+      |> post("/api/v1/discovery/native-objects", %{
+        "content" => "Cover art is not a model file.",
+        "media_ids" => [to_string(image.id)],
+        "template" => "models",
+        "title" => "Image only",
+        "visibility" => "public"
+      })
+      |> json_response(422)
+    end
+
     test "does not advertise unlisted Manyfold models for catalogue discovery", %{conn: conn} do
       response =
         conn
@@ -655,6 +838,40 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectControllerTest do
                  where: fragment("?->>'type'", activity.data) == "Reject"
                )
              )
+    end
+
+    test "rejects a book ISBN with an invalid length", %{conn: conn} do
+      response =
+        conn
+        |> post("/api/v1/discovery/native-objects", %{
+          "content" => "A review with a mistyped ISBN.",
+          "fields" => %{"isbn" => "123456789012"},
+          "reference_url" => "https://books.example/book/alien-federation",
+          "template" => "books",
+          "title" => "Alien Federation",
+          "visibility" => "public"
+        })
+        |> json_response(422)
+
+      assert response["error"] =~ "valid ISBN-10 or ISBN-13"
+    end
+
+    test "normalizes a valid hyphenated book ISBN", %{conn: conn} do
+      clear_config([:native_discovery, :bookwyrm_indexes], ["https://books.example"])
+
+      response =
+        conn
+        |> post("/api/v1/discovery/native-objects", %{
+          "content" => "A review of this edition.",
+          "fields" => %{"isbn" => "978-0-14-032872-1"},
+          "reference_url" => "https://books.example/book/alien-federation",
+          "template" => "books",
+          "title" => "Alien Federation",
+          "visibility" => "public"
+        })
+        |> json_response(200)
+
+      assert Pleroma.Object.get_by_ap_id(response["uri"]).data["isbn"] == "9780140328721"
     end
 
     test "publishes BookWyrm-compatible review references", %{conn: conn} do
@@ -963,7 +1180,7 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectControllerTest do
       conn: conn,
       user: user
     } do
-      stream_token = insert(:oauth_token, user: user, scopes: ["read:statuses"])
+      stream_token = insert(:oauth_token, user: user, scopes: ["read"])
 
       assert {:ok, _topic} =
                Pleroma.Web.Streamer.get_topic_and_add_socket("user", user, stream_token)
@@ -1278,6 +1495,92 @@ defmodule Pleroma.Web.MastodonAPI.NativeObjectControllerTest do
       assert source["text"] == "The revised article body, saved through the article editor."
       assert source["content_type"] == "text/plain"
       assert is_binary(updated.data["updated"])
+    end
+
+    test "asks the controlling Smithereen group to rename its authoritative BoardTopic", %{
+      conn: conn,
+      user: user
+    } do
+      group =
+        insert(:user,
+          local: false,
+          actor_type: "Group",
+          ap_id: "https://smithereen.example/groups/rename",
+          inbox: "https://smithereen.example/groups/rename/inbox"
+        )
+
+      created =
+        conn
+        |> post("/api/v1/discovery/native-objects", %{
+          "content" => "The original board-topic opening message.",
+          "fields" => %{"target_group" => group.ap_id},
+          "template" => "smithereen_topic",
+          "title" => "Original board topic",
+          "visibility" => "public"
+        })
+        |> json_response(200)
+
+      opener = Pleroma.Object.get_by_ap_id(created["uri"])
+      topic_id = "https://smithereen.example/topics/authoritative"
+      now = Pleroma.Web.ActivityPub.Utils.make_date()
+
+      assert {:ok, topic} =
+               Pleroma.Object.create(%{
+                 "attributedTo" => group.ap_id,
+                 "author" => user.ap_id,
+                 "firstComment" => opener.data["id"],
+                 "id" => topic_id,
+                 "name" => "Original board topic",
+                 "published" => now,
+                 "type" => "BoardTopic",
+                 "updated" => now
+               })
+
+      assert {:ok, ^topic, []} =
+               Pleroma.Web.ActivityPub.SpecializedSideEffects.handle(topic, [])
+
+      edited =
+        conn
+        |> put("/api/v1/discovery/native-objects/#{created["id"]}", %{
+          "content" => "The renamed board-topic opening message.",
+          "fields" => %{"target_group" => group.ap_id},
+          "template" => "smithereen_topic",
+          "title" => "Renamed board topic",
+          "visibility" => "public"
+        })
+        |> json_response(200)
+
+      assert edited["id"] == created["id"]
+
+      rename_request =
+        Pleroma.Repo.all(Pleroma.Activity)
+        |> Enum.find(&(&1.data["type"] == "TopicRenameRequest"))
+
+      assert rename_request.data["actor"] == user.ap_id
+      assert rename_request.data["name"] == "Renamed board topic"
+      assert rename_request.data["to"] == [group.ap_id]
+      assert rename_request.data["object"]["id"] == topic_id
+      assert rename_request.data["object"]["type"] == "BoardTopic"
+      assert rename_request.data["object"]["attributedTo"] == group.ap_id
+      assert rename_request.data["object"]["firstComment"] == opener.data["id"]
+      refute Map.has_key?(rename_request.data["object"], "_unfathomably_native")
+
+      assert {:ok, prepared} =
+               Pleroma.Web.ActivityPub.Transmogrifier.prepare_outgoing(rename_request.data)
+
+      assert prepared["@context"] == [
+               "https://www.w3.org/ns/activitystreams",
+               "https://w3id.org/security/v1",
+               %{
+                 "BoardTopic" => "sm:BoardTopic",
+                 "author" => %{"@id" => "sm:author", "@type" => "@id"},
+                 "firstComment" => %{"@id" => "sm:firstComment", "@type" => "@id"},
+                 "isLocked" => "sm:isLocked",
+                 "pinnedAt" => "sm:pinnedAt",
+                 "sm" => "http://smithereen.software/ns#",
+                 "TopicRenameRequest" => "sm:TopicRenameRequest"
+               }
+             ]
     end
 
     test "does not let another account edit the route", %{conn: conn} do

@@ -1,3 +1,8 @@
+# Project: Unfathomably forwarded client identity tests
+# File: remote_ip_test.exs
+# Purpose: Prove trusted-chain resolution without accepting forged direct headers.
+# Responsibilities: Reserved hops, explicit clients and resolution-status regressions.
+# Does not exercise live proxy configuration or alter production client policy.
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -16,7 +21,8 @@ defmodule Pleroma.Web.Plugs.RemoteIpTest do
           clear_config(RemoteIp,
             enabled: true,
             headers: ["x-forwarded-for"],
-            proxies: [],
+            clients: [],
+            proxies: ["127.0.0.1/32"],
             reserved: [
               "127.0.0.0/8",
               "::1/128",
@@ -35,7 +41,8 @@ defmodule Pleroma.Web.Plugs.RemoteIpTest do
     %{remote_ip: remote_ip} = conn(:get, "/")
 
     conn =
-      conn(:get, "/")
+      :get
+      |> conn("/")
       |> put_req_header("x-forwarded-for", "1.1.1.1")
       |> RemoteIp.call(nil)
 
@@ -44,7 +51,8 @@ defmodule Pleroma.Web.Plugs.RemoteIpTest do
 
   test "enabled" do
     conn =
-      conn(:get, "/")
+      :get
+      |> conn("/")
       |> put_req_header("x-forwarded-for", "1.1.1.1")
       |> RemoteIp.call(nil)
 
@@ -52,19 +60,26 @@ defmodule Pleroma.Web.Plugs.RemoteIpTest do
   end
 
   test "custom headers" do
-    remote_ip_config = [enabled: true, headers: ["cf-connecting-ip"]]
+    remote_ip_config = [
+      enabled: true,
+      headers: ["cf-connecting-ip"],
+      clients: [],
+      proxies: ["127.0.0.1/32"]
+    ]
 
     clear_config(RemoteIp, remote_ip_config)
 
     conn =
-      conn(:get, "/")
+      :get
+      |> conn("/")
       |> put_req_header("x-forwarded-for", "1.1.1.1")
       |> RemoteIp.call(nil)
 
     refute conn.remote_ip == {1, 1, 1, 1}
 
     conn =
-      conn(:get, "/")
+      :get
+      |> conn("/")
       |> put_req_header("cf-connecting-ip", "1.1.1.1")
       |> RemoteIp.call(nil)
 
@@ -73,7 +88,8 @@ defmodule Pleroma.Web.Plugs.RemoteIpTest do
 
   test "custom proxies" do
     conn =
-      conn(:get, "/")
+      :get
+      |> conn("/")
       |> put_req_header("x-forwarded-for", "173.245.48.1, 1.1.1.1, 173.245.48.2")
       |> RemoteIp.call(nil)
 
@@ -82,7 +98,9 @@ defmodule Pleroma.Web.Plugs.RemoteIpTest do
     clear_config([RemoteIp, :proxies], ["173.245.48.0/20"])
 
     conn =
-      conn(:get, "/")
+      :get
+      |> conn("/")
+      |> Map.put(:remote_ip, {173, 245, 48, 2})
       |> put_req_header("x-forwarded-for", "173.245.48.1, 1.1.1.1, 173.245.48.2")
       |> RemoteIp.call(nil)
 
@@ -93,7 +111,9 @@ defmodule Pleroma.Web.Plugs.RemoteIpTest do
     clear_config([RemoteIp, :proxies], ["173.245.48.1"])
 
     conn =
-      conn(:get, "/")
+      :get
+      |> conn("/")
+      |> Map.put(:remote_ip, {173, 245, 48, 1})
       |> put_req_header("x-forwarded-for", "173.245.48.1, 1.1.1.1")
       |> RemoteIp.call(nil)
 
@@ -105,10 +125,99 @@ defmodule Pleroma.Web.Plugs.RemoteIpTest do
     clear_config([RemoteIp, :proxies], ["10.0.0.3/24"])
 
     conn =
-      conn(:get, "/")
-      |> put_req_header("x-forwarded-for", "10.0.0.3, 1.1.1.1")
+      :get
+      |> conn("/")
+      |> Map.put(:remote_ip, {10, 0, 0, 3})
+      |> put_req_header("x-forwarded-for", "1.1.1.1, 10.0.0.3")
       |> RemoteIp.call(nil)
 
     assert conn.remote_ip == {1, 1, 1, 1}
   end
+
+  test "a direct LAN client cannot forge a forwarded address" do
+    conn =
+      :get
+      |> conn("/")
+      |> Map.put(:remote_ip, {192, 168, 250, 158})
+      |> put_req_header("x-forwarded-for", "1.1.1.1")
+      |> RemoteIp.call(nil)
+
+    assert conn.remote_ip == {192, 168, 250, 158}
+    assert conn.assigns.remote_ip_found
+  end
+
+  test "reserved ranges do not implicitly trust the socket peer" do
+    clear_config([RemoteIp, :proxies], [])
+
+    conn =
+      :get
+      |> conn("/")
+      |> put_req_header("x-forwarded-for", "1.1.1.1")
+      |> RemoteIp.call(nil)
+
+    assert conn.remote_ip == {127, 0, 0, 1}
+  end
+
+  test "a trusted proxy chain skips reserved internal hops" do
+    conn =
+      :get
+      |> conn("/")
+      |> put_req_header("x-forwarded-for", "1.1.1.1, 192.168.250.58, 192.168.250.57")
+      |> RemoteIp.call(nil)
+
+    assert conn.remote_ip == {1, 1, 1, 1}
+  end
+
+  test "a configured same-address client is resolved without address mutation" do
+    clear_config([RemoteIp, :clients], ["127.0.0.1/32"])
+
+    conn =
+      :get
+      |> conn("/")
+      |> put_req_header("x-forwarded-for", "127.0.0.1")
+      |> RemoteIp.call(nil)
+
+    assert conn.remote_ip == {127, 0, 0, 1}
+    assert conn.assigns.remote_ip_found
+  end
+
+  test "trusted peers with missing or invalid forwarded headers remain unresolved" do
+    for headers <- [[], [{"x-forwarded-for", "not-an-address"}]] do
+      result = %{conn(:get, "/") | req_headers: headers} |> RemoteIp.call(nil)
+      assert result.remote_ip == {127, 0, 0, 1}
+      refute result.assigns.remote_ip_found
+    end
+  end
+
+  test "explicit LAN clients exclude trusted HA proxy hops" do
+    clear_config([RemoteIp, :proxies], ["192.168.250.57/32", "192.168.250.58/32"])
+    clear_config([RemoteIp, :clients], ["192.168.250.0/27"])
+
+    result =
+      :get
+      |> conn("/")
+      |> Map.put(:remote_ip, {192, 168, 250, 57})
+      |> put_req_header("x-forwarded-for", "192.168.250.6, 192.168.250.58")
+      |> RemoteIp.call(nil)
+
+    assert result.remote_ip == {192, 168, 250, 6}
+    assert result.assigns.remote_ip_found
+  end
+
+  test "explicit clients still cannot attest their own forwarded headers" do
+    clear_config([RemoteIp, :proxies], ["192.168.250.57/32"])
+    clear_config([RemoteIp, :clients], ["192.168.250.0/27"])
+
+    result =
+      :get
+      |> conn("/")
+      |> Map.put(:remote_ip, {192, 168, 250, 6})
+      |> put_req_header("x-forwarded-for", "1.1.1.1")
+      |> RemoteIp.call(nil)
+
+    assert result.remote_ip == {192, 168, 250, 6}
+    assert result.assigns.remote_ip_found
+  end
 end
+
+# end of remote_ip_test.exs

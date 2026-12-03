@@ -24,6 +24,7 @@ defmodule Pleroma.Web.ActivityPub.VideoObjectDiscovery do
   alias Pleroma.Object
   alias Pleroma.Repo
   alias Pleroma.User
+  alias Pleroma.Web.ActivityPub.VideoCommentPolicy
   alias Pleroma.Web.ActivityPub.Visibility
   alias Pleroma.Web.Endpoint
   alias Pleroma.Web.MediaProxy
@@ -32,27 +33,49 @@ defmodule Pleroma.Web.ActivityPub.VideoObjectDiscovery do
   @maximum_offset 500
   @maximum_scan 800
   @minimum_scan 80
+  @maximum_filter_values 20
+  @maximum_filter_value_length 100
   @query_timeout 15_000
   @public_values ["as:Public", "https://www.w3.org/ns/activitystreams#Public"]
 
   def search(params) when is_map(params) do
-    search(
+    filters = %{
+      category:
+        normalize_video_filter_values(
+          map_value(params, "category", map_value(params, "category[]", nil))
+        ),
+      language:
+        normalize_video_filter_values(
+          map_value(params, "language", map_value(params, "language[]", nil))
+        ),
+      live: normalize_video_live_filter(map_value(params, "live", "both"))
+    }
+
+    do_search(
       map_value(params, "q", ""),
       integer_value(map_value(params, "limit", 16), 16),
-      integer_value(map_value(params, "offset", 0), 0)
+      integer_value(map_value(params, "offset", 0), 0),
+      filters
     )
   end
 
   def search(query, limit, offset) do
+    do_search(query, limit, offset, %{category: [], language: [], live: :all})
+  end
+
+  defp do_search(query, limit, offset, filters) do
     query = bounded_text(query, 200) || ""
     limit = bounded_integer(limit, 1, @maximum_limit, 16)
     offset = bounded_integer(offset, 0, @maximum_offset, 0)
     scan_limit = min(max((offset + limit) * 4, @minimum_scan), @maximum_scan)
 
-    matching_objects =
+    video_objects =
       query
-      |> video_query(scan_limit)
+      |> video_query(scan_limit, filters)
       |> Repo.all(timeout: @query_timeout)
+
+    matching_objects =
+      video_objects
       |> Enum.filter(&public_federated_object?/1)
       |> Enum.map(&normalize_object/1)
       |> Enum.reject(&is_nil/1)
@@ -68,7 +91,7 @@ defmodule Pleroma.Web.ActivityPub.VideoObjectDiscovery do
       total: max(length(matching_objects), offset + length(items)),
       has_more:
         length(matching_objects) > offset + length(items) or
-          length(matching_objects) == scan_limit,
+          (length(video_objects) == scan_limit and offset < @maximum_offset),
       provider: provider_metadata("ready"),
       communities: []
     }
@@ -85,18 +108,25 @@ defmodule Pleroma.Web.ActivityPub.VideoObjectDiscovery do
       }
   end
 
-  defp video_query(search, scan_limit) do
+  defp video_query(search, scan_limit, filters) do
     query =
       from(object in Object,
-        where: fragment("unfathomably_native_discoverable(?) = true", object.data),
-        where: fragment("unfathomably_native_family(?) = 'video'", object.data),
-        # Keep the family recency index as the driving path. Using the bare
-        # data->>'type' expression here makes PostgreSQL intersect it with the
-        # large generic actor/type index, which is much slower for rare media.
+        where: fragment("unfathomably_native_discoverable_v2(?) = true", object.data),
+        where: fragment("unfathomably_native_family_v2(?) = 'video'", object.data),
+        # The partial native indexes require feed eligibility. That predicate
+        # only excludes bare Audio objects, so scalar Videos still qualify.
+        where: fragment("unfathomably_native_feed_eligible_v2(?)", object.data),
+        # COALESCE keeps the generic actor/type index out of this lookup.
         where: fragment("COALESCE(?->>'type', '') = 'Video'", object.data),
         order_by: [desc: object.id],
         limit: ^scan_limit
       )
+
+    query =
+      query
+      |> maybe_filter_video_property("category", Map.get(filters, :category, []))
+      |> maybe_filter_video_property("language", Map.get(filters, :language, []))
+      |> maybe_filter_video_live(Map.get(filters, :live, :all))
 
     if search == "" do
       query
@@ -111,6 +141,85 @@ defmodule Pleroma.Web.ActivityPub.VideoObjectDiscovery do
       )
     end
   end
+
+  defp maybe_filter_video_property(query, property, values)
+       when property in ["category", "language"] and is_list(values) and values != [] do
+    from(object in query,
+      where:
+        fragment(
+          """
+          EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(
+              CASE
+                WHEN jsonb_typeof(?->?) = 'array' THEN ?->?
+                ELSE jsonb_build_array(?->?)
+              END
+            ) AS video_filter(value)
+            WHERE (
+              jsonb_typeof(video_filter.value) = 'string'
+              AND lower(video_filter.value #>> '{}') = ANY(?::text[])
+            ) OR (
+              jsonb_typeof(video_filter.value) = 'object'
+              AND (
+                lower(COALESCE(video_filter.value->>'name', '')) = ANY(?::text[])
+                OR lower(COALESCE(video_filter.value->>'id', '')) = ANY(?::text[])
+                OR lower(COALESCE(video_filter.value->>'value', '')) = ANY(?::text[])
+              )
+            )
+          )
+          """,
+          object.data,
+          ^property,
+          object.data,
+          ^property,
+          object.data,
+          ^property,
+          ^values,
+          ^values,
+          ^values,
+          ^values
+        )
+    )
+  end
+
+  defp maybe_filter_video_property(query, _property, _values), do: query
+
+  defp maybe_filter_video_live(query, :live_only) do
+    from(object in query,
+      where: fragment("?->>'isLiveBroadcast' = 'true'", object.data)
+    )
+  end
+
+  defp maybe_filter_video_live(query, :vod_only) do
+    from(object in query,
+      where: fragment("COALESCE(?->>'isLiveBroadcast', 'false') <> 'true'", object.data)
+    )
+  end
+
+  defp maybe_filter_video_live(query, _filter), do: query
+
+  defp normalize_video_filter_values(value) do
+    value
+    |> List.wrap()
+    |> Enum.flat_map(fn
+      item when is_binary(item) -> String.split(item, ",")
+      _ -> []
+    end)
+    |> Enum.map(fn item ->
+      item
+      |> String.trim()
+      |> String.slice(0, @maximum_filter_value_length)
+      |> String.downcase()
+    end)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.uniq()
+    |> Enum.take(@maximum_filter_values)
+  end
+
+  defp normalize_video_live_filter(value) when value in [true, "true"], do: :live_only
+  defp normalize_video_live_filter(value) when value in [false, "false"], do: :vod_only
+  defp normalize_video_live_filter(_value), do: :all
 
   defp public_federated_object?(%Object{} = object) do
     Visibility.is_public?(object) and not Visibility.is_local_public?(object)
@@ -322,7 +431,10 @@ defmodule Pleroma.Web.ActivityPub.VideoObjectDiscovery do
   end
 
   defp public_reply_capability(data) do
+    video_policy = VideoCommentPolicy.comments_enabled(data)
+
     cond do
+      is_boolean(video_policy) -> video_policy
       Map.has_key?(data, "canReply") -> data["canReply"] in @public_values
       is_boolean(data["commentsEnabled"]) -> data["commentsEnabled"]
       true -> nil

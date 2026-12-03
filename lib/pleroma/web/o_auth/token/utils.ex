@@ -2,6 +2,9 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: token/utils.ex
+# Owns bounded credential decoding and client lookup, not grant authorization.
+
 defmodule Pleroma.Web.OAuth.Token.Utils do
   @moduledoc """
   Auxiliary functions for dealing with tokens.
@@ -9,6 +12,16 @@ defmodule Pleroma.Web.OAuth.Token.Utils do
 
   alias Pleroma.Repo
   alias Pleroma.Web.OAuth.App
+
+  # Keep room for migrated opaque tokens without passing request-sized or
+  # PostgreSQL-invalid text into indexed credential lookups.
+  @maximum_token_bytes 8_192
+
+  @spec valid_token_value?(term()) :: boolean()
+  def valid_token_value?(value) do
+    is_binary(value) and byte_size(value) in 1..@maximum_token_bytes and String.valid?(value) and
+      not Regex.match?(~r/[\x00-\x20\x7F]/u, value)
+  end
 
   @doc "Fetch app by client credentials from request"
   @spec fetch_app(Plug.Conn.t()) :: {:ok, App.t()} | {:error, :not_found}
@@ -25,7 +38,14 @@ defmodule Pleroma.Web.OAuth.Token.Utils do
   end
 
   defp fetch_client({id, secret}) when is_binary(id) and is_binary(secret) do
-    Repo.get_by(App, client_id: id, client_secret: secret)
+    with true <- valid_token_value?(id),
+         true <- byte_size(secret) <= @maximum_token_bytes,
+         %App{} = app <- Repo.get_by(App, client_id: id),
+         true <- App.client_secret_matches?(app, secret) do
+      app
+    else
+      _ -> nil
+    end
   end
 
   defp fetch_client({_id, _secret}), do: nil
@@ -60,12 +80,19 @@ defmodule Pleroma.Web.OAuth.Token.Utils do
     |> Pleroma.Crypto.Random.urlsafe_bytes()
   end
 
-  # XXX - for whatever reason our token arrives urlencoded, but Plug.Conn should be
-  # decoding it.  Investigate sometime.
+  # Legacy clients may encode an already parsed authorization code again.
+  # Preserve that compatibility without raising on malformed wire values.
+  @spec fix_padding(term()) :: String.t() | nil
   def fix_padding(token) do
-    token
-    |> URI.decode()
-    |> Base.url_decode64!(padding: false)
-    |> Base.url_encode64(padding: false)
+    with true <- valid_token_value?(token),
+         false <- Regex.match?(~r/%(?![0-9A-Fa-f]{2})/, token),
+         {:ok, decoded} <- token |> URI.decode() |> Base.url_decode64(padding: false),
+         true <- byte_size(decoded) > 0 do
+      Base.url_encode64(decoded, padding: false)
+    else
+      _ -> nil
+    end
   end
 end
+
+# end of token/utils.ex

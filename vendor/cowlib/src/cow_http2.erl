@@ -42,18 +42,20 @@
 -type head_fin() :: head_fin | head_nofin.
 -export_type([head_fin/0]).
 
-%% @todo The PRIORITY mechanism in HTTP/2 is de facto deprecated.
+%% @todo PRIORITY is de facto unused. Parse HEADERS with the
+%% priority flag as normal HEADERS (skip the 5-byte payload)
+%% and treat PRIORITY frames like frames without PRIORITY.
 -type exclusive() :: exclusive | shared.
 -type weight() :: 1..256.
 
 -type settings() :: #{
 	enable_connect_protocol => boolean(),
 	enable_push => boolean(),
-	header_table_size => 16384..16#7fffffff,
+	header_table_size => 0..16#ffffffff,
 	initial_window_size => 0..16#7fffffff,
 	max_concurrent_streams => 0..16#ffffffff,
 	max_frame_size => 16384..16777215,
-	max_header_list_size => 16384..16#ffffffff
+	max_header_list_size => 0..16#ffffffff
 }.
 -export_type([settings/0]).
 
@@ -74,7 +76,7 @@
 	| unknown_error.
 -export_type([error/0]).
 
--type frame() :: {data, streamid(), cow_http:fin(), binary()}
+-type frame() :: {data, streamid(), cow_http:fin(), binary(), non_neg_integer()}
 	| {headers, streamid(), cow_http:fin(), head_fin(), binary()}
 	| {headers, streamid(), cow_http:fin(), head_fin(),
 		exclusive(), streamid(), weight(), binary()}
@@ -127,14 +129,14 @@ parse(<< Len0:24, 0:8, _:4, 1:1, _:35, PadLen:8, _/bits >>) when PadLen >= Len0 
 	{connection_error, protocol_error, 'Length of padding MUST be less than length of payload. (RFC7540 6.1)'};
 %% No padding.
 parse(<< Len:24, 0:8, _:4, 0:1, _:2, FlagEndStream:1, _:1, StreamID:31, Data:Len/binary, Rest/bits >>) ->
-	{ok, {data, StreamID, parse_fin(FlagEndStream), Data}, Rest};
+	{ok, {data, StreamID, parse_fin(FlagEndStream), Data, Len}, Rest};
 %% Padding.
 parse(<< Len0:24, 0:8, _:4, 1:1, _:2, FlagEndStream:1, _:1, StreamID:31, PadLen:8, Rest0/bits >>)
 		when byte_size(Rest0) >= Len0 - 1 ->
 	Len = Len0 - PadLen - 1,
 	case Rest0 of
 		<< Data:Len/binary, 0:PadLen/unit:8, Rest/bits >> ->
-			{ok, {data, StreamID, parse_fin(FlagEndStream), Data}, Rest};
+			{ok, {data, StreamID, parse_fin(FlagEndStream), Data, Len0}, Rest};
 		_ ->
 			{connection_error, protocol_error, 'Padding octets MUST be set to zero. (RFC7540 6.1)'}
 	end;
@@ -168,6 +170,7 @@ parse(<< Len0:24, 1:8, _:2, 0:1, _:1, 1:1, FlagEndHeaders:1, _:1, FlagEndStream:
 			{connection_error, protocol_error, 'Padding octets MUST be set to zero. (RFC7540 6.2)'}
 	end;
 %% No padding, priority.
+%% @todo Return the same tuple as HEADERS without PRIORITY.
 parse(<< _:24, 1:8, _:2, 1:1, _:1, 0:1, _:4, StreamID:31, _:1, StreamID:31, _/bits >>) ->
 	{connection_error, protocol_error,
 		'HEADERS frames cannot define a stream that depends on itself. (RFC7540 5.3.1)'};
@@ -193,6 +196,7 @@ parse(<< Len0:24, 1:8, _:2, 1:1, _:1, 1:1, FlagEndHeaders:1, _:1, FlagEndStream:
 	end;
 %%
 %% PRIORITY frames.
+%% @todo Treat like a no-op / same as if PRIORITY was absent.
 %%
 parse(<< 5:24, 2:8, _:9, 0:31, _/bits >>) ->
 	{connection_error, protocol_error, 'PRIORITY frames MUST be associated with a stream. (RFC7540 6.3)'};
@@ -244,9 +248,10 @@ parse(<< Len0:24, 5:8, _:4, 0:1, FlagEndHeaders:1, _:3, StreamID:31, _:1, Promis
 	Len = Len0 - 4,
 	<< HeaderBlockFragment:Len/binary, Rest/bits >> = Rest0,
 	{ok, {push_promise, StreamID, parse_head_fin(FlagEndHeaders), PromisedStreamID, HeaderBlockFragment}, Rest};
-parse(<< Len0:24, 5:8, _:4, 1:1, FlagEndHeaders:1, _:2, StreamID:31, PadLen:8, _:1, PromisedStreamID:31, Rest0/bits >>)
+parse(<< Len0:24, 5:8, _:4, 1:1, FlagEndHeaders:1, _:2, _:1, StreamID:31,
+		PadLen:8, _:1, PromisedStreamID:31, Rest0/bits >>)
 		when byte_size(Rest0) >= Len0 - 5 ->
-	Len = Len0 - 5,
+	Len = Len0 - PadLen - 5,
 	case Rest0 of
 		<< HeaderBlockFragment:Len/binary, 0:PadLen/unit:8, Rest/bits >> ->
 			{ok, {push_promise, StreamID, parse_head_fin(FlagEndHeaders), PromisedStreamID, HeaderBlockFragment}, Rest};
@@ -267,13 +272,14 @@ parse(<< Len:24, 6:8, _/bits >>) when Len =/= 8 ->
 %%
 %% GOAWAY frames.
 %%
-parse(<< Len0:24, 7:8, _:9, 0:31, _:1, LastStreamID:31, ErrorCode:32, Rest0/bits >>) when byte_size(Rest0) >= Len0 - 8 ->
+parse(<< Len0:24, 7:8, _:9, 0:31, _:1, LastStreamID:31, ErrorCode:32, Rest0/bits >>)
+		when Len0 >= 8, byte_size(Rest0) >= Len0 - 8 ->
 	Len = Len0 - 8,
 	<< DebugData:Len/binary, Rest/bits >> = Rest0,
 	{ok, {goaway, LastStreamID, parse_error_code(ErrorCode), DebugData}, Rest};
 parse(<< Len:24, 7:8, _:40, _/bits >>) when Len < 8 ->
 	{connection_error, frame_size_error, 'GOAWAY frames MUST have a length >= 8. (RFC7540 4.2, RFC7540 6.8)'};
-parse(<< _:24, 7:8, _:40, _/bits >>) ->
+parse(<< _:24, 7:8, _:9, StreamID:31, _/bits >>) when StreamID =/= 0 ->
 	{connection_error, protocol_error, 'GOAWAY frames MUST NOT be associated with a stream. (RFC7540 6.8)'};
 %%
 %% WINDOW_UPDATE frames.
@@ -310,11 +316,74 @@ parse(_) ->
 	more.
 
 -ifdef(TEST).
+%% The flow-control length includes the Pad Length octet and padding.
+parse_data_flow_length_test() ->
+	{ok, {data, 1, fin, <<"hi">>, 2}, <<42>>}
+		= parse(<<2:24, 0:8, 1:8, 0:1, 1:31, "hi", 42>>),
+	{ok, {data, 1, fin, <<"hi">>, 3}, <<42>>}
+		= parse(<<3:24, 0:8, 16#09:8, 0:1, 1:31, 0:8, "hi", 42>>),
+	{ok, {data, 1, fin, <<>>, 8}, <<42>>}
+		= parse(<<8:24, 0:8, 16#09:8, 0:1, 1:31, 7:8, 0:56, 42>>),
+	ok.
+
+parse_goaway_test() ->
+	%% Empty debug data. Every proper prefix is incomplete.
+	Empty = iolist_to_binary(goaway(1, no_error, <<>>)),
+	_ = [more = parse(binary:part(Empty, 0, I)) || I <- lists:seq(1, byte_size(Empty) - 1)],
+	{ok, {goaway, 1, no_error, <<>>}, <<>>} = parse(Empty),
+	{ok, {goaway, 1, no_error, <<>>}, <<42>>} = parse(<<Empty/binary, 42>>),
+	%% One byte of debug data. The incomplete window extends past the header.
+	Debug = iolist_to_binary(goaway(0, protocol_error, <<"x">>)),
+	_ = [more = parse(binary:part(Debug, 0, I)) || I <- lists:seq(1, byte_size(Debug) - 1)],
+	{ok, {goaway, 0, protocol_error, <<"x">>}, <<>>} = parse(Debug),
+	{ok, {goaway, 0, protocol_error, <<"x">>}, <<42>>} = parse(<<Debug/binary, 42>>),
+	%% A non-zero stream id is an error once the 9-byte header is present.
+	Bad = <<8:24, 7:8, 0:8, 0:1, 1:31, 0:1, 1:31, 1:32>>,
+	_ = [more = parse(binary:part(Bad, 0, I)) || I <- lists:seq(1, 8)],
+	_ = [{connection_error, protocol_error, _} = parse(binary:part(Bad, 0, I))
+		|| I <- lists:seq(9, byte_size(Bad))],
+	%% A length below 8 is a frame size error from the header alone,
+	%% including when the stream id is also non-zero.
+	Short = <<7:24, 7:8, 0:40>>,
+	_ = [more = parse(binary:part(Short, 0, I)) || I <- lists:seq(1, 8)],
+	{connection_error, frame_size_error, _} = parse(Short),
+	ShortBad = <<7:24, 7:8, 0:8, 0:1, 1:31>>,
+	{connection_error, frame_size_error, _} = parse(ShortBad),
+	%% Length 7 still errors when the buffer is long enough
+	%% to fill the 8-byte payload the success pattern consumes.
+	%% Stream id 0 and a non-zero stream id both stay errors.
+	Frame0 = <<7:24, 7:8, 0:40, 0:64, 42>>,
+	Frame1 = <<7:24, 7:8, 0:8, 0:1, 1:31, 0:64, 42>>,
+	_ = [more = parse(binary:part(Frame0, 0, I)) || I <- lists:seq(1, 8)],
+	_ = [{connection_error, frame_size_error, _}
+		= parse(binary:part(Frame0, 0, I))
+		|| I <- lists:seq(9, byte_size(Frame0))],
+	_ = [more = parse(binary:part(Frame1, 0, I)) || I <- lists:seq(1, 8)],
+	_ = [{connection_error, frame_size_error, _}
+		= parse(binary:part(Frame1, 0, I))
+		|| I <- lists:seq(9, byte_size(Frame1))],
+	{connection_error, frame_size_error, _} = parse(Frame0, 16384),
+	ok.
+
 parse_ping_test() ->
 	Ping = ping(1234567890),
 	_ = [more = parse(binary:part(Ping, 0, I)) || I <- lists:seq(1, byte_size(Ping) - 1)],
 	{ok, {ping, 1234567890}, <<>>} = parse(Ping),
 	{ok, {ping, 1234567890}, << 42 >>} = parse(<< Ping/binary, 42 >>),
+	ok.
+
+parse_push_promise_padded_test() ->
+	Pad0 = << 5:24, 5:8, 16#0c:8, 0:1, 1:31, 0:8, 0:1, 2:31 >>,
+	_ = [more = parse(binary:part(Pad0, 0, I)) || I <- lists:seq(1, byte_size(Pad0) - 1)],
+	{ok, {push_promise, 1, head_fin, 2, <<>>}, <<>>} = parse(Pad0),
+	{ok, {push_promise, 1, head_fin, 2, <<>>}, << 42 >>} = parse(<< Pad0/binary, 42 >>),
+	{ok, {push_promise, 1, head_nofin, 2, <<>>}, <<>>} =
+		parse(<< 5:24, 5:8, 16#08:8, 0:1, 1:31, 0:8, 0:1, 2:31 >>),
+	Pad2 = << 8:24, 5:8, 16#0c:8, 0:1, 1:31, 2:8, 0:1, 2:31, 16#82, 0, 0 >>,
+	{ok, {push_promise, 1, head_fin, 2, << 16#82 >>}, << 42 >>} =
+		parse(<< Pad2/binary, 42 >>),
+	{connection_error, protocol_error, _} =
+		parse(<< 8:24, 5:8, 16#0c:8, 0:1, 1:31, 2:8, 0:1, 2:31, 16#82, 1, 1 >>),
 	ok.
 
 parse_windows_update_test() ->

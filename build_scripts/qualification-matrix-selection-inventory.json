@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "suites": [
+    {
+      "id": "matrix-selection",
+      "type": "tap",
+      "cases": [
+        "platform_csv_normalizes_ascii_names",
+        "platform_csv_preserves_multiline_members",
+        "platform_csv_rejects_embedded_newline_name",
+        "platform_csv_rejects_duplicate_after_newline",
+        "platform_csv_rejects_empty_selection",
+        "platform_csv_rejects_blank_member",
+        "platform_csv_rejects_case_duplicate",
+        "platform_csv_rejects_trailing_separator",
+        "platform_csv_rejects_unsafe_name",
+        "platform_csv_rejects_excessive_count",
+        "switch_rejects_non_boolean",
+        "wide_matrix_rejects_disabled_lanes",
+        "wide_matrix_rejects_empty_local",
+        "wide_matrix_rejects_duplicate_local",
+        "wide_matrix_rejects_unknown_local",
+        "wide_matrix_plan_preserves_selection",
+        "wide_matrix_public_plan_needs_no_token",
+        "wide_matrix_rejects_invalid_switch_before_build",
+                                     "release_gate_defaults_cover_all_52_matrix_lanes",
+        "release_gate_rejects_empty_selection_before_build",
+        "release_gate_rejects_duplicate_selection_before_build",
+        "release_gate_rejects_glob_selection_before_build",
+        "release_gate_subset_is_not_release_ready",
+        "release_gate_accepts_complete_selection",
+        "release_gate_preserves_newline_selection",
+        "release_gate_preserves_selected_peer_failure",
+        "release_gate_requires_bonfire_stock_receipt",
+        "release_gate_rejects_bonfire_patched_receipt",
+        "release_gate_rejects_duplicate_bonfire_receipt",
+        "release_gate_rejects_failed_bonfire_with_stock_receipt",
+        "release_gate_requires_bonfire_stock_receipt_through_path_alias",
+        "release_gate_rejects_invalid_skip_before_build"
+      ]
+    }
+  ]
+}

@@ -18,6 +18,12 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.CustomObjectHandlingTest do
 
   setup_all do: clear_config([:instance, :federating], true)
 
+  # Replays may avoid preloading an object. Association loading is not stored
+  # envelope identity; each scenario separately checks the canonical object.
+  defp assert_same_envelope(expected, actual) do
+    assert Map.delete(actual, :object) == Map.delete(expected, :object)
+  end
+
   setup do
     actor =
       insert(:user,
@@ -62,7 +68,9 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.CustomObjectHandlingTest do
              type: "Review"
            } = rendered.pleroma.native
 
-    assert {:ok, ^stored_activity} = Transmogrifier.handle_incoming(activity)
+    assert {:ok, %Activity{} = redelivered} = Transmogrifier.handle_incoming(activity)
+    assert_same_envelope(stored_activity, redelivered)
+    assert Object.get_by_ap_id(object.data["id"]).data == object.data
 
     assert 1 ==
              Activity.Queries.by_object_id(Activity, object.data["id"])
@@ -134,7 +142,9 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.CustomObjectHandlingTest do
       flunk("a linked Create redelivery attempted another network fetch")
     end)
 
-    assert {:ok, ^activity} = Transmogrifier.handle_incoming(create)
+    assert {:ok, %Activity{} = redelivered} = Transmogrifier.handle_incoming(create)
+    assert_same_envelope(activity, redelivered)
+    assert Object.get_by_ap_id(object_id).data == stored_project
 
     updated_project =
       project
@@ -250,6 +260,29 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.CustomObjectHandlingTest do
     assert object.data["bookwyrm:unknownField"] == %{"preserved" => true}
     assert object.data[CustomObject.internal_field()]["class"] == "resource"
     assert Activity.get_create_by_object_ap_id(edition["id"]) == nil
+  end
+
+  test "stores an actorless BookWyrm Series as a collection resource" do
+    series = %{
+      "id" => "https://bookwyrm.example/series/1",
+      "type" => "Series",
+      "name" => "A shared book series",
+      "totalItems" => 1,
+      "first" => "https://bookwyrm.example/series/1?page=1",
+      "last" => "https://bookwyrm.example/series/1?page=1",
+      "alternativeNames" => ["An alternate series name"]
+    }
+
+    assert {:ok, %Object{} = object, _meta} =
+             Pipeline.common_pipeline(series,
+               local: false,
+               fetched_from: series["id"],
+               do_not_federate: true
+             )
+
+    assert object.data["type"] == "Series"
+    assert object.data[CustomObject.internal_field()]["class"] == "collection"
+    assert Activity.get_create_by_object_ap_id(series["id"]) == nil
   end
 
   test "stores and presents a Bonfire ValueFlows EconomicEvent without fetching links" do
@@ -385,7 +418,8 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.CustomObjectHandlingTest do
     assert {:ok, %Activity{} = create_activity} = Transmogrifier.handle_incoming(fallback)
     assert Object.get_by_ap_id(object_id).data["type"] == "Article"
 
-    assert {:ok, ^create_activity} = Transmogrifier.handle_incoming(native)
+    assert {:ok, %Activity{} = redelivered} = Transmogrifier.handle_incoming(native)
+    assert_same_envelope(create_activity, redelivered)
 
     upgraded = Object.get_by_ap_id(object_id)
     assert upgraded.data["type"] == "Review"
@@ -404,7 +438,8 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.CustomObjectHandlingTest do
     object_id = native["object"]["id"]
 
     assert {:ok, %Activity{} = create_activity} = Transmogrifier.handle_incoming(native)
-    assert {:ok, ^create_activity} = Transmogrifier.handle_incoming(fallback)
+    assert {:ok, %Activity{} = redelivered} = Transmogrifier.handle_incoming(fallback)
+    assert_same_envelope(create_activity, redelivered)
 
     stored = Object.get_by_ap_id(object_id)
     assert stored.data["type"] == "Review"

@@ -14,8 +14,7 @@
 #
 # Responsibilities:
 #
-#   * build or reuse a small MBin smoke image based on the upstream
-#     production image
+#   * reuse a digest-pinned, unmodified upstream production image
 #   * boot MBin with PostgreSQL, Valkey-compatible Redis, RabbitMQ,
 #     FrankenPHP/Caddy, and a messenger worker
 #   * reuse the existing two-instance Unfathomably smoke bootstrap so
@@ -27,19 +26,20 @@
 # This file intentionally does NOT contain:
 #
 #   * production deployment logic
-#   * TLS certificate provisioning
+#   * production TLS certificate provisioning
 #   * frontend/browser automation
 #
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 IMAGE="${UNFATHOMABLY_SMOKE_IMAGE:-${SMOKE_IMAGE:-unfathomably-elixir-smoke:otp29}}"
 POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres:16-alpine}"
 REDIS_IMAGE="${REDIS_IMAGE:-redis:7-alpine}"
 RABBITMQ_IMAGE="${RABBITMQ_IMAGE:-rabbitmq:3-management-alpine}"
-MBIN_BASE_IMAGE="${MBIN_BASE_IMAGE:-ghcr.io/mbinorg/mbin:latest}"
-MBIN_IMAGE="${MBIN_IMAGE:-unfathomably-mbin-smoke:http-ap-v13}"
-MBIN_REBUILD="${MBIN_REBUILD:-0}"
+# Official v1.11.1 linux/amd64 manifest exercised by the public HTTPS lane.
+MBIN_IMAGE="${MBIN_IMAGE:-ghcr.io/mbinorg/mbin@sha256:ca2df3cdf09b646f724072cca7e52d05383fc42ef7285dd1ae5a12913897b600}"
 
 PREFIX="${SMOKE_PREFIX:-unfathomably-mbin-smoke}"
 NETWORK="${SMOKE_NETWORK:-$PREFIX-net}"
@@ -49,8 +49,11 @@ A_HOST="${SMOKE_A_HOST:-smoke-a.test}"
 B_HOST="${SMOKE_B_HOST:-smoke-b.test}"
 A_PORT="${SMOKE_A_PORT:-4631}"
 B_PORT="${SMOKE_B_PORT:-4632}"
-MBIN_HOST="${MBIN_HOST:-mbin-smoke.test}"
-MBIN_PORT="${MBIN_PORT:-4635}"
+MBIN_PORT="${MBIN_PORT:-4634}"
+MBIN_PROXY_ALIAS="${MBIN_PROXY_ALIAS:-$PREFIX-mbin-http}"
+SMOKE_RUN_ID="${SMOKE_RUN_ID:-$(date -u +%s)}"
+MBIN_MAGAZINE_NAME="${SMOKE_MBIN_MAGAZINE_NAME:-mbin_smoke_$SMOKE_RUN_ID}"
+BE_GROUP_NAME="${SMOKE_BE_GROUP_NAME:-unf_mbin_smoke_$SMOKE_RUN_ID}"
 
 PASSWORD="${SMOKE_USER_PASSWORD:-SmokeTest_01}"
 DB_PASSWORD="${SMOKE_DB_PASSWORD:-postgres}"
@@ -62,19 +65,59 @@ OAUTH_PASSPHRASE="${SMOKE_OAUTH_PASSPHRASE:-mbin-smoke-oauth-pass}"
 OAUTH_ENCRYPTION_KEY="${SMOKE_OAUTH_ENCRYPTION_KEY:-0123456789abcdef0123456789abcdef}"
 KEEP_SMOKE="${KEEP_SMOKE:-0}"
 
+# Keep advertised HTTPS identity independent of Docker aliases and LAN binds.
+# Validation happens before temporary directories, cleanup traps or Docker.
+A_FIELDS="$(python3 "$SCRIPT_DIR/unfathomably-smoke-origin.py" --public-https "${SMOKE_A_ORIGIN:?SMOKE_A_ORIGIN is required}")"
+B_FIELDS="$(python3 "$SCRIPT_DIR/unfathomably-smoke-origin.py" --public-https "${SMOKE_B_ORIGIN:?SMOKE_B_ORIGIN is required}")"
+MBIN_FIELDS="$(python3 "$SCRIPT_DIR/unfathomably-smoke-origin.py" --public-https "${MBIN_ORIGIN:?MBIN_ORIGIN is required}")"
+IFS=$'\t' read -r _ A_PUBLIC_HOST _ A_ORIGIN <<<"$A_FIELDS"
+IFS=$'\t' read -r _ B_PUBLIC_HOST _ B_ORIGIN <<<"$B_FIELDS"
+IFS=$'\t' read -r _ MBIN_HOST _ MBIN_ORIGIN <<<"$MBIN_FIELDS"
+if [ "$A_ORIGIN" = "$B_ORIGIN" ] || [ "$A_ORIGIN" = "$MBIN_ORIGIN" ] || [ "$B_ORIGIN" = "$MBIN_ORIGIN" ]; then
+    printf "MBin smoke origins must be distinct\n" >&2
+    exit 1
+fi
+for alias in "$A_HOST" "$B_HOST" "$MBIN_PROXY_ALIAS"; do
+    if [[ ! "$alias" =~ ^[a-z][a-z0-9.-]*$ ]] || [ "$alias" = "$A_PUBLIC_HOST" ] || [ "$alias" = "$B_PUBLIC_HOST" ] || [ "$alias" = "$MBIN_HOST" ]; then
+        printf "Docker aliases must be private names, not advertised origins\n" >&2
+        exit 1
+    fi
+done
+if [ "$A_HOST" = "$B_HOST" ] || [ "$A_HOST" = "$MBIN_PROXY_ALIAS" ] || [ "$B_HOST" = "$MBIN_PROXY_ALIAS" ]; then
+    printf "MBin smoke Docker aliases must be distinct\n" >&2
+    exit 1
+fi
+SMOKE_BIND_ADDRESS="$(python3 "$SCRIPT_DIR/unfathomably-smoke-origin.py" --bind "${SMOKE_BIND_ADDRESS:?An explicit LAN bind is required}")"
+case "$SMOKE_BIND_ADDRESS" in
+    127.*) printf "Public HTTPS QA requires an explicit RFC1918 LAN bind\n" >&2; exit 1 ;;
+esac
+if [[ ! "$MBIN_IMAGE" =~ ^ghcr\.io/mbinorg/mbin@sha256:[0-9a-f]{64}$ ]]; then
+    printf "MBIN_IMAGE must pin an unmodified official image digest\n" >&2
+    exit 1
+fi
+if [ "${MBIN_SMOKE_VALIDATE_ORIGINS:-0}" = "1" ]; then
+    printf "MBin HTTPS origin syntax validated; no services started\n"
+    exit 0
+fi
+
 WORK_DIR="${SMOKE_WORK_DIR:-}"
 if [ -z "$WORK_DIR" ]; then
     WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/unfathomably-mbin-smoke.XXXXXX")"
+elif [ -e "$WORK_DIR" ]; then
+    printf "MBin smoke requires a fresh owned work directory: %s\n" "$WORK_DIR" >&2
+    exit 1
+else
+    mkdir -p "$WORK_DIR"
 fi
 
 BASE_URL="http://127.0.0.1:$A_PORT"
-MBIN_URL="http://$MBIN_HOST"
-MBIN_CURL_CONNECT_TO=(--connect-to "$MBIN_HOST:80:127.0.0.1:$MBIN_PORT")
+OBSERVER_URL="http://127.0.0.1:$B_PORT"
+MBIN_URL="$MBIN_ORIGIN"
+MBIN_CURL_ARGS=()
 MBIN_USER="mbinadmin"
 MBIN_EMAIL="admin@$MBIN_HOST"
-MBIN_MAGAZINE_NAME="mbin_smoke"
-MBIN_ACTOR_AP_ID="http://$MBIN_HOST/u/$MBIN_USER"
-ALICE_AP_ID="http://$A_HOST:4000/users/alice"
+MBIN_ACTOR_AP_ID="$MBIN_ORIGIN/u/$MBIN_USER"
+ALICE_AP_ID="$A_ORIGIN/users/alice"
 
 log() {
     printf '\n==> %s\n' "$*"
@@ -113,7 +156,7 @@ EOF
         return
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$PREFIX-mbin-php" \
         "$PREFIX-mbin-messenger" \
         "$PREFIX-mbin-rabbitmq" \
@@ -245,7 +288,7 @@ http_form() {
         args+=(-H "Authorization: Bearer $token")
     fi
     if [ "${url#"$MBIN_URL"}" != "$url" ]; then
-        args+=("${MBIN_CURL_CONNECT_TO[@]}")
+        args+=("${MBIN_CURL_ARGS[@]}")
     fi
     for field in "$@"; do
         args+=(--data-urlencode "$field")
@@ -294,7 +337,7 @@ PY
         args+=(-H "Authorization: Bearer $token")
     fi
     if [ "${url#"$MBIN_URL"}" != "$url" ]; then
-        args+=("${MBIN_CURL_CONNECT_TO[@]}")
+        args+=("${MBIN_CURL_ARGS[@]}")
     fi
     args+=(--data-binary "$body" "$url")
 
@@ -327,7 +370,7 @@ http_status() {
         args+=(-H "Authorization: Bearer $token")
     fi
     if [ "${url#"$MBIN_URL"}" != "$url" ]; then
-        args+=("${MBIN_CURL_CONNECT_TO[@]}")
+        args+=("${MBIN_CURL_ARGS[@]}")
     fi
     args+=("$url")
 
@@ -354,7 +397,7 @@ poll_http_status() {
             args+=(-H "Authorization: Bearer $token")
         fi
         if [ "${url#"$MBIN_URL"}" != "$url" ]; then
-            args+=("${MBIN_CURL_CONNECT_TO[@]}")
+            args+=("${MBIN_CURL_ARGS[@]}")
         fi
         args+=("$url")
 
@@ -409,17 +452,31 @@ poll_json_assert() {
 wait_http() {
     local url="$1"
     local name="$2"
+    local probe_container=""
+
+    case "$url" in
+        "$MBIN_URL"*) probe_container="$PREFIX-mbin-php" ;;
+        "http://127.0.0.1:$A_PORT"*) probe_container="$BE_PREFIX-a" ;;
+        "http://127.0.0.1:$B_PORT"*) probe_container="$BE_PREFIX-b" ;;
+    esac
 
     for _ in $(seq 1 180); do
         local args=(--max-time 5 -fsS)
         if [ "${url#"$MBIN_URL"}" != "$url" ]; then
-            args+=("${MBIN_CURL_CONNECT_TO[@]}")
+            args+=("${MBIN_CURL_ARGS[@]}")
         fi
         args+=("$url")
 
         if curl "${args[@]}" >/dev/null 2>&1; then
             return 0
         fi
+
+        if [ -n "$probe_container" ] &&
+            [ "$(docker inspect -f '{{.State.Running}}' "$probe_container" 2>/dev/null || echo false)" != "true" ]; then
+            docker logs --tail 160 "$probe_container" >&2 || true
+            fail "$name exited before its HTTP endpoint became ready at $url"
+        fi
+
         sleep 2
     done
 
@@ -428,10 +485,11 @@ wait_http() {
 
 be_token() {
     local username="$1"
+    local base_url="${2:-$BASE_URL}"
     local app token client_id client_secret
 
     app="$(
-        http_form POST "$BASE_URL/api/v1/apps" "" 200 \
+        http_form POST "$base_url/api/v1/apps" "" 200 \
             "client_name=mbin-smoke" \
             "redirect_uris=urn:ietf:wg:oauth:2.0:oob" \
             "scopes=read write follow push"
@@ -440,7 +498,7 @@ be_token() {
     client_secret="$(json_get "$app" client_secret)"
 
     token="$(
-        http_form POST "$BASE_URL/oauth/token" "" 200 \
+        http_form POST "$base_url/oauth/token" "" 200 \
             "grant_type=password" \
             "username=$username" \
             "password=$PASSWORD" \
@@ -455,7 +513,7 @@ be_token() {
 header_location() {
     local headers="$1"
 
-    awk 'BEGIN { IGNORECASE = 1 } /^location:/ { sub(/\r$/, ""); print substr($0, index($0, ":") + 2) }' "$headers" | tail -n 1
+    awk 'tolower($1) == "location:" { sub(/\r$/, ""); print substr($0, index($0, ":") + 2) }' "$headers" | tail -n 1
 }
 
 absolute_mbin_url() {
@@ -550,6 +608,7 @@ PY
 mbin_token() {
     local scopes client_json client_id client_secret jar headers body login_page csrf code
     local auth_query auth_url location consent_url consent_page consent_csrf auth_code token_json
+    local access_token token_receipt
 
     scopes="read magazine:subscribe post:create post:delete post:vote post_comment:create post_comment:delete post_comment:vote entry:create entry:delete entry:vote entry_comment:create entry_comment:delete entry_comment:vote"
     client_json="$(
@@ -564,12 +623,12 @@ mbin_token() {
     headers="$(mktemp)"
     body="$(mktemp)"
 
-    login_page="$(curl -fsS "${MBIN_CURL_CONNECT_TO[@]}" -c "$jar" -b "$jar" "$MBIN_URL/login")"
+    login_page="$(curl -fsS "${MBIN_CURL_ARGS[@]}" -c "$jar" -b "$jar" "$MBIN_URL/login")"
     csrf="$(html_hidden_value "$login_page" "_csrf_token")" || fail "Could not read MBin login CSRF token"
 
     code="$(
         curl -sS -D "$headers" -o /dev/null -w "%{http_code}" \
-            "${MBIN_CURL_CONNECT_TO[@]}" \
+            "${MBIN_CURL_ARGS[@]}" \
             -c "$jar" -b "$jar" \
             -X POST "$MBIN_URL/login" \
             --data-urlencode "email=$MBIN_USER" \
@@ -592,7 +651,7 @@ mbin_token() {
     auth_url="$MBIN_URL/authorize?$auth_query"
     code="$(
         curl -sS -D "$headers" -o "$body" -w "%{http_code}" \
-            "${MBIN_CURL_CONNECT_TO[@]}" \
+            "${MBIN_CURL_ARGS[@]}" \
             -c "$jar" -b "$jar" "$auth_url"
     )" || {
         rm -f "$jar" "$headers" "$body"
@@ -614,7 +673,7 @@ mbin_token() {
                 fail "MBin authorization redirect did not identify a consent page"
             }
             consent_url="$(absolute_mbin_url "$location")"
-            consent_page="$(curl -fsS "${MBIN_CURL_CONNECT_TO[@]}" -c "$jar" -b "$jar" "$consent_url")"
+            consent_page="$(curl -fsS "${MBIN_CURL_ARGS[@]}" -c "$jar" -b "$jar" "$consent_url")"
             ;;
         *)
             rm -f "$jar" "$headers" "$body"
@@ -629,7 +688,7 @@ mbin_token() {
 
     code="$(
         curl -sS -D "$headers" -o /dev/null -w "%{http_code}" \
-            "${MBIN_CURL_CONNECT_TO[@]}" \
+            "${MBIN_CURL_ARGS[@]}" \
             -c "$jar" -b "$jar" \
             -X POST "$consent_url" \
             --data-urlencode "_csrf_token=$consent_csrf" \
@@ -655,7 +714,7 @@ mbin_token() {
     auth_url="$(absolute_mbin_url "$location")"
     code="$(
         curl -sS -D "$headers" -o /dev/null -w "%{http_code}" \
-            "${MBIN_CURL_CONNECT_TO[@]}" \
+            "${MBIN_CURL_ARGS[@]}" \
             -c "$jar" -b "$jar" "$auth_url"
     )" || {
         rm -f "$jar" "$headers" "$body"
@@ -678,7 +737,17 @@ mbin_token() {
     )"
 
     rm -f "$jar" "$headers" "$body"
-    json_get "$token_json" access_token
+    access_token="$(json_get "$token_json" access_token)"
+    [ -n "$access_token" ] || fail "MBin token response did not contain an access token"
+
+    # A diagnostic continuation must reuse the issued credential, not attempt
+    # to recover a client secret from its stored hash or register clients until
+    # the peer's rate limit trips. mktemp keeps the receipt owner-only; rename
+    # publishes a complete response without exposing it in the test log.
+    token_receipt="$(mktemp "$WORK_DIR/mbin-oauth-token.XXXXXX")"
+    printf '%s\n' "$token_json" >"$token_receipt"
+    mv -f "$token_receipt" "$WORK_DIR/mbin-oauth-token.json"
+    printf '%s\n' "$access_token"
 }
 
 mbin_get_auth() {
@@ -920,7 +989,7 @@ mbin_local_magazine_ap_id() {
         ap_id="$(json_get "$json" apId || true)"
     fi
     if [ -z "$ap_id" ]; then
-        ap_id="http://$MBIN_HOST/m/$(urlpath "$MBIN_MAGAZINE_NAME")"
+        ap_id="$MBIN_ORIGIN/m/$(urlpath "$MBIN_MAGAZINE_NAME")"
     fi
 
     printf '%s\n' "$ap_id"
@@ -929,13 +998,13 @@ mbin_local_magazine_ap_id() {
 mbin_local_post_ap_id() {
     local post_id="$1"
 
-    printf 'http://%s/m/%s/p/%s/-\n' "$MBIN_HOST" "$(urlpath "$MBIN_MAGAZINE_NAME")" "$post_id"
+    printf 'https://%s/m/%s/p/%s/-\n' "$MBIN_HOST" "$(urlpath "$MBIN_MAGAZINE_NAME")" "$post_id"
 }
 
 mbin_local_entry_ap_id() {
     local entry_id="$1"
 
-    printf 'http://%s/m/%s/t/%s/-\n' "$MBIN_HOST" "$(urlpath "$MBIN_MAGAZINE_NAME")" "$entry_id"
+    printf 'https://%s/m/%s/t/%s/-\n' "$MBIN_HOST" "$(urlpath "$MBIN_MAGAZINE_NAME")" "$entry_id"
 }
 
 mbin_comment_ap_id() {
@@ -948,10 +1017,31 @@ mbin_comment_ap_id() {
     [ -n "$magazine_name" ] || fail "Could not derive MBin magazine route name for $content_type $content_id"
 
     if [ "$content_type" = "post" ]; then
-        printf 'http://%s/m/%s/p/%s/-/reply/%s\n' "$MBIN_HOST" "$(urlpath "$magazine_name")" "$content_id" "$comment_id"
+        printf 'https://%s/m/%s/p/%s/-/reply/%s\n' "$MBIN_HOST" "$(urlpath "$magazine_name")" "$content_id" "$comment_id"
     else
-        printf 'http://%s/m/%s/t/%s/-/comment/%s\n' "$MBIN_HOST" "$(urlpath "$magazine_name")" "$content_id" "$comment_id"
+        printf 'https://%s/m/%s/t/%s/-/comment/%s\n' "$MBIN_HOST" "$(urlpath "$magazine_name")" "$content_id" "$comment_id"
     fi
+}
+
+mbin_canonical_object_ap_id() {
+    local requested_url="$1"
+    local document
+    local canonical_id
+
+    case "$requested_url" in
+        "$MBIN_URL"/*) ;;
+        *) fail "Refusing to probe an MBin object URL outside the configured HTTPS origin" ;;
+    esac
+
+    document="$(curl -fsS "${MBIN_CURL_ARGS[@]}" \
+        -H 'Accept: application/activity+json' \
+        "$requested_url")" || fail "Could not fetch MBin ActivityPub object at $requested_url"
+    canonical_id="$(json_get "$document" id || true)"
+
+    case "$canonical_id" in
+        "$MBIN_URL"/*) printf '%s\n' "$canonical_id" ;;
+        *) fail "MBin object at $requested_url returned a non-canonical or off-origin ID" ;;
+    esac
 }
 
 mbin_content_get() {
@@ -1106,6 +1196,91 @@ poll_mbin_dislikes() {
     fail "$message: expected $expected dislikes, saw ${result:-no row}"
 }
 
+poll_mbin_reply_purged() {
+    local kind="$1"
+    local reply_id="$2"
+    local magazine_id="$3"
+    local state
+
+    case "$kind" in entry|post) ;; *) fail "Unknown MBin reply parent type: $kind" ;; esac
+    [[ "$reply_id" =~ ^[0-9]+$ && "$magazine_id" =~ ^[0-9]+$ ]] ||
+        fail "Invalid MBin reply or magazine ID"
+
+    # A later parent Delete can cascade to a reply even when the original
+    # reply Delete failed. Require the row and counts to settle before that.
+    for _ in $(seq 1 90); do
+        state="$(mbin_sql "
+            SELECT NOT EXISTS (SELECT FROM ${kind}_comment WHERE id = $reply_id),
+                   m.${kind}_comment_count = COALESCE(SUM(p.comment_count), 0)
+            FROM magazine m LEFT JOIN $kind p ON p.magazine_id = m.id
+            WHERE m.id = $magazine_id
+            GROUP BY m.id;")" || fail "Could not check MBin $kind reply purge"
+
+        if [ "$state" = 't|t' ]; then
+            return 0
+        fi
+
+        sleep 2
+    done
+
+    fail "MBin $kind reply $reply_id was not purged with consistent counts (state: $state)"
+}
+
+observer_sql() {
+    docker exec -i "$BE_PREFIX-db" psql -X -U postgres -d pleroma_smoke_b \
+        -At -v ON_ERROR_STOP=1 "$@"
+}
+
+cache_observer_status() {
+    local uri="$1"
+    local result stored_type
+
+    result="$(http_form GET "$OBSERVER_URL/api/v2/search?resolve=true&type=statuses&q=$(urlencode "$uri")" \
+        "$BOB_TOKEN" 200)"
+    json_assert "$result" "any(item.get('uri') == '$uri' for item in data.get('statuses', []))" \
+        "The independent subscriber could not resolve $uri"
+
+    stored_type="$(observer_sql -v "uri=$uri" <<'SQL'
+SELECT data->>'type' FROM objects WHERE data->>'id' = :'uri';
+SQL
+    )"
+    case "$stored_type" in
+        ""|Tombstone) fail "The independent subscriber did not cache the live object $uri" ;;
+    esac
+}
+
+poll_mbin_relayed_delete() {
+    local uri="$1"
+    local outcome
+
+    # Search above primes the live cache. After Delete, read only the
+    # observer's database. A refetch could create a Tombstone without a relay.
+    for _ in $(seq 1 90); do
+        outcome="$(observer_sql -v "uri=$uri" -v "group=$MBIN_MAGAZINE_AP_ID" <<'SQL'
+SELECT j.state, COALESCE(o.data->>'type','absent')
+FROM oban_jobs j
+LEFT JOIN objects o ON o.data->>'id' = :'uri'
+WHERE j.worker = 'Pleroma.Workers.ReceiverWorker'
+  AND j.args->'params'->>'type' = 'Announce'
+  AND j.args->'params'->>'actor' = :'group'
+  AND j.args->'params'->'object'->>'type' = 'Delete'
+  AND COALESCE(j.args->'params'->'object'->'object'->>'id',
+               j.args->'params'->'object'->>'object') = :'uri'
+ORDER BY (j.state = 'completed') DESC, j.id DESC
+LIMIT 1;
+SQL
+        )" || fail "Could not read the independent MBin Delete receipt for $uri"
+
+        if [ "$outcome" = 'completed|Tombstone' ]; then
+            printf 'MBIN_OBSERVER_DELETE=PASS %s\n' "$uri"
+            return 0
+        fi
+        sleep 2
+    done
+
+    fail "Independent MBin Delete relay for $uri did not complete with a Tombstone (state: ${outcome:-no job})"
+}
+
 poll_mbin_visibility_deleted() {
     local table="$1"
     local id="$2"
@@ -1158,390 +1333,12 @@ poll_be_object_unliked() {
 }
 
 ensure_mbin_image() {
-    if docker image inspect "$MBIN_IMAGE" >/dev/null 2>&1; then
-        if [ "$MBIN_REBUILD" != "1" ]; then
-            return
-        fi
-
-        docker image rm -f "$MBIN_IMAGE" >/dev/null
-    fi
-
-    log "Building MBin image $MBIN_IMAGE"
-
-    cat >"$WORK_DIR/mbin-smoke-api-patch.php" <<'PHP'
-<?php
-
-function patch_file(string $path, array $replacements): void
-{
-    $source = file_get_contents($path);
-
-    foreach ($replacements as [$search, $replace]) {
-        if (!str_contains($source, $search)) {
-            fwrite(STDERR, "Missing patch target in $path\n");
-            exit(1);
-        }
-
-        $source = str_replace($search, $replace, $source);
-    }
-
-    file_put_contents($path, $source);
-}
-
-patch_file('/app/src/Command/ApImportObject.php', [
-    [
-        <<<'SEARCH'
-use App\Message\ActivityPub\Inbox\ActivityMessage;
-use App\Service\ActivityPub\ApHttpClientInterface;
-SEARCH,
-        <<<'REPLACE'
-use App\Message\ActivityPub\Inbox\ActivityMessage;
-use App\Service\ActivityPub\ApHttpClientInterface;
-use App\Service\ActivityPubManager;
-REPLACE
-    ],
-    [
-        <<<'SEARCH'
-        private readonly MessageBusInterface $bus,
-        private readonly ApHttpClientInterface $client,
-SEARCH,
-        <<<'REPLACE'
-        private readonly MessageBusInterface $bus,
-        private readonly ApHttpClientInterface $client,
-        private readonly ActivityPubManager $activityPubManager,
-REPLACE
-    ],
-    [
-        <<<'SEARCH'
-        $body = $this->client->getActivityObject($input->getArgument('url'), false);
-
-        $this->bus->dispatch(new ActivityMessage($body));
-SEARCH,
-        <<<'REPLACE'
-        $url = $input->getArgument('url');
-        $body = $this->client->getActivityObject($url, false);
-        $decoded = json_decode((string) $body, true);
-
-        if (\is_array($decoded) && \in_array($decoded['type'] ?? null, ['Application', 'Group', 'Organization', 'Person', 'Service'], true)) {
-            $this->activityPubManager->findActorOrCreate($decoded['id'] ?? $url);
-
-            return Command::SUCCESS;
-        }
-
-        $this->bus->dispatch(new ActivityMessage($body));
-REPLACE
-    ],
-]);
-
-patch_file('/app/src/Controller/Api/Post/PostsBaseApi.php', [
-    [
-        <<<'SEARCH'
-        $deserialized = $this->serializer->deserialize($this->request->getCurrentRequest()->getContent(), PostRequestDto::class, 'json', [
-            'groups' => [
-                'common',
-                'post',
-                'no-upload',
-            ],
-        ]);
-        \assert($deserialized instanceof PostRequestDto);
-SEARCH,
-        <<<'REPLACE'
-        $data = json_decode($this->request->getCurrentRequest()->getContent(), true, 512, JSON_THROW_ON_ERROR);
-        $deserialized = new PostRequestDto();
-        $deserialized->body = $data['body'] ?? null;
-        $deserialized->lang = $data['lang'] ?? null;
-        $deserialized->isAdult = (bool) ($data['isAdult'] ?? false);
-REPLACE
-    ],
-    [
-        <<<'SEARCH'
-        $deserialized = $this->serializer->deserialize($request->getContent(), PostCommentRequestDto::class, 'json', [
-            'groups' => [
-                'common',
-                'comment',
-                'no-upload',
-            ],
-        ]);
-
-        \assert($deserialized instanceof PostCommentRequestDto);
-SEARCH,
-        <<<'REPLACE'
-        $data = json_decode($request->getContent(), true, 512, JSON_THROW_ON_ERROR);
-        $deserialized = new PostCommentRequestDto();
-        $deserialized->body = $data['body'] ?? null;
-        $deserialized->lang = $data['lang'] ?? null;
-        $deserialized->isAdult = (bool) ($data['isAdult'] ?? false);
-REPLACE
-    ],
-]);
-
-patch_file('/app/src/Controller/Api/Entry/EntriesBaseApi.php', [
-    [
-        <<<'SEARCH'
-        $deserialized = $this->serializer->deserialize($this->request->getCurrentRequest()->getContent(), EntryRequestDto::class, 'json', $context);
-        \assert($deserialized instanceof EntryRequestDto);
-SEARCH,
-        <<<'REPLACE'
-        $data = json_decode($this->request->getCurrentRequest()->getContent(), true, 512, JSON_THROW_ON_ERROR);
-        $deserialized = new EntryRequestDto();
-        $deserialized->title = $data['title'] ?? null;
-        $deserialized->url = $data['url'] ?? null;
-        $deserialized->body = $data['body'] ?? null;
-        $deserialized->tags = $data['tags'] ?? null;
-        $deserialized->isOc = (bool) ($data['isOc'] ?? false);
-        $deserialized->lang = $data['lang'] ?? null;
-        $deserialized->isAdult = (bool) ($data['isAdult'] ?? false);
-REPLACE
-    ],
-    [
-        <<<'SEARCH'
-        /**
-         * @var EntryCommentRequestDto $deserialized
-         */
-        $deserialized = $this->serializer->deserialize($this->request->getCurrentRequest()->getContent(), EntryCommentRequestDto::class, 'json', [
-            'groups' => [
-                'common',
-                'comment',
-                'no-upload',
-            ],
-        ]);
-SEARCH,
-        <<<'REPLACE'
-        $data = json_decode($this->request->getCurrentRequest()->getContent(), true, 512, JSON_THROW_ON_ERROR);
-        $deserialized = new EntryCommentRequestDto();
-        $deserialized->body = $data['body'] ?? null;
-        $deserialized->lang = $data['lang'] ?? null;
-        $deserialized->isAdult = (bool) ($data['isAdult'] ?? false);
-REPLACE
-    ],
-]);
-
-patch_file('/app/src/Repository/ActivityRepository.php', [
-    [
-        <<<'SEARCH'
-        if (null !== $object) {
-            $activity->setObject($object);
-        }
-SEARCH,
-        <<<'REPLACE'
-        if ($object instanceof Entry || $object instanceof EntryComment || $object instanceof Post || $object instanceof PostComment) {
-            $managedObject = $this->getEntityManager()->getRepository($object::class)->find($object->getId());
-            if (null !== $managedObject) {
-                $object = $managedObject;
-            }
-        }
-
-        if (null !== $object) {
-            $activity->setObject($object);
-        }
-REPLACE
-    ],
-]);
-
-patch_file('/app/src/Service/ActivityPubManager.php', [
-    [
-        <<<'SEARCH'
-        if (str_contains($actorUrlOrHandle, $this->settingsManager->get('KBIN_DOMAIN').'/m/')) {
-            $magazine = str_replace('https://'.$this->settingsManager->get('KBIN_DOMAIN').'/m/', '', $actorUrlOrHandle);
-            $this->logger->debug('[ActivityPubManager::findActorOrCreate] Found magazine: "{magName}"', ['magName' => $magazine]);
-
-            return $this->magazineRepository->findOneByName($magazine);
-        }
-SEARCH,
-        <<<'REPLACE'
-        if (str_contains($actorUrlOrHandle, $this->settingsManager->get('KBIN_DOMAIN').'/m/')) {
-            $domain = $this->settingsManager->get('KBIN_DOMAIN');
-            $magazine = str_replace(
-                ['https://'.$domain.'/m/', 'http://'.$domain.'/m/', $domain.'/m/'],
-                '',
-                $actorUrlOrHandle
-            );
-            $magazine = trim($magazine, '/');
-            $this->logger->debug('[ActivityPubManager::findActorOrCreate] Found magazine: "{magName}"', ['magName' => $magazine]);
-
-            return $this->magazineRepository->findOneByName($magazine);
-        }
-REPLACE
-    ],
-]);
-
-patch_file('/app/src/MessageHandler/ActivityPub/Inbox/DeleteHandler.php', [
-    [
-        <<<'SEARCH'
-        if ($entity instanceof Entry || $entity instanceof EntryComment || $entity instanceof Post || $entity instanceof PostComment) {
-            if (!$entity->magazine->apId || ($actor->apId && !$entity->user->apId)) {
-                // local magazine or remote actor for a local users content -> need to announce it later
-                $this->activityRepository->createForRemoteActivity($message->payload, $entity);
-            }
-        }
-SEARCH,
-        <<<'REPLACE'
-        if ($entity instanceof Entry || $entity instanceof EntryComment || $entity instanceof Post || $entity instanceof PostComment) {
-            if (!$entity->magazine->apId || ($actor->apId && !$entity->user->apId)) {
-                // Remote deletes are applied below.  Some MBin builds treat the
-                // target content as detached while recording the announce helper
-                // activity, so the smoke avoids creating that bookkeeping row.
-            }
-        }
-REPLACE
-    ],
-]);
-
-patch_file('/app/src/Service/ActivityPub/DeleteService.php', [
-    [
-        <<<'SEARCH'
-                if (!$deleteActivity) {
-                    throw new \Exception('Cannot announce an activity that is not in the DB');
-                }
-                if (!$content->apId) {
-SEARCH,
-        <<<'REPLACE'
-                if (!$deleteActivity) {
-                    return;
-                } elseif (!$content->apId) {
-REPLACE
-    ],
-]);
-
-patch_file('/app/src/MessageHandler/Notification/SentPostCommentDeletedNotificationHandler.php', [
-    [
-        <<<'SEARCH'
-        if (!$comment) {
-            throw new UnrecoverableMessageHandlingException('Comment not found');
-        }
-SEARCH,
-        <<<'REPLACE'
-        if (!$comment) {
-            return;
-        }
-REPLACE
-    ],
-]);
-
-patch_file('/app/src/MessageHandler/Notification/SentPostDeletedNotificationHandler.php', [
-    [
-        <<<'SEARCH'
-        if (!$post) {
-            throw new UnrecoverableMessageHandlingException('Post not found');
-        }
-SEARCH,
-        <<<'REPLACE'
-        if (!$post) {
-            return;
-        }
-REPLACE
-    ],
-]);
-
-patch_file('/app/src/MessageHandler/Notification/SentEntryCommentDeletedNotificationHandler.php', [
-    [
-        <<<'SEARCH'
-        if (!$comment) {
-            throw new UnrecoverableMessageHandlingException('Comment not found');
-        }
-SEARCH,
-        <<<'REPLACE'
-        if (!$comment) {
-            return;
-        }
-REPLACE
-    ],
-]);
-
-patch_file('/app/src/MessageHandler/Notification/SentEntryDeletedNotificationHandler.php', [
-    [
-        <<<'SEARCH'
-        if (!$entry) {
-            throw new UnrecoverableMessageHandlingException('Entry not found');
-        }
-SEARCH,
-        <<<'REPLACE'
-        if (!$entry) {
-            return;
-        }
-REPLACE
-    ],
-]);
-
-patch_file('/app/src/Entity/PostComment.php', [
-    [
-        <<<'SEARCH'
-    #[OneToMany(mappedBy: 'postComment', targetEntity: PostCommentCreatedNotification::class, cascade: ['remove'], fetch: 'EXTRA_LAZY', orphanRemoval: true)]
-    public Collection $notifications;
-SEARCH,
-        <<<'REPLACE'
-    #[OneToMany(mappedBy: 'postComment', targetEntity: PostCommentCreatedNotification::class, cascade: ['persist', 'remove'], fetch: 'EXTRA_LAZY', orphanRemoval: true)]
-    public Collection $notifications;
-REPLACE
-    ],
-]);
-
-patch_file('/app/src/Entity/EntryComment.php', [
-    [
-        <<<'SEARCH'
-    #[OneToMany(mappedBy: 'entryComment', targetEntity: EntryCommentCreatedNotification::class, cascade: ['remove'], fetch: 'EXTRA_LAZY', orphanRemoval: true)]
-    public Collection $notifications;
-SEARCH,
-        <<<'REPLACE'
-    #[OneToMany(mappedBy: 'entryComment', targetEntity: EntryCommentCreatedNotification::class, cascade: ['persist', 'remove'], fetch: 'EXTRA_LAZY', orphanRemoval: true)]
-    public Collection $notifications;
-REPLACE
-    ],
-]);
-
-patch_file('/app/src/Service/ActivityPub/Webfinger/WebFingerFactory.php', [
-    [
-        <<<'SEARCH'
-        // Build a WebFinger URL
-        $url = \sprintf(
-SEARCH,
-        <<<'REPLACE'
-        $webfingerHandle = $actorHandle->plainHandle();
-
-        if (\in_array($actorHandle->host, ['smoke-a.test', 'smoke-b.test'], true)) {
-            $scheme = 'http';
-            $webfingerHandle = $actorHandle->name.'@'.$actorHandle->host;
-        }
-
-        // Build a WebFinger URL
-        $url = \sprintf(
-REPLACE
-    ],
-    [
-        <<<'SEARCH'
-            $actorHandle->plainHandle(),
-SEARCH,
-        <<<'REPLACE'
-            $webfingerHandle,
-REPLACE
-    ],
-]);
-PHP
-
-    cat >"$WORK_DIR/Dockerfile.mbin-smoke" <<'EOF'
-ARG MBIN_BASE_IMAGE
-FROM ${MBIN_BASE_IMAGE}
-
-USER root
-
-RUN set -eux; \
-    sed -i 's/router.request_context.scheme: https/router.request_context.scheme: http/' /app/config/services.yaml; \
-    sed -i "s|'https://'.\\\$this->kbinDomain|'http://'.\\\$this->kbinDomain|g" /app/src/Service/ActivityPub/ApHttpClient.php; \
-    sed -i 's|"https://$domain/.well-known/nodeinfo"|"http://$domain/.well-known/nodeinfo"|g' /app/src/Service/ActivityPub/ApHttpClient.php
-
-RUN printf '%s' 'PD9waHAKZnVuY3Rpb24gcGF0Y2hfZmlsZShzdHJpbmcgJHBhdGgsIGFycmF5ICRyZXBsYWNlbWVudHMpOiB2b2lkCnsKICAgICRzb3VyY2UgPSBmaWxlX2dldF9jb250ZW50cygkcGF0aCk7CiAgICBmb3JlYWNoICgkcmVwbGFjZW1lbnRzIGFzIFskc2VhcmNoLCAkcmVwbGFjZV0pIHsKICAgICAgICBpZiAoIXN0cl9jb250YWlucygkc291cmNlLCAkc2VhcmNoKSkgewogICAgICAgICAgICBmd3JpdGUoU1RERVJSLCAiTWlzc2luZyBwYXRjaCB0YXJnZXQgaW4gJHBhdGhcbiIpOwogICAgICAgICAgICBleGl0KDEpOwogICAgICAgIH0KICAgICAgICAkc291cmNlID0gc3RyX3JlcGxhY2UoJHNlYXJjaCwgJHJlcGxhY2UsICRzb3VyY2UpOwogICAgfQogICAgZmlsZV9wdXRfY29udGVudHMoJHBhdGgsICRzb3VyY2UpOwp9CgpwYXRjaF9maWxlKCcvYXBwL3NyYy9TZXJ2aWNlL0FjdGl2aXR5UHViL1NpZ25hdHVyZVZhbGlkYXRvci5waHAnLCBbWwogICAgIiAgICAgICAgaWYgKCdodHRwcycgIT09IFwkcGFyc2VkWydzY2hlbWUnXSkge1xuICAgICAgICAgICAgdGhyb3cgbmV3IEludmFsaWRBcFNpZ25hdHVyZUV4Y2VwdGlvbignTmVjZXNzYXJ5IHN1cHBsaWVkIFVSTCBkb2VzIG5vdCB1c2UgSFRUUFMuJyk7XG4gICAgICAgIH0iLAogICAgIiAgICAgICAgaWYgKCFpbl9hcnJheShcJHBhcnNlZFsnc2NoZW1lJ10gPz8gJycsIFsnaHR0cCcsICdodHRwcyddLCB0cnVlKSkge1xuICAgICAgICAgICAgdGhyb3cgbmV3IEludmFsaWRBcFNpZ25hdHVyZUV4Y2VwdGlvbignTmVjZXNzYXJ5IHN1cHBsaWVkIFVSTCBkb2VzIG5vdCB1c2UgSFRUUCBvciBIVFRQUy4nKTtcbiAgICAgICAgfSIsCl1dKTsKCnBhdGNoX2ZpbGUoJy9hcHAvc3JjL1NlcnZpY2UvQWN0aXZpdHlQdWIvQXBIdHRwQ2xpZW50LnBocCcsIFtbCiAgICAnICAgICAgICAkdXJsID0gImh0dHA6Ly8kZG9tYWluLy53ZWxsLWtub3duL25vZGVpbmZvIjsnLAogICAgJyAgICAgICAgJG5vZGVJbmZvRG9tYWluID0gc3RyX3JlcGxhY2UoWyJzbW9rZS1hLnRlc3QiLCAic21va2UtYi50ZXN0Il0sIFsic21va2UtYS50ZXN0OjQwMDAiLCAic21va2UtYi50ZXN0OjQwMDAiXSwgJGRvbWFpbik7JyAuICJcbiIgLgogICAgJyAgICAgICAgJHVybCA9ICJodHRwOi8vJG5vZGVJbmZvRG9tYWluLy53ZWxsLWtub3duL25vZGVpbmZvIjsnLApdXSk7DQo=' | base64 -d >/tmp/mbin-smoke-patch.php \
-    && php /tmp/mbin-smoke-patch.php \
-    && rm /tmp/mbin-smoke-patch.php
-
-COPY mbin-smoke-api-patch.php /tmp/mbin-smoke-api-patch.php
-RUN php /tmp/mbin-smoke-api-patch.php \
-    && rm /tmp/mbin-smoke-api-patch.php
-EOF
-
-    docker build \
-        --build-arg "MBIN_BASE_IMAGE=$MBIN_BASE_IMAGE" \
-        -f "$WORK_DIR/Dockerfile.mbin-smoke" \
-        -t "$MBIN_IMAGE" \
-        "$WORK_DIR"
+    # Digest addressing selects the official peer unchanged. Preload it once;
+    # do not silently rebuild a patched peer or pull layers during the lane.
+    MBIN_IMAGE_ID="$(docker image inspect "$MBIN_IMAGE" --format '{{.Id}}')" ||
+        fail "Preload the pinned official MBIN_IMAGE before running this lane"
+    [[ "$MBIN_IMAGE_ID" =~ ^sha256:[a-f0-9]{64}$ ]] ||
+        fail "Invalid MBin image config digest"
 }
 
 write_mbin_oauth_keys() {
@@ -1580,8 +1377,12 @@ prepare_mbin_rabbitmq_data() {
 }
 
 mbin_env_args() {
-    printf '%s\n' \
+    # Command substitution splits environment values at spaces. Preserve each
+    # Docker argument with a NUL delimiter and consume it as a Bash array.
+    printf '%s\0' \
         -e "APP_ENV=prod" \
+        -e "DEFAULT_URI=https://$MBIN_HOST" \
+        -e "TRUSTED_PROXIES=${MBIN_TRUSTED_PROXIES:-}" \
         -e "APP_SECRET=mbin-smoke-app-secret" \
         -e "MBIN_USER=0:0" \
         -e "PHP_LOG_LEVEL=error" \
@@ -1595,7 +1396,7 @@ mbin_env_args() {
         -e "KBIN_JS_ENABLED=true" \
         -e "KBIN_REGISTRATIONS_ENABLED=true" \
         -e "KBIN_API_ITEMS_PER_PAGE=25" \
-        -e "KBIN_STORAGE_URL=http://$MBIN_HOST/media" \
+        -e "KBIN_STORAGE_URL=$MBIN_ORIGIN/media" \
         -e "KBIN_META_TITLE=MBinSmoke" \
         -e "KBIN_META_DESCRIPTION=Smoke_test_instance" \
         -e "KBIN_META_KEYWORDS=mbin,smoke" \
@@ -1604,7 +1405,6 @@ mbin_env_args() {
         -e "KBIN_CAPTCHA_ENABLED=false" \
         -e "KBIN_FEDERATION_PAGE_ENABLED=true" \
         -e "MBIN_MONITORING_ENABLED=false" \
-        -e "TRUSTED_PROXIES=172.16.0.0/12" \
         -e "CORS_ALLOW_ORIGIN=^https?://($MBIN_HOST|127\\.0\\.0\\.1)(:[0-9]+)?$" \
         -e "VALKEY_PASSWORD=$VALKEY_PASSWORD" \
         -e "REDIS_DNS=redis://$VALKEY_PASSWORD@$PREFIX-mbin-redis:6379" \
@@ -1618,10 +1418,11 @@ mbin_env_args() {
         -e "MESSENGER_TRANSPORT_DSN=amqp://$RABBITMQ_USER:$RABBITMQ_PASS@$PREFIX-mbin-rabbitmq:5672/%2f/messages" \
         -e "MAILER_DSN=null://null" \
         -e "MERCURE_URL=http://127.0.0.1/.well-known/mercure" \
-        -e "MERCURE_PUBLIC_URL=http://$MBIN_HOST/.well-known/mercure" \
-        -e "MERCURE_JWT_SECRET=mbin-smoke-mercure-secret" \
-        -e "MERCURE_PUBLISHER_JWT_KEY=mbin-smoke-mercure-secret" \
-        -e "MERCURE_SUBSCRIBER_JWT_KEY=mbin-smoke-mercure-secret" \
+        -e "MERCURE_PUBLIC_URL=$MBIN_ORIGIN/.well-known/mercure" \
+        -e "MERCURE_EXTRA_DIRECTIVES=protocol_version_compatibility 8" \
+        -e "MERCURE_JWT_SECRET=mbin-smoke-mercure-secret-20261030-7f4b3c9d" \
+        -e "MERCURE_PUBLISHER_JWT_KEY=mbin-smoke-mercure-secret-20261030-7f4b3c9d" \
+        -e "MERCURE_SUBSCRIBER_JWT_KEY=mbin-smoke-mercure-secret-20261030-7f4b3c9d" \
         -e "OAUTH_PRIVATE_KEY=/app/config/oauth2/private.pem" \
         -e "OAUTH_PUBLIC_KEY=/app/config/oauth2/public.pem" \
         -e "OAUTH_PASSPHRASE=$OAUTH_PASSPHRASE" \
@@ -1629,17 +1430,75 @@ mbin_env_args() {
 }
 
 mbin_volume_args() {
-    printf '%s\n' \
+    printf '%s\0' \
         -v "$WORK_DIR/mbin-oauth:/app/config/oauth2:ro" \
         -v "$WORK_DIR/mbin-media:/app/public/media" \
         -v "$WORK_DIR/mbin-data:/data" \
         -v "$WORK_DIR/mbin-config:/config"
 }
 
+verify_mbin_peer() {
+    local role="$1"
+    local container="$PREFIX-mbin-$role"
+    local inspection
+
+    inspection="$(docker inspect --type container "$container")" ||
+        fail "Could not inspect MBin $role"
+    # Docker resolves the configured manifest to a content-addressed image
+    # config. Bind mounts can still replace shipped code, so check the exact
+    # fixture data paths as well as the running image.
+    if ! python3 - "$role" "$MBIN_IMAGE_ID" "$WORK_DIR" 3<<<"$inspection" <<'PY'
+import json
+import os
+import sys
+
+role, image_id, work_dir = sys.argv[1:]
+with os.fdopen(3) as stream:
+    peer, = json.load(stream)
+
+if peer["Image"] != image_id or peer["State"]["Running"] is not True:
+    raise SystemExit("MBin " + role + " is not running the inspected image")
+
+bindings = {
+    "/app/config/oauth2": ("mbin-oauth", False),
+    "/app/public/media": ("mbin-media", True),
+    "/data": ("mbin-data", True),
+    "/config": ("mbin-config", True),
+    "/app/var/log": ("mbin-logs-" + role, True),
+}
+seen = set()
+for mount in peer["Mounts"]:
+    target = mount["Destination"]
+    if target in seen:
+        raise SystemExit("Duplicate MBin mount: " + target)
+    seen.add(target)
+    # The published image declares its own anonymous runtime volume.
+    if target == "/app/var" and mount["Type"] == "volume":
+        continue
+    if target not in bindings or mount["Type"] != "bind":
+        raise SystemExit("Unexpected MBin mount: " + target)
+    source, writable = bindings[target]
+    if (os.path.realpath(mount["Source"]) != os.path.realpath(os.path.join(work_dir, source))
+            or mount["RW"] is not writable):
+        raise SystemExit("Invalid MBin fixture bind: " + target)
+if not bindings.keys() <= seen:
+    raise SystemExit("MBin " + role + " is missing a fixture data bind")
+PY
+    then
+        fail "MBin $role failed stock runtime verification"
+    fi
+    printf 'MBIN_STOCK_PEER role=%s image=%s config=%s\n' "$role" "$MBIN_IMAGE" "$MBIN_IMAGE_ID"
+}
+
+
 start_mbin() {
     write_mbin_oauth_keys
 
-    docker rm -f \
+    local -a mbin_environment mbin_volumes
+    mapfile -d '' -t mbin_environment < <(mbin_env_args)
+    mapfile -d '' -t mbin_volumes < <(mbin_volume_args)
+
+    docker rm -f -v \
         "$PREFIX-mbin-php" \
         "$PREFIX-mbin-messenger" \
         "$PREFIX-mbin-rabbitmq" \
@@ -1695,17 +1554,22 @@ start_mbin() {
     done
     [ "$rabbitmq_ready" = "1" ] || fail "Timed out waiting for MBin RabbitMQ"
 
+    local publish_args=(-p "127.0.0.1:$MBIN_PORT:80" -p "$SMOKE_BIND_ADDRESS:$MBIN_PORT:80")
     docker run -d \
         --name "$PREFIX-mbin-php" \
         --network "$NETWORK" \
-        --network-alias "$MBIN_HOST" \
-        -p "127.0.0.1:$MBIN_PORT:80" \
+        --network-alias "$MBIN_PROXY_ALIAS" \
+        "${publish_args[@]}" \
         -v "$WORK_DIR/mbin-logs-php:/app/var/log" \
-        $(mbin_volume_args) \
-        $(mbin_env_args) \
+        "${mbin_volumes[@]}" \
+        "${mbin_environment[@]}" \
+        -e "CADDY_GLOBAL_OPTIONS=auto_https off" \
         "$MBIN_IMAGE" >/dev/null
-
+    verify_mbin_peer php
     wait_http "$MBIN_URL/api/info" "MBin"
+
+    # Native idempotent provisioning must precede signup notifications.
+    docker exec "$PREFIX-mbin-php" bin/console mbin:push:keys:update --no-interaction >/dev/null
 
     docker exec "$PREFIX-mbin-php" bin/console mbin:user:create \
         "$MBIN_USER" "$MBIN_EMAIL" "$PASSWORD" --admin >/dev/null
@@ -1719,11 +1583,16 @@ start_mbin() {
     docker run -d \
         --name "$PREFIX-mbin-messenger" \
         --network "$NETWORK" \
+        --health-cmd 'bin/console messenger:stats async --format=json --no-interaction' \
+        --health-interval 30s \
+        --health-timeout 15s \
+        --health-retries 3 \
         -v "$WORK_DIR/mbin-logs-messenger:/app/var/log" \
-        $(mbin_volume_args) \
-        $(mbin_env_args) \
+        "${mbin_volumes[@]}" \
+        "${mbin_environment[@]}" \
         "$MBIN_IMAGE" \
         bin/console messenger:consume scheduler_default old async outbox deliver inbox resolve receive --time-limit=3600 --no-interaction >/dev/null
+    verify_mbin_peer messenger
 }
 
 drain_mbin_queue() {
@@ -1745,38 +1614,40 @@ run_mbin_queue_until() {
 mbin_import_object() {
     local uri="$1"
 
-    docker exec "$PREFIX-mbin-php" bin/console mbin:ap:import "$uri" >/dev/null
+    # The ordinary search resolver understands actors as well as objects.
+    # The stock CLI import command dispatches an activity, not actor discovery.
+    mbin_get_auth "/api/search/v2?onlyAP=true&q=$(urlencode "$uri")" >/dev/null
     run_mbin_queue_until 4
 }
 
-docker rm -f \
-    "$PREFIX-mbin-php" \
-    "$PREFIX-mbin-messenger" \
-    "$PREFIX-mbin-rabbitmq" \
-    "$PREFIX-mbin-redis" \
-    "$PREFIX-mbin-db" >/dev/null 2>&1 || true
+ensure_mbin_image
 
-log "Bootstrapping Unfathomably smoke pair"
-KEEP_SMOKE=1 \
-SMOKE_PREFIX="$BE_PREFIX" \
-SMOKE_NETWORK="$NETWORK" \
-SMOKE_A_HOST="$A_HOST" \
-SMOKE_B_HOST="$B_HOST" \
-SMOKE_A_PORT="$A_PORT" \
-SMOKE_B_PORT="$B_PORT" \
-SMOKE_IMAGE="$IMAGE" \
-SMOKE_USER_PASSWORD="$PASSWORD" \
-bash build_scripts/two-instance-federation-smoke.sh >/tmp/unfathomably-mbin-bootstrap.log 2>&1 || {
-    cat /tmp/unfathomably-mbin-bootstrap.log >&2 || true
-    fail "Unfathomably bootstrap smoke failed"
-}
-
-# The baseline needs instance B, but all MBin-specific checks use instance A.
-# Stop the unused server before a cold MBin image build to avoid swap pressure.
-docker stop -t 15 "$BE_PREFIX-b" >/dev/null 2>&1 || true
+if [ "${SMOKE_SKIP_BACKEND_BOOTSTRAP:-0}" = "1" ]; then
+    log "Reusing the already bootstrapped Unfathomably smoke instance A"
+    wait_http "$BASE_URL/api/v1/instance" "Unfathomably smoke instance A"
+else
+    log "Bootstrapping Unfathomably smoke pair"
+    KEEP_SMOKE=1 \
+    SMOKE_PREFIX="$BE_PREFIX" \
+    SMOKE_NETWORK="$NETWORK" \
+    SMOKE_A_HOST="$A_HOST" \
+    SMOKE_B_HOST="$B_HOST" \
+    SMOKE_A_ORIGIN="$A_ORIGIN" \
+    SMOKE_B_ORIGIN="$B_ORIGIN" \
+    SMOKE_BIND_ADDRESS="$SMOKE_BIND_ADDRESS" \
+    SMOKE_PUBLIC_ORIGINS=1 \
+    SMOKE_A_PORT="$A_PORT" \
+    SMOKE_B_PORT="$B_PORT" \
+    SMOKE_IMAGE="$IMAGE" \
+    SMOKE_USER_PASSWORD="$PASSWORD" \
+    bash "$SCRIPT_DIR/two-instance-federation-smoke.sh" >"$WORK_DIR/backend-bootstrap.log" 2>&1 || {
+        cat "$WORK_DIR/backend-bootstrap.log" >&2 || true
+        fail "Unfathomably bootstrap smoke failed"
+    }
+fi
+wait_http "$OBSERVER_URL/api/v1/instance" "Unfathomably smoke instance B"
 
 log "Starting MBin"
-ensure_mbin_image
 start_mbin
 
 log "Creating API credentials"
@@ -1788,7 +1659,7 @@ log "Creating local group and reading MBin magazine"
 BE_GROUP="$(
     http_form POST "$BASE_URL/api/v1/groups" "$ALICE_TOKEN" 200 \
         "display_name=Unfathomably MBin Smoke" \
-        "name=unfathomably_mbin_smoke"
+        "name=$BE_GROUP_NAME"
 )"
 BE_GROUP_ID="$(json_get "$BE_GROUP" id)"
 BE_GROUP_AP_ID="$(json_get "$BE_GROUP" ap_id)"
@@ -1796,6 +1667,25 @@ BE_GROUP_AP_ID="$(json_get "$BE_GROUP" ap_id)"
 MBIN_MAGAZINE="$(mbin_get_auth "/api/magazine/name/$MBIN_MAGAZINE_NAME")"
 MBIN_MAGAZINE_ID="$(json_get "$MBIN_MAGAZINE" magazineId)"
 MBIN_MAGAZINE_AP_ID="$(mbin_local_magazine_ap_id "$MBIN_MAGAZINE")"
+
+log "Probing the MBin magazine ActivityPub actor"
+case "$MBIN_MAGAZINE_AP_ID" in
+    "https://$MBIN_HOST/"*) ;;
+    *) fail "MBin magazine exposed an unexpected actor URL: $MBIN_MAGAZINE_AP_ID" ;;
+esac
+
+MBIN_ACTOR_DOCUMENT="$(
+    curl -fsSL "${MBIN_CURL_ARGS[@]}" \
+        -H 'Accept: application/activity+json' \
+        "$MBIN_MAGAZINE_AP_ID"
+)" || fail "MBin magazine actor URI did not return ActivityPub JSON: $MBIN_MAGAZINE_AP_ID"
+MBIN_ACTOR_DOCUMENT_ID="$(json_get "$MBIN_ACTOR_DOCUMENT" id || true)"
+MBIN_ACTOR_DOCUMENT_TYPE="$(json_get "$MBIN_ACTOR_DOCUMENT" type || true)"
+printf 'MBin actor document: requested=%s id=%s type=%s\n' \
+    "$MBIN_MAGAZINE_AP_ID" "$MBIN_ACTOR_DOCUMENT_ID" "$MBIN_ACTOR_DOCUMENT_TYPE"
+[ "$MBIN_ACTOR_DOCUMENT_TYPE" = "Group" ] || fail "MBin magazine ActivityPub actor was not a Group"
+[ "$MBIN_ACTOR_DOCUMENT_ID" = "$MBIN_MAGAZINE_AP_ID" ] ||
+    fail "MBin HTTPS actor response ID did not match its canonical URL"
 
 log "Following groups in both directions"
 BE_REMOTE_MBIN_GROUP="$(
@@ -1816,6 +1706,31 @@ poll_mbin_magazine_subscription \
     "$MBIN_MAGAZINE_ID" \
     "$ALICE_AP_ID" \
     "MBin did not record Unfathomably's follow of the MBin magazine"
+
+# The second backend follows the magazine. It must not follow the author,
+# otherwise a direct delivery could also reach this inbox.
+BOB_TOKEN="$(be_token bob "$OBSERVER_URL")"
+BOB_ACCOUNT="$(http_form GET "$OBSERVER_URL/api/v1/accounts/verify_credentials" "$BOB_TOKEN" 200)"
+BOB_AP_ID="$(json_get "$BOB_ACCOUNT" pleroma.ap_id)"
+[ "$BOB_AP_ID" = "$B_ORIGIN/users/bob" ] || fail "Unexpected MBin observer actor"
+observer_independent="$(observer_sql -v "bob=$BOB_AP_ID" -v "alice=$ALICE_AP_ID" <<'SQL'
+SELECT NOT EXISTS (
+    SELECT FROM following_relationships r
+    JOIN users follower ON follower.id = r.follower_id
+    JOIN users author ON author.id = r.following_id
+    WHERE follower.ap_id = :'bob' AND author.ap_id = :'alice'
+);
+SQL
+)"
+[ "$observer_independent" = t ] || fail "The MBin observer already follows the author"
+BOB_GROUP="$(http_form GET "$OBSERVER_URL/api/v1/groups/lookup?uri=$(urlencode "$MBIN_MAGAZINE_AP_ID")" \
+    "$BOB_TOKEN" 200)"
+BOB_GROUP_ID="$(json_get "$BOB_GROUP" id)"
+BOB_JOIN="$(http_form POST "$OBSERVER_URL/api/v1/groups/$BOB_GROUP_ID/join" "$BOB_TOKEN" 200)"
+json_assert "$BOB_JOIN" 'data.get("member") is True or data.get("requested") is True' \
+    "The observer could not follow the MBin magazine"
+poll_mbin_magazine_subscription "$MBIN_MAGAZINE_ID" "$BOB_AP_ID" \
+    "MBin did not retain the observer's magazine subscription"
 
 mbin_import_object "$BE_GROUP_AP_ID"
 MBIN_REMOTE_BE_MAGAZINE_INFO="$(
@@ -1840,6 +1755,7 @@ MBIN_POST_AP_ID="$(json_get "$MBIN_POST" apId || true)"
 if [ -z "$MBIN_POST_AP_ID" ]; then
     MBIN_POST_AP_ID="$(mbin_local_post_ap_id "$MBIN_POST_ID")"
 fi
+MBIN_POST_AP_ID="$(mbin_canonical_object_ap_id "$MBIN_POST_AP_ID")"
 MBIN_POST_BASE_FAVOURITES="$(json_get "$MBIN_POST" favourites)"
 run_mbin_queue_until
 BE_VIEW_OF_MBIN_POST_ID="$(resolve_be_status_id "$MBIN_POST_AP_ID" "$ALICE_TOKEN" "Unfathomably resolves MBin group post")"
@@ -1881,15 +1797,13 @@ MBIN_VIEW_OF_BE_REPLY="$(
 MBIN_VIEW_OF_BE_REPLY_TYPE="${MBIN_VIEW_OF_BE_REPLY%%:*}"
 MBIN_VIEW_OF_BE_REPLY_ID="${MBIN_VIEW_OF_BE_REPLY#*:}"
 
+cache_observer_status "$BE_REPLY_AP_ID"
 http_form DELETE "$BASE_URL/api/v1/statuses/$BE_REPLY_ID" "$ALICE_TOKEN" 200 >/dev/null
 run_mbin_queue_until
-if [ "$MBIN_VIEW_OF_BE_REPLY_TYPE" = "post_comment" ]; then
-    poll_mbin_visibility_deleted post_comment "$MBIN_VIEW_OF_BE_REPLY_ID" \
-        "MBin sees Unfathomably deleted reply"
-else
-    poll_mbin_visibility_deleted entry_comment "$MBIN_VIEW_OF_BE_REPLY_ID" \
-        "MBin sees Unfathomably deleted reply"
-fi
+[ "$MBIN_VIEW_OF_BE_REPLY_TYPE" = post_comment ] ||
+    fail "MBin imported a post reply as $MBIN_VIEW_OF_BE_REPLY_TYPE, not post_comment"
+poll_mbin_reply_purged post "$MBIN_VIEW_OF_BE_REPLY_ID" "$MBIN_MAGAZINE_ID"
+poll_mbin_relayed_delete "$BE_REPLY_AP_ID"
 
 log "Testing Unfathomably post delivery into MBin"
 BE_TO_MBIN_TEXT="Unfathomably to MBin post $(basename "$WORK_DIR")"
@@ -1922,6 +1836,7 @@ if [ -z "$MBIN_COMMENT_AP_ID" ]; then
         mbin_comment_ap_id "$MBIN_VIEW_OF_BE_POST_TYPE" "$MBIN_VIEW_OF_BE_POST_ID" "$MBIN_COMMENT_ID"
     )"
 fi
+MBIN_COMMENT_AP_ID="$(mbin_canonical_object_ap_id "$MBIN_COMMENT_AP_ID")"
 run_mbin_queue_until
 BE_VIEW_OF_MBIN_COMMENT_ID="$(
     resolve_be_context_status_id \
@@ -1992,6 +1907,7 @@ MBIN_DISLIKE_ARTICLE_AP_ID="$(json_get "$MBIN_DISLIKE_ARTICLE" apId || true)"
 if [ -z "$MBIN_DISLIKE_ARTICLE_AP_ID" ]; then
     MBIN_DISLIKE_ARTICLE_AP_ID="$(mbin_local_entry_ap_id "$MBIN_DISLIKE_ARTICLE_ID")"
 fi
+MBIN_DISLIKE_ARTICLE_AP_ID="$(mbin_canonical_object_ap_id "$MBIN_DISLIKE_ARTICLE_AP_ID")"
 run_mbin_queue_until
 BE_VIEW_OF_MBIN_DISLIKE_ARTICLE_ID="$(
     resolve_be_status_id \
@@ -2049,6 +1965,7 @@ if [ -z "$MBIN_DISLIKE_COMMENT_AP_ID" ]; then
         mbin_comment_ap_id entry "$MBIN_DISLIKE_ARTICLE_ID" "$MBIN_DISLIKE_COMMENT_ID"
     )"
 fi
+MBIN_DISLIKE_COMMENT_AP_ID="$(mbin_canonical_object_ap_id "$MBIN_DISLIKE_COMMENT_AP_ID")"
 run_mbin_queue_until
 BE_VIEW_OF_MBIN_DISLIKE_COMMENT_ID="$(
     resolve_be_context_status_id \
@@ -2083,7 +2000,11 @@ poll_mbin_dislikes entry_comment "$MBIN_DISLIKE_COMMENT_ID" 0 \
     "MBin sees Unfathomably remove dislike from MBin article comment"
 
 mbin_delete_comment "entry_comment:$MBIN_DISLIKE_COMMENT_ID" >/dev/null
+cache_observer_status "$BE_DISLIKE_REPLY_AP_ID"
 http_form DELETE "$BASE_URL/api/v1/statuses/$BE_DISLIKE_REPLY_ID" "$ALICE_TOKEN" 200 >/dev/null
+run_mbin_queue_until
+poll_mbin_reply_purged entry "${MBIN_VIEW_OF_BE_DISLIKE_REPLY#*:}" "$MBIN_MAGAZINE_ID"
+poll_mbin_relayed_delete "$BE_DISLIKE_REPLY_AP_ID"
 mbin_json DELETE "/api/entry/$MBIN_DISLIKE_ARTICLE_ID" 204 '{}' >/dev/null
 run_mbin_queue_until
 
@@ -2098,6 +2019,7 @@ poll_http_status GET \
     90 \
     2
 
+cache_observer_status "$BE_TO_MBIN_POST_AP_ID"
 http_form DELETE "$BASE_URL/api/v1/statuses/$BE_TO_MBIN_POST_ID" "$ALICE_TOKEN" 200 >/dev/null
 run_mbin_queue_until
 if [ "$MBIN_VIEW_OF_BE_POST_TYPE" = "post" ]; then
@@ -2107,6 +2029,8 @@ else
     poll_mbin_visibility_deleted entry "$MBIN_VIEW_OF_BE_POST_ID" \
         "MBin sees deleted Unfathomably post"
 fi
+
+poll_mbin_relayed_delete "$BE_TO_MBIN_POST_AP_ID"
 
 BE_LEAVE_MBIN="$(
     http_form POST "$BASE_URL/api/v1/groups/$BE_REMOTE_MBIN_GROUP_ID/leave" "$ALICE_TOKEN" 200
@@ -2121,8 +2045,12 @@ MBIN_UNFOLLOW_BE="$(
 json_assert "$MBIN_UNFOLLOW_BE" 'data.get("isUserSubscribed") is False' \
     "MBin could not unfollow Unfathomably group"
 
+BOB_LEAVE="$(http_form POST "$OBSERVER_URL/api/v1/groups/$BOB_GROUP_ID/leave" "$BOB_TOKEN" 200)"
+json_assert "$BOB_LEAVE" 'data.get("member") is False and data.get("requested") is False' \
+    "The observer could not unfollow the MBin magazine"
+
 log "Checking logs for obvious crashes"
-for container in "$PREFIX-mbin-php" "$PREFIX-mbin-messenger" "$BE_PREFIX-a"; do
+for container in "$PREFIX-mbin-php" "$PREFIX-mbin-messenger" "$BE_PREFIX-a" "$BE_PREFIX-b"; do
     if docker logs "$container" 2>&1 |
         grep -E "HTTP 500|status=500|Internal Server Error|Uncaught|Fatal error|CRITICAL|Traceback \\(most recent call last\\)|GenServer terminating|FunctionClauseError|UndefinedFunctionError|Protocol\\.UndefinedError" >/dev/null; then
         docker logs --tail 280 "$container" >&2
@@ -2143,6 +2071,7 @@ Covered:
   * supported: Unfathomably Dislike and Undo Dislike on an MBin article comment
   * not_supported: stock MBin records local article-comment downvotes but does not federate Dislike or Undo Dislike to the remote author
   * supported: post deletion propagation both directions
+  * supported: independent magazine subscriber applied MBin relays for article reply, post reply and top-level post Deletes
   * supported: group unfollow both directions
   * supported: basic log scan for 500/crash output
 

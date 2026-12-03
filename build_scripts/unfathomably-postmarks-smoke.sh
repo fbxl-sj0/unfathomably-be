@@ -330,7 +330,7 @@ write_proxy_configs
 write_postmarks_account
 
 log "Creating Docker network"
-docker rm -f \
+docker rm -f -v \
     "$GTS_PROXY_CONTAINER" \
     "$GTS_CONTAINER" \
     "$BE_PROXY_CONTAINER" \
@@ -405,11 +405,9 @@ postmarks_comment_present "$BE_REPLY_URI" 1 \
 
 http_form DELETE "$BE_BASE/api/v1/statuses/$BE_REPLY_ID" "$ALICE_TOKEN" 200 >/dev/null
 
-# Postmarks accepts the Delete activity but does not remove the matching row
-# from its comments database.  Verify that stock behavior explicitly so the
-# matrix does not turn a retained deleted comment into a false success.
-postmarks_comment_present "$BE_REPLY_URI" 1 \
-    "Postmarks unexpectedly lost the retained comment used to document its Delete limitation"
+# Stock Postmarks removes the remote comment after accepting its Delete.
+postmarks_comment_present "$BE_REPLY_URI" 0 \
+    "Postmarks retained the remote comment after accepting its Delete"
 
 postmarks_form POST "/bookmark/$POSTMARKS_BOOKMARK_ID/delete?raw=1" 200 >/dev/null
 poll_status_missing "$BE_BASE" "$ALICE_TOKEN" "$BE_VIEW_ID" \
@@ -470,7 +468,7 @@ Covered against stock Postmarks:
 * supported: Unfathomably creates a comment stored by Postmarks
 * supported: both peers retain their own local account-block state
 * not_supported: Postmarks does not implement Like or Undo Like
-* not_supported: Postmarks accepts but does not apply Delete for a remote comment
+* supported: Postmarks applies Delete for an Unfathomably-originated comment
 * not_supported: Postmarks does not send a valid interoperable Undo Follow
 * not_supported: Postmarks does not send or receive ActivityPub Block
 * not_supported: Postmarks cannot report that a remote domain defederated it

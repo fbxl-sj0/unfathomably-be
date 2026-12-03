@@ -44,20 +44,20 @@ GTS_FORWARDED_PROTO=https
 SMOKE_TLS=1
 BE_FEDERATION_SCHEME=https
 BE_FEDERATION_PORT=443
+# This nested QA container cannot create the user namespace Bubblewrap needs.
+# Media federation remains covered; only the separate upload transforms are skipped.
+GTS_BE_SECRET_MODE=skip_upload_filters_for_nested_matrix
 
 # Reuse the established Unfathomably database, TLS, HTTP, and Mastodon API
 # helpers. The peer topology and extended capability checks are defined here.
 # shellcheck source=unfathomably-gotosocial-smoke.sh
 source "$SCRIPT_DIR/unfathomably-gotosocial-smoke.sh"
 
-eval "$(declare -f cleanup | sed '1s/cleanup/base_cleanup/')"
-eval "$(declare -f write_proxy_configs | sed '1s/write_proxy_configs/base_write_proxy_configs/')"
-eval "$(declare -f check_logs | sed '1s/check_logs/base_check_logs/')"
-eval "$(declare -f run_account_peer_smoke | sed '1s/run_account_peer_smoke/base_run_account_peer_smoke/')"
-
 TAKAHE_REPOSITORY="${TAKAHE_REPOSITORY:-https://github.com/jointakahe/takahe.git}"
 TAKAHE_REF="${TAKAHE_REF:-d45f22c9c2f5e4feec9f9692c36b8385d51ec981}"
 TAKAHE_IMAGE="${TAKAHE_IMAGE:-unfathomably-peer/takahe:source-${TAKAHE_REF:0:7}}"
+# Keep the pinned Python version while avoiding upstream's retired Bullseye base.
+TAKAHE_BASE_IMAGE_LABEL="${TAKAHE_BASE_IMAGE_LABEL:-3.11-slim-trixie}"
 TAKAHE_SOURCE_DIR="$WORK_DIR/takahe"
 TAKAHE_CA_BUNDLE="$WORK_DIR/takahe-ca-bundle.crt"
 TAKAHE_IMAGE_FIXTURE="$WORK_DIR/takahe-smoke.png"
@@ -72,7 +72,7 @@ cleanup() {
     local status="$?"
 
     if [ "$KEEP_CONTAINERS" != "1" ]; then
-        docker rm -f "$TAKAHE_STATOR_CONTAINER" "$TAKAHE_DB_CONTAINER" >/dev/null 2>&1 || true
+        docker rm -f -v "$TAKAHE_STATOR_CONTAINER" "$TAKAHE_DB_CONTAINER" >/dev/null 2>&1 || true
         docker volume rm "$TAKAHE_MEDIA_VOLUME" >/dev/null 2>&1 || true
     fi
 
@@ -89,7 +89,14 @@ prepare_takahe_image() {
     git clone --filter=blob:none --no-checkout "$TAKAHE_REPOSITORY" "$TAKAHE_SOURCE_DIR" >/dev/null
     git -C "$TAKAHE_SOURCE_DIR" fetch --depth 1 origin "$TAKAHE_REF" >/dev/null
     git -C "$TAKAHE_SOURCE_DIR" checkout --detach FETCH_HEAD >/dev/null
-    docker build -t "$TAKAHE_IMAGE" -f "$TAKAHE_SOURCE_DIR/docker/Dockerfile" "$TAKAHE_SOURCE_DIR"
+    # Debian's netcat virtual package has no concrete candidate in the pinned image.
+    sed -i -E 's/(^|[[:space:]])netcat([[:space:]]|$)/\1netcat-openbsd\2/g' \
+        "$TAKAHE_SOURCE_DIR/docker/Dockerfile"
+    docker build --pull \
+        --build-arg "IMAGE_LABEL=$TAKAHE_BASE_IMAGE_LABEL" \
+        -t "$TAKAHE_IMAGE" \
+        -f "$TAKAHE_SOURCE_DIR/docker/Dockerfile" \
+        "$TAKAHE_SOURCE_DIR"
 }
 
 write_proxy_configs() {
@@ -124,7 +131,7 @@ takahe_env() {
 start_gotosocial() {
     local -a env_args
 
-    docker rm -f "$TAKAHE_STATOR_CONTAINER" "$GTS_CONTAINER" "$TAKAHE_DB_CONTAINER" >/dev/null 2>&1 || true
+    docker rm -f -v "$TAKAHE_STATOR_CONTAINER" "$GTS_CONTAINER" "$TAKAHE_DB_CONTAINER" >/dev/null 2>&1 || true
     docker volume rm "$TAKAHE_MEDIA_VOLUME" >/dev/null 2>&1 || true
     docker volume create "$TAKAHE_MEDIA_VOLUME" >/dev/null
 
@@ -268,7 +275,7 @@ run_account_peer_smoke() {
     # The base runner removes its standard containers before removing the
     # network. Remove Takahe's extra processes first so a preserved failed run
     # cannot keep that network attached on the next invocation.
-    docker rm -f "$TAKAHE_STATOR_CONTAINER" "$TAKAHE_DB_CONTAINER" >/dev/null 2>&1 || true
+    docker rm -f -v "$TAKAHE_STATOR_CONTAINER" "$TAKAHE_DB_CONTAINER" >/dev/null 2>&1 || true
     docker volume rm "$TAKAHE_MEDIA_VOLUME" >/dev/null 2>&1 || true
     base_run_account_peer_smoke
 }

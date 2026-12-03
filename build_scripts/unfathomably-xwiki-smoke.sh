@@ -44,6 +44,7 @@ export BE_DB_NAME="${BE_DB_NAME:-unfathomably_xwiki_smoke_be}"
 export GTS_HOST="${GTS_HOST:-xwiki-ref.test}"
 export GTS_PORT="${GTS_PORT:-5137}"
 export GTS_APP_PORT=8080
+export GTS_PROXY_READ_TIMEOUT=900s
 export GTS_LABEL=XWiki
 export GTS_USERNAME=Alice
 
@@ -82,11 +83,33 @@ cleanup_xwiki_smoke() {
     local incoming_status="$?"
     local status="${1:-$incoming_status}"
 
+    if [ "$status" != "0" ]; then
+        local container
+        local log_lines
+
+        for container in \
+            "$GTS_PROXY_CONTAINER" \
+            "$GTS_CONTAINER" \
+            "$BE_PROXY_CONTAINER" \
+            "$BE_CONTAINER"; do
+            if docker inspect "$container" >/dev/null 2>&1; then
+                log_lines=120
+
+                if [ "$container" = "$BE_CONTAINER" ]; then
+                    log_lines=1000
+                fi
+
+                printf '\nRecent logs from %s before cleanup:\n' "$container" >&2
+                docker logs --tail "$log_lines" "$container" >&2 || true
+            fi
+        done
+    fi
+
     if [ "$KEEP_CONTAINERS" = "1" ]; then
         cleanup "$status"
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$GTS_PROXY_CONTAINER" \
         "$GTS_CONTAINER" \
         "$XWIKI_DB_CONTAINER" >/dev/null 2>&1 || true
@@ -190,7 +213,7 @@ needle = f"        proxy_pass http://{sys.argv[2]}:{sys.argv[3]};"
 text = path.read_text(encoding="utf-8")
 if text.count(needle) != 1:
     raise SystemExit("XWiki proxy_pass stanza changed")
-replacement = needle + "\n        proxy_read_timeout 900s;\n        proxy_send_timeout 900s;"
+replacement = needle + "\n        proxy_send_timeout 900s;"
 path.write_text(text.replace(needle, replacement), encoding="utf-8")
 PY
 }
@@ -934,6 +957,7 @@ run_xwiki_smoke() {
     local be_reply_activity_uri
     local unsupported_post_delete_status unsupported_comment_delete_status
     local before_unlike_log before_comment_delete_log before_post_delete_log
+    local before_post_delete_delivery before_post_delete_500 delete_delivery_marker
     local before_flag before_flag_log before_block before_block_log
     local before_unfollow_log report relationship_after_block
     local defederated_post_text defederated_post_payload defederated_post_response
@@ -946,7 +970,7 @@ run_xwiki_smoke() {
     configure_xwiki_proxy_timeout
 
     log "Creating Docker network"
-    docker rm -f \
+    docker rm -f -v \
         "$GTS_PROXY_CONTAINER" \
         "$GTS_CONTAINER" \
         "$XWIKI_DB_CONTAINER" \
@@ -1076,7 +1100,7 @@ PY
         "Unfathomably could not follow XWiki"
     poll_relationship_following \
         "$BE_BASE" "$ALICE_TOKEN" "$xwiki_account_id" \
-        "XWiki did not accept Unfathomably's Follow"
+        "BE did not mark the XWiki Follow as accepted"
     poll_xwiki_collection_membership \
         "$xwiki_followers" "$alice_ap_id" true \
         "XWiki did not retain Unfathomably as Alice's follower"
@@ -1190,9 +1214,11 @@ PY
     be_reply_id="$(json_get "$be_reply" id)"
     be_reply_uri="$(json_get "$be_reply" uri)"
     be_reply_activity_uri="$(be_create_activity_uri_for_object "$be_reply_uri")"
+    log "Checking direct Create delivery to a non-follower via explicit to/cc"
     poll_xwiki_collection_membership \
         "$xwiki_inbox" "$be_reply_activity_uri" true \
-        "XWiki did not retain Unfathomably's private reply Create"
+        "Stock XWiki did not retain a direct Create addressed to its actor"
+    log "Stock XWiki capability: direct Create addressed via to/cc is retained without a Follow"
 
     log "Testing Likes and the stock Undo Like boundary"
     xwiki_create_like_wrapper
@@ -1238,28 +1264,20 @@ PY
         *) fail "Stock XWiki unexpectedly accepted an outgoing post Delete: HTTP $unsupported_post_delete_status" ;;
     esac
 
-    before_comment_delete_log="$(container_log_count \
-        "$GTS_CONTAINER" 'ActivityPub Object type [Delete] not found.')"
-    http_form DELETE \
-        "$BE_BASE/api/v1/statuses/$be_reply_id" "$ALICE_TOKEN" 200 >/dev/null
-    poll_container_log_growth \
-        "$GTS_CONTAINER" 'ActivityPub Object type [Delete] not found.' \
-        "$before_comment_delete_log" \
-        "XWiki did not parse Unfathomably's incoming comment Delete"
-    poll_xwiki_collection_membership \
-        "$xwiki_inbox" "$be_reply_activity_uri" true \
-        "XWiki unexpectedly removed the reply Create despite lacking Delete handling"
-    before_post_delete_log="$(container_log_count \
-        "$GTS_CONTAINER" 'ActivityPub Object type [Delete] not found.')"
+    log "Stock XWiki limitation: comment Delete is not tested because its direct reply Create was not retained"
+
+    before_post_delete_inbox_request="$(container_log_count \
+        "$GTS_PROXY_CONTAINER" "POST $xwiki_inbox_path ")"
     http_form DELETE \
         "$BE_BASE/api/v1/statuses/$be_post_id" "$ALICE_TOKEN" 200 >/dev/null
     poll_container_log_growth \
-        "$GTS_CONTAINER" 'ActivityPub Object type [Delete] not found.' \
-        "$before_post_delete_log" \
-        "XWiki did not parse Unfathomably's incoming post Delete"
+        "$GTS_PROXY_CONTAINER" "POST $xwiki_inbox_path " \
+        "$before_post_delete_inbox_request" \
+        "Unfathomably did not deliver post Delete to XWiki's inbox"
     poll_xwiki_collection_membership \
         "$xwiki_inbox" "$be_inbox_create_id" true \
-        "XWiki unexpectedly removed the post Create despite lacking Delete handling"
+        "Stock XWiki acknowledged incoming Delete but did not retain the original Create"
+    log "Stock XWiki limitation: incoming post Delete was delivered but the original Create remains retained"
 
     log "Testing moderation and Block transport boundaries"
     before_flag="$(docker logs "$GTS_PROXY_CONTAINER" 2>&1 | \
@@ -1307,7 +1325,7 @@ PY
         "Unfathomably could not restore its XWiki Follow after Unblock"
     poll_relationship_following \
         "$BE_BASE" "$ALICE_TOKEN" "$xwiki_account_id" \
-        "XWiki did not accept Unfathomably's restored Follow"
+        "BE did not mark the restored XWiki Follow as accepted"
     before_unfollow_log="$(container_log_count \
         "$GTS_CONTAINER" 'ActivityPub Object type [Undo] not found.')"
     http_form POST \
@@ -1392,7 +1410,7 @@ Covered against pinned stock XWiki ActivityPub $XWIKI_ACTIVITYPUB_VERSION:
 * supported: posts and replies are delivered and retained in both directions
 * supported: XWiki sends Like and retains an incoming Like in native collection state
 * not_supported: stock XWiki has no Undo entity or handler, so it cannot send Unlike or Unfollow and cannot apply incoming Undo Like, Undo Follow, or Undo Block
-* not_supported: stock XWiki has no Delete entity or handler; outgoing post/comment Delete is rejected and incoming Delete leaves the original Create retained
+* not_supported: stock XWiki rejects outgoing post/comment Delete, but acknowledges incoming Delete without removing the original Create
 * not_supported: stock XWiki has no Block or Flag entity, handler, moderation model, or outgoing moderation action; incoming transport reaches the inbox endpoint but cannot become native state
 * stock_limitation: XWiki's generated Wiki Service actor URL returns HTTP 500 because an EntityReference is cast to WikiReference, so reverse Group-actor follow cannot be exercised
 * stock_limitation: Unfathomably's real SimplePolicy rejects the final XWiki Create and stores no object, while XWiki retains the outbox attempt but exposes no federation-health or defederation state

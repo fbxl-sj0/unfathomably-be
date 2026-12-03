@@ -48,7 +48,7 @@ defmodule Pleroma.Web.WebFinger.WebFingerControllerTest do
       |> get("/.well-known/webfinger?resource=acct:#{user.nickname}@localhost")
       |> json_response(200)
 
-    assert response["subject"] == "acct:#{user.nickname}@localhost"
+    assert response["subject"] == "acct:#{URI.encode(user.nickname)}@localhost"
 
     assert response["aliases"] == [
              "https://hyrule.world/users/zelda",
@@ -67,7 +67,7 @@ defmodule Pleroma.Web.WebFinger.WebFingerControllerTest do
       })
       |> json_response(200)
 
-    assert response["subject"] == "acct:#{user.nickname}@localhost"
+    assert response["subject"] == "acct:#{URI.encode(user.nickname)}@localhost"
   end
 
   test "reach user on tld, while pleroma is ran on subdomain" do

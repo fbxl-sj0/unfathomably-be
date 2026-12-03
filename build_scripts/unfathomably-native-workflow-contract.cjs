@@ -12,7 +12,8 @@
  * Responsibilities:
  *
  *   * record named human tasks instead of relying on page-load success
- *   * fail on browser exceptions, console errors, and backend HTTP 5xx replies
+ *   * fail on browser exceptions, console warnings/errors, and HTTP 5xx replies
+ *   * record WebSocket transport failures rather than accepting other streams
  *   * require visible, enabled controls for the workflow's primary actions
  *   * prove that a user interacted with the familiar domain instrument
  *   * reject protocol or storage notation exposed as the primary instrument
@@ -91,6 +92,15 @@ const INSTRUMENTED_OUTCOME_TASKS_BY_PLATFORM = new Map([
  * passing human workflow.
  */
 const DIRECT_TASKS_BY_PLATFORM = new Map([
+  ['smithereen', new Map([
+    ['create-photo-album', 'album editor'],
+    ['edit-photo-album', 'album details editor'],
+    ['delete-photo-album', 'album actions menu'],
+    ['start-board-topic', 'board topic editor'],
+    ['edit-board-topic', 'board topic details editor'],
+    ['reply-in-board-topic', 'board discussion'],
+    ['delete-board-topic', 'board topic actions menu'],
+  ])],
   ['activitypods', new Map([
     ['discuss-project-in-context', 'project discussion'],
     ['create-local-project', 'project workspace editor'],
@@ -107,6 +117,7 @@ const DIRECT_TASKS_BY_PLATFORM = new Map([
   ['bonfire-valueflows', new Map([
     ['create-offer-with-plain-language-editor', 'coordination editor'],
     ['save-without-posting', 'coordination tracker'],
+    ['respond-to-coordination-item-with-natural-action', 'coordination participant action'],
     ['respond-in-context', 'coordination discussion'],
     ['manage-coordination-lifecycle', 'coordination lifecycle controls'],
     ['delete-coordination-item', 'coordination actions menu'],
@@ -183,6 +194,14 @@ const DIRECT_TASKS_BY_PLATFORM = new Map([
     ['publish-deliberate-review', 'catalog review editor'],
     ['remove-from-library', 'catalog library control'],
   ])],
+  ['nodebb', new Map([
+    ['publish-topic-in-followed-category', 'topic composer'],
+    ['reply-in-category-topic', 'topic discussion'],
+  ])],
+  ['discourse', new Map([
+    ['publish-topic-in-followed-category', 'topic composer'],
+    ['reply-in-category-topic', 'topic discussion'],
+  ])],
   ['owncast', new Map([
     ['play-in-local-player', 'live video player'],
     ['retry-reaction-after-visible-error', 'live action bar'],
@@ -192,6 +211,7 @@ const DIRECT_TASKS_BY_PLATFORM = new Map([
   ['peertube', new Map([
     ['publish-video-with-upload-editor', 'video upload editor'],
     ['edit-video-details', 'video metadata editor'],
+    ['recover-stale-video-edit', 'video metadata editor'],
     ['delete-video', 'video actions menu'],
     ['follow-channel', 'channel profile controls'],
     ['leave-channel', 'channel profile controls'],
@@ -313,12 +333,13 @@ const createNativeWorkflowAudit = (page, platform) => {
   });
 
   page.on('console', (message) => {
-    if (message.type() !== 'error') return;
+    const kind = message.type();
+    if (kind !== 'error' && kind !== 'warning') return;
 
     const text = message.text();
     const remaining = allowedConsoleErrors.get(text) || 0;
 
-    if (remaining > 0) {
+    if (kind === 'error' && remaining > 0) {
       allowedConsoleErrors.set(text, remaining - 1);
     } else {
       const cutoff = Date.now() - CLIENT_ERROR_CONTEXT_WINDOW_MS;
@@ -329,7 +350,7 @@ const createNativeWorkflowAudit = (page, platform) => {
       if (recentResponse) details.push(recentResponse.detail);
       if (location?.url) details.push(`console source ${location.url}`);
 
-      recordFailure('console error', details.join('; '));
+      recordFailure(kind === 'warning' ? 'console warning' : 'console error', details.join('; '));
     }
   });
 
@@ -372,6 +393,9 @@ const createNativeWorkflowAudit = (page, platform) => {
   page.on('websocket', (socket) => {
     webSocketConnections += 1;
     webSocketUrls.add(socket.url());
+    socket.on('socketerror', (error) => {
+      recordFailure('WebSocket error', `${socket.url()}: ${String(error)}`);
+    });
     socket.on('framereceived', (frame) => {
       try {
         const text = typeof frame.payload === 'string'
@@ -596,7 +620,7 @@ const createNativeWorkflowAudit = (page, platform) => {
       throw new Error(`${normalizedName} is not visible: ${locatorDescription(locator)}`);
     }
 
-    const instrumentShape = await locator.evaluateAll((elements, options) => {
+    const instrumentShape = await locator.evaluateAll((elements, _options) => {
       const buttons = new Set();
       const controls = new Set();
       const fileInputs = new Set();
@@ -901,6 +925,8 @@ const createNativeWorkflowAudit = (page, platform) => {
       stream_update_events: streamUpdateEvents,
       browser_errors: 0,
       backend_5xx: 0,
+      browser_warnings: 0,
+      websocket_errors: 0,
     }));
   };
 

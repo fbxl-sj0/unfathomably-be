@@ -1,3 +1,7 @@
+# Unfathomably group API
+# File: federated_group_controller.ex
+# Purpose: Serve local and federated group workflows and client errors.
+# This controller does not own admission locks, persistence or protocol publication.
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -61,6 +65,27 @@ defmodule Pleroma.Web.MastodonAPI.FederatedGroupController do
         conn
         |> put_view(FederatedTargetView)
         |> render("group.json", group: group, for: user)
+
+      {:error, {:group_limit_reached, limit}} ->
+        render_error(
+          conn,
+          :unprocessable_entity,
+          "You have reached the limit of %{limit} owned groups",
+          %{limit: limit}
+        )
+
+      {:error, :owner_not_found} ->
+        render_error(conn, :not_found, "Record not found")
+
+      {:error, :forbidden} ->
+        render_error(conn, :forbidden, "Only active local accounts can create groups")
+
+      {:error, reason} when reason in [:invalid_group_limit, :invalid_group_setup_repository] ->
+        render_error(
+          conn,
+          :service_unavailable,
+          "Group creation is unavailable due to configuration"
+        )
 
       {:error, :nickname_taken} ->
         render_error(conn, :bad_request, "Group name is already taken")
@@ -182,15 +207,7 @@ defmodule Pleroma.Web.MastodonAPI.FederatedGroupController do
 
   @doc "GET /api/v1/groups/relationships"
   def relationships(%{assigns: %{user: user}} = conn, params) do
-    groups =
-      params
-      |> relationship_ids()
-      |> Enum.flat_map(fn id ->
-        case FederatedTarget.resolve_group(id) do
-          {:ok, %User{} = group} -> [group]
-          _ -> []
-        end
-      end)
+    groups = params |> relationship_ids() |> relationship_groups()
 
     conn
     |> put_view(FederatedTargetView)
@@ -222,17 +239,26 @@ defmodule Pleroma.Web.MastodonAPI.FederatedGroupController do
   def memberships(conn, %{"id" => id} = params) do
     user = conn.assigns[:user]
 
-    with {:ok, %User{} = group} <- FederatedTarget.resolve_group(id),
+    with {:ok, role} <- membership_role_param(params),
+         {:ok, %User{} = group} <- FederatedTarget.resolve_group(id),
          :ok <- allow_public_memberships(group, user) do
-      memberships = GroupMembership.members(group, params["role"] || params[:role] || "user")
+      memberships = visible_memberships(group, user, role)
 
       conn
       |> put_view(FederatedTargetView)
       |> render("group_memberships.json", memberships: memberships, for: user)
     else
+      {:error, :invalid_role} -> render_error(conn, :bad_request, "Invalid membership role")
       {:error, :not_found} -> render_error(conn, :not_found, "Record not found")
       {:error, :unauthorized} -> render_error(conn, :unauthorized, "authorization required")
     end
+  end
+
+  # Unknown string roles retain the legacy empty-collection behavior. Structured
+  # query values must not reach Ecto's scalar role comparison and raise a 500.
+  defp membership_role_param(params) do
+    role = params["role"] || params[:role] || "user"
+    if is_binary(role), do: {:ok, role}, else: {:error, :invalid_role}
   end
 
   defp allow_public_memberships(%User{} = _group, %User{} = _user), do: :ok
@@ -242,6 +268,20 @@ defmodule Pleroma.Web.MastodonAPI.FederatedGroupController do
   end
 
   defp allow_public_memberships(_group, _user), do: {:error, :unauthorized}
+
+  # OAuth permits the endpoint, not access to a hidden member directory.
+  # Keep account follower-list compatibility (an empty list) while allowing
+  # the actor and authorized group managers to perform moderation workflows.
+  defp visible_memberships(%User{hide_followers: true} = group, %User{} = viewer, role) do
+    if viewer.id == group.id or GroupMembership.manager?(viewer, group) do
+      GroupMembership.members(group, role)
+    else
+      []
+    end
+  end
+
+  defp visible_memberships(%User{hide_followers: true}, _viewer, _role), do: []
+  defp visible_memberships(group, _viewer, role), do: GroupMembership.members(group, role)
 
   @doc "GET /api/v1/groups/:id/membership_requests"
   def membership_requests(%{assigns: %{user: user}} = conn, %{"id" => id}) do
@@ -489,8 +529,17 @@ defmodule Pleroma.Web.MastodonAPI.FederatedGroupController do
     if Pleroma.Nostr.Identity.nostr_group?(group) do
       Pleroma.Nostr.Community.join(user, group)
     else
-      with {:ok, _follower, followed, _activity} <- CommonAPI.follow(user, group) do
-        {:ok, followed}
+      # A repeated Join is not a new subscription request. Strict peers can
+      # reject a duplicate Follow, which would undo an already accepted local
+      # relationship. Keep both accepted and outstanding requests unchanged.
+      case User.get_follow_state(user, group) do
+        state when state in [:follow_accept, :follow_pending] ->
+          {:ok, group}
+
+        _ ->
+          with {:ok, _follower, followed, _activity} <- CommonAPI.follow(user, group) do
+            {:ok, followed}
+          end
       end
     end
   end
@@ -557,6 +606,48 @@ defmodule Pleroma.Web.MastodonAPI.FederatedGroupController do
     |> List.wrap()
   end
 
+  defp relationship_groups(identifiers) do
+    groups_by_id = identifiers |> Enum.filter(&native_group_id?/1) |> Enum.uniq() |> group_index()
+
+    Enum.flat_map(identifiers, fn identifier ->
+      case groups_by_id[identifier] do
+        %User{} = group -> [group]
+        nil -> resolve_relationship_group(identifier)
+      end
+    end)
+  end
+
+  defp group_index([]), do: %{}
+
+  defp group_index(ids) do
+    ids
+    |> User.get_all_by_ids()
+    |> Enum.filter(&FederatedTarget.group?/1)
+    |> Map.new(&{&1.id, &1})
+  end
+
+  defp resolve_relationship_group(identifier) do
+    case FederatedTarget.resolve_group(identifier) do
+      {:ok, %User{} = group} -> [group]
+      _ -> []
+    end
+  end
+
+  # Timeline clients submit lists of emitted Flake IDs. Ecto's compatibility
+  # type also accepts integer IDs and noncanonical strings. A canonical
+  # round trip keeps those and protocol identifiers on the existing resolver.
+  defp native_group_id?(id) when is_binary(id) and byte_size(id) in 18..22 do
+    with true <- String.valid?(id) and FlakeId.flake_id?(id),
+         {:ok, stored} <- FlakeId.Ecto.CompatType.dump(id),
+         {:ok, ^id} <- FlakeId.Ecto.CompatType.load(stored) do
+      true
+    else
+      _ -> false
+    end
+  end
+
+  defp native_group_id?(_), do: false
+
   defp group_preview_error(conn, reason) do
     case reason do
       :invalid_source ->
@@ -573,3 +664,5 @@ defmodule Pleroma.Web.MastodonAPI.FederatedGroupController do
     end
   end
 end
+
+# end of federated_group_controller.ex

@@ -22,14 +22,19 @@ defmodule Pleroma.Instances.Health do
   @publisher_worker "Pleroma.Workers.PublisherWorker"
 
   def snapshot(opts \\ []) do
-    limit = Keyword.get(opts, :limit, 25)
+    limit =
+      case Keyword.get(opts, :limit, 25) do
+        value when is_integer(value) -> min(max(value, 1), 100)
+        _ -> 25
+      end
 
     %{
       generated_at: DateTime.utc_now() |> DateTime.to_iso8601(),
       instances: instance_summary(),
       queues: queue_summary(),
       outgoing: outgoing_summary(),
-      unreachable_instances: unreachable_instances(limit)
+      unreachable_instances: unreachable_instances(limit),
+      delivery_circuit_hosts: delivery_circuit_hosts(limit)
     }
   end
 
@@ -104,6 +109,62 @@ defmodule Pleroma.Instances.Health do
     |> Repo.all()
     |> Enum.map(&instance_entry/1)
   end
+
+  defp delivery_circuit_hosts(limit) do
+    Instance
+    |> where(
+      [instance],
+      fragment("COALESCE(? ->> 'delivery_failure_count', '0') <> '0'", instance.metadata) or
+        fragment("? ->> 'delivery_failed_at' IS NOT NULL", instance.metadata) or
+        fragment("? ->> 'delivery_down_since' IS NOT NULL", instance.metadata) or
+        fragment("? ->> 'delivery_next_after' IS NOT NULL", instance.metadata) or
+        fragment("? ->> 'delivery_probe_until' IS NOT NULL", instance.metadata)
+    )
+    |> order_by([instance], asc: instance.host)
+    |> limit(^limit)
+    |> Repo.all()
+    |> Enum.map(&delivery_circuit_entry/1)
+  end
+
+  defp delivery_circuit_entry(%Instance{} = instance) do
+    failure_count = metadata_integer(instance, :delivery_failure_count)
+    down_since = metadata_value(instance, :delivery_down_since)
+    failed_at = metadata_value(instance, :delivery_failed_at)
+    next_after = metadata_value(instance, :delivery_next_after)
+    probe_until = metadata_value(instance, :delivery_probe_until)
+    now = DateTime.utc_now()
+
+    state =
+      cond do
+        not is_nil(failed_at) -> "failed"
+        datetime_after?(probe_until, now) -> "probe"
+        datetime_after?(next_after, now) -> "open"
+        not is_nil(down_since) -> "probe_due"
+        true -> "failing"
+      end
+
+    %{
+      host: instance.host,
+      state: state,
+      failure_count: failure_count,
+      down_since: iso8601(down_since),
+      next_after: iso8601(next_after),
+      probe_until: iso8601(probe_until),
+      failed_at: iso8601(failed_at)
+    }
+  end
+
+  defp metadata_integer(instance, key) do
+    case metadata_value(instance, key) do
+      value when is_integer(value) and value > 0 -> value
+      _ -> 0
+    end
+  end
+
+  defp datetime_after?(%DateTime{} = value, %DateTime{} = now),
+    do: DateTime.compare(value, now) == :gt
+
+  defp datetime_after?(_, _), do: false
 
   defp instance_entry(%Instance{} = instance) do
     %{

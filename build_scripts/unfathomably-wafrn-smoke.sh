@@ -77,7 +77,9 @@ WAFRN_ENV_ARGS=(
     -e "ADMIN_USER=$GTS_USERNAME"
     -e "ADMIN_EMAIL=$WAFRN_ADMIN_EMAIL"
     -e "ADMIN_PASSWORD=$PASSWORD"
-    -e JWT_SECRET=unfathomably-wafrn-smoke-jwt-secret
+    # Wafrn validates this as base64-encoded key material, not an arbitrary
+    # smoke label. Generate 64 random bytes so the stock service can start.
+    -e "JWT_SECRET=$(openssl rand -base64 64)"
     -e "DOMAIN_NAME=$GTS_HOST"
     -e "FRONTEND_FQDN_URL=https://$GTS_HOST"
     -e "FRONTEND_MEDIA_URL=https://$GTS_HOST/uploads"
@@ -100,7 +102,14 @@ cleanup() {
         exit "$status"
     fi
 
-    docker rm -f \
+    if [ "$status" -ne 0 ]; then
+        printf '\nRecent Unfathomably log before wafrn cleanup:\n' >&2
+        docker logs --tail 120 "$BE_CONTAINER" >&2 || true
+        printf '\nRecent stock wafrn log before cleanup:\n' >&2
+        docker logs --tail 120 "$GTS_CONTAINER" >&2 || true
+    fi
+
+    docker rm -f -v \
         "$GTS_PROXY_CONTAINER" \
         "$GTS_CONTAINER" \
         "$WAFRN_REDIS_CONTAINER" \
@@ -276,9 +285,17 @@ wafrn_resolve_user() {
 wafrn_create_post() {
     local content="$1"
     local parent_id="${2:-}"
+    local parent_author_id="${3:-}"
     local payload
 
-    payload="$(WAFRN_CONTENT="$content" WAFRN_PARENT="$parent_id" python3 - <<'PY'
+    # Wafrn's native composer mentions the parent author when replying. Its
+    # createPost API requires the same explicit identity, not just a parent ID.
+    if [ -n "$parent_id" ] && [ -z "$parent_author_id" ]; then
+        fail "A wafrn reply fixture requires its parent author's local user ID"
+    fi
+
+    payload="$(WAFRN_CONTENT="$content" WAFRN_PARENT="$parent_id" \
+        WAFRN_PARENT_AUTHOR="$parent_author_id" python3 - <<'PY'
 import json
 import os
 
@@ -297,6 +314,7 @@ payload = {
 
 if os.environ.get("WAFRN_PARENT"):
     payload["parent"] = os.environ["WAFRN_PARENT"]
+    payload["mentionedUserIds"] = [os.environ["WAFRN_PARENT_AUTHOR"]]
 
 print(json.dumps(payload))
 PY
@@ -340,7 +358,7 @@ write_be_secret
 write_proxy_configs
 
 log "Creating Docker network"
-docker rm -f \
+docker rm -f -v \
     "$GTS_PROXY_CONTAINER" \
     "$GTS_CONTAINER" \
     "$WAFRN_REDIS_CONTAINER" \
@@ -465,7 +483,7 @@ poll_status_count "$BE_BASE" "$ALICE_TOKEN" "$BE_POST_ID" \
     "Unfathomably did not receive the wafrn Undo Like"
 
 WAFRN_REPLY_TEXT="wafrn reply to Unfathomably $(basename "$WORK_DIR")"
-WAFRN_REPLY="$(wafrn_create_post "$WAFRN_REPLY_TEXT" "$WAFRN_BE_POST_ID")"
+WAFRN_REPLY="$(wafrn_create_post "$WAFRN_REPLY_TEXT" "$WAFRN_BE_POST_ID" "$WAFRN_BE_USER_ID")"
 WAFRN_REPLY_ID="$(json_get "$WAFRN_REPLY" id)"
 WAFRN_REPLY_URI="https://$GTS_HOST/fediverse/post/$WAFRN_REPLY_ID"
 poll_context_status_by_text "$BE_BASE" "$ALICE_TOKEN" "$BE_POST_ID" \

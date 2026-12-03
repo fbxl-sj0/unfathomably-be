@@ -22,9 +22,13 @@ defmodule Mix.Tasks.Geospatial.TzWorld.Update do
     level = Logger.level()
     Logger.configure(level: :info)
 
-    TzWorldUpdate.run([])
-
-    Logger.configure(level: level)
+    try do
+      # The application still runs DetsWithIndexCache. tz_world 2.4 changed
+      # the update task default to SpatialIndex, so keep generated data aligned.
+      TzWorldUpdate.run(["--backends", "dets"])
+    after
+      Logger.configure(level: level)
+    end
   end
 end
 

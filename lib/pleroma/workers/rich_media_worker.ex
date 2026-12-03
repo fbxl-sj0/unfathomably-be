@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: rich_media_worker.ex
+# Purpose: Run unique preview backfills and expiration work.
+# Responsibilities: Terminal metadata cancellation and retryable error returns.
+# Does not fetch metadata directly or emit user-authored activities.
 
 defmodule Pleroma.Workers.RichMediaWorker do
   alias Pleroma.Config
@@ -40,6 +44,9 @@ defmodule Pleroma.Workers.RichMediaWorker do
       {:error, type}
       when type in [:invalid_metadata, :body_too_large, :content_type, :validate, :get, :head] ->
         {:cancel, type}
+
+      {:error, _reason} = error ->
+        error
     end
   end
 
@@ -50,3 +57,5 @@ defmodule Pleroma.Workers.RichMediaWorker do
     Config.get([:rich_media, :timeout], 5_000) * 3 + :timer.seconds(2)
   end
 end
+
+# end of rich_media_worker.ex

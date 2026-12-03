@@ -6,7 +6,13 @@ defmodule Pleroma.HTML do
   # Scrubbers are compiled on boot so they can be configured in OTP releases
   #  @on_load :compile_scrubbers
 
-  @presentation_non_content_selectors [".quote-inline", ".recipients-inline", ".invisible"]
+  @presentation_non_content_selectors [
+    "script",
+    "style",
+    ".quote-inline",
+    ".recipients-inline",
+    ".invisible"
+  ]
 
   def compile_scrubbers do
     dir = Path.join(:code.priv_dir(:pleroma), "scrubbers")
@@ -16,6 +22,12 @@ defmodule Pleroma.HTML do
     |> case do
       {:error, _errors, _warnings} ->
         raise "Compiling scrubbers failed"
+
+      {:ok, [], _warnings} ->
+        # An incomplete release can omit this runtime-only source directory
+        # while the ordinary application compile still succeeds. Refuse to
+        # start rather than advertise readiness and fail on the first bio.
+        raise "Compiling scrubbers failed: no HTML scrubber modules found in #{dir}"
 
       {:ok, _modules, _warnings} ->
         :ok
@@ -113,9 +125,8 @@ defmodule Pleroma.HTML do
     content
     |> Floki.parse_fragment!()
     |> Floki.find("a:not(.mention,.hashtag,.attachment,[rel~=\"tag\"])")
-    |> Enum.take(1)
     |> Floki.attribute("href")
-    |> Enum.at(0)
+    |> Enum.find_value(&valid_web_url/1)
   end
 
   defp extract_first_external_url_from_content(_), do: nil

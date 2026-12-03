@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably BE
+# File: timeline_controller_test.exs
+# Purpose: Exercise HTTP timeline selection, visibility and pagination.
+# Database migrations and remote federation delivery have separate tests.
+
 defmodule Pleroma.Web.MastodonAPI.TimelineControllerTest do
   use Pleroma.Web.ConnCase
 
@@ -11,6 +16,7 @@ defmodule Pleroma.Web.MastodonAPI.TimelineControllerTest do
   import Tesla.Mock
 
   alias Pleroma.User
+  alias Pleroma.Web.ActivityPub.ActivityPub
   alias Pleroma.Web.ActivityPub.NativeObject
   alias Pleroma.Web.CommonAPI
   alias Pleroma.Workers.Cron.RssSourceIngestWorker
@@ -22,6 +28,57 @@ defmodule Pleroma.Web.MastodonAPI.TimelineControllerTest do
 
   describe "home" do
     setup do: oauth_access(["read:statuses"])
+
+    test "min_id returns adjacent newer pages instead of the newest limited page", %{
+      user: user,
+      conn: conn
+    } do
+      activities =
+        Enum.map(1..6, fn number ->
+          {:ok, activity} = CommonAPI.post(user, %{status: "Page #{number}"})
+          activity
+        end)
+
+      ids = Enum.map(activities, &to_string(&1.id))
+      [first_id, _, third_id | _] = ids
+
+      first_page =
+        conn
+        |> get("/api/v1/timelines/home?min_id=#{first_id}&limit=2")
+        |> json_response_and_validate_schema(200)
+        |> Enum.map(& &1["id"])
+
+      second_page =
+        conn
+        |> get("/api/v1/timelines/home?min_id=#{third_id}&limit=2")
+        |> json_response_and_validate_schema(200)
+        |> Enum.map(& &1["id"])
+
+      assert first_page == ids |> Enum.slice(1, 2) |> Enum.reverse()
+      assert second_page == ids |> Enum.slice(3, 2) |> Enum.reverse()
+    end
+
+    test "since_id returns the most recent bounded statuses after the cursor", %{
+      user: user,
+      conn: conn
+    } do
+      activities =
+        Enum.map(1..6, fn number ->
+          {:ok, activity} = CommonAPI.post(user, %{status: "Since page #{number}"})
+          activity
+        end)
+
+      ids = Enum.map(activities, &to_string(&1.id))
+      [cursor_id | _] = ids
+
+      since_page =
+        conn
+        |> get("/api/v1/timelines/home?since_id=#{cursor_id}&limit=2")
+        |> json_response_and_validate_schema(200)
+        |> Enum.map(& &1["id"])
+
+      assert MapSet.new(since_page) == MapSet.new(Enum.slice(ids, 4, 2))
+    end
 
     test "does NOT embed account/pleroma/relationship in statuses", %{
       user: user,
@@ -281,11 +338,14 @@ defmodule Pleroma.Web.MastodonAPI.TimelineControllerTest do
         |> get("/api/v1/timelines/home")
         |> json_response_and_validate_schema(200)
 
-      assert Enum.any?(response, fn status ->
-               status["content"] =~ "A feed entry." and
-                 get_in(status, ["account", "acct"]) ==
-                   "rss-1111222233334444@cms.example.org"
-             end)
+      assert status =
+               Enum.find(response, fn status ->
+                 status["content"] =~ "A feed entry." and
+                   get_in(status, ["account", "acct"]) ==
+                     "rss-1111222233334444@cms.example.org"
+               end)
+
+      assert length(Regex.scan(~r/First post/, status["content"])) == 1
     end
   end
 
@@ -396,6 +456,142 @@ defmodule Pleroma.Web.MastodonAPI.TimelineControllerTest do
 
       assert native.id in ids
       refute ordinary.id in ids
+    end
+
+    test "the Audio Worlds refresh uses the family lookup and honors its activity cursor" do
+      %{conn: conn, user: viewer} = oauth_access(["read:statuses"])
+      author = insert(:user)
+      public = Pleroma.Constants.as_public()
+
+      older_audio =
+        insert(:note,
+          user: author,
+          data: %{
+            "type" => "Audio",
+            "name" => "Earlier recording",
+            "to" => [public],
+            "cc" => [],
+            "attachment" => [
+              %{"mediaType" => "audio/ogg", "url" => "https://music.example/earlier.ogg"}
+            ]
+          }
+        )
+
+      insert(:note_activity, user: author, note: older_audio, recipients: [public])
+
+      {:ok, old} = CommonAPI.post(author, %{status: "older ordinary status"})
+
+      audio =
+        insert(:note,
+          user: author,
+          data: %{
+            "type" => "Audio",
+            "name" => "Worlds recording",
+            "to" => [public],
+            "cc" => [],
+            "attachment" => [
+              %{"mediaType" => "audio/ogg", "url" => "https://music.example/worlds.ogg"}
+            ]
+          }
+        )
+
+      activity = insert(:note_activity, user: author, note: audio, recipients: [public])
+      {:ok, _ordinary} = CommonAPI.post(author, %{status: "newer ordinary status"})
+
+      query =
+        ActivityPub.fetch_activities_query([public], %{
+          only_native: true,
+          native_family: "audio",
+          blocking_user: viewer,
+          muting_user: viewer
+        })
+
+      {sql, _params} = Ecto.Adapters.SQL.to_sql(:all, Pleroma.Repo, query)
+      assert sql =~ ~s(INNER JOIN "native_feed_object_ids")
+      refute sql =~ "recipients_contain_blocked_domains"
+      refute sql =~ "domain_actor"
+      assert sql =~ ~r/ORDER BY [a-z]\d+\."object_id" DESC/
+
+      id = activity.id
+      path = "/api/v1/timelines/public?only_native=true&native_family=audio&min_id=#{old.id}"
+
+      reference = make_ref()
+      event = (Pleroma.Repo.config()[:telemetry_prefix] || [:pleroma, :repo]) ++ [:query]
+
+      :ok =
+        :telemetry.attach(
+          reference,
+          event,
+          &__MODULE__.observe_native_refresh/4,
+          {self(), reference}
+        )
+
+      try do
+        assert [%{"id" => ^id}] =
+                 conn
+                 |> get(path)
+                 |> json_response_and_validate_schema(:ok)
+
+        assert_receive {^reference, refresh_sql}
+        assert refresh_sql =~ "INNER JOIN LATERAL"
+        assert refresh_sql =~ "OFFSET 0"
+      after
+        :telemetry.detach(reference)
+      end
+    end
+
+    test "the Longform refresh keeps object order, cursor and viewer visibility" do
+      %{conn: viewer_conn, user: viewer} = oauth_access(["read:statuses"])
+      %{conn: outsider_conn} = oauth_access(["read:statuses"])
+      author = insert(:user)
+      public = Pleroma.Constants.as_public()
+      _earlier = longform_activity(author, longform_article(author, [public], []))
+      {:ok, cursor} = CommonAPI.post(author, %{status: "Timeline refresh cursor"})
+
+      older_object = longform_article(author, [public], [])
+      newer_object = longform_article(author, [public], [])
+      newer = longform_activity(author, newer_object)
+      older = longform_activity(author, older_object)
+
+      addressed =
+        longform_activity(author, longform_article(author, [viewer.ap_id], [public]))
+
+      path =
+        "/api/v1/timelines/public?only_native=true&native_family=longform&min_id=#{cursor.id}"
+
+      reference = make_ref()
+      event = (Pleroma.Repo.config()[:telemetry_prefix] || [:pleroma, :repo]) ++ [:query]
+
+      :ok =
+        :telemetry.attach(
+          reference,
+          event,
+          &__MODULE__.observe_native_refresh/4,
+          {self(), reference}
+        )
+
+      try do
+        viewer_ids =
+          viewer_conn
+          |> get(path)
+          |> json_response_and_validate_schema(:ok)
+          |> Enum.map(& &1["id"])
+
+        # A minimum-ID refresh reverses the selected object-order page.
+        assert viewer_ids == [older.id, newer.id, addressed.id]
+        assert_receive {^reference, refresh_sql}
+        assert refresh_sql =~ ~r/[a-z]\d+\."ap_id" = associated_object_id\(a0\."data"\)/
+
+        outsider_ids =
+          outsider_conn
+          |> get(path)
+          |> json_response_and_validate_schema(:ok)
+          |> Enum.map(& &1["id"])
+
+        assert outsider_ids == [older.id, newer.id]
+      after
+        :telemetry.detach(reference)
+      end
     end
 
     test "only_native includes addressed unlisted objects only for their viewer" do
@@ -525,6 +721,32 @@ defmodule Pleroma.Web.MastodonAPI.TimelineControllerTest do
 
       activities = json_response_and_validate_schema(res_conn, 200)
       [%{"id" => ^activity_id}] = activities
+    end
+
+    test "remote Create timelines use the fixed predicate for the host and cursor index" do
+      public = Pleroma.Constants.as_public()
+      options = %{instance: "lain.com", type: ["Create"]}
+
+      {sql, params} =
+        Ecto.Adapters.SQL.to_sql(
+          :all,
+          Pleroma.Repo,
+          ActivityPub.fetch_activities_query([public], options)
+        )
+
+      assert sql =~ "->>'type' = 'Create'"
+      assert "lain.com" in params
+      refute ["Create"] in params
+
+      {native_sql, native_params} =
+        Ecto.Adapters.SQL.to_sql(
+          :all,
+          Pleroma.Repo,
+          ActivityPub.fetch_activities_query([public], %{options | type: ["Create", "Listen"]})
+        )
+
+      assert native_sql =~ "->>'type' = ANY("
+      assert ["Create", "Listen"] in native_params
     end
 
     test "can be filtered by instance", %{conn: conn} do
@@ -1299,11 +1521,45 @@ defmodule Pleroma.Web.MastodonAPI.TimelineControllerTest do
           <title>First post</title>
           <link>#{item_url}</link>
           <guid>#{feed_url}#item-1</guid>
-          <description>&lt;p&gt;A feed entry.&lt;/p&gt;</description>
+          <description>&lt;span&gt;First post&lt;/span&gt;&lt;p&gt;A feed entry.&lt;/p&gt;</description>
           <pubDate>Wed, 24 Jun 2026 12:00:00 GMT</pubDate>
         </item>
       </channel>
     </rss>
     """
   end
+
+  defp longform_article(author, to, cc) do
+    insert(:note,
+      user: author,
+      data: %{
+        "type" => "Article",
+        "name" => "Longform refresh",
+        "content" => "<p>An article for the native timeline.</p>",
+        "to" => to,
+        "cc" => cc
+      }
+    )
+  end
+
+  defp longform_activity(author, note) do
+    to = note.data["to"]
+    cc = note.data["cc"]
+
+    insert(:note_activity,
+      user: author,
+      note: note,
+      recipients: to ++ cc,
+      data_attrs: %{"to" => to, "cc" => cc}
+    )
+  end
+
+  @doc false
+  def observe_native_refresh(_event, _measurements, %{query: sql}, {owner, reference}) do
+    if owner == self() and is_binary(sql) and String.contains?(sql, "native_feed_object_ids") do
+      send(owner, {reference, sql})
+    end
+  end
 end
+
+# end of timeline_controller_test.exs

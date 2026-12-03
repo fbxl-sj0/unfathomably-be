@@ -2,6 +2,12 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably account service
+# File: user_test.exs
+# Purpose: Verify account creation, validation and user-facing behavior.
+# Responsibilities: Exercise user workflows with isolated test fixtures.
+# Does not implement account persistence or production delivery policy.
+
 defmodule Pleroma.UserTest do
   alias Pleroma.Activity
   alias Pleroma.Builders.UserBuilder
@@ -539,9 +545,7 @@ defmodule Pleroma.UserTest do
       ObanHelpers.perform_all()
 
       Pleroma.Emails.UserEmail.account_confirmation_email(registered_user)
-      # temporary hackney fix until hackney max_connections bug is fixed
-      # https://git.pleroma.social/pleroma/pleroma/-/issues/2101
-      |> Swoosh.Email.put_private(:hackney_options, ssl_options: [versions: [:"tlsv1.2"]])
+      |> Swoosh.Email.put_private(:hackney_options, ssl_options: Pleroma.HTTP.TLS.ssl_options())
       |> assert_email_sent()
     end
 
@@ -1099,6 +1103,16 @@ defmodule Pleroma.UserTest do
       assert cs.valid?
     end
 
+    test "it sanitizes HTML in remote profile bios before persistence" do
+      bio = "<p>Safe profile</p><script>alert(1)</script>"
+
+      cs = User.remote_user_changeset(Map.put(@valid_remote, :bio, bio))
+      stored_bio = Ecto.Changeset.get_change(cs, :bio)
+
+      assert stored_bio =~ "<p>Safe profile</p>"
+      refute stored_bio =~ "<script"
+    end
+
     test "it sets the follower_adress" do
       cs = User.remote_user_changeset(@valid_remote)
       # remote users get a fake local follower address
@@ -1259,7 +1273,7 @@ defmodule Pleroma.UserTest do
       user = insert(:user)
       muted_user = insert(:user)
 
-      {:ok, _user_relationships} = User.mute(user, muted_user, %{duration: 60})
+      {:ok, user_relationships} = User.mute(user, muted_user, %{duration: 60})
       assert User.mutes?(user, muted_user)
 
       worker = Pleroma.Workers.MuteExpireWorker
@@ -1269,6 +1283,14 @@ defmodule Pleroma.UserTest do
         worker: worker,
         args: args
       )
+
+      expired_at = DateTime.utc_now() |> DateTime.add(-1) |> DateTime.truncate(:second)
+
+      Enum.each(user_relationships, fn relationship ->
+        relationship
+        |> Ecto.Changeset.change(expires_at: expired_at)
+        |> Repo.update!()
+      end)
 
       assert :ok = perform_job(worker, args)
 
@@ -1712,19 +1734,24 @@ defmodule Pleroma.UserTest do
       notify_email = Pleroma.Config.get([:instance, :notify_email])
       instance_name = Pleroma.Config.get([:instance, :name])
 
-      # User approval email
-      assert_email_sent(
-        from: {instance_name, notify_email},
-        to: {user.name, user.email},
-        html_body: user_email.html_body
-      )
+      # Oban does not guarantee delivery order for the two independently queued messages.
+      emails =
+        for _ <- 1..2 do
+          assert_receive {:email, email}
+          email
+        end
+
+      assert Enum.any?(emails, fn email ->
+               email.from == {instance_name, notify_email} and
+                 {user.name, user.email} in email.to and email.html_body == user_email.html_body
+             end)
 
       # Admin email
-      assert_email_sent(
-        from: {instance_name, notify_email},
-        to: {admin.name, admin.email},
-        html_body: admin_email.html_body
-      )
+      assert Enum.any?(emails, fn email ->
+               email.from == {instance_name, notify_email} and
+                 {admin.name, admin.email} in email.to and
+                 email.html_body == admin_email.html_body
+             end)
     end
 
     test "confirming a confirmed user does not trigger post-register actions" do
@@ -1894,6 +1921,24 @@ defmodule Pleroma.UserTest do
            } = user
   end
 
+  test "purge_user_changeset clears personal profile metadata" do
+    user = %User{
+      birthday: ~D[1990-01-02],
+      show_birthday: true,
+      location: "private place",
+      identity_proofs: [%{"name" => "private proof"}],
+      actor_extensions: %{"private" => "metadata"}
+    }
+
+    changeset = User.purge_user_changeset(user)
+
+    assert Ecto.Changeset.get_field(changeset, :birthday) == nil
+    assert Ecto.Changeset.get_field(changeset, :show_birthday) == false
+    assert Ecto.Changeset.get_field(changeset, :location) == nil
+    assert Ecto.Changeset.get_field(changeset, :identity_proofs) == []
+    assert Ecto.Changeset.get_field(changeset, :actor_extensions) == %{}
+  end
+
   test "delete/1 purges a remote user" do
     user =
       insert(:user, %{
@@ -2010,6 +2055,16 @@ defmodule Pleroma.UserTest do
 
       {:ok, nil} = Cachex.get(:user_cache, "ap_id:#{user.ap_id}")
       {:ok, nil} = Cachex.get(:user_cache, "nickname:#{user.nickname}")
+    end
+
+    test "get_cached_by_ap_id falls back to the database while the cache is unavailable" do
+      user = insert(:user)
+
+      with_mock Cachex, [:passthrough],
+        get: fn :user_cache, "ap_id:" <> _ap_id -> {:error, :no_cache} end do
+        assert %User{id: id} = User.get_cached_by_ap_id(user.ap_id)
+        assert id == user.id
+      end
     end
 
     test "User.delete() plugs any possible zombie objects" do
@@ -2540,6 +2595,21 @@ defmodule Pleroma.UserTest do
       clear_config([:instance, :external_user_synchronization], true)
       {:ok, _user, other_user} = User.follow(user, other_user)
 
+      assert other_user.follower_count == 0
+
+      assert %Oban.Job{state: "scheduled"} =
+               refresh =
+               Repo.one(
+                 from(job in Oban.Job,
+                   where: job.worker == "Pleroma.Workers.RemoteFollowInformationWorker",
+                   where: fragment("?->>'op' = 'refresh'", job.args),
+                   where: fragment("?->>'ap_id' = ?", job.args, ^other_user.ap_id)
+                 )
+               )
+
+      assert DateTime.compare(refresh.scheduled_at, DateTime.utc_now()) == :gt
+      assert :ok = Pleroma.Workers.RemoteFollowInformationWorker.perform(refresh)
+      other_user = Repo.get!(User, other_user.id)
       assert other_user.follower_count == 437
     end
 
@@ -2561,6 +2631,21 @@ defmodule Pleroma.UserTest do
       clear_config([:instance, :external_user_synchronization], true)
       {:ok, other_user, _user} = User.follow(other_user, user)
 
+      assert other_user.following_count == 0
+
+      assert %Oban.Job{state: "scheduled"} =
+               refresh =
+               Repo.one(
+                 from(job in Oban.Job,
+                   where: job.worker == "Pleroma.Workers.RemoteFollowInformationWorker",
+                   where: fragment("?->>'op' = 'refresh'", job.args),
+                   where: fragment("?->>'ap_id' = ?", job.args, ^other_user.ap_id)
+                 )
+               )
+
+      assert DateTime.compare(refresh.scheduled_at, DateTime.utc_now()) == :gt
+      assert :ok = Pleroma.Workers.RemoteFollowInformationWorker.perform(refresh)
+      other_user = Repo.get!(User, other_user.id)
       assert other_user.following_count == 152
     end
   end
@@ -3009,7 +3094,8 @@ defmodule Pleroma.UserTest do
     user =
       insert(:user,
         ap_id: "https://social.example.org/users/lain",
-        uri: "https://social.example.org/@lain"
+        uri: "https://social.example.org/@lain",
+        nickname: "lain"
       )
 
     fields = [
@@ -3018,6 +3104,10 @@ defmodule Pleroma.UserTest do
       %{
         "name" => "Verified profile URI",
         "value" => "http://example.com/rel_me/profile-uri"
+      },
+      %{
+        "name" => "Verified legacy frontend route",
+        "value" => "http://example.com/rel_me/legacy_frontend"
       },
       %{"name" => "Not a link", "value" => "i'm not a link"}
     ]
@@ -3033,10 +3123,14 @@ defmodule Pleroma.UserTest do
              %{"verified_at" => nil},
              %{"verified_at" => verified_at},
              %{"verified_at" => profile_uri_verified_at},
+             %{"verified_at" => legacy_frontend_verified_at},
              %{"verified_at" => nil}
            ] = user.fields
 
     assert is_binary(verified_at)
     assert is_binary(profile_uri_verified_at)
+    assert is_binary(legacy_frontend_verified_at)
   end
 end
+
+# end of user_test.exs

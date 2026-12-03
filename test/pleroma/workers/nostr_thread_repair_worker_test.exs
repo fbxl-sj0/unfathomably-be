@@ -25,6 +25,47 @@ defmodule Pleroma.Workers.NostrThreadRepairWorkerTest do
   alias Pleroma.Object
   alias Pleroma.Workers.NostrThreadRepairWorker
 
+  test "missing parents exhaust snoozes even when Oban restores the attempt" do
+    event_id = String.duplicate("1", 64)
+    {:ok, event, true} = Store.put(nostr_event(event_id, [["e", String.duplicate("2", 64)]]))
+    job = %Oban.Job{args: %{"event_id" => event.id}, attempt: 1, meta: %{}}
+
+    for snoozed <- 0..4 do
+      assert {:snooze, 5} =
+               NostrThreadRepairWorker.perform(%{job | meta: %{"snoozed" => snoozed}})
+    end
+
+    for snoozed <- [5, 8_000, 1_000_000] do
+      assert {:cancel, :parent_unavailable} =
+               NostrThreadRepairWorker.perform(%{job | meta: %{"snoozed" => snoozed}})
+    end
+  end
+
+  test "queue age bounds an old repair with no snooze metadata" do
+    event_id = String.duplicate("3", 64)
+    {:ok, _, true} = Store.put(nostr_event(event_id, [["e", String.duplicate("4", 64)]]))
+
+    assert {:cancel, :parent_unavailable} =
+             NostrThreadRepairWorker.perform(%Oban.Job{
+               args: %{"event_id" => event_id},
+               attempt: 1,
+               inserted_at: DateTime.add(DateTime.utc_now(), -301, :second)
+             })
+  end
+
+  test "an incomplete repair remains unique beyond its old five-minute window" do
+    event_id = String.duplicate("5", 64)
+    {:ok, event, true} = Store.put(nostr_event(event_id, [["e", String.duplicate("6", 64)]]))
+
+    Oban.Testing.with_testing_mode(:manual, fn ->
+      assert :scheduled = NostrThreadRepairWorker.enqueue_for_event(event)
+      old = DateTime.add(DateTime.utc_now(), -600, :second)
+      Repo.update_all(Oban.Job, set: [inserted_at: old])
+      assert :pending = NostrThreadRepairWorker.enqueue_for_event(event)
+      assert Repo.aggregate(Oban.Job, :count) == 1
+    end)
+  end
+
   test "refreshes the cached reply projection after attaching its parent" do
     parent_event_id = String.duplicate("a", 64)
     reply_event_id = String.duplicate("b", 64)

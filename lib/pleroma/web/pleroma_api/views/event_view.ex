@@ -1,6 +1,8 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: event_view.ex. Renders attendance requests and cached calendar exports.
+# Does not fetch remote events or authorize attendance and calendar access.
 
 defmodule Pleroma.Web.PleromaAPI.EventView do
   use Pleroma.Web, :view
@@ -10,6 +12,7 @@ defmodule Pleroma.Web.PleromaAPI.EventView do
   alias Pleroma.User
   alias Pleroma.Web.CommonAPI
   alias Pleroma.Web.MastodonAPI.AccountView
+  alias Pleroma.Web.PleromaAPI.EventCalendar
 
   def render("participation_requests.json", %{activities: activities} = opts) do
     render_many(
@@ -36,51 +39,11 @@ defmodule Pleroma.Web.PleromaAPI.EventView do
   def render("show.ics", %{activity: %Activity{actor: actor_ap_id} = activity}) do
     with %Object{} = object <- Object.normalize(activity, fetch: false),
          %User{} = user <- User.get_cached_by_ap_id(actor_ap_id) do
-      event = %ICalendar.Event{
-        summary: object.data["name"],
-        dtstart: object.data["startTime"] |> get_date,
-        dtend: object.data["endTime"] |> get_date,
-        description: Pleroma.HTML.strip_tags(object.data["content"]),
-        uid: object.id,
-        url: object.data["url"] || object.data["id"],
-        geo: get_coords(object),
-        location: get_location(object),
-        organizer: Pleroma.HTML.strip_tags(user.name || user.nickname)
-      }
-
-      %ICalendar{events: [event]}
+      EventCalendar.encode(object, user)
+    else
+      _ -> {:error, :not_found}
     end
   end
-
-  defp get_coords(%Object{
-         data: %{"location" => %{"longitude" => longitude, "latitude" => latitude}}
-       }) do
-    {latitude, longitude}
-  end
-
-  defp get_coords(_) do
-    nil
-  end
-
-  defp get_location(%Object{
-         data: %{"location" => %{"name" => description, "address" => %{} = address}}
-       }) do
-    String.trim(
-      "#{description} #{address["streetAddress"]} #{address["postalCode"]} #{address["addressLocality"]} #{address["addressRegion"]} #{address["addressCountry"]}"
-    )
-  end
-
-  defp get_location(_) do
-    nil
-  end
-
-  defp get_date(date) when is_binary(date) do
-    {:ok, date, _} = DateTime.from_iso8601(date)
-
-    date
-  end
-
-  defp get_date(_) do
-    nil
-  end
 end
+
+# end of event_view.ex

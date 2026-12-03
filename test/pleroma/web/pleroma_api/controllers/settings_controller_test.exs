@@ -1,3 +1,7 @@
+# Unfathomably application settings endpoint tests
+# File: settings_controller_test.exs
+# Purpose: check persisted GET and recursive PATCH request contracts.
+# These tests do not exercise federation or cross-node cache propagation.
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -22,18 +26,14 @@ defmodule Pleroma.Web.PleromaAPI.SettingsControllerTest do
     end
 
     test "it gets settings", %{conn: conn, user: user} do
+      user =
+        user
+        |> Ecto.Changeset.change(pleroma_settings_store: %{"pleroma-fe" => %{"foo" => "bar"}})
+        |> Pleroma.Repo.update!()
+
       response =
         conn
-        |> assign(
-          :user,
-          struct(user,
-            pleroma_settings_store: %{
-              "pleroma-fe" => %{
-                "foo" => "bar"
-              }
-            }
-          )
-        )
+        |> assign(:user, user)
         |> get("/api/v1/pleroma/settings/pleroma-fe")
         |> json_response_and_validate_schema(:ok)
 
@@ -124,3 +124,5 @@ defmodule Pleroma.Web.PleromaAPI.SettingsControllerTest do
     end
   end
 end
+
+# end of settings_controller_test.exs

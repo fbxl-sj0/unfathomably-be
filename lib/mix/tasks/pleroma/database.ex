@@ -1,3 +1,7 @@
+# Unfathomably BE - database.ex
+# Owns operator database maintenance, including durable-workflow retention.
+# Does not define automatic janitor schedules or remote deletion authorization.
+
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -8,6 +12,7 @@ defmodule Mix.Tasks.Pleroma.Database do
   alias Pleroma.Object
   alias Pleroma.Repo
   alias Pleroma.User
+  alias Pleroma.Workers.Cron.WorkflowRetention
 
   require Logger
   require Pleroma.Constants
@@ -162,6 +167,7 @@ defmodule Mix.Tasks.Pleroma.Database do
         fragment("split_part(?->>'actor', '/', 3) != ?", o.data, ^Pleroma.Web.Endpoint.host())
       )
     end
+    |> WorkflowRetention.protect_objects(timeout: :infinity)
     |> Repo.delete_all(timeout: :infinity)
 
     if not option_enabled?(options, :keep_threads) do
@@ -178,6 +184,8 @@ defmodule Mix.Tasks.Pleroma.Database do
     end
 
     if option_enabled?(options, :prune_orphaned_activities) do
+      protected_activity_ids = WorkflowRetention.scheduled_parent_database_ids(timeout: :infinity)
+
       """
       DELETE FROM public.activities
       WHERE id IN (
@@ -190,9 +198,15 @@ defmodule Mix.Tasks.Pleroma.Database do
         AND o.id IS NULL
         AND a2.id IS NULL
         AND u.id IS NULL
+        AND a.id <> ALL($1::uuid[])
+        AND NOT EXISTS (
+          SELECT 1 FROM book_shelf_entries AS shelf
+          WHERE shelf.book_uri = associated_object_id(a.data)
+             OR shelf.book_uri = a.data->>'id'
+        )
       )
       """
-      |> Repo.query([], timeout: :infinity)
+      |> Repo.query([protected_activity_ids], timeout: :infinity)
 
       """
       DELETE FROM public.activities
@@ -203,13 +217,21 @@ defmodule Mix.Tasks.Pleroma.Database do
         LEFT JOIN public.objects o ON j.value = o.data ->> 'id'
         LEFT JOIN public.activities a2 ON j.value = a2.data ->> 'id'
         LEFT JOIN public.users u ON j.value = u.ap_id
+        WHERE a.id <> ALL($1::uuid[])
+        AND NOT EXISTS (
+          SELECT 1 FROM book_shelf_entries AS shelf
+          WHERE shelf.book_uri = a.data->>'id'
+             OR shelf.book_uri IN (
+               SELECT jsonb_array_elements_text(a.data->'object')
+             )
+        )
         GROUP BY a.id
         HAVING max(o.data ->> 'id') IS NULL
         AND max(a2.data ->> 'id') IS NULL
         AND max(u.ap_id) IS NULL
       )
       """
-      |> Repo.query([], timeout: :infinity)
+      |> Repo.query([protected_activity_ids], timeout: :infinity)
     end
 
     """
@@ -384,3 +406,5 @@ defmodule Mix.Tasks.Pleroma.Database do
   defp option_enabled?(options, key) when is_map(options), do: Map.get(options, key, false)
   defp option_enabled?(_, _), do: false
 end
+
+# end of database.ex

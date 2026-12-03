@@ -111,6 +111,50 @@ defmodule Pleroma.Diaspora.IdentityResolutionTest do
              "https://diaspora.example/receive/users/#{@guid}"
   end
 
+  test "another pod's hCard cannot claim an already mapped GUID" do
+    assert {:ok, original} = Identities.resolve(@diaspora_id)
+    original_key = Identities.get_by_user(original).public_key
+    {:ok, attacker_keys} = Keys.generate_rsa_pem()
+    attacker_key = public_key_pem(attacker_keys)
+    claimed_id = "claim@other.example"
+    claimed_hcard = "https://other.example/hcard/claim"
+
+    webfinger =
+      Jason.encode!(%{
+        "subject" => "acct:#{claimed_id}",
+        "links" => [
+          %{"rel" => "http://microformats.org/profile/hcard", "href" => claimed_hcard}
+        ]
+      })
+
+    hcard = """
+    <html><body><div class="vcard">
+      <span class="uid">#{@guid}</span>
+      <span class="fn">Untrusted replacement</span>
+      <pre class="key">#{attacker_key}</pre>
+    </div></body></html>
+    """
+
+    mock(fn env ->
+      cond do
+        String.starts_with?(env.url, "https://other.example/.well-known/webfinger?") ->
+          %Tesla.Env{status: 200, body: webfinger}
+
+        env.url == claimed_hcard ->
+          %Tesla.Env{status: 200, body: hcard}
+
+        true ->
+          %Tesla.Env{status: 404, body: ""}
+      end
+    end)
+
+    result = Identities.resolve(claimed_id)
+    assert elem(result, 0) == :error
+    assert Identities.get_by_guid(@guid).diaspora_id == @diaspora_id
+    assert Identities.get_by_user(original).public_key == original_key
+    assert User.get_by_id(original.id).name == original.name
+  end
+
   defp public_key_pem(keys) do
     {:ok, _private_key, public_key} = Keys.keys_from_pem(keys)
     entry = :public_key.pem_entry_encode(:RSAPublicKey, public_key)

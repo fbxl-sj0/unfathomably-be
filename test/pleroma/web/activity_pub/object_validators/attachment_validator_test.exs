@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: attachment_validator_test.exs
+# Purpose: Qualify ActivityPub attachment normalization and validation.
+# Responsibilities: Cover URL safety, MIME preservation and missing metadata.
+# This file does not perform network requests or mutate stored media.
 
 defmodule Pleroma.Web.ActivityPub.ObjectValidators.AttachmentValidatorTest do
   use Pleroma.DataCase, async: true
@@ -58,7 +62,8 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AttachmentValidatorTest do
                AttachmentValidator.cast_and_validate(attachment)
                |> Ecto.Changeset.apply_action(:insert)
 
-      assert attachment.mediaType == "application/octet-stream"
+      assert attachment.mediaType == "image/jpeg"
+      assert [%{mediaType: "image/jpeg"}] = attachment.url
       assert attachment.name == "298p3RG7j27tfsZ9RQ.jpg"
       assert attachment.summary == "Select your spirit chonk"
     end
@@ -90,8 +95,8 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AttachmentValidatorTest do
 
       assert attachment.mediaType == "application/octet-stream"
 
-      assert [%{href: "http://example.org/articles/1", mediaType: "application/octet-stream"}] =
-               attachment.url
+      assert attachment.href == "http://example.org/articles/1"
+      assert attachment.url == []
     end
 
     test "works with invalid mime types" do
@@ -118,6 +123,80 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AttachmentValidatorTest do
                |> Ecto.Changeset.apply_action(:insert)
 
       assert attachment.mediaType == "application/octet-stream"
+    end
+
+    test "guesses allowed media types from URL extensions" do
+      attachment = %{
+        "type" => "Document",
+        "url" => "https://media.example/video.mp4"
+      }
+
+      assert {:ok, attachment} =
+               attachment
+               |> AttachmentValidator.cast_and_validate()
+               |> Ecto.Changeset.apply_action(:insert)
+
+      assert attachment.mediaType == "video/mp4"
+      assert [%{mediaType: "video/mp4"}] = attachment.url
+
+      for url <- ["https://media.example/document.pdf", "https://media.example/page.html"] do
+        attachment = %{"type" => "Document", "url" => url}
+
+        assert {:ok, attachment} =
+                 attachment
+                 |> AttachmentValidator.cast_and_validate()
+                 |> Ecto.Changeset.apply_action(:insert)
+
+        assert attachment.mediaType == "application/octet-stream"
+      end
+    end
+
+    test "uses the ActivityPub media type when a URL has no known extension" do
+      attachment = %{
+        "type" => "Image",
+        "url" => "https://media.example/attachment/42"
+      }
+
+      assert {:ok, attachment} =
+               attachment
+               |> AttachmentValidator.cast_and_validate()
+               |> Ecto.Changeset.apply_action(:insert)
+
+      assert attachment.mediaType == "image/*"
+      assert [%{mediaType: "image/*"}] = attachment.url
+    end
+
+    test "prefers mimeType when mediaType is missing and inherits it for URL alternatives" do
+      attachment = %{
+        "type" => "Document",
+        "mimeType" => "image/webp",
+        "url" => [%{"href" => "https://media.example/image/42"}]
+      }
+
+      assert {:ok, attachment} =
+               attachment
+               |> AttachmentValidator.cast_and_validate()
+               |> Ecto.Changeset.apply_action(:insert)
+
+      assert attachment.mediaType == "image/webp"
+      assert [%{mediaType: "image/webp"}] = attachment.url
+    end
+
+    test "replaces a generic mediaType with mimeType metadata" do
+      attachment = %{
+        "type" => "Document",
+        "mediaType" => "application/octet-stream",
+        "mimeType" => "audio/mpeg",
+        "url" => "https://media.example/audio"
+      }
+
+      assert {:ok, attachment} =
+               attachment
+               |> AttachmentValidator.cast_and_validate()
+               |> Ecto.Changeset.apply_action(:insert)
+
+      assert attachment.mediaType == "audio/mpeg"
+      assert [%{mediaType: "audio/mpeg"}] = attachment.url
     end
 
     test "it turns mastodon attachments into our attachments" do
@@ -269,3 +348,5 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.AttachmentValidatorTest do
     end
   end
 end
+
+# end of attachment_validator_test.exs

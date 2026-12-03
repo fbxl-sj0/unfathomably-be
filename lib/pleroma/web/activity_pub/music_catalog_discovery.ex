@@ -91,6 +91,7 @@ defmodule Pleroma.Web.ActivityPub.MusicCatalogDiscovery do
         ),
       where: activity.local == false,
       where: fragment("?->>'type' = 'Create'", activity.data),
+      where: ^public_recipient in activity.recipients,
       where:
         fragment(
           "?->>'type' IN ('Artist', 'Album', 'Library', 'Playlist')",
@@ -133,6 +134,7 @@ defmodule Pleroma.Web.ActivityPub.MusicCatalogDiscovery do
         ),
       where: activity.local == false,
       where: fragment("?->>'type' = 'Create'", activity.data),
+      where: ^public_recipient in activity.recipients,
       where:
         fragment(
           "?->>'type' IN ('Artist', 'Album', 'Library', 'Playlist')",

@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: o_auth_plug.ex
+# Purpose: Resolve OAuth credentials into authenticated Unfathomably assignments.
+# Responsibilities: Read token sources and check token and account validity.
+# Does not issue tokens or decide endpoint scopes.
+
 defmodule Pleroma.Web.Plugs.OAuthPlug do
   @moduledoc "Performs OAuth authentication by token from params / headers / cookies."
 
@@ -14,7 +19,7 @@ defmodule Pleroma.Web.Plugs.OAuthPlug do
   alias Pleroma.Web.OAuth.App
   alias Pleroma.Web.OAuth.Token
 
-  @realm_reg Regex.compile!("Bearer\:?\s+(.*)$", "i")
+  @realm_reg ~r/\ABearer:?[ \t]+(\S+)[ \t]*\z/iu
 
   def init(options), do: options
 
@@ -25,7 +30,7 @@ defmodule Pleroma.Web.Plugs.OAuthPlug do
       with {:ok, user, user_token} <- fetch_user_and_token(token_str),
            false <- Token.is_expired?(user_token) do
         conn
-        |> assign(:token, user_token)
+        |> assign(:token, Token.record_activity(user_token))
         |> assign(:user, user)
       else
         _ ->
@@ -49,12 +54,16 @@ defmodule Pleroma.Web.Plugs.OAuthPlug do
   defp fetch_user_and_token(token) do
     token_query =
       from(t in Token,
-        where: t.token == ^token
+        join: user in User,
+        on: user.id == t.user_id,
+        where: t.token == ^token and user.is_active == true,
+        select: {user, t}
       )
 
-    with %Token{user_id: user_id} = token_record <- Repo.one(token_query),
-         false <- is_nil(user_id),
-         %User{is_active: true} = user <- User.get_cached_by_id(user_id) do
+    # The token lookup already goes to PostgreSQL. Resolve its account in the
+    # same query so a peer node's stale cache cannot preserve disabled accounts
+    # or revoked staff privileges. App-only tokens remain in their own branch.
+    with {%User{} = user, %Token{} = token_record} <- Repo.one(token_query) do
       {:ok, user, token_record}
     else
       _ -> nil
@@ -77,37 +86,53 @@ defmodule Pleroma.Web.Plugs.OAuthPlug do
 
   # Gets token string from conn (in params / headers / session)
   #
-  @spec fetch_token_str(Plug.Conn.t() | list(String.t())) :: :no_token_found | {:ok, String.t()}
-  defp fetch_token_str(%Plug.Conn{params: %{"access_token" => access_token}} = _conn) do
-    {:ok, access_token}
+  @spec fetch_token_str(Plug.Conn.t()) :: :no_token_found | {:ok, String.t()}
+  defp fetch_token_str(%Plug.Conn{params: %{"access_token" => access_token}} = _conn)
+       when is_binary(access_token) do
+    checked_token(access_token)
   end
+
+  # Plug accepts array and object parameters too. These are not credentials
+  # and must not reach a string-typed Ecto query or fall back to another user.
+  defp fetch_token_str(%Plug.Conn{params: %{"access_token" => _}}), do: :no_token_found
 
   defp fetch_token_str(%Plug.Conn{} = conn) do
-    headers = get_req_header(conn, "authorization")
+    # An explicit credential owns the request, even when malformed. Do not
+    # silently select another identity from a cookie or ambiguous headers.
+    case get_req_header(conn, "authorization") do
+      [] -> fetch_token_from_session(conn)
+      [header] -> fetch_token_from_header(header)
+      _ -> :no_token_found
+    end
+  end
 
-    with {:ok, token} <- fetch_token_str(headers) do
-      {:ok, token}
+  # Streaming uses the same credential grammar and bounds as REST. This pure
+  # parser does not authenticate a user or alter request headers/session state.
+  @doc false
+  @spec fetch_token_from_header(term()) :: :no_token_found | {:ok, String.t()}
+  def fetch_token_from_header(header) when is_binary(header) do
+    if String.valid?(header) and not String.contains?(header, ["\r", "\n"]) do
+      case Regex.run(@realm_reg, String.trim(header)) do
+        [_, token] -> checked_token(token)
+        _ -> :no_token_found
+      end
     else
-      _ -> fetch_token_from_session(conn)
+      :no_token_found
     end
   end
 
-  defp fetch_token_str([token | tail]) do
-    trimmed_token = String.trim(token)
+  def fetch_token_from_header(_header), do: :no_token_found
 
-    case Regex.run(@realm_reg, trimmed_token) do
-      [_, match] -> {:ok, String.trim(match)}
-      _ -> fetch_token_str(tail)
-    end
+  defp checked_token(token) do
+    if Token.Utils.valid_token_value?(token), do: {:ok, token}, else: :no_token_found
   end
-
-  defp fetch_token_str([]), do: :no_token_found
 
   @spec fetch_token_from_session(Plug.Conn.t()) :: :no_token_found | {:ok, String.t()}
   defp fetch_token_from_session(conn) do
     case AuthHelper.get_session_token(conn) do
-      nil -> :no_token_found
-      token -> {:ok, token}
+      token -> checked_token(token)
     end
   end
 end
+
+# end of o_auth_plug.ex

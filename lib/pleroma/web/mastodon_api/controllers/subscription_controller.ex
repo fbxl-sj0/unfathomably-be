@@ -1,6 +1,8 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: subscription_controller.ex. Exposes token-scoped push subscription management.
+# Subscription storage, account capacity and push delivery are owned by the push modules.
 
 defmodule Pleroma.Web.MastodonAPI.SubscriptionController do
   @moduledoc "The module represents functions to manage user subscriptions."
@@ -70,7 +72,13 @@ defmodule Pleroma.Web.MastodonAPI.SubscriptionController do
     |> json(%{error: dgettext("errors", "Record not found")})
   end
 
+  def errors(conn, {:error, :subscription_limit}) do
+    render_error(conn, :conflict, "Remove an existing push subscription before adding another")
+  end
+
   def errors(conn, error) do
     Pleroma.Web.MastodonAPI.FallbackController.call(conn, error)
   end
 end
+
+# end of subscription_controller.ex

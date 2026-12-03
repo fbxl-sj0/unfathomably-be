@@ -53,11 +53,17 @@ config :pleroma, Pleroma.Repo,
   hostname: System.get_env("DB_HOST") || "localhost",
   port: System.get_env("DB_PORT") || "5432",
   pool: Ecto.Adapters.SQL.Sandbox,
-  pool_size: 10,
+  pool_size: String.to_integer(System.get_env("TEST_DB_POOL_SIZE") || "10"),
   queue_target: 1_000,
   queue_interval: 5_000
 
 config :pleroma, :dangerzone, override_repo_pool_size: true
+
+# Long suites transfer SQL Sandbox ownership between test processes. A timed
+# refresh cannot borrow a transaction in the gap between cases. Instance
+# fixtures update this cache directly; keep its automatic refresh outside the
+# bounded test run so it cannot restart the application during qualification.
+config :pleroma, :instances, cache_refresh_interval: :timer.hours(24)
 
 # Reduce hash rounds for testing
 config :pleroma, :password, iterations: 1
@@ -92,6 +98,13 @@ config :web_push_encryption, :vapid_details,
   private_key: "_-XZ0iebPrRfZ_o0-IatTdszYa8VCH1yLN-JauK7HHA"
 
 config :pleroma, Oban, testing: :manual
+
+# Tests start the notifier explicitly when exercising alarm delivery. Keeping
+# the global listener disabled prevents unrelated VM alarms from adding jobs to
+# sandboxed test transactions.
+config :pleroma, Pleroma.AdminAlertNotifier, enabled: false
+config :pleroma, Pleroma.ClusterHealthMonitor, enabled: false
+config :pleroma, Pleroma.DatabaseAuthorityMonitor, enabled: false
 
 config :pleroma, Pleroma.ScheduledActivity,
   daily_user_limit: 2,

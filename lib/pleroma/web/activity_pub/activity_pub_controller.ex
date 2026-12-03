@@ -1,3 +1,9 @@
+# Project: Unfathomably ActivityPub HTTP interface
+# File: activity_pub_controller.ex
+# Purpose: Serve actors, objects and collections and receive protocol requests.
+# Responsibilities: Apply request boundaries and map results to HTTP responses.
+# Does not own persistence, protocol validation or federation job execution.
+
 # Pleroma: A lightweight social networking server
 # Copyright Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -8,17 +14,25 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
   plug(Pleroma.Web.Plugs.ActivityPubProblemDetailsPlug)
 
   alias Pleroma.Activity
+  alias Pleroma.AudioLibrary
+  alias Pleroma.Config
   alias Pleroma.Delivery
   alias Pleroma.Instances.Instance
   alias Pleroma.Object
   alias Pleroma.Object.Fetcher
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.ActivityPub
+  alias Pleroma.Web.ActivityPub.InboxRecipient
+  alias Pleroma.Web.ActivityPub.InboxRequestContext
   alias Pleroma.Web.ActivityPub.InternalFetchActor
+  alias Pleroma.Web.ActivityPub.JSONSafety
+  alias Pleroma.Web.ActivityPub.LogSafe
   alias Pleroma.Web.ActivityPub.Marketplace
   alias Pleroma.Web.ActivityPub.ObjectView
+  alias Pleroma.Web.ActivityPub.OutboxCountBoundary
   alias Pleroma.Web.ActivityPub.Pipeline
   alias Pleroma.Web.ActivityPub.Relay
+  alias Pleroma.Web.ActivityPub.TombstoneVisibility
   alias Pleroma.Web.ActivityPub.Transmogrifier
   alias Pleroma.Web.ActivityPub.UserView
   alias Pleroma.Web.ActivityPub.Utils
@@ -28,6 +42,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
   alias Pleroma.Web.Federator
   alias Pleroma.Web.Plugs.EnsureAuthenticatedPlug
   alias Pleroma.Web.Plugs.FederatingPlug
+  alias Pleroma.Web.Plugs.RateLimiter
 
   require Logger
 
@@ -37,7 +52,14 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
   @emoji_reactions_page_size 40
   @object_replies_known_param_keys ["page", "min_id", "max_id", "since_id", "limit"]
   @outbox_total_cache_ttl :timer.seconds(10)
-  @cachex Pleroma.Config.get([:cachex, :provider], Cachex)
+  # A failed count is temporary, not an empty collection. Collapse retries
+  # instead of asking every waiting peer to repeat the same database work.
+  @outbox_total_failure_ttl :timer.seconds(60)
+  # Tell senders to back off briefly when the durable inbox cannot accept work.
+  @inbox_queue_retry_seconds 60
+  # Transient origin failures need a peer retry rather than a success ACK.
+  @relayed_fetch_retry_seconds 60
+  @cachex Config.get([:cachex, :provider], Cachex)
 
   # Disabling ActivityPub is a network boundary, not an authentication mode.
   # Apply the runtime gate to every C2S and S2S route before any action can
@@ -54,6 +76,9 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
     :ensure_authenticated
     when action in [:read_inbox, :update_outbox, :whoami, :upload_media]
   )
+
+  # Keep C2S posts in the same per-user budget as Mastodon status actions.
+  plug(RateLimiter, [name: :statuses_actions] when action == :update_outbox)
 
   plug(Majic.Plug, [pool: Pleroma.MajicPool] when action in [:upload_media])
 
@@ -72,7 +97,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
   end
 
   defp relay_active?(conn, _) do
-    if Pleroma.Config.get([:instance, :allow_relay]) do
+    if Config.get([:instance, :allow_relay]) do
       conn
     else
       conn
@@ -108,8 +133,8 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
   # HTTP(S) actor IDs keeps this compatibility route from becoming an open
   # redirect for malformed legacy rows.
   defp redirect_remote_actor(conn, ap_id) when is_binary(ap_id) do
-    case URI.parse(ap_id) do
-      %URI{scheme: scheme, host: host}
+    case URI.new(ap_id) do
+      {:ok, %URI{scheme: scheme, host: host, userinfo: nil}}
       when scheme in ["http", "https"] and is_binary(host) and host != "" ->
         redirect(conn, external: ap_id)
 
@@ -129,9 +154,11 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
     case Marketplace.get_service_actor() do
       {:ok, service_actor} ->
         actor_ap_id = Marketplace.service_actor_ap_id()
+        template = user_document_template(conn)
 
         document =
-          UserView.render(user_document_template(conn), %{user: service_actor})
+          template
+          |> UserView.render(%{user: service_actor})
           |> Map.put("featured", actor_ap_id <> "/collections/featured")
           |> Map.put("following", actor_ap_id <> "/following")
           |> Map.put("type", "Application")
@@ -184,9 +211,10 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
     with ap_id <- Endpoint.url() <> conn.request_path,
          %Object{} = object <- Object.get_cached_by_ap_id(ap_id),
          user <- Map.get(assigns, :user, nil),
-         {_, true} <- {:visible?, Visibility.visible_for_user?(object, user)} do
+         {_, _, _, true} <- {:visible?, object, user, Visibility.visible_for_user?(object, user)} do
       object_json =
-        ObjectView.render("object.json", %{object: object})
+        "object.json"
+        |> ObjectView.render(%{object: object})
         |> prepare_fetched_object(user)
 
       conn
@@ -196,17 +224,19 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
       |> put_resp_content_type("application/activity+json", nil)
       |> json(object_json)
     else
-      {:visible?, false} ->
-        maybe_render_tombstone_object(conn, Endpoint.url() <> conn.request_path)
+      {:visible?, object, user, false} ->
+        maybe_render_tombstone_object(conn, object, user)
 
       nil ->
         {:error, :not_found}
     end
   end
 
-  defp maybe_render_tombstone_object(conn, ap_id) do
-    with %Object{data: %{"type" => "Tombstone"}} = object <- Object.get_cached_by_ap_id(ap_id) do
+  defp maybe_render_tombstone_object(conn, object, user) do
+    with %Object{data: %{"type" => "Tombstone"}} <- object,
+         true <- TombstoneVisibility.visible_for_user?(object, user) do
       conn
+      |> maybe_skip_cache(user)
       |> set_cache_ttl_for(object)
       |> put_status(:gone)
       |> put_resp_content_type("application/activity+json", nil)
@@ -398,12 +428,14 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
 
     next_offset = offset + length(page_items)
 
-    if page_items != [] and next_offset < length(items) do
-      Map.put(page, "next", collection_id <> "?page=true&offset=#{next_offset}")
-    else
-      page
-    end
-    |> Map.update!("orderedItems", fn reactions ->
+    page =
+      if page_items != [] and next_offset < length(items) do
+        Map.put(page, "next", collection_id <> "?page=true&offset=#{next_offset}")
+      else
+        page
+      end
+
+    Map.update!(page, "orderedItems", fn reactions ->
       Enum.map(reactions, &Map.put_new(&1, "object", object_ap_id))
     end)
   end
@@ -527,9 +559,10 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
          %Activity{} = activity <- Activity.normalize(ap_id),
          {_, true} <- {:local?, activity.local},
          user <- Map.get(assigns, :user, nil),
-         {_, true} <- {:visible?, Visibility.visible_for_user?(activity, user)} do
+         {_, true} <- {:visible?, fetched_activity_visible?(activity, user)} do
       activity_json =
-        ObjectView.render("object.json", %{object: activity})
+        "object.json"
+        |> ObjectView.render(%{object: activity})
         |> prepare_fetched_object(user)
 
       conn
@@ -544,6 +577,23 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
       nil -> {:error, :not_found}
     end
   end
+
+  # A Group can relay a Delete on behalf of a remote author. Its recipients
+  # verify the author's canonical activity. Apply both the Delete audience
+  # and the Tombstone's retained audience without treating it as a live post.
+  defp fetched_activity_visible?(
+         %Activity{
+           data: %{"type" => "Delete", "object" => object_id},
+           object: %Object{data: %{"id" => tombstone_id, "type" => "Tombstone"}} = tombstone
+         } = activity,
+         user
+       )
+       when object_id == tombstone_id do
+    TombstoneVisibility.visible_for_user?(tombstone, user) and
+      Visibility.visible_for_user?(%{activity | object: nil}, user)
+  end
+
+  defp fetched_activity_visible?(activity, user), do: Visibility.visible_for_user?(activity, user)
 
   # Ghost verifies group Announces by refetching the canonical Create and its
   # object. Its post model supports Note and Article but not Page. Keep Page as
@@ -603,10 +653,10 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
     ttl =
       case entity do
         %Object{data: %{"type" => "Question"}} ->
-          Pleroma.Config.get([:web_cache_ttl, :activity_pub_question])
+          Config.get([:web_cache_ttl, :activity_pub_question])
 
         %Object{} ->
-          Pleroma.Config.get([:web_cache_ttl, :activity_pub])
+          Config.get([:web_cache_ttl, :activity_pub])
 
         _ ->
           nil
@@ -634,21 +684,35 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
     end
   end
 
+  defp parse_collection_page(page) when is_binary(page) do
+    case Integer.parse(page) do
+      {number, ""} when number > 0 -> {:ok, number}
+      _ -> {:error, :invalid_page}
+    end
+  end
+
+  defp parse_collection_page(_page), do: {:error, :invalid_page}
+
   def following(%{assigns: %{user: for_user}} = conn, %{"nickname" => nickname, "page" => page}) do
     with %User{} = user <- User.get_cached_by_nickname(nickname),
          {:show_follows, true} <-
-           {:show_follows, (for_user && for_user == user) || !user.hide_follows} do
-      {page, _} = Integer.parse(page)
-
+           {:show_follows, (for_user && for_user.id == user.id) || !user.hide_follows},
+         {:ok, page} <- parse_collection_page(page) do
       conn
       |> put_resp_content_type("application/activity+json", nil)
       |> put_view(UserView)
       |> render("following.json", %{user: user, page: page, for: for_user})
     else
+      nil ->
+        {:error, :not_found}
+
       {:show_follows, _} ->
         conn
         |> put_resp_content_type("application/activity+json", nil)
         |> send_resp(403, "")
+
+      {:error, :invalid_page} ->
+        send_resp(conn, 400, "")
     end
   end
 
@@ -658,6 +722,9 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
       |> put_resp_content_type("application/activity+json", nil)
       |> put_view(UserView)
       |> render("following.json", %{user: user, for: for_user})
+    else
+      nil ->
+        {:error, :not_found}
     end
   end
 
@@ -673,19 +740,23 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
 
   def followers(%{assigns: %{user: for_user}} = conn, %{"nickname" => nickname, "page" => page}) do
     with %User{} = user <- User.get_cached_by_nickname(nickname),
-         {:show_followers, true} <-
-           {:show_followers, (for_user && for_user == user) || !user.hide_followers} do
-      {page, _} = Integer.parse(page)
-
+         {:ok, page} <- parse_collection_page(page),
+         true <-
+           match?(%User{id: id} when id == user.id, for_user) or
+             not (user.hide_followers and user.hide_followers_count) do
       conn
       |> put_resp_content_type("application/activity+json", nil)
       |> put_view(UserView)
       |> render("followers.json", %{user: user, page: page, for: for_user})
     else
-      {:show_followers, _} ->
-        conn
-        |> put_resp_content_type("application/activity+json", nil)
-        |> send_resp(403, "")
+      nil ->
+        {:error, :not_found}
+
+      {:error, :invalid_page} ->
+        send_resp(conn, 400, "")
+
+      false ->
+        send_resp(conn, 403, "")
     end
   end
 
@@ -695,6 +766,9 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
       |> put_resp_content_type("application/activity+json", nil)
       |> put_view(UserView)
       |> render("followers.json", %{user: user, for: for_user})
+    else
+      nil ->
+        {:error, :not_found}
     end
   end
 
@@ -703,35 +777,59 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
         %{"nickname" => nickname, "page" => page?} = params
       )
       when page? in [true, "true"] do
-    with %User{} = user <- User.get_cached_by_nickname(nickname) do
+    with %User{} = user <- User.get_cached_by_nickname(nickname),
+         true <- valid_outbox_cursors?(params) do
       # "include_poll_votes" is a hack because postgres generates inefficient
       # queries when filtering by 'Answer', poll votes will be hidden by the
       # visibility filter in this case anyway
+      pagination_params =
+        params
+        |> Map.take(~w[page max_id min_id since_id limit offset])
+        |> Map.filter(fn {_key, value} ->
+          is_binary(value) or is_integer(value) or is_boolean(value)
+        end)
+
+      pagination_conn = %{
+        conn
+        | params: pagination_params,
+          query_string: URI.encode_query(pagination_params)
+      }
+
       params =
         params
-        |> Map.drop(["nickname", "page"])
+        |> Map.take(["max_id", "min_id", "since_id", "limit", "offset"])
         |> Map.put("include_poll_votes", true)
         |> Map.new(fn {k, v} -> {String.to_existing_atom(k), v} end)
-        |> Map.put(:total, true)
 
-      result = ActivityPub.fetch_user_activities(user, for_user, params)
-      activities = result[:items]
+      activities = ActivityPub.fetch_user_activities(user, for_user, params)
+      total_items = OutboxCountBoundary.run(fn -> outbox_total(user, for_user) end)
 
       conn
       |> put_resp_content_type("application/activity+json", nil)
       |> put_view(UserView)
       |> render("activity_collection_page.json", %{
         activities: activities,
-        total_items: result[:total],
-        pagination: ControllerHelper.get_pagination_fields(conn, Enum.reverse(activities)),
+        total_items: total_items,
+        pagination: ControllerHelper.get_pagination_fields(pagination_conn, activities),
         iri: "#{user.ap_id}/outbox"
       })
+    else
+      nil ->
+        {:error, :not_found}
+
+      false ->
+        conn
+        |> put_status(:bad_request)
+        |> json(%{error: "Invalid outbox pagination cursor"})
     end
   end
 
   def outbox(conn, %{"nickname" => nickname}) do
     with %User{} = user <- User.get_cached_by_nickname(nickname) do
-      total_items = outbox_total(user, conn.assigns[:user])
+      # An unavailable exact total must not prevent peers from discovering
+      # the first page. The renderer omits unknown metadata, never invents zero.
+      total_items =
+        OutboxCountBoundary.run(fn -> outbox_total(user, conn.assigns[:user]) end)
 
       conn
       |> put_resp_content_type("application/activity+json", nil)
@@ -740,15 +838,46 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
         iri: "#{user.ap_id}/outbox",
         total_items: total_items
       })
+    else
+      nil ->
+        {:error, :not_found}
     end
   end
+
+  defp valid_outbox_cursors?(params) do
+    params
+    |> Map.take(~w[max_id min_id since_id])
+    |> Enum.all?(fn {_key, id} -> valid_outbox_cursor?(id) end)
+  end
+
+  # Activity IDs use a 128-bit database value. The Ecto compatibility type
+  # accepts legacy decimal IDs and Base62 Flake IDs, but its cast does not
+  # validate the alphabet and its dumper raises on a malformed Base62 value.
+  # Validate the public text before it reaches the activity query.
+  defp valid_outbox_cursor?(id) when is_binary(id) and byte_size(id) in 1..17 do
+    case Integer.parse(id) do
+      {_id, ""} -> true
+      _ -> false
+    end
+  end
+
+  # Twenty-two Base62 digits can hold a 128-bit ID. Check the value as some
+  # 22-digit strings would be truncated by a binary-size conversion.
+  defp valid_outbox_cursor?(id) when is_binary(id) and byte_size(id) in 18..22 do
+    case Base62.decode(id) do
+      {:ok, value} -> Bitwise.bsr(value, 128) == 0
+      :error -> false
+    end
+  end
+
+  defp valid_outbox_cursor?(_id), do: false
 
   def audio_library(
         %{assigns: %{user: reading_user}} = conn,
         %{"nickname" => nickname, "page" => page?} = params
       )
       when page? in [true, "true"] do
-    with %User{} = library <- Pleroma.AudioLibrary.get_local_by_nickname(nickname) do
+    with %User{} = library <- AudioLibrary.get_local_by_nickname(nickname) do
       params =
         params
         |> Map.take(["max_id", "min_id", "since_id"])
@@ -772,20 +901,26 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
         page_iri: page_iri,
         pagination: ControllerHelper.get_pagination_fields(conn, Enum.reverse(activities)),
         iri: "#{library.ap_id}/library",
-        total_items: Pleroma.AudioLibrary.item_count(library)
+        total_items: AudioLibrary.item_count(library)
       })
+    else
+      nil ->
+        {:error, :not_found}
     end
   end
 
   def audio_library(conn, %{"nickname" => nickname}) do
-    with %User{} = library <- Pleroma.AudioLibrary.get_local_by_nickname(nickname) do
+    with %User{} = library <- AudioLibrary.get_local_by_nickname(nickname) do
       conn
       |> put_resp_content_type("application/activity+json", nil)
       |> put_view(UserView)
       |> render("activity_collection.json", %{
         iri: "#{library.ap_id}/library",
-        total_items: Pleroma.AudioLibrary.item_count(library)
+        total_items: AudioLibrary.item_count(library)
       })
+    else
+      nil ->
+        {:error, :not_found}
     end
   end
 
@@ -796,49 +931,172 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
     key = {:activity_pub_outbox_total, user.id, outbox_reader_id(reading_user)}
 
     case @cachex.fetch(:web_resp_cache, key, fn _key ->
-           {:commit, calculate_outbox_total(user, reading_user), expire: @outbox_total_cache_ttl}
+           result = calculate_outbox_total(user, reading_user)
+
+           expiry =
+             if match?({:error, :outbox_total_unavailable}, result),
+               do: @outbox_total_failure_ttl,
+               else: @outbox_total_cache_ttl
+
+           {:commit, result, expire: expiry}
          end) do
-      {status, total_items} when status in [:ok, :commit, :ignore] ->
+      {status, total_items}
+      when status in [:ok, :commit, :ignore] and is_integer(total_items) and total_items >= 0 ->
         total_items
 
-      {:error, reason} ->
-        Logger.debug("Outbox total cache unavailable: #{inspect(reason)}")
+      {status, {:error, :outbox_total_unavailable} = failure}
+      when status in [:ok, :commit, :ignore] ->
+        failure
+
+      {:error, :no_cache} ->
+        Logger.debug("Outbox total cache unavailable: :no_cache")
         calculate_outbox_total(user, reading_user)
+
+      {:error, _reason} ->
+        # Courier delivers the same callback exception to every waiter. Retrying
+        # here would turn one failed count into a concurrent query per request.
+        # Worker exits use this path too. Only a missing cache permits fallback;
+        # do not log cached payloads or SQL parameters with this diagnostic.
+        Logger.warning("Outbox total loader failed for actor #{user.id}")
+        {:error, :outbox_total_unavailable}
+
+      _unexpected ->
+        Logger.warning("Invalid outbox total cache result for actor #{user.id}")
+        {:error, :outbox_total_unavailable}
     end
   end
 
   defp calculate_outbox_total(user, reading_user) do
     user
-    |> ActivityPub.fetch_user_activities(reading_user, %{
-      include_poll_votes: true,
-      limit: 1,
-      total: true
-    })
-    |> Keyword.fetch!(:total)
+    |> ActivityPub.count_user_activities(reading_user, %{include_poll_votes: true})
+  rescue
+    error ->
+      # The loader commits this small failure marker for the same short TTL as
+      # a total. Peers see a retryable response, never a fabricated empty count.
+      Logger.warning(
+        "Outbox total calculation failed for actor #{user.id} (#{inspect(error.__struct__)})"
+      )
+
+      {:error, :outbox_total_unavailable}
+  catch
+    kind, _reason when kind in [:exit, :throw] ->
+      Logger.warning("Outbox total calculation #{kind} for actor #{user.id}")
+      {:error, :outbox_total_unavailable}
   end
 
   defp outbox_reader_id(%User{id: id}), do: id
   defp outbox_reader_id(_reading_user), do: nil
 
-  def inbox(%{assigns: %{valid_signature: true, valid_host_header: false}} = conn, _params) do
+  def inbox(conn, params) do
+    if JSONSafety.storable?(params) do
+      case InboxRecipient.resolve(conn) do
+        {:ok, recipient} ->
+          # Routing belongs to the URL, never to an ActivityStreams payload or
+          # query parameter. Keep its identity outside the persisted document.
+          conn = assign(conn, :inbox_recipient, recipient)
+
+          params =
+            params
+            |> Map.delete("nickname")
+            |> maybe_set_signature_actor_for_feature_request(conn)
+
+          do_inbox(conn, params)
+
+        {:error, :not_found} ->
+          errors(conn, {:error, :not_found})
+
+        {:error, :inactive_inbox_recipient} ->
+          conn
+          |> put_status(:bad_request)
+          |> json("error, inactive inbox recipient")
+      end
+    else
+      conn
+      |> put_status(:bad_request)
+      |> json("error, invalid ActivityPub JSON")
+    end
+  end
+
+  # FEP-7aa9 permits FeatureRequest without an actor. The HTTP signature plug
+  # has already authenticated this request, so use its resolved actor only when
+  # the field is absent. Never rewrite a declared actor or other activity.
+  defp maybe_set_signature_actor_for_feature_request(
+         %{"type" => "FeatureRequest"} = params,
+         %{assigns: %{valid_signature: true, actor_id: actor_id}}
+       )
+       when is_binary(actor_id) and actor_id != "" do
+    case Map.fetch(params, "actor") do
+      :error ->
+        if feature_request_id_matches_signer_origin?(Map.get(params, "id"), actor_id) do
+          Map.put(params, "actor", actor_id)
+        else
+          params
+        end
+
+      {:ok, _actor} ->
+        params
+    end
+  end
+
+  defp maybe_set_signature_actor_for_feature_request(params, _conn), do: params
+
+  defp feature_request_id_matches_signer_origin?(request_id, signer_actor_id)
+       when is_binary(request_id) and is_binary(signer_actor_id) do
+    request_uri = URI.parse(request_id)
+    signer_uri = URI.parse(signer_actor_id)
+
+    with request_scheme when request_scheme in ["http", "https"] <- request_uri.scheme,
+         signer_scheme when signer_scheme in ["http", "https"] <- signer_uri.scheme,
+         request_host when is_binary(request_host) and request_host != "" <- request_uri.host,
+         signer_host when is_binary(signer_host) and signer_host != "" <- signer_uri.host,
+         true <- is_nil(request_uri.userinfo),
+         true <- is_nil(signer_uri.userinfo),
+         true <- String.downcase(request_scheme) == String.downcase(signer_scheme),
+         true <- String.downcase(request_host) == String.downcase(signer_host),
+         true <-
+           feature_request_origin_port(request_uri) == feature_request_origin_port(signer_uri) do
+      true
+    else
+      _other -> false
+    end
+  rescue
+    URI.Error -> false
+  end
+
+  defp feature_request_id_matches_signer_origin?(_request_id, _signer_actor_id), do: false
+
+  defp feature_request_origin_port(%URI{port: port}) when is_integer(port), do: port
+
+  defp feature_request_origin_port(%URI{scheme: scheme}) when is_binary(scheme) do
+    case String.downcase(scheme) do
+      "https" -> 443
+      "http" -> 80
+      _other -> nil
+    end
+  end
+
+  defp do_inbox(%{assigns: %{valid_signature: true, valid_host_header: false}} = conn, _params) do
     conn
     |> put_status(:bad_request)
     |> json("error, host header mismatch")
   end
 
-  def inbox(
-        %{assigns: %{valid_signature: true, valid_host_header: true}} = conn,
-        %{"nickname" => nickname} = params
-      ) do
+  defp do_inbox(
+         %{
+           assigns: %{
+             valid_signature: true,
+             valid_host_header: true,
+             inbox_recipient: %User{local: true, is_active: true} = recipient
+           }
+         } = conn,
+         params
+       ) do
     params = Utils.normalize_params(params)
 
-    with %User{is_active: true} = recipient <- User.get_cached_by_nickname(nickname),
-         {:ok, %User{is_active: true} = actor} <- User.get_or_fetch_by_ap_id(params["actor"]),
+    with {:ok, %User{is_active: true} = actor} <- User.get_or_fetch_by_ap_id(params["actor"]),
          true <- Utils.recipient_in_message(recipient, actor, params),
          params <- Utils.maybe_splice_recipient(recipient.ap_id, params) do
-      Pleroma.Web.ActivityPub.FollowersSynchronization.maybe_enqueue(conn, params)
-      Federator.incoming_ap_doc(%{params: params, req_headers: conn.req_headers})
-      json(conn, "ok")
+      enqueue_inbox_activity(conn, params)
     else
       nil ->
         errors(conn, {:error, :not_found})
@@ -860,32 +1118,35 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
     end
   end
 
-  def inbox(%{assigns: %{valid_signature: true, valid_host_header: true}} = conn, params) do
-    Pleroma.Web.ActivityPub.FollowersSynchronization.maybe_enqueue(conn, params)
-    Federator.incoming_ap_doc(%{params: params, req_headers: conn.req_headers})
-    json(conn, "ok")
+  defp do_inbox(%{assigns: %{valid_signature: true, valid_host_header: true}} = conn, params) do
+    enqueue_inbox_activity(conn, params)
   end
 
-  def inbox(%{assigns: %{valid_signature: true}} = conn, _params) do
+  defp do_inbox(%{assigns: %{valid_signature: true}} = conn, _params) do
     conn
     |> put_status(:bad_request)
     |> json("error, host header mismatch")
   end
 
-  def inbox(%{assigns: %{valid_signature: false}} = conn, params) do
-    Federator.incoming_failed_signature_ap_doc(%{
-      method: conn.method,
-      req_headers: conn.req_headers,
-      request_path: conn.request_path,
-      params: params,
-      query_string: conn.query_string
-    })
-
-    json(conn, "ok")
+  defp do_inbox(%{assigns: %{valid_signature: false}} = conn, params) do
+    with {:ok, _job} <-
+           Federator.incoming_failed_signature_ap_doc(
+             Map.merge(inbox_retry_context(conn), %{
+               method: conn.method,
+               req_headers: conn.req_headers,
+               request_path: conn.request_path,
+               params: params,
+               query_string: conn.query_string
+             })
+           ) do
+      json(conn, "ok")
+    else
+      {:error, reason} -> inbox_enqueue_error(conn, reason)
+    end
   end
 
   # POST /relay/inbox -or- POST /internal/fetch/inbox
-  def inbox(conn, %{"type" => "Create"} = params) do
+  defp do_inbox(conn, %{"type" => "Create"} = params) do
     if FederatingPlug.federating?() do
       post_inbox_relayed_create(conn, params)
     else
@@ -895,10 +1156,50 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
     end
   end
 
-  def inbox(conn, _params) do
+  defp do_inbox(conn, _params) do
     conn
     |> put_status(:bad_request)
     |> json("error, missing HTTP Signature")
+  end
+
+  defp inbox_retry_context(conn) do
+    conn
+    |> InboxRecipient.request_context()
+    |> Map.merge(InboxRequestContext.request_context(conn))
+  end
+
+  # The BEAM request process may end after this response, but Oban owns the
+  # persisted activity from this point. An insertion error is not acceptance:
+  # acknowledging it would prevent peers from retrying a lost delivery. Oban
+  # uniqueness conflicts still return {:ok, job} for the already-durable work.
+  defp enqueue_inbox_activity(conn, params) do
+    with {:ok, _job} <-
+           Federator.incoming_ap_doc(
+             Map.merge(InboxRecipient.request_context(conn), %{
+               params: params,
+               req_headers: conn.req_headers
+             })
+           ) do
+      Pleroma.Web.ActivityPub.FollowersSynchronization.maybe_enqueue(conn, params)
+      Pleroma.Web.ActivityPub.BlockSynchronization.Inbound.maybe_enqueue(conn)
+
+      Pleroma.Instances.record_delivery_inbound(conn.assigns[:actor_id],
+        source: "activity_pub_inbox"
+      )
+
+      json(conn, "ok")
+    else
+      {:error, reason} -> inbox_enqueue_error(conn, reason)
+    end
+  end
+
+  defp inbox_enqueue_error(conn, reason) do
+    Logger.warning("ActivityPub inbox enqueue failed reason=#{inspect(LogSafe.reason(reason))}")
+
+    conn
+    |> put_resp_header("retry-after", Integer.to_string(@inbox_queue_retry_seconds))
+    |> put_status(:service_unavailable)
+    |> json("error, could not queue activity")
   end
 
   defp post_inbox_relayed_create(conn, %{"object" => %{"id" => object_id}})
@@ -908,8 +1209,10 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
     )
 
     if Pleroma.HTTP.PublicAddress.public_url?(object_id) do
-      Fetcher.fetch_object_from_id(object_id)
-      json(conn, "ok")
+      case Fetcher.fetch_object_from_id(object_id) do
+        {:ok, %Object{}} -> json(conn, "ok")
+        result -> relayed_create_fetch_error(conn, object_id, result)
+      end
     else
       conn
       |> put_status(:bad_request)
@@ -921,6 +1224,57 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
     conn
     |> put_status(:bad_request)
     |> json("error, relayed Create requires an object id")
+  end
+
+  defp relayed_create_fetch_error(conn, object_id, result) do
+    status =
+      case result do
+        {:error, :not_found} ->
+          :not_found
+
+        {:error, {:http, 404}} ->
+          :not_found
+
+        {:error, {:http, 410}} ->
+          :gone
+
+        {:error, :forbidden} ->
+          :forbidden
+
+        {:error, {:http, code}} when code in [401, 403] ->
+          :forbidden
+
+        {:reject, _reason} ->
+          :forbidden
+
+        {:error, {:reject, _reason}} ->
+          :forbidden
+
+        {:error, "Object containment failed."} ->
+          :bad_request
+
+        {:error, reason} when reason in [:invalid_address, :private_network_address] ->
+          :bad_request
+
+        _ ->
+          :service_unavailable
+      end
+
+    message =
+      "Relayed Create fetch failed " <>
+        "object=#{Pleroma.Helpers.UriHelper.log_safe_url(object_id)} " <>
+        "reason=#{inspect(LogSafe.reason(result))}"
+
+    if status == :service_unavailable, do: Logger.warning(message), else: Logger.info(message)
+
+    conn =
+      if status == :service_unavailable do
+        put_resp_header(conn, "retry-after", Integer.to_string(@relayed_fetch_retry_seconds))
+      else
+        conn
+      end
+
+    conn |> put_status(status) |> json("error, could not fetch relayed activity")
   end
 
   defp represent_service_actor(%User{} = user, conn) do
@@ -962,7 +1316,13 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
       |> Map.drop(["nickname", "page"])
       |> Map.put("blocking_user", user)
       |> Map.put("user", user)
-      |> Map.new(fn {k, v} -> {String.to_existing_atom(k), v} end)
+      |> Enum.reduce(%{}, fn {key, value}, acc ->
+        try do
+          Map.put(acc, String.to_existing_atom(key), value)
+        rescue
+          ArgumentError -> acc
+        end
+      end)
 
     activities =
       [user.ap_id | User.following(user)]
@@ -1010,7 +1370,7 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
       |> Enum.join("")
       |> String.length()
 
-    limit = Pleroma.Config.get([:instance, :limit])
+    limit = Config.get([:instance, :limit])
 
     if length <= limit do
       object =
@@ -1032,19 +1392,20 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
     end
   end
 
-  defp fix_user_message(
-         %User{ap_id: actor} = user,
-         %{"type" => "Delete", "object" => object} = activity
-       ) do
-    with {_, %Object{data: object_data}} <- {:normalize, Object.normalize(object, fetch: false)},
-         {_, true} <- {:permission, user.is_moderator || actor == object_data["actor"]} do
-      {:ok, activity}
-    else
-      {:normalize, _} ->
-        {:error, "No such object found"}
+  defp fix_user_message(%User{}, %{"type" => "Delete", "object" => object} = activity) do
+    # Reuse the central delete policy: configured message privileges and
+    # explicit group moderation cannot be replaced by a coarse moderator flag.
+    with %Object{} <- Object.normalize(object, fetch: false) do
+      changeset =
+        Pleroma.Web.ActivityPub.ObjectValidators.DeleteValidator.cast_and_validate(activity)
 
-      {:permission, _} ->
-        {:forbidden, "You can't delete this object"}
+      cond do
+        changeset.valid? -> {:ok, activity}
+        Keyword.has_key?(changeset.errors, :actor) -> {:forbidden, "You can't delete this object"}
+        true -> {:error, changeset}
+      end
+    else
+      _ -> {:error, "No such object found"}
     end
   end
 
@@ -1074,6 +1435,20 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
   end
 
   defp check_allowed_action(_, activity), do: {:ok, activity}
+
+  # Undo withdraws an existing activity, not a new interaction with its
+  # target. Authorize the saved activity even if its target is now unavailable
+  # or no longer visible, while never allowing another actor's withdrawal.
+  defp validate_visibility(%User{} = user, %{"type" => "Undo", "object" => reference} = activity) do
+    with {:ok, id} <- Pleroma.EctoType.ActivityPub.ObjectValidators.ObjectID.cast(reference),
+         %Activity{data: original} <- Activity.get_by_ap_id(id),
+         true <- original["actor"] == user.ap_id do
+      {:ok, activity}
+    else
+      false -> {:forbidden, "You can't undo this activity"}
+      _ -> {:error, "No such activity found"}
+    end
+  end
 
   defp validate_visibility(%User{} = user, %{"type" => type, "object" => object} = activity) do
     with {_, %Object{} = normalized_object} <-
@@ -1119,6 +1494,12 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
         conn
         |> put_status(:forbidden)
         |> json(message)
+
+      {:error, {:client_mutation_denied, reason}}
+      when reason in [:unauthorized_group_collection_actor, :unauthorized_lock_actor] ->
+        conn
+        |> put_status(:forbidden)
+        |> json("You can't modify this object or collection")
 
       {:error, %Ecto.Changeset{} = changeset} ->
         Logger.debug(fn ->
@@ -1183,14 +1564,16 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
     |> json(dgettext("errors", "error"))
   end
 
-  defp set_requester_reachable(%Plug.Conn{} = conn, _) do
-    with actor <- conn.params["actor"],
-         true <- is_binary(actor) do
-      Pleroma.Instances.set_reachable(actor)
-    end
-
+  defp set_requester_reachable(
+         %Plug.Conn{assigns: %{valid_signature: true, actor_id: actor_id}} = conn,
+         _
+       )
+       when is_binary(actor_id) and actor_id != "" do
+    Pleroma.Instances.set_reachable(actor_id)
     conn
   end
+
+  defp set_requester_reachable(%Plug.Conn{} = conn, _), do: conn
 
   defp log_inbox_metadata(%{params: %{"actor" => actor, "type" => type}} = conn, _) do
     Logger.metadata(actor: actor, type: type)
@@ -1206,8 +1589,6 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
              actor: User.ap_id(user),
              description: Map.get(data, "description")
            ) do
-      Logger.debug(inspect(object))
-
       conn
       |> put_status(:created)
       |> json(object.data)
@@ -1219,6 +1600,9 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
       conn
       |> put_resp_content_type("application/activity+json", nil)
       |> json(UserView.render("featured.json", %{user: user}))
+    else
+      nil ->
+        {:error, :not_found}
     end
   end
 
@@ -1227,6 +1611,11 @@ defmodule Pleroma.Web.ActivityPub.ActivityPubController do
       conn
       |> put_resp_content_type("application/activity+json", nil)
       |> json(UserView.render("moderators.json", %{user: user}))
+    else
+      nil ->
+        {:error, :not_found}
     end
   end
 end
+
+# end of activity_pub_controller.ex

@@ -22,10 +22,15 @@ defmodule Pleroma.Nostr.Store do
   alias Pleroma.Config
   alias Pleroma.Nostr.Event
   alias Pleroma.Nostr.Protocol
+  alias Pleroma.Nostr.RelayVisibility
   alias Pleroma.Nostr.Semantics
   alias Pleroma.Repo
 
-  def put(event, opts \\ []) do
+  def put(event, opts \\ [])
+
+  def put(%{"kind" => 22_242}, _opts), do: {:error, :authentication_event}
+
+  def put(event, opts) do
     attrs = %{
       id: event["id"],
       pubkey: event["pubkey"],
@@ -130,10 +135,14 @@ defmodule Pleroma.Nostr.Store do
 
   def get_by_ap_object_id(_object_id), do: nil
 
-  def query(filters) when is_list(filters) do
+  def query(filters), do: query(filters, MapSet.new())
+
+  def query(filters, %MapSet{} = readers) when is_list(filters) do
+    readers = if MapSet.size(readers) <= 16, do: readers, else: MapSet.new()
+
     events =
       filters
-      |> Enum.flat_map(&query_filter/1)
+      |> Enum.flat_map(&query_filter(&1, readers))
       |> Enum.uniq_by(& &1.id)
       |> Enum.reject(&Semantics.expired?(&1.data))
 
@@ -148,7 +157,7 @@ defmodule Pleroma.Nostr.Store do
     end
   end
 
-  def query(_filters), do: []
+  def query(_filters, _readers), do: []
 
   def delete_event(id, pubkey) do
     Event
@@ -211,9 +220,9 @@ defmodule Pleroma.Nostr.Store do
 
   # NIP-01 limit zero suppresses history, not the live subscription. Avoid
   # querying storage at all; RelaySocket still sends EOSE and keeps the filter.
-  defp query_filter(%{"limit" => 0}), do: []
+  defp query_filter(%{"limit" => 0}, _readers), do: []
 
-  defp query_filter(filter) do
+  defp query_filter(filter, readers) do
     limit =
       filter
       |> Map.get("limit", config_integer(:max_filter_limit, 500))
@@ -229,6 +238,8 @@ defmodule Pleroma.Nostr.Store do
       |> maybe_filter_ids(filter["ids"])
       |> maybe_filter_authors(filter["authors"])
       |> maybe_filter_kinds(filter["kinds"])
+      |> maybe_filter_tags(filter)
+      |> restrict_private_candidates(readers)
       |> maybe_filter_since(filter["since"])
       |> maybe_filter_until(filter["until"])
       |> order_by(desc: :created_at, asc: :id)
@@ -236,6 +247,7 @@ defmodule Pleroma.Nostr.Store do
       |> Repo.all()
 
     candidates
+    |> RelayVisibility.filter(readers)
     |> Enum.filter(&Protocol.matches?(&1.data, filter))
     |> newest_replaceable()
     |> rank_search_results(filter)
@@ -287,6 +299,30 @@ defmodule Pleroma.Nostr.Store do
     end
   end
 
+  # Filter ciphertext in SQL before the bounded candidate cap, then apply
+  # the shared exact tag/group policy before limit or COUNT. Authentication
+  # proofs, bare seals/rumors and live-only gift wraps never belong in history.
+  defp restrict_private_candidates(query, readers) do
+    keys = MapSet.to_list(readers)
+    query = where(query, [event], event.kind not in [13, 14, 21_059, 22_242])
+
+    if keys == [] do
+      where(query, [event], event.kind not in [4, 1_059])
+    else
+      where(
+        query,
+        [event],
+        event.kind not in [4, 1_059] or
+          (event.kind == 4 and event.pubkey in ^keys) or
+          fragment(
+            "EXISTS (SELECT 1 FROM jsonb_array_elements(? -> 'tags') tag WHERE tag->>0 = 'p' AND tag->>1 = ANY(?::text[]))",
+            event.data,
+            ^keys
+          )
+      )
+    end
+  end
+
   defp maybe_filter_ids(query, nil), do: query
 
   defp maybe_filter_ids(query, ids) do
@@ -301,6 +337,40 @@ defmodule Pleroma.Nostr.Store do
 
   defp maybe_filter_kinds(query, nil), do: query
   defp maybe_filter_kinds(query, kinds), do: where(query, [event], event.kind in ^kinds)
+
+  defp maybe_filter_tags(query, filter) do
+    Enum.reduce(filter, query, fn
+      {"#" <> name, values}, query ->
+        # Containment uses the tags GIN index. JSON arrays ignore element order
+        # for containment, so the positional check remains necessary: ["q",
+        # "e", id] must never match an e tag. Both checks precede the cap.
+        contains =
+          Enum.reduce(values, dynamic(false), fn value, matches ->
+            tag = Jason.encode!([[name, value]])
+
+            dynamic(
+              [event],
+              ^matches or fragment("(? -> 'tags') @> ?::text::jsonb", event.data, ^tag)
+            )
+          end)
+
+        query
+        |> where(^contains)
+        |> where(
+          [event],
+          fragment(
+            "EXISTS (SELECT 1 FROM jsonb_array_elements(? -> 'tags') tag WHERE tag->>0 = ? AND tag->>1 = ANY(?::text[]))",
+            event.data,
+            ^name,
+            ^values
+          )
+        )
+
+      _other, query ->
+        query
+    end)
+  end
+
   defp maybe_filter_since(query, nil), do: query
 
   defp maybe_filter_since(query, since) do

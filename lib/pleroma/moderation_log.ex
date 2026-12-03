@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: moderation_log.ex
+# Purpose: Persist and query administrator moderation history.
+# Responsibilities: Typed dates, matching filtered counts and stable pagination.
+# Does not expose job payloads or configuration secrets.
 
 defmodule Pleroma.ModerationLog do
   use Ecto.Schema
@@ -14,6 +18,14 @@ defmodule Pleroma.ModerationLog do
 
   @type t :: %__MODULE__{}
   @type log_subject :: Activity.t() | User.t() | list(User.t())
+
+  # Bound staff-controlled query work before SQL. PostgreSQL OFFSET is signed
+  # 64-bit; page size is deliberately smaller than a bulk history export.
+  @maximum_page_size 200
+  @maximum_offset 9_223_372_036_854_775_807
+  @maximum_search_bytes 4096
+  @maximum_actor_bytes 128
+
   @type log_params :: %{
           required(:actor) => User.t(),
           required(:action) => String.t(),
@@ -39,39 +51,94 @@ defmodule Pleroma.ModerationLog do
   end
 
   def get_all(params) do
-    base_query =
-      get_all_query()
-      |> maybe_filter_by_date(params)
-      |> maybe_filter_by_user(params)
-      |> maybe_filter_by_search(params)
+    with {:ok, params} <- normalize_dates(params),
+         {:ok, params} <- normalize_filters(params) do
+      base_query =
+        get_all_query()
+        |> maybe_filter_by_date(params)
+        |> maybe_filter_by_user(params)
+        |> maybe_filter_by_search(params)
 
-    query_with_pagination = base_query |> paginate_query(params)
+      query_with_pagination = base_query |> paginate_query(params)
 
-    %{
-      items: Repo.all(query_with_pagination),
-      count: Repo.aggregate(base_query, :count, :id)
-    }
+      %{
+        items: Repo.all(query_with_pagination),
+        count: Repo.aggregate(base_query, :count, :id)
+      }
+    end
   end
+
+  defp normalize_filters(params) do
+    with {:ok, search} <- filter_text(Map.get(params, :search), @maximum_search_bytes),
+         {:ok, actor} <- actor_filter(Map.get(params, :user_id)),
+         {:ok, page} <- positive_integer(Map.get(params, :page), 1),
+         {:ok, page_size} <- positive_integer(Map.get(params, :page_size), 50),
+         true <- page_size <= @maximum_page_size,
+         true <- (page - 1) * page_size <= @maximum_offset do
+      {:ok,
+       Map.merge(params, %{search: search, user_id: actor, page: page, page_size: page_size})}
+    else
+      _ -> {:error, :invalid_log_filters}
+    end
+  end
+
+  defp filter_text(value, _maximum) when value in [nil, ""], do: {:ok, nil}
+
+  defp filter_text(value, maximum) when is_binary(value) and byte_size(value) <= maximum do
+    if String.valid?(value) and :binary.match(value, <<0>>) == :nomatch,
+      do: {:ok, value},
+      else: :error
+  end
+
+  defp filter_text(_value, _maximum), do: :error
+
+  defp actor_filter(value) when is_integer(value) and value > 0,
+    do: filter_text(Integer.to_string(value), @maximum_actor_bytes)
+
+  defp actor_filter(value), do: filter_text(value, @maximum_actor_bytes)
+
+  defp positive_integer(value, default) when value in [nil, ""], do: {:ok, default}
+  defp positive_integer(value, _default) when is_integer(value) and value > 0, do: {:ok, value}
+
+  defp positive_integer(value, _default) when is_binary(value) and byte_size(value) <= 20 do
+    case Integer.parse(value) do
+      {number, ""} when number > 0 -> {:ok, number}
+      _ -> :error
+    end
+  end
+
+  defp positive_integer(_value, _default), do: :error
+
+  # Validate the scope before either query. Invalid filters must not turn into
+  # an unfiltered history dump or a MatchError in AdminFE.
+  defp normalize_dates(params) do
+    with {:ok, start_date} <- parse_datetime(Map.get(params, :start_date)),
+         {:ok, end_date} <- parse_datetime(Map.get(params, :end_date)),
+         true <- valid_date_range?(start_date, end_date) do
+      {:ok, Map.merge(params, %{start_date: start_date, end_date: end_date})}
+    else
+      _ -> {:error, :invalid_log_dates}
+    end
+  end
+
+  defp valid_date_range?(nil, _end_date), do: true
+  defp valid_date_range?(_start_date, nil), do: true
+
+  defp valid_date_range?(start_date, end_date),
+    do: NaiveDateTime.compare(start_date, end_date) != :gt
 
   defp maybe_filter_by_date(query, %{start_date: nil, end_date: nil}), do: query
 
   defp maybe_filter_by_date(query, %{start_date: start_date, end_date: nil}) do
-    from(q in query,
-      where: q.inserted_at >= ^parse_datetime(start_date)
-    )
+    from(q in query, where: q.inserted_at >= ^start_date)
   end
 
   defp maybe_filter_by_date(query, %{start_date: nil, end_date: end_date}) do
-    from(q in query,
-      where: q.inserted_at <= ^parse_datetime(end_date)
-    )
+    from(q in query, where: q.inserted_at <= ^end_date)
   end
 
   defp maybe_filter_by_date(query, %{start_date: start_date, end_date: end_date}) do
-    from(q in query,
-      where: q.inserted_at >= ^parse_datetime(start_date),
-      where: q.inserted_at <= ^parse_datetime(end_date)
-    )
+    from(q in query, where: q.inserted_at >= ^start_date, where: q.inserted_at <= ^end_date)
   end
 
   defp maybe_filter_by_user(query, %{user_id: nil}), do: query
@@ -86,8 +153,12 @@ defmodule Pleroma.ModerationLog do
     do: query
 
   defp maybe_filter_by_search(query, %{search: search}) do
+    # Search is user-visible text, not a SQL LIKE expression. An explicit escape
+    # character keeps percent, underscore, backslash and the escape itself literal.
+    pattern = "%" <> String.replace(search, ["!", "%", "_"], &("!" <> &1)) <> "%"
+
     from(q in query,
-      where: fragment("(?)->>'message' ILIKE ?", q.data, ^"%#{search}%")
+      where: fragment("(?)->>'message' ILIKE ? ESCAPE '!'", q.data, ^pattern)
     )
   end
 
@@ -100,15 +171,27 @@ defmodule Pleroma.ModerationLog do
 
   defp get_all_query do
     from(q in __MODULE__,
-      order_by: [desc: q.inserted_at]
+      order_by: [desc: q.inserted_at, desc: q.id]
     )
   end
 
-  defp parse_datetime(datetime) do
-    {:ok, parsed_datetime, _} = DateTime.from_iso8601(datetime)
+  defp parse_datetime(value) when value in [nil, ""], do: {:ok, nil}
 
-    parsed_datetime
+  defp parse_datetime(value) when is_binary(value) and byte_size(value) <= 64 do
+    if String.valid?(value) do
+      case DateTime.from_iso8601(value) do
+        {:ok, datetime, _offset} -> {:ok, DateTime.to_naive(datetime)}
+        # The documented legacy timestamp has no offset and means UTC. Do not
+        # use this fallback for malformed offsets: naive parsing ignores them.
+        {:error, :missing_offset} -> NaiveDateTime.from_iso8601(value)
+        _ -> :error
+      end
+    else
+      :error
+    end
   end
+
+  defp parse_datetime(_value), do: :error
 
   defp prepare_log_data(%{actor: actor, action: action} = attrs) do
     %{
@@ -651,3 +734,5 @@ defmodule Pleroma.ModerationLog do
     end
   end
 end
+
+# end of moderation_log.ex

@@ -26,7 +26,12 @@
 #   * production deployment settings
 #
 
-set -euo pipefail
+set -Eeuo pipefail
+
+# Keep the failing source location visible when strict shell mode exits before
+# the lane can emit its structured success receipts.
+GANCIO_FAILURE_LINE="unknown"
+trap 'GANCIO_FAILURE_LINE="$LINENO"; printf "Gancio smoke command failed near line %s\n" "$GANCIO_FAILURE_LINE" >&2' ERR
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FAMILY_HARNESS="$SCRIPT_DIR/unfathomably-gotosocial-smoke.sh"
@@ -69,6 +74,8 @@ cleanup_gancio_smoke() {
     local status="$?"
 
     if [ "$status" -ne 0 ]; then
+        printf '\n--- Gancio smoke failure context ---\nFailed near line %s\n' \
+            "$GANCIO_FAILURE_LINE" >&2
         printf '\n--- Gancio actor response ---\n' >&2
         curl -sS -i -H 'Accept: application/activity+json' \
             "$GTS_BASE/federation/u/$GTS_USERNAME" >&2 || true
@@ -81,7 +88,7 @@ cleanup_gancio_smoke() {
     fi
 
     if [ "$KEEP_CONTAINERS" != "1" ]; then
-        docker rm -f "$GANCIO_FE_CONTAINER" >/dev/null 2>&1 || true
+        docker rm -f -v "$GANCIO_FE_CONTAINER" >/dev/null 2>&1 || true
     fi
 
     cleanup "$status"
@@ -195,11 +202,14 @@ NODE
 }
 
 enable_gancio_resource_moderation() {
-    # The beta image's settings CLI opens a separate ORM process for each
-    # setting.  During first-start initialization, a later CLI process can
-    # overwrite the row written by the first one.  Persist both settings in
-    # one checked transaction so the restarted server sees one complete state.
-    docker exec -i "$GTS_CONTAINER" node --input-type=module - <<'NODE'
+    # The beta image keeps settings in memory while serving requests. Write
+    # both settings against the stopped container's volume so startup cannot
+    # overwrite the transaction with its earlier in-memory defaults.
+    docker run --rm -i \
+        --entrypoint node \
+        -v "$GTS_VOLUME:/app/data" \
+        "$GTS_IMAGE" \
+        --input-type=module - <<'NODE'
 import { DatabaseSync } from "node:sqlite";
 
 const database = new DatabaseSync("/app/data/gancio.sqlite");
@@ -247,8 +257,9 @@ start_gancio() {
     wait_gancio
 
     repair_gancio_first_start_key_pair
+    docker stop "$GTS_CONTAINER" >/dev/null
     enable_gancio_resource_moderation
-    docker restart "$GTS_CONTAINER" >/dev/null
+    docker start "$GTS_CONTAINER" >/dev/null
     wait_gancio
 
     local settings
@@ -423,7 +434,7 @@ write_be_secret
 write_proxy_configs
 
 log "Creating Docker network"
-docker rm -f \
+docker rm -f -v \
     "$GANCIO_FE_CONTAINER" \
     "$GTS_PROXY_CONTAINER" \
     "$GTS_CONTAINER" \
@@ -533,18 +544,19 @@ GANCIO_BROWSER_CREATE="$(native_workflow_run_browser \
     -e "EVENT_TOKEN=$ALICE_TOKEN" \
     -e 'EVENT_PLATFORM=gancio' \
     -e "EVENT_TITLE=$BE_CREATED_EVENT_TITLE" \
-    -e 'EVENT_EXPECTED_PLACE=Location not provided' \
+    -e 'EVENT_LOCATION_QUERY=Ottawa, Ontario, Canada' \
+    -e 'EVENT_EXPECTED_PLACE=Ottawa' \
     -e 'EVENT_ACTION=create')"
 json_assert "$GANCIO_BROWSER_CREATE" \
-    'data.get("action") == "create" and data.get("eventId") and data.get("eventUri") and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
-    "The visible Unfathomably Event creation workflow did not complete cleanly"
+    'data.get("action") == "create" and data.get("eventId") and data.get("eventUri") and data.get("eventLocation", {}).get("name", "").lower().find("ottawa") >= 0 and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \
+    "The visible Unfathomably Event creation workflow did not retain its selected location"
 BE_CREATED_EVENT_ID="$(json_get "$GANCIO_BROWSER_CREATE" eventId)"
 BE_CREATED_EVENT_URI="$(json_get "$GANCIO_BROWSER_CREATE" eventUri)"
 GANCIO_REMOTE_EVENT_ID="$(find_gancio_event_id_by_ap_id "$BE_CREATED_EVENT_URI" "$BE_CREATED_EVENT_TITLE")"
 GANCIO_REMOTE_EVENT="$(gancio_json GET "/api/event/detail/$GANCIO_REMOTE_EVENT_ID" '' 200 '{}')"
 json_assert "$GANCIO_REMOTE_EVENT" \
-    "data.get('title') == '$BE_CREATED_EVENT_TITLE' and data.get('original_url') == '$BE_CREATED_EVENT_URI'" \
-    "Gancio's public Event API did not expose the browser-created Unfathomably Event"
+    "data.get('title') == '$BE_CREATED_EVENT_TITLE' and data.get('original_url') == '$BE_CREATED_EVENT_URI' and 'ottawa' in str(data).lower()" \
+    "Gancio's public Event API did not preserve the browser-created Unfathomably Event location"
 
 BE_CREATED_EVENT_EDITED_TITLE="$BE_CREATED_EVENT_TITLE revised"
 GANCIO_BROWSER_EDIT="$(native_workflow_run_browser \
@@ -558,7 +570,7 @@ GANCIO_BROWSER_EDIT="$(native_workflow_run_browser \
     -e "EVENT_TITLE=$BE_CREATED_EVENT_TITLE" \
     -e "EVENT_EDITED_TITLE=$BE_CREATED_EVENT_EDITED_TITLE" \
     -e "EVENT_STATUS_ID=$BE_CREATED_EVENT_ID" \
-    -e 'EVENT_EXPECTED_PLACE=Location not provided' \
+    -e 'EVENT_EXPECTED_PLACE=Ottawa' \
     -e 'EVENT_PROVE_ADVERSE_EDIT=1' \
     -e 'EVENT_PROVE_CONCURRENT_EDIT=1' \
     -e 'EVENT_ACTION=edit')"
@@ -579,7 +591,7 @@ GANCIO_BROWSER_DELETE="$(native_workflow_run_browser \
     -e 'EVENT_PLATFORM=gancio' \
     -e "EVENT_TITLE=$BE_CREATED_EVENT_EDITED_TITLE" \
     -e "EVENT_STATUS_ID=$BE_CREATED_EVENT_ID" \
-    -e 'EVENT_EXPECTED_PLACE=Location not provided' \
+    -e 'EVENT_EXPECTED_PLACE=Ottawa' \
     -e 'EVENT_ACTION=delete')"
 json_assert "$GANCIO_BROWSER_DELETE" \
     'data.get("action") == "delete" and data.get("eventId") == "'$BE_CREATED_EVENT_ID'" and data.get("webSockets") and not data.get("browserErrors") and not data.get("httpErrors") and not data.get("serverErrors")' \

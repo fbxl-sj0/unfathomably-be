@@ -2,6 +2,14 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably ActivityPub
+# File: pipeline.ex
+# Purpose: Validate, persist and apply activities with durable delivery work.
+# Responsibilities: Transaction ordering, idempotency, effects and after-commit hooks.
+# This file does not parse HTTP signatures or manage deployment.
+# Pipeline validates and persists activities before applying transactional
+# effects and scheduling delivery. Request-only follow decisions are private
+# caller metadata, not a permission supplied by a remote activity payload.
 defmodule Pleroma.Web.ActivityPub.Pipeline do
   import Ecto.Query
 
@@ -15,6 +23,7 @@ defmodule Pleroma.Web.ActivityPub.Pipeline do
   alias Pleroma.Web.ActivityPub.ActivityPub
   alias Pleroma.Web.ActivityPub.Builder
   alias Pleroma.Web.ActivityPub.CustomObject
+  alias Pleroma.Web.ActivityPub.GroupPostingPolicy
   alias Pleroma.Web.ActivityPub.MRF
   alias Pleroma.Web.ActivityPub.ObjectValidator
   alias Pleroma.Web.ActivityPub.SideEffects
@@ -39,13 +48,7 @@ defmodule Pleroma.Web.ActivityPub.Pipeline do
   def common_pipeline(object, meta) do
     case Repo.transaction(fn -> do_common_pipeline(object, meta) end, Utils.query_timeout()) do
       {:ok, {:ok, activity, meta}} ->
-        clean_meta =
-          meta
-          |> Keyword.delete(:allow_untimestamped_update)
-          |> Keyword.delete(:reused_create_activity_update)
-          |> Keyword.delete(:reused_follow_after_undo)
-          |> side_effects().handle_after_transaction()
-          |> Keyword.delete(:object_cache_refreshes)
+        clean_meta = finish_after_transaction(meta)
 
         Pleroma.Nostr.maybe_enqueue_activity(activity, clean_meta)
         Pleroma.ATProto.maybe_enqueue_activity(activity, clean_meta)
@@ -60,8 +63,45 @@ defmodule Pleroma.Web.ActivityPub.Pipeline do
       {:ok, {:reject, _} = error} ->
         error
 
+      {:error, {:actor_delete_delivery_rollback, %User{} = user, reason}} ->
+        # Purge can populate cached identity before a later effect rejects.
+        # SQL rollback restores the row; clear those non-transactional copies.
+        User.invalidate_cache(user)
+        {:error, reason}
+
       {:error, e} ->
         {:error, e}
+    end
+  end
+
+  # common_pipeline/2 is also used inside compound native publication. An
+  # inner successful transaction is not the owning commit. Keep transient
+  # notifications/streams behind that commit while caller-side job inserts
+  # still participate in its SQL transaction.
+  defp finish_after_transaction(meta) do
+    clean_meta =
+      meta
+      |> Keyword.delete(:allow_untimestamped_update)
+      |> Keyword.delete(:reused_create_activity_update)
+      |> Keyword.delete(:reused_follow_after_undo)
+      |> Keyword.delete(:follow_request_only)
+      |> Keyword.delete(:native_creation_owner)
+      |> Keyword.delete(:quote_grant_update)
+      |> Keyword.delete(:quote_revocation_document)
+      |> Keyword.delete(:quote_revocation_wire)
+
+    if Repo.in_transaction?() do
+      # Distinct invocations can represent different required activities.
+      # Do not coalesce their effects merely because one object is shared.
+      Repo.after_commit_stream({:pipeline_effects, make_ref()}, fn ->
+        side_effects().handle_after_transaction(clean_meta)
+      end)
+
+      Keyword.delete(clean_meta, :object_cache_refreshes)
+    else
+      clean_meta
+      |> side_effects().handle_after_transaction()
+      |> Keyword.delete(:object_cache_refreshes)
     end
   end
 
@@ -70,7 +110,11 @@ defmodule Pleroma.Web.ActivityPub.Pipeline do
   def do_common_pipeline(message, meta) do
     with {_, {:ok, message, meta}} <- {:validate, object_validator().validate(message, meta)},
          {_, {:ok, message, meta}} <- {:mrf, mrf().pipeline_filter(message, meta)},
+         {_, :ok} <- {:group_posting, GroupPostingPolicy.check(message, meta)},
+         {_, :ok} <- {:group_vote, Pleroma.GroupVotePolicy.check_activity(message, meta)},
          {_, :ok} <- {:object_lock, maybe_lock_mutated_object(message, meta)},
+         {_, :continue} <- {:idempotent_like, maybe_skip_idempotent_like(message, meta)},
+         {_, :ok} <- {:follow_request, maybe_claim_follow_request(message, meta)},
          {_, :continue} <-
            {:reused_follow_after_undo, maybe_handle_reused_follow_after_undo(message, meta)},
          {_, :continue} <-
@@ -82,15 +126,11 @@ defmodule Pleroma.Web.ActivityPub.Pipeline do
          {_, {:ok, message, meta}} <-
            {:compatibility_upgrade, maybe_upgrade_persisted_object(message, meta)},
          {_, {:continue, meta}} <-
-           {:persisted_duplicate, maybe_skip_persisted_duplicate(message, meta)},
-         {_, {:ok, message, meta}} <-
-           {:specialized_side_effects, SpecializedSideEffects.handle(message, meta)},
-         {_, {:ok, message, meta}} <-
-           {:side_effects, maybe_handle_standard_side_effects(message, meta)},
-         {_, {:ok, _}} <- {:federation, maybe_federate(message, meta)} do
-      {:ok, message, meta}
+           {:persisted_duplicate, maybe_skip_persisted_duplicate(message, meta)} do
+      handle_side_effects_and_delivery(message, meta)
     else
       {:mrf, {:reject, message, _}} -> {:reject, message}
+      {:idempotent_like, {:ok, activity, meta}} -> {:ok, activity, meta}
       {:idempotent_create, {:ok, activity, meta}} -> {:ok, activity, meta}
       {:idempotent_delete, {:ok, activity, meta}} -> {:ok, activity, meta}
       {:reused_follow_after_undo, {:ok, activity, meta}} -> {:ok, activity, meta}
@@ -99,6 +139,140 @@ defmodule Pleroma.Web.ActivityPub.Pipeline do
       {:reused_create_activity_update, {:error, _reason} = error} -> error
       {:persisted_duplicate, {:ok, activity, meta}} -> {:ok, activity, meta}
       e -> {:error, e}
+    end
+  end
+
+  # Like validation precedes the object lock. A competing delivery can therefore
+  # commit after validation but before this transaction owns that lock. Query
+  # the winning activity again under the lock, before persisting or notifying.
+  # Different actors still have independent Likes, and a completed Undo removes
+  # the old activity so a later Like can create its ordinary side effects.
+  defp maybe_skip_idempotent_like(
+         %{"type" => "Like", "actor" => actor, "object" => object_id},
+         meta
+       )
+       when is_binary(actor) and is_binary(object_id) do
+    case Pleroma.Web.ActivityPub.Utils.get_existing_like(actor, %{data: %{"id" => object_id}}) do
+      %Activity{} = activity -> {:ok, activity, meta}
+      nil -> :continue
+    end
+  end
+
+  defp maybe_skip_idempotent_like(_message, _meta), do: :continue
+
+  # Account deletion purges identity, revokes credentials and closes streams.
+  # Reserve its Oban delivery before those effects. The job remains invisible
+  # to workers until this same SQL transaction commits. Unlike transact/2,
+  # returning an error tuple from transaction/2 does not roll back its writes.
+  defp handle_side_effects_and_delivery(
+         %Activity{data: %{"type" => "Delete", "object" => object_id}} = activity,
+         meta
+       )
+       when is_binary(object_id) do
+    with true <- meta[:local] == true,
+         %User{} = user <- User.get_cached_by_ap_id(object_id) do
+      case maybe_federate(activity, meta) do
+        {:ok, _delivery} ->
+          finish_reserved_actor_delete(activity, meta, user)
+
+        {:error, _reason} = error ->
+          rollback_actor_delete(user, {:federation, error})
+      end
+    else
+      _ -> apply_side_effects_and_delivery(activity, meta, false)
+    end
+  end
+
+  defp handle_side_effects_and_delivery(activity, meta) do
+    apply_side_effects_and_delivery(activity, meta, false)
+  end
+
+  defp finish_reserved_actor_delete(activity, meta, user) do
+    case apply_side_effects_and_delivery(activity, meta, true) do
+      {:ok, _activity, _meta} = result -> result
+      {:error, reason} -> rollback_actor_delete(user, reason)
+    end
+  end
+
+  defp rollback_actor_delete(user, reason) do
+    Repo.rollback({:actor_delete_delivery_rollback, user, reason})
+  end
+
+  defp apply_side_effects_and_delivery(message, meta, delivery_reserved) do
+    with {_, {:ok, message, meta}} <-
+           {:specialized_side_effects, SpecializedSideEffects.handle(message, meta)},
+         {_, {:ok, message, meta}} <-
+           {:side_effects, maybe_handle_standard_side_effects(message, meta)},
+         {_, {:ok, _}} <-
+           {:federation, finish_delivery(message, meta, delivery_reserved)} do
+      {:ok, message, meta}
+    else
+      {:side_effects, {:error, {:client_mutation_denied, _reason} = denial}} ->
+        # A rejected local operation must not commit its already-persisted
+        # activity, jobs or partial effects by merely returning an error tuple.
+        Repo.rollback(denial)
+
+      {:side_effects, {:error, _reason}} = error ->
+        rollback_failed_quote_response(message, error)
+
+      error ->
+        {:error, error}
+    end
+  end
+
+  # Returning an error from a transaction callback commits its earlier writes.
+  # Failed quote responses must be retriable, not persisted duplicates whose
+  # missing consent-verification work will never run on redelivery.
+  defp rollback_failed_quote_response(
+         %Activity{data: %{"type" => type, "object" => request_id}},
+         error
+       )
+       when type in ["Accept", "Reject"] do
+    case Activity.get_by_ap_id(request_id) do
+      %Activity{data: %{"type" => "QuoteRequest"}} -> Repo.rollback(error)
+      _ -> {:error, error}
+    end
+  end
+
+  defp rollback_failed_quote_response(_activity, error), do: {:error, error}
+
+  defp finish_delivery(_message, _meta, true), do: {:ok, :delivery_reserved}
+  defp finish_delivery(message, meta, false), do: maybe_federate(message, meta)
+
+  # Lock ordering matches the rest of the pipeline: object locks first, then
+  # relationship rows. Roll back before persistence if another decision won;
+  # returning an error tuple alone would still commit the SQL transaction.
+  defp maybe_claim_follow_request(%{"type" => type} = message, meta)
+       when type in ["Accept", "Reject"] do
+    if meta[:follow_request_only] == true do
+      with true <- meta[:local] == true,
+           %Activity{
+             data: %{"type" => "Follow", "actor" => follower_id, "object" => followed_id}
+           } <- Activity.get_by_ap_id(object_id(message["object"])),
+           %User{} = follower <- User.get_cached_by_ap_id(follower_id),
+           %User{} = followed <- User.get_cached_by_ap_id(followed_id),
+           true <- message["actor"] == followed.ap_id do
+        claim_pending_relationship(follower, followed)
+      else
+        _ -> Repo.rollback(:invalid_follow_request_decision)
+      end
+    else
+      :ok
+    end
+  end
+
+  defp maybe_claim_follow_request(_message, meta) do
+    if meta[:follow_request_only] == true do
+      Repo.rollback(:invalid_follow_request_decision)
+    else
+      :ok
+    end
+  end
+
+  defp claim_pending_relationship(follower, followed) do
+    case FollowingRelationship.lock_pending_request(follower, followed) do
+      %FollowingRelationship{} -> :ok
+      nil -> Repo.rollback(:follow_request_already_handled)
     end
   end
 
@@ -230,15 +404,23 @@ defmodule Pleroma.Web.ActivityPub.Pipeline do
     object_id = incoming_object["id"]
 
     activity.local == false and
-      activity.data["type"] == "Create" and
-      activity.data["actor"] == actor and
-      activity_object_id(activity.data["object"]) == object_id and
-      message["id"] == object_id <> "/activity" and
+      reused_flohmarkt_activity?(activity, message, actor, object_id) and
       incoming_object["published"] == stored_object.data["published"] and
       Map.take(incoming_object, ["to", "cc"]) == Map.take(stored_object.data, ["to", "cc"]) and
-      CustomObject.flohmarkt_listing?(stored_object.data) and
+      authorized_flohmarkt_update?(stored_object.data, incoming_object, actor)
+  end
+
+  defp reused_flohmarkt_activity?(activity, message, actor, object_id) do
+    activity.data["type"] == "Create" and
+      activity.data["actor"] == actor and
+      activity_object_id(activity.data["object"]) == object_id and
+      message["id"] == object_id <> "/activity"
+  end
+
+  defp authorized_flohmarkt_update?(stored_object, incoming_object, actor) do
+    CustomObject.flohmarkt_listing?(stored_object) and
       CustomObject.flohmarkt_listing?(incoming_object) and
-      CustomObject.authorized?(stored_object.data, actor) and
+      CustomObject.authorized?(stored_object, actor) and
       CustomObject.authorized?(incoming_object, actor)
   end
 
@@ -514,20 +696,9 @@ defmodule Pleroma.Web.ActivityPub.Pipeline do
       do_not_federate = meta[:do_not_federate] || !config().get([:instance, :federating])
 
       if !do_not_federate and local and not Visibility.is_local_public?(activity) do
-        activity =
-          if object = Keyword.get(meta, :object_data) do
-            %{activity | data: Map.put(activity.data, "object", object)}
-          else
-            activity
-          end
-
-        case federator().publish(activity) do
-          :ok -> {:ok, :federated}
-          {:ok, :federation_disabled} -> {:ok, :not_federated}
-          {:ok, _job} -> {:ok, :federated}
-          {:error, reason} -> {:error, {:federation_enqueue_failed, reason}}
-          result -> {:error, {:invalid_federation_enqueue_result, result}}
-        end
+        activity
+        |> federation_activity(meta)
+        |> publish_federation()
       else
         {:ok, :not_federated}
       end
@@ -535,4 +706,24 @@ defmodule Pleroma.Web.ActivityPub.Pipeline do
       _e -> {:error, :badarg}
     end
   end
+
+  defp federation_activity(activity, meta) do
+    if object = Keyword.get(meta, :object_data) do
+      %{activity | data: Map.put(activity.data, "object", object)}
+    else
+      activity
+    end
+  end
+
+  defp publish_federation(activity) do
+    case federator().publish(activity) do
+      :ok -> {:ok, :federated}
+      {:ok, :federation_disabled} -> {:ok, :not_federated}
+      {:ok, _job} -> {:ok, :federated}
+      {:error, reason} -> {:error, {:federation_enqueue_failed, reason}}
+      result -> {:error, {:invalid_federation_enqueue_result, result}}
+    end
+  end
 end
+
+# End of pipeline.ex.

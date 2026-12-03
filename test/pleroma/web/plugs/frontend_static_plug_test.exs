@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: frontend_static_plug_test.exs
+# Purpose: Keep frontend assets separate from backend route handling.
+# Responsibilities: Verify frontend overrides and the API route inventory.
+# This file does not build frontend assets or contact production servers.
+
 defmodule Pleroma.Web.Plugs.FrontendStaticPlugTest do
   use Pleroma.Web.ConnCase
   import Mock
@@ -76,9 +81,12 @@ defmodule Pleroma.Web.Plugs.FrontendStaticPlugTest do
   end
 
   test "api routes are detected correctly" do
-    # If this test fails we have probably added something
-    # new that should be in /api/ instead
+    # Health and readiness probes deliberately live outside /api/. Keep them
+    # in this inventory so frontend fallback cannot intercept HA monitoring.
     expected_routes = [
+      "healthz",
+      "readyz",
+      "internal",
       "api",
       "main",
       "ostatus_subscribe",
@@ -94,12 +102,12 @@ defmodule Pleroma.Web.Plugs.FrontendStaticPlugTest do
       "users",
       "tags",
       "mailer",
+      "federation",
       "contexts",
       "feature_authorizations",
       "quote_authorizations",
       "inbox",
       "relay",
-      "internal",
       ".well-known",
       "hcard",
       "receive",
@@ -118,3 +126,5 @@ defmodule Pleroma.Web.Plugs.FrontendStaticPlugTest do
     assert expected_routes == Pleroma.Web.Router.get_api_routes()
   end
 end
+
+# end of frontend_static_plug_test.exs

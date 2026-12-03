@@ -32,7 +32,7 @@ defmodule Pleroma.ATProto do
         enabled: true,
         network: "bluesky",
         storage: "selective",
-        retained_objects: ["followed", "explicit", "direct_interaction"],
+        retained_objects: ["followed", "explicit", "direct_interaction", "local_authored"],
         actions: ["post", "edit", "delete", "reply", "like", "repost", "quote", "follow"]
       }
     end

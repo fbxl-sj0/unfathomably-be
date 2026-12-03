@@ -23,7 +23,7 @@ defmodule Pleroma.Web.Push.ImplTest do
         %Tesla.Env{status: 200}
 
       %{method: :post, url: "https://example.com/example/not_found"} ->
-        %Tesla.Env{status: 400}
+        %Tesla.Env{status: 410}
 
       %{method: :post, url: "https://example.com/example/bad"} ->
         %Tesla.Env{status: 100}
@@ -89,10 +89,10 @@ defmodule Pleroma.Web.Push.ImplTest do
              Map.merge(@sub, %{endpoint: "https://example.com/example/bad"}),
              @api_key,
              %Subscription{}
-           ) == :error
+           ) == {:error, {:http, 100}}
   end
 
-  test "delete subscription if result send message between 400..500" do
+  test "delete subscription when the endpoint has expired" do
     subscription = insert(:push_subscription)
 
     assert Impl.push_message(

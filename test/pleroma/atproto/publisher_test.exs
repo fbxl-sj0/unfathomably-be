@@ -57,6 +57,38 @@ defmodule Pleroma.ATProto.PublisherTest do
 
     assert facet["index"] == %{"byteStart" => 6, "byteEnd" => 20}
   end
+
+  test "accepts public base posts but rejects private and local-only posts" do
+    public = Pleroma.Constants.as_public()
+    base = %{"type" => "Note", "to" => [public], "cc" => []}
+
+    assert Publisher.exportable_post?(base)
+    assert Publisher.exportable_post?(%{base | "to" => [], "cc" => [public]})
+    refute Publisher.exportable_post?(%{base | "to" => ["https://local.example/users/alice"]})
+    refute Publisher.exportable_post?(Map.put(base, "localOnly", true))
+    refute Publisher.exportable_post?(Map.put(base, "unfathomably:atproto_export", false))
+  end
+
+  test "turns an over-limit base post into a linked Bluesky excerpt" do
+    permalink = "https://local.example/objects/complete-post"
+
+    assert {:ok, text, facets} =
+             Publisher.prepare_post_text(%{
+               "id" => permalink,
+               "content" => String.duplicate("long post text ", 40),
+               "tag" => []
+             })
+
+    assert String.length(text) <= 300
+    assert byte_size(text) <= 3_000
+    assert String.ends_with?(text, permalink)
+
+    assert Enum.any?(facets, fn facet ->
+             facet["features"] == [
+               %{"$type" => "app.bsky.richtext.facet#link", "uri" => permalink}
+             ]
+           end)
+  end
 end
 
 # end of test/pleroma/atproto/publisher_test.exs

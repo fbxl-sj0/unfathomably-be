@@ -1,6 +1,8 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: config.ex. Resolves local application settings and shared feature readiness.
+# Background migrators own migration work and its progress records.
 
 defmodule Pleroma.Config do
   @behaviour Pleroma.Config.Getting
@@ -100,7 +102,24 @@ defmodule Pleroma.Config do
 
   def oauth_consumer_enabled?, do: oauth_consumer_strategies() != []
 
+  def feature_enabled?(:improved_hashtag_timeline) do
+    case get([:features, :improved_hashtag_timeline]) do
+      :auto ->
+        # The worker is global, but application environment is node-local.
+        # Resolve automatically enabled hashtag queries from the shared record.
+        match?(
+          %{state: :complete, feature_lock: false},
+          Pleroma.DataMigration.populate_hashtags_table()
+        )
+
+      setting ->
+        setting not in [nil, false, :disabled]
+    end
+  end
+
   def feature_enabled?(feature_name) do
     get([:features, feature_name]) not in [nil, false, :disabled, :auto]
   end
 end
+
+# end of config.ex

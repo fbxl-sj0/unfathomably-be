@@ -133,7 +133,7 @@ defmodule Pleroma.Web.AdminAPI.MediaProxyCacheControllerTest do
       with_mocks [
         {MediaProxy.Invalidation.Script, [],
          [
-           purge: fn _, _ -> {"ok", 0} end
+           purge: fn urls, _ -> {:ok, urls} end
          ]}
       ] do
         conn
@@ -152,7 +152,7 @@ defmodule Pleroma.Web.AdminAPI.MediaProxyCacheControllerTest do
         "http://example.com/media/fb1f4d.jpg"
       ]
 
-      with_mocks [{MediaProxy.Invalidation.Script, [], [purge: fn _, _ -> {"ok", 0} end]}] do
+      with_mocks [{MediaProxy.Invalidation.Script, [], [purge: fn urls, _ -> {:ok, urls} end]}] do
         conn
         |> put_req_header("content-type", "application/json")
         |> post(
@@ -163,6 +163,27 @@ defmodule Pleroma.Web.AdminAPI.MediaProxyCacheControllerTest do
 
         assert MediaProxy.in_banned_urls("http://example.com/media/a688346.jpg")
         assert MediaProxy.in_banned_urls("http://example.com/media/fb1f4d.jpg")
+      end
+    end
+
+    test "reports purge failures without exposing provider details or banning urls", %{
+      conn: conn
+    } do
+      urls = ["http://example.com/media/a688346.jpg"]
+
+      with_mocks [
+        {MediaProxy.Invalidation.Script, [],
+         [purge: fn _, _ -> {:error, "private script path and stderr"} end]}
+      ] do
+        response =
+          conn
+          |> put_req_header("content-type", "application/json")
+          |> post("/api/pleroma/admin/media_proxy_caches/purge", %{urls: urls, ban: true})
+          |> json_response_and_validate_schema(503)
+
+        assert response["error"] == "Media proxy cache invalidation failed"
+        refute response["error"] =~ "private script path"
+        refute MediaProxy.in_banned_urls("http://example.com/media/a688346.jpg")
       end
     end
   end

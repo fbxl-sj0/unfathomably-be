@@ -96,6 +96,8 @@ server {
     # location /media/ {
     #     alias /var/lib/pleroma/uploads/;
     #     allow all;
+    #     # This path bypasses UploadedMedia, so isolate active documents such as SVGs.
+    #     add_header Content-Security-Policy "sandbox; default-src 'none'; style-src 'unsafe-inline'" always;
     # }
 
     location ~ ^/(media|proxy)(/|$) {

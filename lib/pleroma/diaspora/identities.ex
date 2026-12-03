@@ -35,7 +35,8 @@ defmodule Pleroma.Diaspora.Identities do
 
   def resolve(_identifier), do: {:error, :not_found}
 
-  def upsert(%{diaspora_id: diaspora_id, guid: guid} = profile) do
+  def upsert(%{diaspora_id: diaspora_id, guid: guid} = profile)
+      when is_binary(diaspora_id) and is_binary(guid) do
     case get_by_diaspora_id(diaspora_id) || get_by_guid(guid) do
       %Entity{user: %User{} = user} = entity -> update_profile(entity, user, profile)
       nil -> create_profile(profile)
@@ -76,10 +77,10 @@ defmodule Pleroma.Diaspora.Identities do
   def apply_entity_profile(%{"author" => author} = data) do
     case get_by_diaspora_id(author) do
       %Entity{user: %User{} = user} = entity ->
-        attrs = entity_profile_user_attrs(user, data)
-        metadata = entity_profile_metadata(entity.metadata || %{}, data)
+        with_current_identity(entity, user, fn entity, user ->
+          attrs = entity_profile_user_attrs(user, data)
+          metadata = entity_profile_metadata(entity.metadata || %{}, data)
 
-        Repo.transaction(fn ->
           with {:ok, user} <- user |> Ecto.Changeset.change(attrs) |> Repo.update(),
                {:ok, _entity} <-
                  entity |> Entity.changeset(%{metadata: metadata}) |> Repo.update() do
@@ -130,7 +131,15 @@ defmodule Pleroma.Diaspora.Identities do
         })
 
       Repo.transaction(fn ->
-        with {:ok, user} <- user |> Ecto.Changeset.change(user_attrs(profile)) |> Repo.insert(),
+        # Keep a concurrent or unrelated user-name claim inside the ordinary
+        # rollback/recovery path, rather than raising from the unique indexes.
+        changeset =
+          user
+          |> Ecto.Changeset.change(user_attrs(profile))
+          |> Ecto.Changeset.unique_constraint(:ap_id, name: :users_ap_id_index)
+          |> Ecto.Changeset.unique_constraint(:nickname, name: :users_nickname_index)
+
+        with {:ok, user} <- Repo.insert(changeset),
              {:ok, entity} <-
                %Entity{}
                |> Entity.changeset(Map.put(entity_attrs(profile), :user_id, user.id))
@@ -149,19 +158,39 @@ defmodule Pleroma.Diaspora.Identities do
   end
 
   defp update_profile(entity, user, profile) do
-    attrs = user_attrs(profile)
-    extension = get_in(attrs, [:actor_extensions, "diaspora"])
+    with_current_identity(entity, user, fn entity, user ->
+      # Discovery proves the requested handle's hCard, not ownership of an
+      # arbitrary GUID named in it. A handle change needs AccountMigration's
+      # two-identity proof; public discovery must never serve as that proof.
+      unless entity.diaspora_id == String.downcase(profile.diaspora_id) and
+               entity.guid == profile.guid,
+             do: Repo.rollback(:identity_conflict)
 
-    attrs =
-      Map.put(
-        attrs,
-        :actor_extensions,
-        Map.put(user.actor_extensions || %{}, "diaspora", extension)
-      )
+      # hCards do not carry the signed Profile entity's biography or privacy
+      # fields. Refresh only their own fields, retaining the current projection.
+      attrs = user_attrs(profile) |> Map.drop([:bio, :raw_bio])
+      extension = get_in(attrs, [:actor_extensions, "diaspora"])
 
-    Repo.transaction(fn ->
+      extension =
+        case (user.actor_extensions || %{})["diaspora"] do
+          %{} = existing -> Map.merge(existing, extension)
+          _ -> extension
+        end
+
+      attrs =
+        Map.put(
+          attrs,
+          :actor_extensions,
+          Map.put(user.actor_extensions || %{}, "diaspora", extension)
+        )
+
+      entity_attrs = entity_attrs(profile)
+
+      entity_attrs =
+        Map.put(entity_attrs, :metadata, Map.merge(entity.metadata || %{}, entity_attrs.metadata))
+
       with {:ok, user} <- user |> Ecto.Changeset.change(attrs) |> Repo.update(),
-           {:ok, _entity} <- entity |> Entity.changeset(entity_attrs(profile)) |> Repo.update() do
+           {:ok, _entity} <- entity |> Entity.changeset(entity_attrs) |> Repo.update() do
         User.set_cache(user)
         user
       else
@@ -172,6 +201,32 @@ defmodule Pleroma.Diaspora.Identities do
       {:ok, user} -> {:ok, user}
       {:error, error} -> {:error, error}
     end
+  end
+
+  defp with_current_identity(entity, user, callback) do
+    Repo.transaction(fn ->
+      # Creation and both profile update paths take User before Entity. Keep
+      # that order to avoid deadlocks and build JSON changes only after waiting
+      # for the owning rows, rather than replacing newer fields from a snapshot.
+      current_user =
+        Repo.one(from(current in User, where: current.id == ^user.id, lock: "FOR UPDATE"))
+
+      current_entity =
+        Repo.one(
+          from(current in Entity,
+            where: current.id == ^entity.id and current.user_id == ^user.id,
+            lock: "FOR UPDATE"
+          )
+        )
+
+      case {current_entity, current_user} do
+        {%Entity{} = current_entity, %User{} = current_user} ->
+          callback.(current_entity, current_user)
+
+        _ ->
+          Repo.rollback(:not_found)
+      end
+    end)
   end
 
   defp user_attrs(profile) do
@@ -269,7 +324,7 @@ defmodule Pleroma.Diaspora.Identities do
 
   defp maybe_put_public_bio(attrs, data) do
     if public_profile?(data) and is_binary(data["bio"]) do
-      bio =
+      {bio, _mentions, _emoji} =
         Pleroma.Web.CommonAPI.Utils.format_input(data["bio"], "text/markdown",
           mentions_format: :full
         )
@@ -316,8 +371,10 @@ defmodule Pleroma.Diaspora.Identities do
   end
 
   defp fetch_winner(profile) do
-    case get_by_diaspora_id(profile.diaspora_id) || get_by_guid(profile.guid) do
-      %Entity{user: %User{} = user} -> {:ok, user}
+    guid = profile.guid
+
+    case get_by_diaspora_id(profile.diaspora_id) do
+      %Entity{guid: ^guid, user: %User{} = user} -> {:ok, user}
       _ -> {:error, :could_not_create_identity}
     end
   end

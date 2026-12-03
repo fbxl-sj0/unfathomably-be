@@ -24,9 +24,13 @@ defmodule Pleroma.Web.ActivityPub.NeoDBActivityDiscovery do
 
   alias Pleroma.Activity
   alias Pleroma.Config
+  alias Pleroma.FollowingRelationship
+  alias Pleroma.NeoDBMetadataText
   alias Pleroma.Object
   alias Pleroma.Repo
   alias Pleroma.User
+  alias Pleroma.Web.ActivityPub.ActivityPub
+  alias Pleroma.Web.ActivityPub.NeoDBCollectionProjection
   alias Pleroma.Web.MediaProxy
 
   @public "https://www.w3.org/ns/activitystreams#Public"
@@ -63,15 +67,18 @@ defmodule Pleroma.Web.ActivityPub.NeoDBActivityDiscovery do
   """
   @spec federatable_catalog_uri?(term()) :: boolean()
   def federatable_catalog_uri?(value) when is_binary(value) do
-    value = String.trim(value)
+    original_value = String.trim(value)
+    value = normalize_neodb_catalog_url(original_value)
 
     with %URI{scheme: scheme, host: host, userinfo: nil, path: path} <- URI.parse(value),
          true <- scheme in ["http", "https"],
          true <- is_binary(host),
          true <- is_binary(path),
-         true <- byte_size(value) <= 2_048,
+         true <- byte_size(original_value) <= 2_048,
          true <- Regex.match?(@catalog_path, path) do
-      cached_catalog_uri?(value) or received_catalog_uri?(value) or
+      cached_catalog_uri?(value) or
+        (original_value != value and cached_catalog_uri?(original_value)) or
+        received_catalog_uri?(original_value, value) or
         configured_neodb_host?(host)
     else
       _ -> false
@@ -93,27 +100,33 @@ defmodule Pleroma.Web.ActivityPub.NeoDBActivityDiscovery do
 
     limit = bounded_integer(Map.get(params, "limit"), @default_limit, 1, @maximum_limit)
     offset = bounded_integer(Map.get(params, "offset"), 0, 0, @maximum_offset)
+    source = if Map.get(params, "source") == "following", do: "following", else: "all"
+    reading_user = Map.get(params, :reading_user)
+    following_user = following_reader(source, reading_user)
 
     rows =
-      if String.length(query) == 1 do
+      if String.length(query) == 1 or (source == "following" and is_nil(following_user)) do
         []
       else
         query
-        |> search_query(limit + 1, offset)
+        |> search_query(limit + 1, offset, reading_user, source, following_user)
         |> Repo.all(timeout: 30_000)
       end
 
     has_more = length(rows) > limit
     page_rows = Enum.take(rows, limit)
     actor_labels = load_actor_labels(page_rows)
+    collections = NeoDBCollectionProjection.load(page_rows)
 
     items =
       page_rows
-      |> Enum.map(&normalize_result(&1, actor_labels))
+      |> Enum.map(&normalize_result(&1, actor_labels, collections))
       |> Enum.reject(&is_nil/1)
 
     %{
       "items" => items,
+      "source" => source,
+      "available_sources" => available_sources(reading_user),
       "providers" => [
         %{
           "type" => "local_federation_cache",
@@ -125,6 +138,12 @@ defmodule Pleroma.Web.ActivityPub.NeoDBActivityDiscovery do
       "next_offset" => if(has_more, do: offset + limit, else: nil)
     }
   end
+
+  defp following_reader("following", %User{local: true, is_active: true} = user), do: user
+  defp following_reader(_source, _user), do: nil
+
+  defp available_sources(%User{local: true, is_active: true}), do: ["all", "following"]
+  defp available_sources(_user), do: ["all"]
 
   defp cached_catalog_uri?(value) do
     case Object.get_cached_by_ap_id(value) do
@@ -138,21 +157,25 @@ defmodule Pleroma.Web.ActivityPub.NeoDBActivityDiscovery do
   # as a standalone Object row. Use the dedicated partial GIN index to obtain a
   # small candidate set, then require an exact URI match in Elixir. This keeps a
   # create request from falling back to a sequential JSON scan.
-  defp received_catalog_uri?(value) do
-    Object
-    |> where([object], fragment("? \\? 'relatedWith'", object.data))
-    |> where(
-      [object],
-      fragment(
-        "unfathomably_neodb_search_document(?) @@ plainto_tsquery('simple', ?)",
-        object.data,
-        ^value
+  defp received_catalog_uri?(original_value, value) do
+    [original_value, value]
+    |> Enum.uniq()
+    |> Enum.any?(fn candidate ->
+      Object
+      |> where([object], fragment("? \\? 'relatedWith'", object.data))
+      |> where(
+        [object],
+        fragment(
+          "unfathomably_neodb_search_document(?) @@ plainto_tsquery('simple', ?)",
+          object.data,
+          ^candidate
+        )
       )
-    )
-    |> select([object], object.data)
-    |> limit(20)
-    |> Repo.all(timeout: 5_000)
-    |> Enum.any?(&catalog_reference?(&1, value))
+      |> select([object], object.data)
+      |> limit(20)
+      |> Repo.all(timeout: 5_000)
+      |> Enum.any?(&catalog_reference?(&1, value))
+    end)
   rescue
     _error -> false
   catch
@@ -165,24 +188,46 @@ defmodule Pleroma.Web.ActivityPub.NeoDBActivityDiscovery do
       |> Map.get("tag", [])
       |> List.wrap()
       |> Enum.any?(fn
-        %{} = item -> reference_url(item["href"] || item["id"] || item["url"]) == value
-        _item -> false
+        %{} = item ->
+          normalize_neodb_catalog_url(reference_url(item["href"] || item["id"] || item["url"])) ==
+            value
+
+        _item ->
+          false
       end)
 
     relationship_match? =
       data
       |> related_items()
-      |> Enum.any?(&(with_regard_to_url(&1) == value))
+      |> Enum.any?(&(normalize_neodb_catalog_url(with_regard_to_url(&1)) == value))
 
     tag_match? and relationship_match?
   end
 
   defp catalog_reference?(_data, _value), do: false
 
+  # NeoDB's ActivityPub-facing /~neodb~/ item path aliases its catalog path.
+  # Rewrite only that leading path segment; the origin and item identity must
+  # still pass the ordinary catalog checks before a relationship is created.
+  defp normalize_neodb_catalog_url(value) when is_binary(value) do
+    case URI.parse(value) do
+      %URI{path: "/~neodb~/" <> rest} = uri when rest != "" ->
+        URI.to_string(%{uri | path: "/" <> rest})
+
+      _uri ->
+        value
+    end
+  rescue
+    URI.Error -> value
+  end
+
+  defp normalize_neodb_catalog_url(value), do: value
+
   defp configured_neodb_host?(host) do
     host = String.downcase(host)
+    indexes = Config.get([:native_discovery, :neodb_indexes], [])
 
-    Config.get([:native_discovery, :neodb_indexes], [])
+    indexes
     |> Enum.any?(fn index ->
       case URI.parse(to_string(index)) do
         %URI{host: configured_host} when is_binary(configured_host) ->
@@ -194,8 +239,31 @@ defmodule Pleroma.Web.ActivityPub.NeoDBActivityDiscovery do
     end)
   end
 
-  defp search_query(query, limit, offset) do
+  defp search_query(query, limit, offset, reading_user, source, following_user) do
     public_recipient = @public
+
+    # Several legacy Create envelopes can describe one cached object. Keep
+    # its latest public envelope before look-ahead and offset pagination,
+    # using the same timestamp/id ordering as the outer discovery query.
+    # A private duplicate must not suppress the existing public envelope.
+    newer_public_create =
+      from(newer in Activity,
+        where: newer.local == false,
+        where: fragment("?->>'type' = 'Create'", newer.data),
+        where: ^public_recipient in newer.recipients,
+        where:
+          fragment(
+            "associated_object_id(?) = (?->>'id')",
+            newer.data,
+            parent_as(:object).data
+          ),
+        where:
+          newer.inserted_at > parent_as(:activity).inserted_at or
+            (newer.inserted_at == parent_as(:activity).inserted_at and
+               newer.id > parent_as(:activity).id),
+        select: 1
+      )
+      |> ActivityPub.restrict_discovery_blocks(reading_user)
 
     Activity
     |> from(as: :activity)
@@ -212,6 +280,8 @@ defmodule Pleroma.Web.ActivityPub.NeoDBActivityDiscovery do
       [activity: activity],
       activity.local == false and fragment("?->>'type' = 'Create'", activity.data)
     )
+    |> where([activity: activity], ^public_recipient in activity.recipients)
+    |> where(not exists(subquery(newer_public_create)))
     |> where([object: object], fragment("? \\? 'relatedWith'", object.data))
     |> where(
       [object: object],
@@ -232,12 +302,30 @@ defmodule Pleroma.Web.ActivityPub.NeoDBActivityDiscovery do
         ^@public
       )
     )
+    # Keep blocked rows out of look-ahead and offsets, not merely the final
+    # rendered page. Status-reference visibility remains a second guard.
+    |> ActivityPub.restrict_discovery_blocks(reading_user)
+    |> restrict_source(source, following_user)
     |> maybe_search(query)
     |> order_by([activity: activity], desc: activity.inserted_at, desc: activity.id)
     |> limit(^limit)
     |> offset(^offset)
     |> select([activity: activity, object: object], {activity, object})
   end
+
+  defp restrict_source(query, "following", %User{id: reader_id}) do
+    followed_actors =
+      from(relationship in FollowingRelationship,
+        join: following in User,
+        on: following.id == relationship.following_id,
+        where: relationship.follower_id == ^reader_id and relationship.state == :follow_accept,
+        select: following.ap_id
+      )
+
+    where(query, [activity: activity], activity.actor in subquery(followed_actors))
+  end
+
+  defp restrict_source(query, _source, _following_user), do: query
 
   defp maybe_search(query, ""), do: query
 
@@ -253,20 +341,23 @@ defmodule Pleroma.Web.ActivityPub.NeoDBActivityDiscovery do
     )
   end
 
-  defp normalize_result({activity, object}, actor_labels) do
+  defp normalize_result({activity, object}, actor_labels, collections) do
     data = object.data || %{}
     related = related_items(data)
 
     case collection_envelope(related) do
       %{} = collection ->
-        normalize_collection(activity, data, collection, related, actor_labels)
+        case normalize_collection(activity, data, collection, related, actor_labels) do
+          %{} = item -> Map.merge(item, Map.get(collections, data["id"], %{}))
+          _item -> nil
+        end
 
       _collection ->
         normalize_catalog_activity(activity, data, related, actor_labels)
     end
   end
 
-  defp normalize_result(_, _actor_labels), do: nil
+  defp normalize_result(_, _actor_labels, _collections), do: nil
 
   defp normalize_catalog_activity(activity, data, related, actor_labels) do
     catalog_tag = catalog_tag(data, related)
@@ -280,7 +371,14 @@ defmodule Pleroma.Web.ActivityPub.NeoDBActivityDiscovery do
       rating_best = relationship_value(related, "Rating", "best")
       status = relationship_value(related, "Status", "status")
       catalog_type = first_matching_type(catalog_tag, @catalog_types)
-      catalog_name = first_present(catalog_tag, ["name", "title"])
+
+      catalog_name =
+        catalog_tag
+        |> NeoDBMetadataText.first(["name", "title", "localized_title"])
+        |> plain_text()
+        |> nullable_string()
+        |> truncate(300)
+
       catalog = catalog_metadata(catalog_tag)
 
       %{
@@ -294,6 +392,7 @@ defmodule Pleroma.Web.ActivityPub.NeoDBActivityDiscovery do
         "activitypub_url" => activitypub_url,
         "actor_url" => actor_url,
         "actor_label" => actor_label(data, actor_url, actor_labels),
+        "actor_acct" => actor_acct(actor_url, actor_labels),
         "catalog_url" => catalog_url,
         "catalog_type" => catalog_type,
         "catalog_name" => catalog_name,
@@ -329,7 +428,7 @@ defmodule Pleroma.Web.ActivityPub.NeoDBActivityDiscovery do
         first_present(data, ["name", "title"]) ||
         collection_default_title(collection["shelfType"])
 
-    if collection_url && activitypub_url && source_url && actor_url && title do
+    if Enum.all?([collection_url, activitypub_url, source_url, actor_url, title], &is_binary/1) do
       %{
         "id" => activity.id,
         "family" => "culture",
@@ -345,13 +444,9 @@ defmodule Pleroma.Web.ActivityPub.NeoDBActivityDiscovery do
         "activitypub_url" => activitypub_url,
         "actor_url" => actor_url,
         "actor_label" => actor_label(data, actor_url, actor_labels),
+        "actor_acct" => actor_acct(actor_url, actor_labels),
         "collection_url" => collection_url,
-        "collection_kind" =>
-          if(
-            "Shelf" in types(collection) or string_value(collection["shelfType"]) != "",
-            do: "shelf",
-            else: "collection"
-          ),
+        "collection_kind" => collection_kind(collection),
         "collection_first" => reference_url(collection["first"]),
         "collection_last" => reference_url(collection["last"]),
         "total_items" => nonnegative_integer(collection["totalItems"]),
@@ -371,7 +466,7 @@ defmodule Pleroma.Web.ActivityPub.NeoDBActivityDiscovery do
   defp collection_envelope(related) do
     Enum.find(related, fn
       %{} = item ->
-        Enum.any?(types(item), &(&1 in ["Collection", "Shelf"])) and
+        Enum.any?(types(item), &(&1 in ["Collection", "OrderedCollection", "Shelf"])) and
           is_binary(reference_url(item["id"]) || reference_url(item["href"])) and
           is_binary(reference_url(item["attributedTo"]))
 
@@ -388,6 +483,12 @@ defmodule Pleroma.Web.ActivityPub.NeoDBActivityDiscovery do
   end
 
   defp collection_default_title(_value), do: "Cultural collection"
+
+  defp collection_kind(collection) do
+    if "Shelf" in types(collection) or string_value(collection["shelfType"]) != "",
+      do: "shelf",
+      else: "collection"
+  end
 
   defp nonnegative_integer(value) when is_integer(value) and value >= 0, do: value
 
@@ -432,14 +533,12 @@ defmodule Pleroma.Web.ActivityPub.NeoDBActivityDiscovery do
     |> select([user], {user.ap_id, user.name, user.nickname})
     |> Repo.all()
     |> Enum.reduce(%{}, fn {ap_id, name, nickname}, labels ->
-      label = name |> plain_text() |> truncate(200)
+      label = name |> plain_text() |> nullable_string() |> truncate(200)
       label = label || clean_string(nickname, 200)
 
-      if label do
-        Map.put(labels, ap_id, label)
-      else
-        labels
-      end
+      # Carry the cached identity in the existing single batch. Never infer a
+      # handle from an actor URL, an embedded display name, or catalog credits.
+      Map.put(labels, ap_id, %{label: label, acct: nullable_string(nickname)})
     end)
   end
 
@@ -467,7 +566,7 @@ defmodule Pleroma.Web.ActivityPub.NeoDBActivityDiscovery do
       category: clean_string(item["category"], 40),
       description:
         item
-        |> first_present(["description", "brief"])
+        |> NeoDBMetadataText.first(["description", "brief", "localized_description"])
         |> plain_text()
         |> truncate(1_000),
       cover_url: catalog_cover_url(item["cover_image_url"]),
@@ -602,8 +701,12 @@ defmodule Pleroma.Web.ActivityPub.NeoDBActivityDiscovery do
         end
       end)
 
+    # NeoDB puts a Note's title in summary. In this catalog-specific view,
+    # prefer the actual note body instead of repeating that title as the review.
+    fields = if "Note" in types(data), do: ["content"], else: ["summary", "content"]
+
     data
-    |> first_present(["summary", "content"])
+    |> first_present(fields)
     |> then(&(&1 || related_text))
     |> plain_text()
     |> truncate(800)
@@ -620,18 +723,26 @@ defmodule Pleroma.Web.ActivityPub.NeoDBActivityDiscovery do
   end
 
   defp actor_label(data, actor_url, actor_labels) do
-    Map.get(actor_labels, actor_url) || embedded_actor_label(data, actor_url)
+    case Map.get(actor_labels, actor_url) do
+      %{label: label} when is_binary(label) and label != "" -> label
+      _identity -> embedded_actor_label(data, actor_url)
+    end
+  end
+
+  defp actor_acct(actor_url, actor_labels) do
+    case Map.get(actor_labels, actor_url) do
+      %{acct: acct} -> acct
+      _identity -> nil
+    end
   end
 
   defp embedded_actor_label(data, actor_url) do
     actor = data["attributedTo"]
 
-    cond do
-      is_map(actor) ->
-        first_present(actor, ["name", "preferredUsername"]) || source_host(actor_url)
-
-      true ->
-        source_host(actor_url)
+    if is_map(actor) do
+      first_present(actor, ["name", "preferredUsername"]) || source_host(actor_url)
+    else
+      source_host(actor_url)
     end
   end
 
@@ -650,16 +761,7 @@ defmodule Pleroma.Web.ActivityPub.NeoDBActivityDiscovery do
   defp types(_), do: []
 
   defp first_present(map, keys) when is_map(map) do
-    Enum.find_value(keys, fn key ->
-      case map[key] do
-        value when is_binary(value) ->
-          value = String.trim(value)
-          if value == "", do: nil, else: value
-
-        _ ->
-          nil
-      end
-    end)
+    Enum.find_value(keys, &nullable_string(map[&1]))
   end
 
   defp first_present(_, _), do: nil

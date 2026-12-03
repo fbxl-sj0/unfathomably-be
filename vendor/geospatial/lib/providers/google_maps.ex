@@ -1,3 +1,8 @@
+# Project: Geospatial, Unfathomably fork
+# File: google_maps.ex
+# Purpose: Resolve provider locations without logging private lookup URLs.
+# Responsibilities: Provider search data and query-private diagnostics.
+# Does not implement the HTTP transport or application event workflows.
 # This file is derived from Mobilizon:
 # SPDX-License-Identifier: AGPL-3.0-only
 # Upstream: https://framagit.org/framasoft/mobilizon/-/blob/main/lib/service/geospatial/google_maps.ex
@@ -41,7 +46,7 @@ defmodule Geospatial.Providers.GoogleMaps do
   def geocode(lon, lat, options \\ []) do
     url = build_url(:geocode, %{lon: lon, lat: lat}, options)
 
-    Logger.debug("Asking Google Maps for reverse geocode with #{url}")
+    Geospatial.ProviderLog.request(__MODULE__, :request)
 
     %Tesla.Env{status: 200, body: body} = HTTP.get!(url)
 
@@ -62,7 +67,7 @@ defmodule Geospatial.Providers.GoogleMaps do
   def search(q, options \\ []) do
     url = build_url(:search, %{q: q}, options)
 
-    Logger.debug("Asking Google Maps for addresses with #{url}")
+    Geospatial.ProviderLog.request(__MODULE__, :request)
 
     %Tesla.Env{status: 200, body: body} = HTTP.get!(url)
 
@@ -86,7 +91,7 @@ defmodule Geospatial.Providers.GoogleMaps do
   def get_by_id(id, options \\ []) do
     url = build_url(:place_details, %{place_id: id}, options)
 
-    Logger.debug("Asking Google Maps for address with #{url}")
+    Geospatial.ProviderLog.request(__MODULE__, :request)
 
     %Tesla.Env{status: 200, body: body} = HTTP.get!(url)
 
@@ -191,7 +196,7 @@ defmodule Geospatial.Providers.GoogleMaps do
   defp do_fetch_place_details(place_id, options) do
     url = build_url(:place_details, %{place_id: place_id}, options)
 
-    Logger.debug("Asking Google Maps for details with #{url}")
+    Geospatial.ProviderLog.request(__MODULE__, :request)
 
     %Tesla.Env{status: 200, body: body} = HTTP.get!(url)
 
@@ -232,3 +237,5 @@ defmodule Geospatial.Providers.GoogleMaps do
      |> get_in([:fetch_place_details])) in [true, "true", "True"]
   end
 end
+
+# end of google_maps.ex

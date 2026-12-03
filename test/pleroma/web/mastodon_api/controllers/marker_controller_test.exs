@@ -1,3 +1,8 @@
+# Project: Unfathomably marker API tests
+# File: marker_controller_test.exs
+# Purpose: Exercise marker response and scope compatibility through HTTP.
+# This file does not modify production data or define marker storage.
+#
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -32,7 +37,10 @@ defmodule Pleroma.Web.MastodonAPI.MarkerControllerTest do
       assert response == %{
                "notifications" => %{
                  "last_read_id" => "69420",
-                 "updated_at" => NaiveDateTime.to_iso8601(marker.updated_at),
+                 "updated_at" =>
+                   marker.updated_at
+                   |> DateTime.from_naive!("Etc/UTC")
+                   |> DateTime.to_iso8601(),
                  "version" => 0,
                  "pleroma" => %{"unread_count" => 7}
                }
@@ -103,10 +111,15 @@ defmodule Pleroma.Web.MastodonAPI.MarkerControllerTest do
         })
         |> json_response_and_validate_schema(200)
 
-      assert response == %{
+      assert %{"last_read_id" => "777", "version" => 0} = response["home"]
+
+      assert Map.delete(response, "home") == %{
                "notifications" => %{
                  "last_read_id" => "69888",
-                 "updated_at" => NaiveDateTime.to_iso8601(marker.updated_at),
+                 "updated_at" =>
+                   marker.updated_at
+                   |> DateTime.from_naive!("Etc/UTC")
+                   |> DateTime.to_iso8601(),
                  "version" => 0,
                  "pleroma" => %{"unread_count" => 0}
                }
@@ -132,3 +145,5 @@ defmodule Pleroma.Web.MastodonAPI.MarkerControllerTest do
     end
   end
 end
+
+# end of marker_controller_test.exs

@@ -1,3 +1,6 @@
+# Unfathomably BE - signature.ex
+# Resolves actor-controlled keys and verifies incoming HTTP signatures.
+# Owns key/identity binding, not inbox ingestion or object authorization.
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -7,13 +10,13 @@ defmodule Pleroma.Signature do
 
   alias Pleroma.Config
   alias Pleroma.EctoType.ActivityPub.ObjectValidators
-  alias Pleroma.HTTP
   alias Pleroma.HTTP.MessageSignatures
+  alias Pleroma.HTTP.SharedKeyDocument
   alias Pleroma.Keys
   alias Pleroma.User
   alias Pleroma.Web.ActivityPub.ActivityPub
 
-  import Plug.Conn, only: [get_req_header: 2, put_req_header: 3]
+  import Plug.Conn, only: [assign: 3, get_req_header: 2, put_req_header: 3]
 
   @cachex Config.get([:cachex, :provider], Cachex)
   @http_signatures_impl Application.compile_env(
@@ -25,38 +28,72 @@ defmodule Pleroma.Signature do
   @known_suffixes ["/publickey", "/main-key"]
   @legacy_signature_max_age_seconds 43_200
   @legacy_signature_clock_skew_seconds 300
+  @legacy_signature_future_retry_limit_seconds 1_200
   @legacy_payload_methods ["POST", "PUT", "PATCH"]
   @public_key_refetch_cooldown_seconds 300
-  @maximum_shared_key_document_bytes 65_536
-  @maximum_shared_public_key_bytes 16_384
   @shared_public_key_cache :shared_signature_key_cache
   @shared_public_key_cache_ttl :timer.seconds(30)
-  @shared_key_accept "application/activity+json, application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\""
+  # Match the actor-method admission budget and keep history/bundled PEM from
+  # multiplying per-request cryptographic work beyond the selected signature.
+  @maximum_signature_public_keys 16
 
-  def key_id_to_actor_id(key_id) do
-    uri =
-      key_id
-      |> URI.parse()
-      |> Map.put(:fragment, nil)
-      |> remove_suffix(@known_suffixes)
-
-    maybe_ap_id = URI.to_string(uri)
-
-    case ObjectValidators.ObjectID.cast(maybe_ap_id) do
-      {:ok, ap_id} ->
-        {:ok, ap_id}
-
-      _ ->
-        case Pleroma.Web.WebFinger.finger(maybe_ap_id) do
-          {:ok, %{"ap_id" => ap_id}} -> {:ok, ap_id}
-          _ -> {:error, maybe_ap_id}
-        end
+  def key_id_to_actor_id("acct:" <> address = key_id) do
+    # Some older peers identify their signing key with an acct URI. Keep that
+    # WebFinger path, but do not let a malformed key ID choose the lookup host.
+    with true <-
+           String.match?(
+             address,
+             ~r/\A[^@\s\/?#\x00-\x1F\x7F]+@[^@\s\/?#\x00-\x1F\x7F]+\z/u
+           ),
+         {:ok, %{"ap_id" => ap_id}} <- Pleroma.Web.WebFinger.finger(key_id),
+         {:ok, actor_id} <- ObjectValidators.ObjectID.cast(ap_id) do
+      {:ok, actor_id}
+    else
+      _ -> {:error, :invalid_key_id}
     end
+  rescue
+    URI.Error -> {:error, :invalid_key_id}
+    ArgumentError -> {:error, :invalid_key_id}
   end
+
+  def key_id_to_actor_id(key_id) when is_binary(key_id) do
+    # A keyId comes from an untrusted Signature header. Reject non-web IDs
+    # before actor discovery rather than sending malformed values to WebFinger.
+    with %URI{scheme: scheme, host: host, userinfo: nil} = uri <- URI.parse(key_id),
+         true <- scheme in ["http", "https"] and is_binary(host) and host != "" do
+      maybe_ap_id =
+        uri
+        |> Map.put(:fragment, nil)
+        |> remove_suffix(@known_suffixes)
+        |> URI.to_string()
+
+      case ObjectValidators.ObjectID.cast(maybe_ap_id) do
+        {:ok, ap_id} ->
+          {:ok, ap_id}
+
+        _ ->
+          case Pleroma.Web.WebFinger.finger(maybe_ap_id) do
+            {:ok, %{"ap_id" => ap_id}} -> {:ok, ap_id}
+            _ -> {:error, maybe_ap_id}
+          end
+      end
+    else
+      _ -> {:error, :invalid_key_id}
+    end
+  rescue
+    URI.Error -> {:error, :invalid_key_id}
+    ArgumentError -> {:error, :invalid_key_id}
+  end
+
+  def key_id_to_actor_id(_key_id), do: {:error, :invalid_key_id}
 
   defp remove_suffix(uri, [test | rest]) do
     if not is_nil(uri.path) and String.ends_with?(uri.path, test) do
-      Map.put(uri, :path, String.replace(uri.path, test, ""))
+      # These compatibility names describe the final key endpoint only. Earlier
+      # path components can legitimately contain the same name and are part of
+      # the actor's identity, so remove exactly one trailing occurrence.
+      actor_path = binary_part(uri.path, 0, byte_size(uri.path) - byte_size(test))
+      Map.put(uri, :path, actor_path)
     else
       remove_suffix(uri, rest)
     end
@@ -72,27 +109,59 @@ defmodule Pleroma.Signature do
   end
 
   def refetch_public_key(conn) do
+    cond do
+      MessageSignatures.present?(conn) ->
+        refetch_request_key(conn, &validate_conn_with_key/2)
+
+      legacy_request_bound?(conn, signature_for_conn(conn)) ->
+        # Queued retries preserve the wire request. Rebuild the signing
+        # inputs from its method and path before checking the refreshed keys.
+        requests = Enum.map(legacy_request_targets(conn), &put_legacy_request_target(conn, &1))
+
+        refetch_request_key(conn, fn _conn, public_key ->
+          Enum.any?(requests, &validate_conn_with_key(&1, public_key))
+        end)
+
+      true ->
+        {:error, :error}
+    end
+  end
+
+  defp refetch_request_key(conn, validate_key) do
     case fetch_shared_public_key(conn) do
       {:ok, public_key} -> {:ok, public_key}
-      _error -> refetch_actor_public_key(conn)
+      _error -> refetch_actor_public_key(conn, validate_key)
     end
   end
 
   defp fetch_actor_public_key(conn) do
     with kid when is_binary(kid) <- key_id_for_conn(conn),
          {:ok, actor_id} <- actor_id_for_conn(conn, kid),
-         {:ok, public_key} <- User.get_or_fetch_public_key_for_ap_id(actor_id) do
-      {:ok, public_key}
+         {:ok, public_keys} <- signing_public_keys_for_ap_id(actor_id, kid) do
+      public_keys
+      |> Enum.take(@maximum_signature_public_keys)
+      |> Enum.find(&validate_conn_with_key(conn, &1))
+      |> case do
+        nil -> {:error, :error}
+        public_key -> {:ok, public_key}
+      end
     else
       _error -> {:error, :error}
     end
   end
 
-  defp refetch_actor_public_key(conn) do
+  defp refetch_actor_public_key(conn, validate_key) do
     with kid when is_binary(kid) <- key_id_for_conn(conn),
          {:ok, actor_id} <- actor_id_for_conn(conn, kid),
-         {:ok, public_key} <- refetch_public_key_for_actor(actor_id) do
-      {:ok, public_key}
+         {:ok, _refreshed_key} <- refetch_public_key_for_actor(actor_id),
+         {:ok, public_keys} <- signing_public_keys_for_ap_id(actor_id, kid) do
+      public_keys
+      |> Enum.take(@maximum_signature_public_keys)
+      |> Enum.find(&validate_key.(conn, &1))
+      |> case do
+        nil -> {:error, :error}
+        public_key -> {:ok, public_key}
+      end
     else
       _error -> {:error, :error}
     end
@@ -111,6 +180,8 @@ defmodule Pleroma.Signature do
   def sign(%User{keys: keys} = user, headers) do
     with {:ok, private_key, _} <- Keys.keys_from_pem(keys) do
       HTTPSignatures.sign(private_key, user.ap_id <> "#main-key", normalize_headers(headers))
+    else
+      _ -> {:error, :invalid_signing_key}
     end
   end
 
@@ -148,12 +219,15 @@ defmodule Pleroma.Signature do
   def validate_signature(conn, request_target) do
     # Newer drafts for HTTP signatures now use @request-target instead of the
     # old (request-target). We'll now support both for incoming signatures.
-    conn =
-      conn
-      |> put_req_header("(request-target)", request_target)
-      |> put_req_header("@request-target", request_target)
+    conn
+    |> put_legacy_request_target(request_target)
+    |> validate_conn_or_historical_keys()
+  end
 
-    validate_conn_or_historical_keys(conn)
+  defp put_legacy_request_target(conn, request_target) do
+    conn
+    |> put_req_header("(request-target)", request_target)
+    |> put_req_header("@request-target", request_target)
   end
 
   @type validation_error :: :invalid_signature | :key_unavailable | atom()
@@ -166,42 +240,113 @@ defmodule Pleroma.Signature do
 
   @spec validate_signature_result(map()) :: validation_result()
   def validate_signature_result(conn) do
-    if MessageSignatures.present?(conn) do
-      validate_message_signature_result(conn)
-    else
-      if validate_legacy_signature(conn), do: :ok, else: {:error, :invalid_signature}
+    case validate_signature_identity(conn) do
+      {:ok, _actor_id} -> :ok
+      {:error, _reason} = error -> error
     end
   end
 
-  defp validate_legacy_signature(conn) do
+  @doc "Verifies the signature and returns the actor whose key verified it."
+  def validate_signature_identity(conn) do
+    case validate_signature_identity_with_request(conn) do
+      {:ok, actor_id, _verified_request} -> {:ok, actor_id}
+      error -> error
+    end
+  end
+
+  @doc """
+  Returns the verified actor and the request carrying only its selected signature.
+
+  Inbox consumers must keep this request when inspecting signed header coverage.
+  An invalid dictionary member must not lend its key or components to another
+  member which actually authenticated the request.
+  """
+  def validate_signature_identity_with_request(conn) do
+    # Only this verification invocation may establish key-owner evidence.
+    # A caller's general actor_id assign, or earlier candidate, is not proof.
+    conn = %{conn | assigns: Map.delete(conn.assigns, :signature_verification_actor)}
+
+    if MessageSignatures.present?(conn) do
+      validate_message_signature_identity(conn)
+    else
+      case validate_legacy_signature_identity(conn) do
+        {:ok, actor_id} -> {:ok, actor_id, conn}
+        error -> error
+      end
+    end
+  end
+
+  # A peer with a fast clock must not bypass the normal five-minute admission
+  # window. A bounded, already-verifiable request can instead wait in Oban
+  # until its signed time enters that window.
+  def future_valid_signature_delay(conn) do
+    signature = signature_for_conn(conn)
+    now = System.system_time(:second)
+
+    with false <- MessageSignatures.present?(conn),
+         true <- legacy_request_bound?(conn, signature),
+         {:ok, timestamp} <- legacy_signed_timestamp(conn, signature),
+         true <- timestamp > now + @legacy_signature_clock_skew_seconds,
+         true <- timestamp <= now + @legacy_signature_future_retry_limit_seconds,
+         :ok <- validate_legacy_payload_binding(conn, signature),
+         true <- validate_legacy_cryptographic_signature(conn) do
+      {:ok, timestamp - now - @legacy_signature_clock_skew_seconds + 2}
+    else
+      _ -> :error
+    end
+  rescue
+    _ -> :error
+  catch
+    _, _ -> :error
+  end
+
+  defp validate_legacy_signature_identity(conn) do
     signature = signature_for_conn(conn)
 
-    with :ok <- validate_legacy_freshness(conn, signature),
-         :ok <- validate_legacy_payload_binding(conn, signature) do
-      request_target = String.downcase("#{conn.method}") <> " #{conn.request_path}"
-      query_target = request_target <> "?#{conn.query_string}"
-
-      cond do
-        # Query parameters affect the requested resource and must be bound by
-        # the signature when the sender includes them. Try this form first so a
-        # valid path-only signature cannot mask a tampered query string.
-        conn.query_string != "" and validate_signature(conn, query_target) ->
-          true
-
-        # Old Pleroma and Mastodon-family peers historically signed only the
-        # path. Retain that form as a compatibility fallback.
-        validate_signature(conn, request_target) ->
-          true
-
-        true ->
-          false
-      end
+    with true <- legacy_request_bound?(conn, signature),
+         :ok <- validate_legacy_freshness(conn, signature),
+         :ok <- validate_legacy_payload_binding(conn, signature),
+         key_id when is_binary(key_id) <- key_id_for_conn(conn),
+         {:ok, actor_id} <- actor_id_for_conn(conn, key_id),
+         conn = assign(conn, :signature_verification_actor, {key_id, actor_id}),
+         true <- validate_legacy_cryptographic_signature(conn) do
+      {:ok, actor_id}
     else
-      _ -> false
+      _ -> {:error, :invalid_signature}
+    end
+  end
+
+  # The legacy verifier already requires both fields. Reject an unbound
+  # request before resolving its actor or choosing among that actor's keys.
+  defp legacy_request_bound?(conn, signature) do
+    headers = signature["headers"] || []
+
+    "host" in headers and Enum.any?(get_req_header(conn, "host"), &(&1 != "")) and
+      ("(request-target)" in headers or "@request-target" in headers)
+  end
+
+  defp validate_legacy_cryptographic_signature(conn) do
+    Enum.any?(legacy_request_targets(conn), &validate_signature(conn, &1))
+  end
+
+  defp legacy_request_targets(conn) do
+    request_target = String.downcase("#{conn.method}") <> " #{conn.request_path}"
+
+    # A signed query is checked first. Older peers sign only the path, so
+    # retain that form for both live authentication and key refresh.
+    case conn.query_string do
+      "" -> [request_target]
+      query -> [request_target <> "?" <> query, request_target]
     end
   end
 
   defp validate_legacy_freshness(conn, signature) do
+    conn
+    |> legacy_signed_timestamp(signature)
+    |> validate_legacy_timestamp()
+  end
+
+  defp legacy_signed_timestamp(conn, signature) do
     headers = legacy_signature_headers(signature)
 
     cond do
@@ -209,11 +354,10 @@ defmodule Pleroma.Signature do
         signature
         |> Map.get("created")
         |> parse_legacy_created()
-        |> validate_legacy_timestamp()
 
       "date" in headers ->
         case get_req_header(conn, "date") do
-          [date] -> date |> parse_legacy_http_date() |> validate_legacy_timestamp()
+          [date] -> parse_legacy_http_date(date)
           _ -> {:error, :invalid_date}
         end
 
@@ -297,10 +441,29 @@ defmodule Pleroma.Signature do
 
   defp validate_legacy_timestamp(error), do: error
 
-  defp validate_message_signature_result(conn) do
-    with {:ok, kid} <- MessageSignatures.key_id(conn),
-         {:ok, actor_id} <- key_id_to_actor_id(kid) do
-      validate_message_signature_for_actor_result(conn, actor_id)
+  defp validate_message_signature_identity(conn) do
+    with {:ok, candidates} <- MessageSignatures.verification_candidates(conn) do
+      Enum.reduce_while(candidates, {:error, :invalid_signature}, fn candidate, previous ->
+        case validate_single_message_signature_identity(candidate) do
+          {:ok, actor_id} ->
+            {:halt, {:ok, actor_id, candidate}}
+
+          {:error, :key_unavailable} = error ->
+            {:cont, error}
+
+          {:error, _reason} = error ->
+            {:cont, if(previous == {:error, :key_unavailable}, do: previous, else: error)}
+        end
+      end)
+    end
+  end
+
+  defp validate_single_message_signature_identity(conn) do
+    with :ok <- MessageSignatures.validate_request_metadata(conn),
+         {:ok, kid} <- MessageSignatures.key_id(conn),
+         {:ok, actor_id} <- actor_id_for_conn(conn, kid),
+         :ok <- validate_message_signature_for_actor_result(conn, actor_id) do
+      {:ok, actor_id}
     else
       {:error, reason} -> {:error, reason}
     end
@@ -314,31 +477,51 @@ defmodule Pleroma.Signature do
         :ok
 
       _ ->
-        refreshed_result = validate_refreshed_message_signature(conn, actor_id)
+        # A still-valid historical key needs no forced fetch merely because
+        # the actor's current key belongs to a different algorithm family.
+        historical_result =
+          if current_result == {:error, :algorithm_key_mismatch},
+            do: validate_message_signature_with_historical_keys(conn, actor_id),
+            else: {:error, :not_attempted}
 
-        case refreshed_result do
-          :ok ->
-            :ok
+        if historical_result == :ok do
+          :ok
+        else
+          refreshed_result = validate_refreshed_message_signature(conn, actor_id, current_result)
 
-          _ ->
-            case validate_message_signature_with_historical_keys(conn, actor_id) do
-              :ok -> :ok
-              _ -> final_message_signature_error([current_result, refreshed_result])
-            end
+          case refreshed_result do
+            :ok ->
+              :ok
+
+            _ ->
+              case validate_message_signature_with_historical_keys(conn, actor_id) do
+                :ok -> :ok
+                _ -> final_message_signature_error([current_result, refreshed_result])
+              end
+          end
         end
     end
   end
 
   defp validate_current_message_signature(conn, actor_id) do
     actor_id
-    |> User.get_or_fetch_public_keys_for_ap_id()
+    |> signing_public_keys_for_ap_id(key_id_for_conn(conn))
     |> validate_fetched_message_keys(conn)
   end
 
-  defp validate_refreshed_message_signature(conn, actor_id) do
-    with {:ok, _public_key} <- refetch_public_key_for_actor(actor_id) do
+  defp validate_refreshed_message_signature(conn, actor_id, current_result) do
+    fetch_result =
+      if current_result == {:error, :algorithm_key_mismatch} do
+        if claim_algorithm_family_refresh(actor_id),
+          do: refresh_public_key_for_actor(actor_id),
+          else: User.get_or_fetch_public_key_for_ap_id(actor_id)
+      else
+        refetch_public_key_for_actor(actor_id)
+      end
+
+    with {:ok, _public_key} <- fetch_result do
       actor_id
-      |> User.get_or_fetch_public_keys_for_ap_id()
+      |> signing_public_keys_for_ap_id(key_id_for_conn(conn))
       |> validate_fetched_message_keys(conn)
     else
       error -> classify_key_fetch_error(error)
@@ -351,12 +534,53 @@ defmodule Pleroma.Signature do
   # recovery path.
   defp refetch_public_key_for_actor(actor_id) do
     if public_key_refetch_due?(actor_id) do
-      with {:ok, _user} <- ActivityPub.make_user_from_ap_id(actor_id) do
-        User.get_or_fetch_public_key_for_ap_id(actor_id)
-      end
+      refresh_public_key_for_actor(actor_id)
     else
       User.get_or_fetch_public_key_for_ap_id(actor_id)
     end
+  end
+
+  defp refresh_public_key_for_actor(actor_id) do
+    with {:ok, _user} <- ActivityPub.make_user_from_ap_id(actor_id) do
+      User.get_or_fetch_public_key_for_ap_id(actor_id)
+    end
+  end
+
+  # A declared family mismatch can be a genuine rotation, but is not proof of
+  # one. Claim a bounded exception to the normal freshness cooldown. Cachex's
+  # Courier can return the same miss result to several waiters, so the unique
+  # claimant reference, not the :commit tag, determines who may perform I/O.
+  # This budget is per application node, not a distributed authorization claim.
+  defp claim_algorithm_family_refresh(actor_id) do
+    claim_public_key_refresh({__MODULE__, :algorithm_family_refresh, actor_id})
+  end
+
+  # Shared-key failures are also unauthenticated input. Keep their refresh
+  # allowance distinct from actor-family rotation, but use the same configured
+  # cooldown and unique Courier claimant rather than granting every waiter I/O.
+  defp claim_shared_public_key_refresh(conn) do
+    with kid when is_binary(kid) <- key_id_for_conn(conn),
+         {:ok, actor_id} <- shared_key_actor_id(conn, kid) do
+      claim_public_key_refresh({__MODULE__, :shared_key_refresh, actor_id, kid})
+    else
+      _ -> false
+    end
+  end
+
+  defp claim_public_key_refresh(cache_key) do
+    claimant = make_ref()
+    expiry = :timer.seconds(max(public_key_refetch_cooldown_seconds(), 1))
+
+    case @cachex.fetch(@shared_public_key_cache, cache_key, fn ->
+           {:commit, claimant, expire: expiry}
+         end) do
+      {status, ^claimant} when status in [:ok, :commit] -> true
+      _ -> false
+    end
+  rescue
+    _ -> false
+  catch
+    _, _ -> false
   end
 
   defp public_key_refetch_due?(actor_id) do
@@ -382,18 +606,33 @@ defmodule Pleroma.Signature do
   end
 
   defp validate_fetched_message_keys({:ok, public_keys}, conn) when is_list(public_keys) do
-    if Enum.any?(public_keys, &(MessageSignatures.validate_result(conn, &1) == :ok)) do
-      :ok
-    else
-      {:error, :invalid_signature}
+    results =
+      public_keys
+      |> Enum.take(@maximum_signature_public_keys)
+      |> Enum.map(&MessageSignatures.validate_result(conn, &1))
+
+    cond do
+      :ok in results ->
+        :ok
+
+      results != [] and Enum.all?(results, &(&1 == {:error, :algorithm_key_mismatch})) ->
+        {:error, :algorithm_key_mismatch}
+
+      true ->
+        {:error, :invalid_signature}
     end
   end
+
+  defp validate_fetched_message_keys({:error, :invalid_signature}, _conn),
+    do: {:error, :invalid_signature}
 
   defp validate_fetched_message_keys(error, _conn), do: classify_key_fetch_error(error)
 
   defp validate_message_signature_with_historical_keys(conn, actor_id) do
-    with {:ok, public_keys} <- historical_public_keys_for_ap_id(actor_id) do
-      if Enum.any?(public_keys, &(MessageSignatures.validate_result(conn, &1) == :ok)) do
+    with {:ok, public_keys} <- historical_public_keys_for_ap_id(actor_id, key_id_for_conn(conn)) do
+      if public_keys
+         |> Enum.take(@maximum_signature_public_keys)
+         |> Enum.any?(&(MessageSignatures.validate_result(conn, &1) == :ok)) do
         :ok
       else
         {:error, :invalid_signature}
@@ -453,8 +692,10 @@ defmodule Pleroma.Signature do
   defp validate_with_current_actor_keys(conn) do
     with %{"keyId" => kid} <- signature_for_conn(conn),
          {:ok, actor_id} <- actor_id_for_conn(conn, kid),
-         {:ok, public_keys} <- User.get_or_fetch_public_keys_for_ap_id(actor_id) do
-      Enum.any?(public_keys, &validate_conn_with_key(conn, &1))
+         {:ok, public_keys} <- signing_public_keys_for_ap_id(actor_id, kid) do
+      public_keys
+      |> Enum.take(@maximum_signature_public_keys)
+      |> Enum.any?(&validate_conn_with_key(conn, &1))
     else
       _ -> false
     end
@@ -463,25 +704,146 @@ defmodule Pleroma.Signature do
   defp validate_with_historical_keys(conn) do
     with %{"keyId" => kid} <- signature_for_conn(conn),
          {:ok, actor_id} <- actor_id_for_conn(conn, kid),
-         {:ok, public_keys} <- historical_public_keys_for_ap_id(actor_id) do
-      Enum.any?(public_keys, &validate_conn_with_key(conn, &1))
+         {:ok, public_keys} <- historical_public_keys_for_ap_id(actor_id, key_id_for_conn(conn)) do
+      public_keys
+      |> Enum.take(@maximum_signature_public_keys)
+      |> Enum.any?(&validate_conn_with_key(conn, &1))
     else
       _ -> false
     end
   end
 
-  defp historical_public_keys_for_ap_id(actor_id) do
-    case User.get_historical_public_keys_for_ap_id(actor_id) do
-      {:ok, public_keys} ->
-        {:ok, public_keys}
+  defp signing_public_keys_for_ap_id(actor_id, key_id) do
+    with {:ok, %User{} = user} <- User.get_or_fetch_by_ap_id(actor_id),
+         true <- same_actor_uri?(user.ap_id, actor_id) do
+      case Keys.signature_public_keys(user, key_id) do
+        {:error, :invalid_signature} = error ->
+          normalized_key_id = normalize_signature_key_id(key_id, actor_id, user.ap_id)
+
+          if normalized_key_id == key_id do
+            recover_original_key_metadata(user, key_id, error)
+          else
+            case Keys.signature_public_keys(user, normalized_key_id) do
+              {:error, :invalid_signature} ->
+                recover_original_key_metadata(user, key_id, error)
+
+              result ->
+                result
+            end
+          end
+
+        result ->
+          result
+      end
+    else
+      _ -> {:error, :key_unavailable}
+    end
+  end
+
+  # HTTP treats an omitted default port and its explicit value as the same
+  # authority. Some peers use that equivalent spelling in their key ID while
+  # their fetched actor document uses the canonical no-port form. Keep every
+  # other identity component exact before accepting the cached actor's key.
+  defp same_actor_uri?(left, right) when is_binary(left) and is_binary(right) do
+    with {:ok, _left} <- ObjectValidators.ObjectID.cast(left),
+         {:ok, _right} <- ObjectValidators.ObjectID.cast(right),
+         %URI{
+           scheme: left_scheme,
+           host: left_host,
+           port: _left_port,
+           path: left_path,
+           query: left_query,
+           fragment: left_fragment,
+           userinfo: nil
+         } = left_uri <- URI.parse(left),
+         %URI{
+           scheme: right_scheme,
+           host: right_host,
+           port: _right_port,
+           path: right_path,
+           query: right_query,
+           fragment: right_fragment,
+           userinfo: nil
+         } = right_uri <- URI.parse(right),
+         true <- String.downcase(left_scheme) == String.downcase(right_scheme),
+         true <- String.downcase(left_host) == String.downcase(right_host),
+         true <- left_path == right_path,
+         true <- left_query == right_query,
+         true <- left_fragment == right_fragment,
+         true <- actor_uri_port(left_uri) == actor_uri_port(right_uri) do
+      true
+    else
+      _ -> false
+    end
+  rescue
+    URI.Error -> false
+  end
+
+  defp same_actor_uri?(_left, _right), do: false
+
+  defp actor_uri_port(%URI{port: nil, scheme: scheme}),
+    do: URI.default_port(String.downcase(scheme))
+
+  defp actor_uri_port(%URI{port: port}), do: port
+
+  defp normalize_signature_key_id(key_id, actor_id, stored_actor_id)
+       when is_binary(key_id) do
+    with true <- same_actor_uri?(actor_id, stored_actor_id),
+         %URI{userinfo: nil} = key_uri <- URI.parse(key_id),
+         key_actor_uri <- key_uri |> Map.put(:fragment, nil) |> remove_suffix(@known_suffixes),
+         {:ok, key_actor_id} <- ObjectValidators.ObjectID.cast(URI.to_string(key_actor_uri)),
+         true <- same_actor_uri?(key_actor_id, stored_actor_id),
+         %URI{userinfo: nil} = stored_actor_uri <- URI.parse(stored_actor_id) do
+      key_uri
+      |> Map.put(:scheme, stored_actor_uri.scheme)
+      |> Map.put(:host, stored_actor_uri.host)
+      |> Map.put(:port, stored_actor_uri.port)
+      |> URI.to_string()
+    else
+      _ -> key_id
+    end
+  rescue
+    URI.Error -> key_id
+  end
+
+  defp normalize_signature_key_id(key_id, _actor_id, _stored_actor_id), do: key_id
+
+  # Older caches retained verificationMethod but discarded publicKey names.
+  # A genuine RSA peer in that state needs one bounded metadata refresh, not
+  # permission to borrow another declared key. Reuse the existing single-flight
+  # five-minute actor-refresh claim, including when the recovery fetch fails.
+  defp recover_original_key_metadata(user, key_id, error) do
+    with true <- original_key_metadata_missing?(user),
+         true <- claim_algorithm_family_refresh(user.ap_id),
+         {:ok, %User{} = refreshed} <- ActivityPub.make_user_from_ap_id(user.ap_id) do
+      Keys.signature_public_keys(refreshed, key_id)
+    else
+      _ -> error
+    end
+  end
+
+  defp original_key_metadata_missing?(%User{actor_extensions: extensions})
+       when is_map(extensions) do
+    not Map.has_key?(extensions, "publicKey") and
+      Enum.any?(["verificationMethod", "assertionMethod"], fn field ->
+        extensions[field] not in [nil, [], %{}]
+      end)
+  end
+
+  defp original_key_metadata_missing?(_user), do: false
+
+  defp historical_public_keys_for_ap_id(actor_id, key_id) do
+    user = User.get_cached_by_ap_id(actor_id) || User.get_by_ap_id(actor_id)
+
+    case user do
+      %User{} ->
+        case Keys.historical_signature_public_keys(user, key_id) do
+          [_ | _] = public_keys -> {:ok, public_keys}
+          [] -> :error
+        end
 
       _ ->
-        with %User{} = user <- User.get_by_ap_id(actor_id),
-             public_keys when public_keys != [] <- User.historical_public_keys(user) do
-          {:ok, public_keys}
-        else
-          _ -> :error
-        end
+        :error
     end
   end
 
@@ -542,12 +904,104 @@ defmodule Pleroma.Signature do
   # several same-origin resource actors. The key URL is not itself an actor,
   # so it must not pass through normal remote-user discovery. The signed actor
   # header supplies the identity only after this key validates the request.
+  # The tuple binds the exact key ID to one resolved owner inside verification.
+  # Refresh and fallback key paths must not rediscover a different acct owner.
+  defp actor_id_for_conn(
+         %{assigns: %{signature_verification_actor: {kid, actor_id}}},
+         kid
+       )
+       when is_binary(kid) and is_binary(actor_id),
+       do: {:ok, actor_id}
+
   defp actor_id_for_conn(conn, kid) do
     case shared_key_actor_id(conn, kid) do
-      {:ok, actor_id} -> {:ok, actor_id}
-      _error -> key_id_to_actor_id(kid)
+      {:ok, actor_id} ->
+        {:ok, actor_id}
+
+      _error ->
+        with {:ok, actor_id} <- key_id_to_actor_id(kid) do
+          {:ok, payload_actor_id_for_declared_key(conn, actor_id, kid)}
+        end
     end
   end
+
+  # BookWyrm can publish a publicKey ID with one extra slash before its key
+  # fragment while keeping owner and activity actor on the slash-free URL.
+  # Only use that payload identity when it is the exact same-origin path alias
+  # and the actor document itself declares this exact key ID and owner.
+  defp payload_actor_id_for_declared_key(conn, key_actor_id, key_id) do
+    with actor_id when is_binary(actor_id) <- signature_payload_actor_id(conn),
+         true <- actor_id != key_actor_id,
+         true <- one_trailing_slash_actor_alias?(key_actor_id, actor_id),
+         {:ok, [_public_key | _]} <- signing_public_keys_for_ap_id(actor_id, key_id) do
+      actor_id
+    else
+      _ -> key_actor_id
+    end
+  end
+
+  defp signature_payload_actor_id(%{params: params}) when is_map(params) do
+    case Map.get(params, "actor") do
+      actor when is_binary(actor) -> actor
+      actor when is_map(actor) -> Pleroma.Web.ActivityPub.Utils.get_ap_id(actor)
+      _ -> nil
+    end
+  end
+
+  defp signature_payload_actor_id(_conn), do: nil
+
+  defp one_trailing_slash_actor_alias?(key_actor_id, actor_id) do
+    with %URI{
+           scheme: key_scheme,
+           host: key_host,
+           port: key_port,
+           path: key_path,
+           userinfo: nil,
+           query: nil,
+           fragment: nil
+         } <- URI.parse(key_actor_id),
+         %URI{
+           scheme: actor_scheme,
+           host: actor_host,
+           port: actor_port,
+           path: actor_path,
+           userinfo: nil,
+           query: nil,
+           fragment: nil
+         } <- URI.parse(actor_id),
+         true <- is_binary(key_scheme) and is_binary(actor_scheme),
+         true <- is_binary(key_host) and is_binary(actor_host),
+         true <- String.downcase(key_scheme) in ["http", "https"],
+         true <- String.downcase(key_scheme) == String.downcase(actor_scheme),
+         true <- String.downcase(key_host) == String.downcase(actor_host),
+         true <- key_port == actor_port,
+         true <- trailing_slash_paths_alias?(key_path, actor_path) do
+      true
+    else
+      _ -> false
+    end
+  rescue
+    URI.Error -> false
+  end
+
+  defp trailing_slash_paths_alias?(key_path, actor_path)
+       when is_binary(key_path) and is_binary(actor_path) do
+    remove_single_trailing_slash(key_path) == actor_path or
+      remove_single_trailing_slash(actor_path) == key_path
+  end
+
+  defp trailing_slash_paths_alias?(_key_path, _actor_path), do: false
+
+  defp remove_single_trailing_slash(path) when byte_size(path) > 1 do
+    if String.ends_with?(path, "/") do
+      path_without_slash = binary_part(path, 0, byte_size(path) - 1)
+
+      if path_without_slash != "" and not String.ends_with?(path_without_slash, "/"),
+        do: path_without_slash
+    end
+  end
+
+  defp remove_single_trailing_slash(_path), do: nil
 
   defp shared_key_actor_id(conn, kid) do
     with false <- MessageSignatures.present?(conn),
@@ -606,19 +1060,8 @@ defmodule Pleroma.Signature do
   defp validate_with_shared_public_key(conn) do
     case read_shared_public_key(conn) do
       {:ok, public_key, :cached} ->
-        if validate_conn_with_key(conn, public_key) do
-          true
-        else
-          delete_shared_public_key(conn)
-
-          case read_shared_public_key(conn) do
-            {:ok, refreshed_public_key, :fetched} ->
-              validate_conn_with_key(conn, refreshed_public_key)
-
-            _error ->
-              false
-          end
-        end
+        validate_conn_with_key(conn, public_key) ||
+          validate_refreshed_shared_public_key(conn)
 
       {:ok, public_key, :fetched} ->
         validate_conn_with_key(conn, public_key)
@@ -628,7 +1071,48 @@ defmodule Pleroma.Signature do
     end
   end
 
+  defp validate_refreshed_shared_public_key(conn) do
+    with true <- claim_shared_public_key_refresh(conn),
+         :ok <- delete_shared_public_key(conn),
+         {:ok, public_key, :fetched} <- read_shared_public_key(conn) do
+      validate_conn_with_key(conn, public_key)
+    else
+      _ -> false
+    end
+  end
+
+  # A missing key can have many request waiters. Courier owns one bounded
+  # document lookup; every waiter still verifies its own signature afterwards.
+  # Cache failure may bypass only caching, never delegation or cryptography.
   defp fetch_and_cache_shared_public_key(kid, actor_id, cache_key) do
+    case @cachex.fetch(@shared_public_key_cache, cache_key, fn ->
+           case fetch_shared_key_document(kid, actor_id) do
+             {:ok, public_key} ->
+               {:commit, public_key, expire: @shared_public_key_cache_ttl}
+
+             error ->
+               {:ignore, error}
+           end
+         end) do
+      {status, public_key} when status in [:ok, :commit] and not is_nil(public_key) ->
+        {:ok, public_key, :fetched}
+
+      {:ignore, error} ->
+        error
+
+      {:error, _reason} ->
+        fetch_uncached_shared_public_key(kid, actor_id, cache_key)
+
+      _ ->
+        {:error, :invalid_shared_key_document}
+    end
+  rescue
+    _ -> fetch_uncached_shared_public_key(kid, actor_id, cache_key)
+  catch
+    _, _ -> fetch_uncached_shared_public_key(kid, actor_id, cache_key)
+  end
+
+  defp fetch_uncached_shared_public_key(kid, actor_id, cache_key) do
     case fetch_shared_key_document(kid, actor_id) do
       {:ok, public_key} ->
         cache_shared_public_key(cache_key, public_key)
@@ -677,57 +1161,8 @@ defmodule Pleroma.Signature do
   end
 
   defp fetch_shared_key_document(kid, actor_id) do
-    with {:ok, %{status: 200, body: body, headers: headers} = response} <-
-           HTTP.get(kid, [{"accept", @shared_key_accept}]),
-         body when is_binary(body) <- body,
-         true <- byte_size(body) <= @maximum_shared_key_document_bytes,
-         true <- json_content_type?(headers),
-         true <- same_final_origin?(kid, response),
-         {:ok, document} when is_map(document) <- Jason.decode(body),
-         [^kid] <- document_ids(document),
-         true <- document["isShared"] == true,
-         owner when is_binary(owner) <- reference_id(document["owner"] || document["controller"]),
-         true <- same_https_origin?(kid, actor_id),
-         true <- same_https_origin?(owner, actor_id),
-         public_key_pem when is_binary(public_key_pem) <- document["publicKeyPem"],
-         true <- byte_size(public_key_pem) <= @maximum_shared_public_key_bytes,
-         [public_key] <- Keys.public_keys_from_pem(public_key_pem) do
-      {:ok, public_key}
-    else
-      _error -> {:error, :invalid_shared_key_document}
-    end
+    SharedKeyDocument.fetch(kid, actor_id)
   end
-
-  defp document_ids(document) do
-    document
-    |> Map.take(["id", "@id"])
-    |> Map.values()
-    |> Enum.filter(&is_binary/1)
-    |> Enum.uniq()
-  end
-
-  defp json_content_type?(headers) when is_list(headers) do
-    Enum.any?(headers, fn
-      {key, value} when is_binary(key) and is_binary(value) ->
-        String.downcase(key) == "content-type" and
-          (String.starts_with?(String.downcase(value), "application/activity+json") or
-             String.starts_with?(String.downcase(value), "application/ld+json") or
-             String.starts_with?(String.downcase(value), "application/json"))
-
-      _header ->
-        false
-    end)
-  end
-
-  defp json_content_type?(_headers), do: false
-
-  defp same_final_origin?(kid, %{url: %URI{} = final_uri}),
-    do: same_https_origin?(kid, URI.to_string(final_uri))
-
-  defp same_final_origin?(kid, %{url: final_url}) when is_binary(final_url),
-    do: same_https_origin?(kid, final_url)
-
-  defp same_final_origin?(_kid, _response), do: false
 
   defp same_https_origin?(left, right) when is_binary(left) and is_binary(right) do
     same_https_origin?(URI.parse(left), URI.parse(right))
@@ -752,11 +1187,6 @@ defmodule Pleroma.Signature do
     |> Map.put(:port, if(uri.port == 443, do: nil, else: uri.port))
     |> URI.to_string()
   end
-
-  defp reference_id(value) when is_binary(value), do: value
-  defp reference_id(%{"id" => value}) when is_binary(value), do: value
-  defp reference_id(%{"@id" => value}) when is_binary(value), do: value
-  defp reference_id(_value), do: nil
 
   # Authentication parameters are unambiguous only when every name occurs once.
   # The dependency parser otherwise keeps the last value, which lets the key
@@ -800,3 +1230,5 @@ defmodule Pleroma.Signature do
       length(parameter_names) == MapSet.size(MapSet.new(parameter_names))
   end
 end
+
+# end of signature.ex

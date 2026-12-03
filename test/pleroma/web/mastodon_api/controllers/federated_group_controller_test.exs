@@ -3,12 +3,14 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 defmodule Pleroma.Web.MastodonAPI.FederatedGroupControllerTest do
-  use Pleroma.Web.ConnCase
+  use Pleroma.Web.ConnCase, async: false
+  use Oban.Testing, repo: Pleroma.Repo
 
   require Pleroma.Constants
 
   alias Pleroma.GroupMembership
   alias Pleroma.Instances
+  alias Pleroma.NativeDNSFixture, as: DNSFixture
   alias Pleroma.Nostr.Entity
   alias Pleroma.Notification
   alias Pleroma.Repo
@@ -304,6 +306,133 @@ defmodule Pleroma.Web.MastodonAPI.FederatedGroupControllerTest do
   end
 
   describe "GET /api/v1/groups/lookup" do
+    test "resolves a cached local group before applying remote URL safety checks", %{conn: conn} do
+      group =
+        insert(:user,
+          actor_type: "Group",
+          local: true,
+          nickname: "cached-local-group",
+          ap_id: "https://localhost/users/cached-local-group",
+          name: "Cached local group"
+        )
+
+      assert %{"id" => group_id} =
+               conn
+               |> get("/api/v1/groups/lookup", %{"uri" => group.ap_id})
+               |> json_response(200)
+
+      assert group_id == to_string(group.id)
+    end
+
+    test "does not resolve an uncached localhost group actor", %{conn: conn} do
+      assert %{"error" => "Record not found"} =
+               conn
+               |> get("/api/v1/groups/lookup", %{
+                 "uri" => "https://localhost/users/unknown-group"
+               })
+               |> json_response(404)
+    end
+
+    test "resolves a named private Docker group actor only when explicitly allowed", %{
+      conn: conn
+    } do
+      actor_url = "http://hubzilla-ref.test/channel/forum"
+      peer_env = "UNFATHOMABLY_TEST_PRIVATE_FEDERATION_PEERS"
+      previous_peers = System.get_env(peer_env)
+
+      DNSFixture.start(%{inet: {:addresses, [{127, 0, 0, 1}]}}, host: "hubzilla-ref.test")
+
+      on_exit(fn ->
+        if is_nil(previous_peers) do
+          System.delete_env(peer_env)
+        else
+          System.put_env(peer_env, previous_peers)
+        end
+      end)
+
+      clear_config([:http, :private_address_allowlist], [])
+      System.delete_env(peer_env)
+
+      Tesla.Mock.mock(fn
+        %{method: :get, url: ^actor_url} ->
+          %Tesla.Env{
+            status: 200,
+            body:
+              Jason.encode!(%{
+                "@context" => "https://www.w3.org/ns/activitystreams",
+                "id" => actor_url,
+                "type" => "Group",
+                "preferredUsername" => "forum",
+                "name" => "Federated Forum",
+                "inbox" => actor_url <> "/inbox",
+                "outbox" => actor_url <> "/outbox"
+              })
+          }
+      end)
+
+      assert %{"error" => "Record not found"} =
+               conn
+               |> get("/api/v1/groups/lookup", %{"uri" => actor_url})
+               |> json_response(404)
+
+      clear_config([:http, :private_address_allowlist], ["hubzilla-ref.test"])
+      System.put_env(peer_env, "hubzilla-ref.test")
+
+      assert {:ok, %{status: 200}} = Pleroma.HTTP.get(actor_url)
+
+      assert %{"actor_type" => "Group", "ap_id" => ^actor_url} =
+               conn
+               |> get("/api/v1/groups/lookup", %{"uri" => actor_url})
+               |> json_response(200)
+    end
+
+    test "resolves group handles served as XRD", %{conn: conn} do
+      actor_url = "https://xrd-group.example/actors/bookclub"
+
+      webfinger_url =
+        "https://xrd-group.example/.well-known/webfinger?resource=acct%3Abookclub%40xrd-group.example"
+
+      decoded_webfinger_url = URI.decode(webfinger_url)
+
+      xrd =
+        ~s(<?xml version="1.0"?><XRD xmlns="http://docs.oasis-open.org/ns/xri/xrd-1.0">) <>
+          ~s(<Subject>acct:bookclub@xrd-group.example</Subject>) <>
+          ~s(<Link rel="self" type="application/activity+json" href="#{actor_url}"/></XRD>)
+
+      Tesla.Mock.mock(fn
+        %{method: :get, url: "https://xrd-group.example/.well-known/host-meta"} ->
+          %Tesla.Env{status: 404, body: ""}
+
+        %{method: :get, url: url} when url in [webfinger_url, decoded_webfinger_url] ->
+          %Tesla.Env{status: 200, headers: [{"content-type", "application/xrd+xml"}], body: xrd}
+
+        %{method: :get, url: ^actor_url} ->
+          %Tesla.Env{
+            status: 200,
+            body:
+              Jason.encode!(%{
+                "@context" => "https://www.w3.org/ns/activitystreams",
+                "id" => actor_url,
+                "type" => "Group",
+                "preferredUsername" => "bookclub",
+                "name" => "Book Club",
+                "inbox" => actor_url <> "/inbox",
+                "outbox" => actor_url <> "/outbox"
+              })
+          }
+      end)
+
+      assert {:ok, %{"ap_id" => ^actor_url}} =
+               Pleroma.Web.WebFinger.finger("bookclub@xrd-group.example")
+
+      assert %{"ap_id" => ^actor_url} =
+               conn
+               |> get(
+                 "/api/v1/groups/lookup?name=#{URI.encode_www_form("@bookclub@xrd-group.example")}"
+               )
+               |> json_response(200)
+    end
+
     test "resolves uncached WebFinger handles with a leading at sign", %{conn: conn} do
       actor_url = "https://wordpress.example/?author=0"
       outbox_url = "https://wordpress.example/wp-json/activitypub/1.0/actors/0/outbox"
@@ -402,6 +531,39 @@ defmodule Pleroma.Web.MastodonAPI.FederatedGroupControllerTest do
   describe "GET /api/v1/groups/relationships" do
     setup do: oauth_access(["read:accounts", "read:follows"])
 
+    test "batch-loads internal group IDs while keeping request order", %{conn: conn, user: user} do
+      local = insert(:user, actor_type: "Group")
+      remote = insert(:user, actor_type: "Group", local: false, nickname: "music@lotide.example")
+      person = insert(:user)
+      {:ok, _, _} = User.follow(user, remote)
+      reference = make_ref()
+      event = (Repo.config()[:telemetry_prefix] || [:pleroma, :repo]) ++ [:query]
+
+      :ok =
+        :telemetry.attach(reference, event, &__MODULE__.observe_group_id_batch/4, {
+          self(),
+          reference
+        })
+
+      try do
+        params = %{"id" => [remote.id, person.id, local.id, remote.id]}
+        remote_id = remote.id
+        local_id = local.id
+
+        assert [
+                 %{"id" => ^remote_id, "member" => true},
+                 %{"id" => ^local_id},
+                 %{"id" => ^remote_id}
+               ] =
+                 conn |> get("/api/v1/groups/relationships", params) |> json_response(200)
+
+        assert_receive {^reference, :group_id_batch}
+        refute_received {^reference, :group_id_batch}
+      after
+        :telemetry.detach(reference)
+      end
+    end
+
     test "maps account follow state to group membership fields", %{conn: conn, user: user} do
       group =
         insert(:user,
@@ -446,6 +608,12 @@ defmodule Pleroma.Web.MastodonAPI.FederatedGroupControllerTest do
                conn
                |> get("/api/v1/groups/relationships?id[]=#{group.id}")
                |> json_response(200)
+    end
+  end
+
+  def observe_group_id_batch(_event, _measurements, %{query: query}, {owner, reference}) do
+    if self() == owner and String.contains?(query, ~s|FROM "users" AS u0 WHERE (u0."id" = ANY(|) do
+      send(owner, {reference, :group_id_batch})
     end
   end
 
@@ -521,6 +689,28 @@ defmodule Pleroma.Web.MastodonAPI.FederatedGroupControllerTest do
                conn
                |> post("/api/v1/groups/#{group.id}/leave")
                |> json_response(200)
+    end
+  end
+
+  describe "PUT /api/v1/groups/:id" do
+    setup do: oauth_access(["write", "write:accounts", "read:accounts", "read:follows"])
+
+    test "queues an ActivityPub actor update after changing the group profile", %{conn: conn} do
+      %{"id" => group_id} =
+        conn
+        |> post("/api/v1/groups", %{display_name: "Original Workshop"})
+        |> json_response(200)
+
+      conn
+      |> put("/api/v1/groups/#{group_id}", %{display_name: "Renamed Workshop"})
+      |> json_response(200)
+
+      group = User.get_cached_by_id(group_id)
+
+      assert_enqueued(
+        worker: Pleroma.Workers.ProfileUpdateWorker,
+        args: %{user_id: group.id}
+      )
     end
   end
 
@@ -971,6 +1161,113 @@ defmodule Pleroma.Web.MastodonAPI.FederatedGroupControllerTest do
 
       assert pinned_activity_id == to_string(pinned_activity.id)
       assert content =~ "Pinned channel video"
+    end
+
+    test "keeps pinned group statuses and media within each reader's visibility", %{
+      conn: stranger_conn
+    } do
+      clear_config([:instance, :max_pinned_statuses], 2)
+
+      group =
+        insert(:user,
+          actor_type: "Group",
+          local: false,
+          nickname: "readers@lemmy.example",
+          ap_id: "https://lemmy.example/c/readers"
+        )
+
+      author = insert(:user)
+      follower = insert(:user)
+      {:ok, _, _} = User.follow(follower, author)
+
+      private_note =
+        insert(:note,
+          user: author,
+          data: %{
+            "content" => "<p>A reader-only group pin.</p>",
+            "to" => [author.follower_address, group.ap_id],
+            "cc" => [],
+            "attachment" => [
+              %{
+                "type" => "Document",
+                "mediaType" => "image/jpeg",
+                "name" => "Private group image marker",
+                "url" => [
+                  %{
+                    "type" => "Link",
+                    "mediaType" => "image/jpeg",
+                    "href" => "https://media.example/reader-only-group-pin.jpg"
+                  }
+                ]
+              }
+            ]
+          }
+        )
+
+      private_activity = insert(:note_activity, user: author, note: private_note, local: false)
+
+      public_note =
+        insert(:note,
+          user: author,
+          data: %{
+            "content" => "<p>A public group pin.</p>",
+            "to" => [Pleroma.Constants.as_public(), group.ap_id],
+            "cc" => []
+          }
+        )
+
+      public_activity = insert(:note_activity, user: author, note: public_note, local: false)
+
+      {:ok, group} = User.add_pinned_object_id(group, private_note.data["id"])
+      {:ok, _group} = User.add_pinned_object_id(group, public_note.data["id"])
+
+      %{conn: author_conn} = oauth_access(["read:statuses"], user: author)
+      %{conn: follower_conn} = oauth_access(["read:statuses"], user: follower)
+      path = "/api/v1/timelines/group/#{group.id}?pinned=true"
+
+      author_statuses = author_conn |> get(path) |> json_response(200)
+      follower_statuses = follower_conn |> get(path) |> json_response(200)
+
+      stranger_response = get(stranger_conn, path)
+      stranger_statuses = json_response(stranger_response, 200)
+
+      anonymous_response = build_conn() |> get(path)
+      anonymous_statuses = json_response(anonymous_response, 200)
+
+      private_activity_id = to_string(private_activity.id)
+      public_activity_id = to_string(public_activity.id)
+
+      for statuses <- [author_statuses, follower_statuses] do
+        ids = Enum.map(statuses, & &1["id"])
+        assert private_activity_id in ids
+        assert public_activity_id in ids
+
+        assert [%{"description" => "Private group image marker"}] =
+                 statuses
+                 |> Enum.find(&(&1["id"] == private_activity_id))
+                 |> Map.fetch!("media_attachments")
+      end
+
+      for {response, statuses} <- [
+            {stranger_response, stranger_statuses},
+            {anonymous_response, anonymous_statuses}
+          ] do
+        assert [public_status] = statuses
+        assert public_status["id"] == public_activity_id
+
+        encoded_statuses = Jason.encode!(statuses)
+        refute String.contains?(encoded_statuses, private_activity_id)
+        refute String.contains?(encoded_statuses, "A reader-only group pin")
+        refute String.contains?(encoded_statuses, "Private group image marker")
+        refute String.contains?(encoded_statuses, "reader-only-group-pin.jpg")
+
+        link_header = Enum.join(get_resp_header(response, "link"), "")
+
+        refute Regex.match?(
+                 ~r/[?&](?:max_id|min_id)=#{Regex.escape(private_activity_id)}(?:&|>|$)/,
+                 link_header
+               )
+      end
     end
 
     test "returns discussion roots instead of flat announced comments by default", %{conn: conn} do

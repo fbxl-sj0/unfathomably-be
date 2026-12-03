@@ -313,6 +313,66 @@ defmodule Pleroma.Web.MastodonAPI.SourceControllerTest do
       assert %User{outbox_address: ^outbox_url} = User.get_cached_by_ap_id(actor_url)
     end
 
+    test "rejects source WebFinger handles with host suffixes", %{conn: conn} do
+      Tesla.Mock.mock(fn _env ->
+        flunk("invalid source handle must not initiate a remote fetch")
+      end)
+
+      for suffix <- ["/path", "?query=1", "#fragment", "/@other.example"] do
+        query = URI.encode_www_form("@author@blog.example" <> suffix)
+
+        assert [] =
+                 conn
+                 |> get("/api/v1/feeds/search?q=#{query}")
+                 |> json_response(200)
+      end
+    end
+
+    test "resolves source handles served as XRD", %{conn: conn} do
+      actor_url = "https://xrd-blog.example/wp-json/activitypub/1.0/actors/author"
+
+      webfinger_url =
+        "https://xrd-blog.example/.well-known/webfinger?resource=acct%3Aauthor%40xrd-blog.example"
+
+      decoded_webfinger_url = URI.decode(webfinger_url)
+
+      xrd =
+        ~s(<?xml version="1.0"?><XRD xmlns="http://docs.oasis-open.org/ns/xri/xrd-1.0">) <>
+          ~s(<Subject>acct:author@xrd-blog.example</Subject>) <>
+          ~s(<Link rel="self" type="application/activity+json" href="#{actor_url}"/></XRD>)
+
+      Tesla.Mock.mock(fn
+        %{method: :get, url: "https://xrd-blog.example/.well-known/host-meta"} ->
+          %Tesla.Env{status: 404, body: ""}
+
+        %{method: :get, url: url} when url in [webfinger_url, decoded_webfinger_url] ->
+          %Tesla.Env{status: 200, headers: [{"content-type", "application/xrd+xml"}], body: xrd}
+
+        %{method: :get, url: ^actor_url} ->
+          %Tesla.Env{
+            status: 200,
+            body:
+              Jason.encode!(%{
+                "@context" => "https://www.w3.org/ns/activitystreams",
+                "id" => actor_url,
+                "type" => "Person",
+                "preferredUsername" => "author",
+                "name" => "Blog Author",
+                "inbox" => actor_url <> "/inbox",
+                "outbox" => actor_url <> "/outbox"
+              })
+          }
+
+        %{method: :get, url: "https://xrd-blog.example/.well-known/nodeinfo"} ->
+          %Tesla.Env{status: 404, body: ""}
+      end)
+
+      assert [%{"ap_id" => ^actor_url}] =
+               conn
+               |> get("/api/v1/feeds/search?q=#{URI.encode_www_form("@author@xrd-blog.example")}")
+               |> json_response(200)
+    end
+
     test "resolving a known source updates the existing actor instead of duplicating it", %{
       conn: conn
     } do
@@ -1055,6 +1115,7 @@ defmodule Pleroma.Web.MastodonAPI.SourceControllerTest do
     end
 
     test "does not fetch an off-origin alternate advertised by HTML", %{conn: conn} do
+      alternate_fetch_counter = :atomics.new(1, [])
       request_url = "https://catalog.example/start"
       off_origin_url = "https://untrusted.example/actors/library"
 
@@ -1069,7 +1130,8 @@ defmodule Pleroma.Web.MastodonAPI.SourceControllerTest do
           }
 
         %{method: :get, url: ^off_origin_url} ->
-          flunk("off-origin ActivityPub alternate was fetched")
+          :atomics.add(alternate_fetch_counter, 1, 1)
+          %Tesla.Env{status: 404}
 
         %{method: :get} ->
           %Tesla.Env{status: 404, body: ""}
@@ -1079,6 +1141,8 @@ defmodule Pleroma.Web.MastodonAPI.SourceControllerTest do
                conn
                |> get("/api/v1/sources/search?q=#{URI.encode_www_form(request_url)}")
                |> json_response(200)
+
+      assert :atomics.get(alternate_fetch_counter, 1) == 0
     end
   end
 

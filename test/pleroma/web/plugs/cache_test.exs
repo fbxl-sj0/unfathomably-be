@@ -188,7 +188,9 @@ defmodule Pleroma.Web.Plugs.CacheTest do
   end
 
   test "ignores if skip_cache is assigned" do
-    assert @miss_resp ==
+    assert {200,
+            [{"cache-control", "private, no-store"}, {"content-type", "cofe/hot; charset=utf-8"}],
+            "cofe"} ==
              conn(:get, "/")
              |> assign(:skip_cache, true)
              |> Cache.call(%{query_params: false, ttl: nil})
@@ -196,12 +198,76 @@ defmodule Pleroma.Web.Plugs.CacheTest do
              |> send_resp(:ok, "cofe")
              |> sent_resp()
 
-    assert @miss_resp ==
+    assert {200,
+            [{"cache-control", "private, no-store"}, {"content-type", "cofe/hot; charset=utf-8"}],
+            "cofe"} ==
              conn(:get, "/")
              |> assign(:skip_cache, true)
              |> Cache.call(%{query_params: false, ttl: nil})
              |> put_resp_content_type("cofe/hot")
              |> send_resp(:ok, "cofe")
+             |> sent_resp()
+  end
+
+  test "an authenticated response neither reads nor replaces an anonymous cache entry" do
+    opts = %{query_params: false, ttl: nil}
+
+    conn(:get, "/protected")
+    |> Cache.call(opts)
+    |> put_resp_content_type("text/plain")
+    |> send_resp(:ok, "public")
+
+    authorized =
+      conn(:get, "/protected")
+      |> put_req_header("authorization", "Bearer private-token")
+      |> Cache.call(opts)
+      |> put_resp_content_type("text/plain")
+      |> send_resp(:ok, "private")
+
+    assert {200, headers, "private"} = sent_resp(authorized)
+    assert {"cache-control", "private, no-store"} in headers
+
+    assert {200, _headers, "public"} =
+             conn(:get, "/protected")
+             |> Cache.call(opts)
+             |> sent_resp()
+  end
+
+  test "a signed response is not entered into the anonymous cache" do
+    opts = %{query_params: false, ttl: nil}
+
+    signed =
+      conn(:get, "/signed")
+      |> put_req_header("signature", "keyId=remote-key")
+      |> Cache.call(opts)
+      |> put_resp_content_type("text/plain")
+      |> send_resp(:ok, "private")
+
+    assert {200, headers, "private"} = sent_resp(signed)
+    assert {"cache-control", "private, no-store"} in headers
+
+    assert {200, _headers, "public"} =
+             conn(:get, "/signed")
+             |> Cache.call(opts)
+             |> put_resp_content_type("text/plain")
+             |> send_resp(:ok, "public")
+             |> sent_resp()
+  end
+
+  test "skip_cache bypasses an entry that already exists" do
+    opts = %{query_params: false, ttl: nil}
+
+    conn(:get, "/skip")
+    |> Cache.call(opts)
+    |> put_resp_content_type("text/plain")
+    |> send_resp(:ok, "public")
+
+    assert {200, _headers, "private"} =
+             conn(:get, "/skip")
+             |> assign(:skip_cache, true)
+             |> Cache.call(opts)
+             |> put_resp_content_type("text/plain")
+             |> send_resp(:ok, "private")
              |> sent_resp()
   end
 end

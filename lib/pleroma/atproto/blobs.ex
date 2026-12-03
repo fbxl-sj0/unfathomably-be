@@ -45,16 +45,16 @@ defmodule Pleroma.ATProto.Blobs do
       images != [] ->
         selected = Enum.take(images, 4)
 
-        with {:ok, uploaded} <- upload_all(selected, session) do
-          fallback = fallback_urls(candidates, selected)
+        with {:ok, uploaded, failed} <- upload_all(selected, session) do
+          fallback = fallback_urls(candidates, selected, failed)
           {:ok, image_embed(uploaded), fallback}
         end
 
       videos != [] ->
         selected = [hd(videos)]
 
-        with {:ok, [uploaded]} <- upload_all(selected, session) do
-          fallback = fallback_urls(candidates, selected)
+        with {:ok, [uploaded], failed} <- upload_all(selected, session) do
+          fallback = fallback_urls(candidates, selected, failed)
           {:ok, video_embed(uploaded), fallback}
         end
 
@@ -66,15 +66,21 @@ defmodule Pleroma.ATProto.Blobs do
   def prepare(_attachments, _session), do: {:ok, nil, []}
 
   defp upload_all(candidates, session) do
-    Enum.reduce_while(candidates, {:ok, []}, fn candidate, {:ok, uploaded} ->
-      case upload(candidate, session) do
-        {:ok, item} -> {:cont, {:ok, [item | uploaded]}}
-        error -> {:halt, error}
-      end
-    end)
-    |> case do
-      {:ok, uploaded} -> {:ok, Enum.reverse(uploaded)}
-      error -> error
+    {uploaded, failed} =
+      Enum.reduce(candidates, {[], []}, fn candidate, {uploaded, failed} ->
+        case upload(candidate, session) do
+          {:ok, item} -> {[item | uploaded], failed}
+          error -> {uploaded, [{candidate, error} | failed]}
+        end
+      end)
+
+    case {uploaded, failed} do
+      {[], [{_candidate, error} | _]} ->
+        error
+
+      {uploaded, failed} ->
+        failed_candidates = failed |> Enum.map(&elem(&1, 0)) |> Enum.reverse()
+        {:ok, Enum.reverse(uploaded), failed_candidates}
     end
   end
 
@@ -103,6 +109,7 @@ defmodule Pleroma.ATProto.Blobs do
              candidate.url,
              [{"accept", candidate.mime_type}],
              pool: :upload,
+             public_only: true,
              recv_timeout: Config.get([Pleroma.ATProto, :blob_timeout_ms], 30_000)
            ),
          body when is_binary(body) <- normalize_body(body),
@@ -194,9 +201,12 @@ defmodule Pleroma.ATProto.Blobs do
     |> maybe_put("aspectRatio", item.aspect_ratio)
   end
 
-  defp fallback_urls(all, selected) do
+  defp fallback_urls(all, selected, failed) do
     selected_urls = MapSet.new(selected, & &1.url)
-    all |> Enum.reject(&MapSet.member?(selected_urls, &1.url)) |> Enum.map(& &1.url)
+
+    (Enum.reject(all, &MapSet.member?(selected_urls, &1.url)) ++ failed)
+    |> Enum.map(& &1.url)
+    |> Enum.uniq()
   end
 
   defp trusted_local_url?(url) do

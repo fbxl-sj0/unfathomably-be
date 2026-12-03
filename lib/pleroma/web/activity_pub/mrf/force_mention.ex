@@ -1,3 +1,6 @@
+# Unfathomably MRF: force_mention.ex
+# Add parent/quoted-author tags only when this optional policy's flags allow it.
+# Owns tag enrichment, not quote delivery, recipient selection or policy loading.
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2024 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -38,11 +41,11 @@ defmodule Pleroma.Web.ActivityPub.MRF.ForceMention do
       tag
       |> prepend_author(
         object["inReplyTo"],
-        Config.get([:mrf_force_mention, :mention_parent, true])
+        Config.get([:mrf_force_mention, :mention_parent], true)
       )
       |> prepend_author(
         object["quoteUrl"],
-        Config.get([:mrf_force_mention, :mention_quoted, true])
+        Config.get([:mrf_force_mention, :mention_quoted], true)
       )
       |> Enum.uniq()
 
@@ -55,3 +58,5 @@ defmodule Pleroma.Web.ActivityPub.MRF.ForceMention do
   @impl true
   def describe, do: {:ok, %{}}
 end
+
+# end of force_mention.ex

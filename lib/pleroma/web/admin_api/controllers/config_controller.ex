@@ -1,13 +1,19 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: config_controller.ex
+# Purpose: Authorize, persist and audit administrator configuration batches.
+# Does not accept an actor identity from request data or log setting values.
 
 defmodule Pleroma.Web.AdminAPI.ConfigController do
   use Pleroma.Web, :controller
 
   alias Pleroma.Config
   alias Pleroma.ConfigDB
+  alias Pleroma.Repo
   alias Pleroma.Web.Plugs.OAuthScopesPlug
+
+  require Logger
 
   plug(Pleroma.Web.ApiSpec.CastAndValidate, replace_params: false)
   plug(OAuthScopesPlug, %{scopes: ["admin:write"]} when action == :update)
@@ -129,34 +135,38 @@ defmodule Pleroma.Web.AdminAPI.ConfigController do
   end
 
   def update(%{private: %{open_api_spex: %{body_params: %{configs: configs}}}} = conn, _) do
-    with :ok <- configurable_from_database() do
-      results =
-        configs
-        |> Enum.filter(&whitelisted_config?/1)
-        |> Enum.map(fn
-          %{group: group, key: key, delete: true} = params ->
-            ConfigDB.delete(%{group: group, key: key, subkeys: params[:subkeys]})
-
-          %{group: group, key: key, value: value} ->
-            ConfigDB.update_or_create(%{group: group, key: key, value: value})
-        end)
-        |> Enum.reject(fn {result, _} -> result == :error end)
+    with :ok <- configurable_from_database(),
+         {:ok, results} <- persist_configs(configs) do
+      changed = for {config, true} <- results, do: config
 
       {deleted, updated} =
         results
-        |> Enum.map(fn {:ok, %{key: key, value: value} = config} ->
+        |> Enum.map(fn {%{key: key, value: value} = config, _changed?} ->
           Map.put(config, :db, ConfigDB.get_db_keys(value, key))
         end)
         |> Enum.split_with(&(Ecto.get_meta(&1, :state) == :deleted))
 
+      pending_reboot? = Restarter.Pleroma.need_reboot?()
       Config.TransferTask.load_and_update_env(deleted, false)
 
-      if not Restarter.Pleroma.need_reboot?() do
+      if pending_reboot? or not Restarter.Pleroma.need_reboot?() do
         changed_reboot_settings? =
-          (updated ++ deleted)
+          changed
           |> Enum.any?(&Config.TransferTask.pleroma_need_restart?(&1.group, &1.key, &1.value))
 
-        if changed_reboot_settings?, do: Restarter.Pleroma.need_reboot()
+        if pending_reboot? or changed_reboot_settings?, do: Restarter.Pleroma.need_reboot()
+      end
+
+      if changed != [] do
+        actor_id =
+          case conn.assigns[:user] do
+            %{id: id} when is_binary(id) -> id
+            _ -> "admin_token"
+          end
+
+        Logger.info(
+          "Admin configuration updated, actor_id: #{actor_id}, changed_settings: #{length(changed)}"
+        )
       end
 
       render(conn, "index.json", %{
@@ -164,6 +174,54 @@ defmodule Pleroma.Web.AdminAPI.ConfigController do
         need_reboot: Restarter.Pleroma.need_reboot?()
       })
     end
+  end
+
+  # Validate all allowed entries in one database transaction. Runtime updates
+  # happen only after commit: a bad later entry cannot leave a partial save or
+  # leak changeset values through a response. This is not an atomic transaction
+  # across application restarts; runtime failures retain value-free diagnostics.
+  defp persist_configs(configs) do
+    Repo.transaction(fn ->
+      configs
+      |> Enum.filter(&whitelisted_config?/1)
+      |> Enum.flat_map(fn params ->
+        previous = ConfigDB.get_by_params(Map.take(params, [:group, :key]))
+
+        result =
+          case params do
+            %{group: group, key: key, delete: true} ->
+              ConfigDB.delete(%{group: group, key: key, subkeys: params[:subkeys]})
+
+            %{group: group, key: key, value: value} ->
+              ConfigDB.update_or_create(%{
+                group: group,
+                key: key,
+                value:
+                  Pleroma.ConfigDB.SecretRedactor.preserve_blank(
+                    if(previous, do: ConfigDB.to_json_types(previous.value), else: nil),
+                    value
+                  )
+              })
+
+            _ ->
+              {:error, :invalid_configuration}
+          end
+
+        case result do
+          {:ok, config} ->
+            changed? =
+              is_nil(previous) or Ecto.get_meta(config, :state) == :deleted or
+                previous.value != config.value
+
+            [{config, changed?}]
+
+          {:error, _reason} ->
+            if params[:delete] == true and is_nil(previous),
+              do: [],
+              else: Repo.rollback("Invalid configuration. No changes were saved.")
+        end
+      end)
+    end)
   end
 
   defp configurable_from_database do
@@ -198,3 +256,5 @@ defmodule Pleroma.Web.AdminAPI.ConfigController do
     whitelisted_config?(group, config[:key])
   end
 end
+
+# end of config_controller.ex

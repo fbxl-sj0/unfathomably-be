@@ -157,11 +157,8 @@ defmodule Pleroma.Workers.RemoteRepliesFetcherWorker do
          {:collection_origin, true} <-
            {:collection_origin, same_origin?(object_id, collection_id)},
          {:depth, true} <- {:depth, Federator.allowed_thread_distance?(depth)},
-         {:ok, reply_ids} <- fetch_reply_ids(collection_id) do
-      reply_ids
-      |> Enum.reject(&Object.get_cached_by_ap_id/1)
-      |> Enum.each(&enqueue_reply_fetch(&1, depth))
-
+         {:ok, reply_ids} <- fetch_reply_ids(collection_id),
+         :ok <- enqueue_reply_fetches(reply_ids, depth) do
       enqueue_next_refresh(object_id, collection_id, depth, args["refresh_index"])
     else
       {:parent, nil} -> {:cancel, :parent_not_found}
@@ -330,10 +327,17 @@ defmodule Pleroma.Workers.RemoteRepliesFetcherWorker do
     is_list(page["orderedItems"]) or is_list(page["items"])
   end
 
-  defp enqueue_reply_fetch(reply_id, depth) do
-    %{"op" => "fetch_remote", "id" => reply_id, "depth" => depth, "thread" => true}
-    |> RemoteFetcherWorker.new()
-    |> Oban.insert()
+  defp enqueue_reply_fetches(reply_ids, depth) do
+    reply_ids
+    |> Enum.reject(&Object.get_cached_by_ap_id/1)
+    |> Enum.map(fn id ->
+      {"fetch_remote", %{"id" => id, "depth" => depth, "thread" => true}}
+    end)
+    |> RemoteFetcherWorker.enqueue_many()
+    |> case do
+      {:ok, _jobs} -> :ok
+      {:error, reason} -> {:error, {:enqueue_failed, reason}}
+    end
   end
 
   defp enqueue_refresh(

@@ -2,8 +2,13 @@
 # Copyright Ãƒâ€šÃ‚Â© 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: emoji_react_handling_test.exs
+# Purpose: Exercise native and group-forwarded reactions and their Undo activities.
+# Responsibilities: Authenticate forwarded activities without live inbox delivery.
+# This file intentionally does NOT disable the production forwarding verifier.
+
 defmodule Pleroma.Web.ActivityPub.Transmogrifier.EmojiReactHandlingTest do
-  use Pleroma.DataCase, async: true
+  use Pleroma.DataCase
 
   require Pleroma.Constants
 
@@ -96,6 +101,7 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.EmojiReactHandlingTest do
   end
 
   test "it unwraps Mbin group announces around Dislike activities" do
+    clear_config([:instance, :federating], true)
     user = insert(:user)
     other_user = insert(:user, local: false, ap_id: "https://mbin.example/u/voter")
 
@@ -132,6 +138,8 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.EmojiReactHandlingTest do
       "type" => "Announce"
     }
 
+    mock_canonical_activity(dislike)
+
     assert {:ok, %Activity{data: activity_data, local: false}} =
              Transmogrifier.handle_incoming(announce)
 
@@ -143,6 +151,7 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.EmojiReactHandlingTest do
   end
 
   test "it unwraps group announces around EmojiReact activities" do
+    clear_config([:instance, :federating], true)
     user = insert(:user)
     other_user = insert(:user, local: false, ap_id: "https://mbin.example/u/voter")
 
@@ -178,6 +187,8 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.EmojiReactHandlingTest do
       "cc" => [group.follower_address],
       "type" => "Announce"
     }
+
+    mock_canonical_activity(reaction)
 
     assert {:ok, %Activity{data: activity_data, local: false}} =
              Transmogrifier.handle_incoming(announce)
@@ -364,4 +375,20 @@ defmodule Pleroma.Web.ActivityPub.Transmogrifier.EmojiReactHandlingTest do
 
     assert {:error, _} = Transmogrifier.handle_incoming(data)
   end
+
+  defp mock_canonical_activity(%{"id" => activity_id} = activity) do
+    Tesla.Mock.mock(fn
+      %{method: :get, url: ^activity_id} ->
+        %Tesla.Env{
+          status: 200,
+          body: Jason.encode!(activity),
+          headers: HttpRequestMock.activitypub_object_headers()
+        }
+
+      env ->
+        HttpRequestMock.request(env)
+    end)
+  end
 end
+
+# end of emoji_react_handling_test.exs

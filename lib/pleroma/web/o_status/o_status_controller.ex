@@ -1,6 +1,8 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: o_status_controller.ex. Negotiates legacy links and local HTML pages.
+# Does not change ActivityPub visibility or serve remote actor documents.
 
 defmodule Pleroma.Web.OStatus.OStatusController do
   use Pleroma.Web, :controller
@@ -38,7 +40,7 @@ defmodule Pleroma.Web.OStatus.OStatusController do
          {_, %Activity{} = activity} <-
            {:activity, Activity.get_create_by_object_ap_id_with_object(id)},
          {_, true} <- {:public?, Visibility.is_public?(activity)} do
-      redirect(conn, to: "/notice/#{activity.id}")
+      redirect(conn, to: browser_notice_path(activity))
     else
       reason when reason in [{:public?, false}, {:activity, nil}] ->
         {:error, :not_found}
@@ -57,13 +59,35 @@ defmodule Pleroma.Web.OStatus.OStatusController do
     with id <- Endpoint.url() <> conn.request_path,
          {_, %Activity{} = activity} <- {:activity, Activity.normalize(id)},
          {_, true} <- {:public?, Visibility.is_public?(activity)} do
-      redirect(conn, to: "/notice/#{activity.id}")
+      redirect(conn, to: browser_notice_path(activity))
     else
       reason when reason in [{:public?, false}, {:activity, nil}] ->
         {:error, :not_found}
 
       e ->
         e
+    end
+  end
+
+  # Soapbox-compatible frontends have a dedicated event workflow. Other
+  # frontends keep the legacy route, and the caller's public-visibility gate
+  # still runs before selecting any browser destination.
+  defp browser_notice_path(activity) do
+    primary = Pleroma.Config.get([:frontends, :primary], %{})
+
+    frontend_name =
+      case primary do
+        %{} -> Map.get(primary, "name") || Map.get(primary, :name)
+        _ -> nil
+      end
+
+    with true <- frontend_name in ["unfathomably-fe", "soapbox"],
+         %Object{data: %{"type" => "Event"}} <- Object.normalize(activity, fetch: false),
+         %User{local: true, nickname: nickname} when is_binary(nickname) <-
+           User.get_cached_by_ap_id(activity.actor) do
+      "/@#{URI.encode_www_form(nickname)}/events/#{activity.id}"
+    else
+      _ -> "/notice/#{activity.id}"
     end
   end
 
@@ -139,3 +163,5 @@ defmodule Pleroma.Web.OStatus.OStatusController do
     render_error(conn, :internal_server_error, "Something went wrong")
   end
 end
+
+# end of o_status_controller.ex

@@ -44,9 +44,21 @@ defmodule Pleroma.Web.LocalOrigin do
   @doc false
   @spec local_webfinger_host?(term(), [String.t()]) :: boolean()
   def local_webfinger_host?(host, origins) when is_binary(host) and is_list(origins) do
-    case URI.parse("https://" <> host) do
-      %URI{scheme: "https", host: parsed_host, userinfo: nil} = uri
-      when is_binary(parsed_host) ->
+    # This argument is an authority, not an arbitrary URL. A local hostname
+    # hidden inside a path/query-bearing value must not suppress discovery.
+    case URI.new("https://" <> host) do
+      {:ok,
+       %URI{
+         scheme: "https",
+         host: parsed_host,
+         port: port,
+         userinfo: nil,
+         path: nil,
+         query: nil,
+         fragment: nil
+       } = uri}
+      when is_binary(parsed_host) and parsed_host != "" and is_integer(port) and
+             port in 1..65_535 ->
         candidate = {"https", normalize_host(parsed_host), effective_port(uri)}
         Enum.any?(origins, &(normalize_configured_origin(&1) == {:ok, candidate}))
 

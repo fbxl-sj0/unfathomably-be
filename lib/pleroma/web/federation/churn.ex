@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: churn.ex
+# Purpose: classify federation failures without weakening validation.
+# Responsibilities: structured rejection categories and stale-actor evidence.
+# This file does not accept activities or suppress actionable diagnostics.
 
 defmodule Pleroma.Web.Federation.Churn do
   @moduledoc """
@@ -23,6 +27,11 @@ defmodule Pleroma.Web.Federation.Churn do
     :actor_signature_mismatch,
     :host_header_mismatch,
     :invalid_signature,
+    :invalid_forwarded_activity,
+    :invalid_legacy_signature,
+    :invalid_integrity_proof,
+    :non_public_activity,
+    :origin_mismatch,
     :origin_containment_failed,
     :invalid_signature_retry_metadata,
     :missing_signature_retry_metadata
@@ -33,9 +42,12 @@ defmodule Pleroma.Web.Federation.Churn do
     :ehostunreach,
     :enetunreach,
     :invalid_address,
-    :nxdomain,
+    :document_resolution_limit,
+    :document_resolution_loop,
+    :document_request_limit,
+    :document_body_limit,
+    :body_too_large,
     :private_network_address,
-    :unresolvable_address,
     :unreachable_host
   ]
 
@@ -50,11 +62,11 @@ defmodule Pleroma.Web.Federation.Churn do
   @doc """
   Identifies transport failures that cannot improve during an immediate retry.
 
-  A later refresh may probe the actor again after DNS, routing, or TLS
-  configuration changes. This classification only prevents one Oban job from
-  repeating the same deterministic request during its short retry window.
-  Timeouts, connection resets, and HTTP 5xx responses intentionally remain
-  transient.
+  A later refresh may probe the actor again after routing or TLS changes.
+  This classification prevents one job from repeating a refused destination
+  or invalid certificate. DNS failure, including NXDOMAIN, may recover and
+  remains subject to the owning worker's bounded retry budget. Timeouts,
+  connection resets and HTTP 5xx responses also remain transient.
   """
   @spec terminal_transport_error?(term()) :: boolean()
   def terminal_transport_error?({:error, reason}), do: terminal_transport_error?(reason)
@@ -74,6 +86,7 @@ defmodule Pleroma.Web.Federation.Churn do
           :forwarded_download_activity
           | :forwarded_view_activity
           | :signature_actor_mismatch
+          | :forwarded_activity_rejected
           | :host_header_mismatch
           | :invalid_signature
           | :origin_containment_failed
@@ -97,6 +110,16 @@ defmodule Pleroma.Web.Federation.Churn do
 
   def signature_retry_category(:invalid_signature, _context), do: :invalid_signature
 
+  def signature_retry_category(reason, _context)
+      when reason in [
+             :invalid_forwarded_activity,
+             :invalid_legacy_signature,
+             :invalid_integrity_proof,
+             :non_public_activity,
+             :origin_mismatch
+           ],
+      do: :forwarded_activity_rejected
+
   def signature_retry_category(:origin_containment_failed, _context),
     do: :origin_containment_failed
 
@@ -115,6 +138,11 @@ defmodule Pleroma.Web.Federation.Churn do
              :actor_signature_mismatch,
              :host_header_mismatch,
              :invalid_signature,
+             :invalid_forwarded_activity,
+             :invalid_legacy_signature,
+             :invalid_integrity_proof,
+             :non_public_activity,
+             :origin_mismatch,
              :origin_containment_failed
            ],
       do: :info

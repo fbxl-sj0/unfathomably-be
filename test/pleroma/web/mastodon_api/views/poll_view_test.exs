@@ -146,22 +146,20 @@ defmodule Pleroma.Web.MastodonAPI.PollViewTest do
     assert result[:expired] == false
   end
 
-  test "rejects poll options that contain only HTML elements" do
+  test "renders markup-looking poll options as literal plain text" do
     user = insert(:user)
+    choices = ["<input type=\"date\">", "Plain"]
 
-    assert {:error, "Poll options must contain non-empty text"} =
+    assert {:ok, activity} =
              CommonAPI.post(user, %{
-               status: "What's with the smug face?",
-               poll: %{
-                 options: [
-                   "<input type=\"date\">",
-                   "<input type=\"date\" >",
-                   "<input type=\"date\"/>",
-                   "<input type=\"date\"></input>"
-                 ],
-                 expires_in: 20
-               }
+               status: "Choose a label",
+               poll: %{options: choices, expires_in: 20}
              })
+
+    object = Object.normalize(activity, fetch: false)
+    result = PollView.render("show.json", %{object: object})
+
+    assert Enum.map(result[:options], & &1[:title]) == choices
   end
 
   test "displays correct voters count" do

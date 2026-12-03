@@ -13,23 +13,104 @@ defmodule Pleroma.Web.ActivityPub.MRF.KeywordPolicy do
 
   @text_fields ~w[content summary name]
   @language_map_fields ~w[contentMap summaryMap nameMap]
+  @http_url_regex ~r{https?://[^\s<>"']+}iu
 
   defp string_matches?(string, _) when not is_binary(string) do
     false
   end
 
   defp string_matches?(string, pattern) when is_binary(pattern) do
-    String.contains?(normalize_match_text(string), normalize_match_text(pattern))
+    normalized_pattern = normalize_match_text(pattern)
+
+    Enum.any?(match_text_variants(string), fn candidate ->
+      String.contains?(normalize_match_text(candidate), normalized_pattern)
+    end)
   end
 
   defp string_matches?(string, pattern) do
-    String.match?(String.normalize(string, :nfkc), pattern)
+    Enum.any?(match_text_variants(string), &String.match?(&1, pattern))
   end
 
   defp normalize_match_text(value) do
     value
     |> String.normalize(:nfkc)
     |> String.downcase()
+  end
+
+  # Match what users see in links without rewriting the federated object.
+  defp match_text_variants(value) do
+    normalized = String.normalize(value, :nfkc)
+
+    url_variants =
+      Regex.scan(@http_url_regex, normalized)
+      |> Enum.flat_map(fn [url] -> normalize_url_for_matching(url) end)
+
+    ([normalized] ++ url_variants)
+    |> Enum.map(&String.normalize(&1, :nfkc))
+    |> Enum.uniq()
+  end
+
+  defp normalize_url_for_matching(url) do
+    decoded_url = decode_url_percent_escapes(url)
+    [decoded_url, unicode_host_variant(decoded_url)]
+  end
+
+  defp decode_url_percent_escapes(url) do
+    Regex.replace(~r/(?:%[0-9A-Fa-f]{2})+/u, url, fn encoded ->
+      bytes = encoded |> String.replace("%", "") |> Base.decode16!(case: :mixed)
+      decode_percent_bytes(bytes)
+    end)
+  end
+
+  defp decode_percent_bytes(bytes) do
+    case :unicode.characters_to_binary(bytes, :utf8, :utf8) do
+      decoded when is_binary(decoded) ->
+        decoded
+
+      {:error, prefix, <<invalid, rest::binary>>} ->
+        prefix <> "%" <> Base.encode16(<<invalid>>) <> decode_percent_bytes(rest)
+
+      {:error, prefix, rest} ->
+        prefix <> encode_percent_bytes(rest)
+
+      {:incomplete, prefix, rest} ->
+        prefix <> encode_percent_bytes(rest)
+    end
+  end
+
+  defp encode_percent_bytes(bytes) do
+    bytes
+    |> :binary.bin_to_list()
+    |> Enum.map_join(fn byte -> "%" <> Base.encode16(<<byte>>) end)
+  end
+
+  defp unicode_host_variant(url) do
+    case URI.parse(url) do
+      %URI{host: host} = uri when is_binary(host) ->
+        unicode_host =
+          try do
+            case :idna.decode(String.to_charlist(host)) do
+              decoded when is_list(decoded) -> List.to_string(decoded)
+              decoded when is_binary(decoded) -> decoded
+              _ -> host
+            end
+          rescue
+            _ -> host
+          catch
+            _, _ -> host
+          end
+
+        if unicode_host == host do
+          url
+        else
+          URI.to_string(%{uri | host: unicode_host})
+        end
+
+      _ ->
+        url
+    end
+  rescue
+    _ -> url
   end
 
   defp object_payload(%{} = object) do

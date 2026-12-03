@@ -13,7 +13,7 @@
 #
 # Responsibilities:
 #
-#   * build or reuse the checked-out upstream BookWyrm image
+#   * pull or reuse the pinned upstream BookWyrm image, with a source-build fallback
 #   * exercise account relationships, statuses, native book statuses, and Likes
 #   * prove native Review and compatibility Article semantic deduplication
 #   * exercise replies, Updates, Deletes, Blocks, and federated reports
@@ -57,8 +57,9 @@ source "$FAMILY_HARNESS"
 # shellcheck source=unfathomably-native-workflow-browser.sh
 source "$NATIVE_BROWSER_HELPER"
 
-BOOKWYRM_SOURCE="${BOOKWYRM_SOURCE:-/home/jkfirth/unfathomably-smoke/reference/bookwyrm}"
-BOOKWYRM_IMAGE="${BOOKWYRM_IMAGE:-unfathomably-bookwyrm-smoke:0.9.1}"
+BOOKWYRM_REFERENCE_ROOT="${UNFATHOMABLY_SMOKE_REFERENCE_DIR:-${HOME:-/tmp}/unfathomably-smoke/reference}"
+BOOKWYRM_SOURCE="${BOOKWYRM_SOURCE:-$BOOKWYRM_REFERENCE_ROOT/bookwyrm}"
+BOOKWYRM_IMAGE="${BOOKWYRM_IMAGE:-ghcr.io/bookwyrm-social/bookwyrm:v0.9.3}"
 BOOKWYRM_DB_CONTAINER="${SMOKE_PREFIX}-bookwyrm-db"
 BOOKWYRM_REDIS_ACTIVITY_CONTAINER="${SMOKE_PREFIX}-bookwyrm-redis-activity"
 BOOKWYRM_REDIS_BROKER_CONTAINER="${SMOKE_PREFIX}-bookwyrm-redis-broker"
@@ -113,19 +114,30 @@ BOOKWYRM_ENV=(
     -e 'REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt'
 )
 
+log_bookwyrm_container_if_present() {
+    local container="$1"
+
+    if docker container inspect "$container" >/dev/null 2>&1; then
+        docker logs "$container" >&2 || true
+    fi
+}
+
 cleanup_bookwyrm_smoke() {
     local status="$?"
 
     if [ "$status" -ne 0 ]; then
-        docker logs "$GTS_CONTAINER" >&2 || true
-        docker logs "$BOOKWYRM_WORKER_CONTAINER" >&2 || true
+        log_bookwyrm_container_if_present "$GTS_CONTAINER"
+        log_bookwyrm_container_if_present "${SMOKE_PREFIX}-gts-proxy"
+        log_bookwyrm_container_if_present "${SMOKE_PREFIX}-be"
+        log_bookwyrm_container_if_present "${SMOKE_PREFIX}-be-proxy"
+        log_bookwyrm_container_if_present "$BOOKWYRM_WORKER_CONTAINER"
     fi
 
     if [ "$KEEP_CONTAINERS" = "1" ]; then
         cleanup "$status"
     fi
 
-    docker rm -f \
+    docker rm -f -v \
         "$BOOKWYRM_FE_CONTAINER" \
         "$BOOKWYRM_WORKER_CONTAINER" \
         "$BOOKWYRM_REDIS_BROKER_CONTAINER" \
@@ -142,6 +154,14 @@ ensure_bookwyrm_image() {
     if docker image inspect "$BOOKWYRM_IMAGE" >/dev/null 2>&1; then
         return 0
     fi
+
+    case "$BOOKWYRM_IMAGE" in
+        ghcr.io/bookwyrm-social/bookwyrm:*|ghcr.io/bookwyrm-social/bookwyrm@sha256:*)
+            log "Pulling pinned upstream BookWyrm image $BOOKWYRM_IMAGE"
+            docker pull "$BOOKWYRM_IMAGE"
+            return 0
+            ;;
+    esac
 
     [ -f "$BOOKWYRM_SOURCE/Dockerfile" ] || \
         fail "BookWyrm source checkout not found at $BOOKWYRM_SOURCE"
@@ -269,19 +289,24 @@ poll_bookwyrm_value() {
     local code="$1"
     local expected="$2"
     local message="$3"
+    local diagnostic="${4:-}"
     local result=""
 
-    for _ in $(seq 1 90); do
+    for _ in $(seq 1 18); do
         result="$(bookwyrm_value "$code" || true)"
 
         if [ "$result" = "$expected" ]; then
             return 0
         fi
 
-        sleep 2
+        sleep 10
     done
 
     printf '%s\n' "$result" >&2
+    if [ -n "$diagnostic" ]; then
+        result="$(bookwyrm_value "$diagnostic" || true)"
+        log "BookWyrm relationship state at timeout: $result"
+    fi
     fail "$message"
 }
 
@@ -669,6 +694,103 @@ main().catch((error) => {
 EOF
 }
 
+# Resolve through stock BookWyrm's real HTTP/serializer/model path. These are
+# pull and explicit-refresh checks, not claims of unsolicited inbox delivery.
+bookwyrm_catalogue_stock_record() {
+    local model="$1" uri="$2" refresh="${3:-0}"
+    case "$model" in Author|Work|Edition) ;; *) fail "Invalid catalogue model" ;; esac
+    [[ "$refresh" == 0 || "$refresh" == 1 ]] || fail "Invalid catalogue refresh mode"
+    docker exec \
+        -e "CATALOGUE_MODEL=$model" -e "CATALOGUE_URI=$uri" \
+        -e "CATALOGUE_REFRESH=$refresh" "$GTS_CONTAINER" \
+        python manage.py shell -c "import os,json; from bookwyrm import activitypub,models; model=getattr(models,os.environ['CATALOGUE_MODEL']); record=activitypub.resolve_remote_id(os.environ['CATALOGUE_URI'],model=model,refresh=os.environ['CATALOGUE_REFRESH']=='1'); assert record is not None; print(json.dumps({'id':record.origin_id or record.remote_id,'title':getattr(record,'title',getattr(record,'name','')),'authors':[author.origin_id or author.remote_id for author in record.authors.all()] if hasattr(record,'authors') else [],'work':(record.parent_work.origin_id or record.parent_work.remote_id) if hasattr(record,'parent_work') and record.parent_work else None,'isbn13':getattr(record,'isbn_13',None),'cover':bool(getattr(record,'cover',None))}))" | tail -n 1
+}
+
+bookwyrm_catalogue_payload() {
+    python3 - "$@" <<'PY'
+import json
+import sys
+
+action, title, authors, work, media = sys.argv[1:]
+fields = {"book_action": action}
+if action != "author":
+    fields["author_uris"] = json.loads(authors)
+if work:
+    fields.update(isbn="9780140328721", pages="240", publisher="Smoke publisher")
+payload = {"template": "book_" + action, "title": title,
+           "content": "Isolated catalogue interoperability fixture.",
+           "visibility": "public", "fields": fields}
+if work:
+    payload["reference_url"] = work
+if media:
+    payload["media_ids"] = [media]
+print(json.dumps(payload))
+PY
+}
+
+run_bookwyrm_catalogue_origination() {
+    local before after first second work edition cover stock payload cover_response cover_status cover_body
+    local first_uri second_uri work_uri edition_uri authors work_activity cover_id
+    before="$(http_form GET "$BE_BASE/api/v1/accounts/verify_credentials" "$ALICE_TOKEN" 200)"
+    payload="$(bookwyrm_catalogue_payload author 'Catalogue author one' '[]' '' '')"
+    first="$(http_json POST "$BE_BASE/api/v1/discovery/native-objects" "$ALICE_TOKEN" 200 "$payload")"
+    payload="$(bookwyrm_catalogue_payload author 'Catalogue author two' '[]' '' '')"
+    second="$(http_json POST "$BE_BASE/api/v1/discovery/native-objects" "$ALICE_TOKEN" 200 "$payload")"
+    first_uri="$(json_get "$first" catalogue_record.id)"
+    second_uri="$(json_get "$second" catalogue_record.id)"
+    authors="$(python3 - "$first_uri" "$second_uri" <<'PY'
+import json, sys
+print(json.dumps(sys.argv[1:]))
+PY
+    )"
+    stock="$(bookwyrm_catalogue_stock_record Author "$first_uri")"
+    json_assert "$stock" 'data.get("title") == "Catalogue author one"' "Stock BookWyrm did not resolve the first local author"
+    stock="$(bookwyrm_catalogue_stock_record Author "$second_uri")"
+    json_assert "$stock" 'data.get("title") == "Catalogue author two"' "Stock BookWyrm did not resolve the second local author"
+
+    payload="$(bookwyrm_catalogue_payload work 'Locally authored catalogue work' "$authors" '' '')"
+    work="$(http_json POST "$BE_BASE/api/v1/discovery/native-objects" "$ALICE_TOKEN" 200 "$payload")"
+    work_uri="$(json_get "$work" catalogue_record.id)"
+    work_activity="$(json_get "$work" catalogue_record.activity_id)"
+    stock="$(bookwyrm_catalogue_stock_record Work "$work_uri")"
+    # BookWyrm rehomes catalogue IDs; its origin_id preserves the source identity.
+    json_assert "$stock" "data.get('title') == 'Locally authored catalogue work' and len(data.get('authors') or []) == 2 and set(data.get('authors') or []) == set($authors)" "Stock BookWyrm did not retain the authored work and both authors"
+
+    # A tiny owned image exercises real cover downloading without allocating
+    # a large media fixture or borrowing production uploads.
+    python3 - "$WORK_DIR/catalogue-cover.png" <<'PY'
+import binascii, pathlib, struct, sys, zlib
+
+def chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", binascii.crc32(kind + data) & 0xffffffff)
+
+# One opaque white RGBA pixel, with a filter byte before its four channels.
+header = struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)
+image = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+image += chunk(b"IDAT", zlib.compress(b"\x00\xff\xff\xff\xff")) + chunk(b"IEND", b"")
+pathlib.Path(sys.argv[1]).write_bytes(image)
+PY
+    cover_response="$(curl -sS -w $'\n%{http_code}' -H "Authorization: Bearer $ALICE_TOKEN" -F "file=@$WORK_DIR/catalogue-cover.png;type=image/png" "$BE_BASE/api/v1/media")"
+    cover_status="${cover_response##*$'\n'}"
+    cover_body="${cover_response%$'\n'*}"
+    [ "$cover_status" = "200" ] || fail "BookWyrm catalogue cover upload failed with HTTP $cover_status: $cover_body"
+    cover="$cover_body"
+    cover_id="$(json_get "$cover" id)"
+    payload="$(bookwyrm_catalogue_payload edition 'Locally authored paperback' "$authors" "$work_uri" "$cover_id")"
+    edition="$(http_json POST "$BE_BASE/api/v1/discovery/native-objects" "$ALICE_TOKEN" 200 "$payload")"
+    edition_uri="$(json_get "$edition" catalogue_record.id)"
+    stock="$(bookwyrm_catalogue_stock_record Edition "$edition_uri")"
+    json_assert "$stock" "data.get('title') == 'Locally authored paperback' and data.get('isbn13') == '9780140328721' and data.get('cover') is True and len(data.get('authors') or []) == 2 and set(data.get('authors') or []) == set($authors)" "Stock BookWyrm did not retain the edition metadata, authors and downloaded cover"
+    [ "$(json_get "$stock" work)" = "$work_uri" ] || fail "Stock BookWyrm attached the edition to another work"
+
+    payload="$(bookwyrm_catalogue_payload work 'Locally edited catalogue work' "$authors" '' '')"
+    http_json PUT "$BE_BASE/api/v1/discovery/native-objects/$work_activity" "$ALICE_TOKEN" 200 "$payload" >/dev/null
+    stock="$(bookwyrm_catalogue_stock_record Work "$work_uri" 1)"
+    json_assert "$stock" "data.get('title') == 'Locally edited catalogue work' and len(data.get('authors') or []) == 2 and set(data.get('authors') or []) == set($authors)" "Stock BookWyrm did not refresh the edited work while preserving both authors"
+    after="$(http_form GET "$BE_BASE/api/v1/accounts/verify_credentials" "$ALICE_TOKEN" 200)"
+    [ "$(json_get "$before" statuses_count)" = "$(json_get "$after" statuses_count)" ] || fail "Catalogue authoring changed the author's timeline status count"
+}
+
 run_bookwyrm_smoke() {
     local webfinger actor work
     local be_credentials alice_ap_id alice_in_bookwyrm
@@ -683,11 +805,14 @@ run_bookwyrm_smoke() {
     local browser_result browser_review_text
 
     ensure_bookwyrm_image
-    write_be_secret
+    log "Skipping upload transforms in this nested CT lane because unprivileged user namespaces are unavailable"
+    write_be_secret skip_upload_filters_for_nested_matrix
+    BE_CAPTURE_REQUEST_BODY_PATH="/inbox"
+    GTS_CAPTURE_REQUEST_BODY_PATH="/user/reader/inbox"
     write_proxy_configs
 
     log "Creating isolated BookWyrm federation network"
-    docker rm -f \
+    docker rm -f -v \
         "$BOOKWYRM_WORKER_CONTAINER" \
         "$BOOKWYRM_REDIS_BROKER_CONTAINER" \
         "$BOOKWYRM_REDIS_ACTIVITY_CONTAINER" \
@@ -700,6 +825,9 @@ run_bookwyrm_smoke() {
     docker network rm "$NETWORK" >/dev/null 2>&1 || true
     docker network create "$NETWORK" >/dev/null
     prepare_smoke_tls
+
+    log "Qualifying backend dependency closure before starting stock services"
+    docker_run_mix "${PREFIX}-preflight-be" "mix compile --warnings-as-errors"
 
     log "Starting databases and stock BookWyrm"
     docker run -d \
@@ -736,6 +864,7 @@ run_bookwyrm_smoke() {
     ALICE_TOKEN="$(create_be_token alice)"
     be_credentials="$(http_form GET "$BE_BASE/api/v1/accounts/verify_credentials" "$ALICE_TOKEN" 200)"
     alice_ap_id="$(json_get "$be_credentials" pleroma.ap_id)"
+    log "Unfathomably smoke account locked flag: $(json_get "$be_credentials" locked)"
 
     log "Following accounts in both directions using native BookWyrm relationships"
     alice_in_bookwyrm="$(resolve_alice_in_bookwyrm "$alice_ap_id")"
@@ -744,17 +873,24 @@ run_bookwyrm_smoke() {
 
     GTS_ACCOUNT_ID="$(resolve_account_id "$BE_BASE" "$ALICE_TOKEN" "$GTS_USERNAME@$GTS_HOST" "Unfathomably could not resolve the BookWyrm reader")"
     http_form POST "$BE_BASE/api/v1/accounts/$GTS_ACCOUNT_ID/follow" "$ALICE_TOKEN" 200 >/dev/null
+    be_relationship_state="$(http_form GET "$BE_BASE/api/v1/accounts/relationships?id[]=$GTS_ACCOUNT_ID" "$ALICE_TOKEN" 200)"
+    log "Unfathomably relationship state before acceptance poll: $be_relationship_state"
 
     poll_bookwyrm_value \
         "from bookwyrm import models; print(models.UserFollows.objects.filter(user_subject__remote_id='$BOOKWYRM_ACTOR', user_object__remote_id='$alice_ap_id').count())" \
-        1 "BookWyrm did not record its accepted follow of Unfathomably"
+        1 "BookWyrm did not record its accepted follow of Unfathomably" \
+        "from bookwyrm import models; import json; reader=models.User.objects.get(remote_id='$BOOKWYRM_ACTOR'); alice=models.User.objects.get(remote_id='$alice_ap_id'); print(json.dumps({'pending': list(models.UserFollowRequest.objects.filter(user_subject=reader, user_object=alice).values('id', 'remote_id')), 'accepted': list(models.UserFollows.objects.filter(user_subject=reader, user_object=alice).values('id', 'remote_id'))}))"
     poll_bookwyrm_value \
         "from bookwyrm import models; print(models.UserFollows.objects.filter(user_subject__remote_id='$alice_ap_id', user_object__remote_id='$BOOKWYRM_ACTOR').count())" \
         1 "BookWyrm did not accept Unfathomably's follow"
     relationship="$(poll_json_assert \
-        "http_form GET '$BE_BASE/api/v1/accounts/relationships?id[]=$GTS_ACCOUNT_ID' '$ALICE_TOKEN' 200" \
+        "$BE_BASE/api/v1/accounts/relationships?id%5B%5D=$GTS_ACCOUNT_ID" \
+        "$ALICE_TOKEN" \
         'len(data) == 1 and data[0].get("following") is True and data[0].get("followed_by") is True' \
         "Unfathomably did not record both BookWyrm relationship directions")"
+
+    log "Resolving quiet local authors, work, edition and cover through stock BookWyrm"
+    run_bookwyrm_catalogue_origination
 
     log "Creating a native Review and its compatibility Article in BookWyrm"
     native_text="BookWyrm native review $(basename "$WORK_DIR")"
@@ -794,7 +930,8 @@ run_bookwyrm_smoke() {
     native_updated_text="$native_text updated"
     bookwyrm_shell "from django.utils import timezone; from bookwyrm import models; review=models.Status.objects.select_subclasses().get(remote_id='$native_uri'); review.content='$native_updated_text'; review.edited_date=timezone.now(); review.save()" >/dev/null
     poll_json_assert \
-        "http_form GET '$BE_BASE/api/v1/statuses/$be_native_id' '$ALICE_TOKEN' 200" \
+        "$BE_BASE/api/v1/statuses/$be_native_id" \
+        "$ALICE_TOKEN" \
         "'$native_updated_text' in (data.get('content') or '')" \
         "Unfathomably did not apply the BookWyrm Review Update" >/dev/null
 
@@ -920,7 +1057,8 @@ run_bookwyrm_smoke() {
         "from bookwyrm import models; print(models.UserFollows.objects.filter(user_subject__remote_id='$alice_ap_id', user_object__remote_id='$BOOKWYRM_ACTOR').count())" \
         0 "BookWyrm retained Unfathomably's undone follow"
     poll_json_assert \
-        "http_form GET '$BE_BASE/api/v1/accounts/relationships?id[]=$GTS_ACCOUNT_ID' '$ALICE_TOKEN' 200" \
+        "$BE_BASE/api/v1/accounts/relationships?id%5B%5D=$GTS_ACCOUNT_ID" \
+        "$ALICE_TOKEN" \
         'len(data) == 1 and data[0].get("following") is False and data[0].get("followed_by") is False' \
         "Unfathomably retained a BookWyrm follow after both Undo activities" >/dev/null
 
@@ -936,12 +1074,14 @@ run_bookwyrm_smoke() {
 
     bookwyrm_shell "from bookwyrm import models; reader=models.User.objects.get(remote_id='$BOOKWYRM_ACTOR'); alice=models.User.objects.get(remote_id='$alice_ap_id'); models.UserBlocks.objects.get_or_create(user_subject=reader, user_object=alice)" >/dev/null
     poll_json_assert \
-        "http_form GET '$BE_BASE/api/v1/accounts/relationships?id[]=$GTS_ACCOUNT_ID' '$ALICE_TOKEN' 200" \
+        "$BE_BASE/api/v1/accounts/relationships?id%5B%5D=$GTS_ACCOUNT_ID" \
+        "$ALICE_TOKEN" \
         'len(data) == 1 and data[0].get("blocked_by") is True' \
         "Unfathomably did not record BookWyrm's Block" >/dev/null
     bookwyrm_shell "from bookwyrm import models; models.UserBlocks.objects.get(user_subject__remote_id='$BOOKWYRM_ACTOR', user_object__remote_id='$alice_ap_id').delete()" >/dev/null
     poll_json_assert \
-        "http_form GET '$BE_BASE/api/v1/accounts/relationships?id[]=$GTS_ACCOUNT_ID' '$ALICE_TOKEN' 200" \
+        "$BE_BASE/api/v1/accounts/relationships?id%5B%5D=$GTS_ACCOUNT_ID" \
+        "$ALICE_TOKEN" \
         'len(data) == 1 and data[0].get("blocked_by") is False' \
         "Unfathomably did not clear BookWyrm's Undo Block" >/dev/null
 
@@ -973,6 +1113,7 @@ Covered against stock BookWyrm:
 NATIVE_WORKFLOW_RESULT platform=bookwyrm wire=passed remote_application_state=passed human_workflow=passed lifecycle=passed
 NATIVE_LIFECYCLE_RESULT platform=bookwyrm streaming=passed edits=passed errors=passed retries=passed deletes=passed concurrency=passed
 NATIVE_ORIGINATION_RESULT platform=bookwyrm local_authoring=passed stock_application_state=passed lifecycle=passed
+NATIVE_CATALOGUE_RESULT platform=bookwyrm pull=passed explicit_refresh=passed coauthors=passed edition_parent=passed cover_download=passed quiet=passed inbox_propagation=not_tested cover_upload_filters=not_tested_nested_userns
 EOF
 }
 

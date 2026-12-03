@@ -47,7 +47,7 @@ export GTS_PORT="${GTS_PORT:-5008}"
 export GTS_APP_PORT="${GTS_APP_PORT:-8080}"
 export GTS_LABEL=Owncast
 export GTS_USERNAME="${OWNCAST_FEDERATION_USERNAME:-streamer}"
-export GTS_IMAGE="${OWNCAST_IMAGE:-owncast/owncast:0.2.5}"
+export GTS_IMAGE="${OWNCAST_IMAGE:-owncast/owncast:0.3.0}"
 export SMOKE_TLS=1
 export BE_FEDERATION_SCHEME=https
 export BE_FEDERATION_PORT=443
@@ -166,6 +166,7 @@ EOF
 
 prepare_owncast_directory_proxy() {
     : >"$OWNCAST_DIRECTORY_FILE"
+    chmod 0644 "$OWNCAST_DIRECTORY_FILE"
 
     python3 - "$GTS_NGINX_CONF" <<'PY'
 from pathlib import Path
@@ -239,18 +240,15 @@ measure_owncast_server_follow_boundary() {
     body="${response%$'\n'*}"
 
     case "$status" in
-        404)
-            # Owncast 0.2.5 removed the featured-server administration route
-            # that is still listed in the public API documentation.  A missing
-            # route is a stock application boundary, not a failed federation
-            # request, and there is no corresponding server state to inspect.
-            return
-            ;;
-        400|422)
-            ;;
-        200)
-            printf '%s\n' "$body" >&2
-            fail "Stock Owncast unexpectedly accepted Unfathomably as an Owncast stream server; extend this lane to inspect the new stock state"
+        200|400|422)
+            if [[ "$body" == *"UNSUPPORTED_FEATURED_STREAMS"* ]]; then
+                printf 'NATIVE_WORKFLOW_LIMIT platform=owncast feature=featured_server_link result=not_supported reason=unsupported_featured_streams http_status=%s\n' "$status" >&2
+            else
+                json_assert "$body" \
+                    'data.get("success") is False and "server is not an Owncast instance" in str(data.get("message", ""))' \
+                    "Owncast did not reject the foreign server using its expected software check"
+                printf 'NATIVE_WORKFLOW_LIMIT platform=owncast feature=featured_server_link result=not_supported reason=foreign_software_rejected http_status=%s\n' "$status" >&2
+            fi
             ;;
         *)
             printf '%s\n' "$body" >&2
@@ -332,7 +330,7 @@ configure_owncast_backend
 prepare_owncast_directory_proxy
 
 log "Creating Docker network"
-docker rm -f \
+docker rm -f -v \
     "$GTS_PROXY_CONTAINER" \
     "$GTS_CONTAINER" \
     "$BE_PROXY_CONTAINER" \
@@ -431,10 +429,9 @@ BE_REPLY="$(http_form POST "$BE_BASE/api/v1/statuses" "$ALICE_TOKEN" 200 \
     "in_reply_to_id=$BE_VIEW_ID")"
 BE_REPLY_ID="$(json_get "$BE_REPLY" id)"
 
-# Owncast 0.2.5 acknowledges inbound Create requests but does not retain them
-# in the administrator federation-action log. Creating and deleting the reply
-# here still checks Unfathomably's outgoing path without treating HTTP 200 as
-# proof that Owncast stored the comment.
+# Owncast 0.3.0 accepts qualifying Create(Note) replies and mentions as
+# operator/plugin events, but does not expose them as timeline posts or
+# federate them onward. This checks delivery, not a user-visible conversation.
 http_form DELETE "$BE_BASE/api/v1/statuses/$BE_REPLY_ID" "$ALICE_TOKEN" 200 >/dev/null
 
 log "Testing unfollow and Owncast follower blocking"
@@ -466,14 +463,16 @@ Covered against stock Owncast:
 * supported: a real browser discovers and plays a real stock Owncast broadcast without autoplay or an early remote-player request
 * supported: a real browser sends visible Like, Unlike, and re-Like actions, and Owncast records the supported Like
 * supported: stock Owncast reports the broadcast live and then offline
-* measured limitation: stock Owncast 0.2.5 does not expose its former featured-server administration route and retains no native server state for locally authored video
+* measured limitation: stock Owncast 0.3.0 rejects Unfathomably as a featured server because its native featured-stream network only accepts Owncast peers
 * supported: Unfathomably sends Undo Like, clears its local relationship, and restores it with a visible re-Like
 * supported: Owncast locally blocks an Unfathomably follower
 * supported: Unfathomably locally blocks and unblocks Owncast
 * not_supported: Owncast ignores Undo Like when recording inbound engagement
 * not_supported: Owncast has no federated delete operation for manual posts
-* not_supported: Owncast 0.2.5 does not retain inbound Create or Delete replies
-* not_supported: Owncast 0.2.5 has no featured-stream server-link workflow
+* not_supported: Owncast 0.3.0 does not expose qualifying inbound Create replies in a public timeline and has no federated Delete for manual posts
+* not_tested: Unfathomably's FEP-044f QuoteRequest/QuoteAuthorization round trip against Owncast 0.3.0
+* not_tested: Offer/Leave delivery to a third-party directory actor; Unfathomably does not currently issue directory-marked follows
+* not_supported: Unfathomably cannot be featured through Owncast's Owncast-only featured-stream workflow
 * not_supported: a remote ActivityPub server cannot create an Owncast broadcast because live authoring requires an Owncast ingest server
 * not_supported: Owncast does not send an ActivityPub Block to notify a blocked follower
 * not_supported: Owncast does not implement Group actor membership

@@ -39,7 +39,7 @@ defmodule Pleroma.Workers.ProfileUpdateWorker do
           UserView.render("user.json", user: user)
           |> Map.delete("@context")
 
-        with :ok <- NostrBridge.publish_profile(user),
+        with :ok <- maybe_publish_nostr_profile(user),
              {:ok, update_data, _meta} <- Builder.update(user, actor),
              {:ok, _activity, _meta} <- Pipeline.common_pipeline(update_data, local: true) do
           :ok
@@ -51,6 +51,9 @@ defmodule Pleroma.Workers.ProfileUpdateWorker do
   end
 
   def perform(%Oban.Job{}), do: :discard
+
+  defp maybe_publish_nostr_profile(%User{actor_type: "Group"}), do: :ok
+  defp maybe_publish_nostr_profile(user), do: NostrBridge.publish_profile(user)
 end
 
 # end of profile_update_worker.ex

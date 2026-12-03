@@ -1,3 +1,9 @@
+# Project: Unfathomably Mastodon API
+# File: account_operation.ex
+# Purpose: Define API contracts for account endpoints.
+# Responsibilities: Endpoint parameters, OAuth scopes, and response schemas.
+# This file does not execute controllers or enforce request authorization.
+#
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -48,7 +54,7 @@ defmodule Pleroma.Web.ApiSpec.AccountOperation do
       description: "Test to make sure that the user token works.",
       summary: "Verify account credentials",
       operationId: "AccountController.verify_credentials",
-      security: [%{"oAuth" => ["read:accounts"]}],
+      security: [%{"oAuth" => ["read:accounts"]}, %{"oAuth" => ["profile"]}],
       responses: %{
         200 => Operation.response("Account", "application/json", Account)
       }
@@ -65,8 +71,10 @@ defmodule Pleroma.Web.ApiSpec.AccountOperation do
       requestBody: request_body("Parameters", update_credentials_request(), required: true),
       responses: %{
         200 => Operation.response("Account", "application/json", Account),
+        400 => Operation.response("Error", "application/json", ApiError),
         403 => Operation.response("Error", "application/json", ApiError),
-        413 => Operation.response("Error", "application/json", ApiError)
+        413 => Operation.response("Error", "application/json", ApiError),
+        422 => Operation.response("Invalid preferences", "application/json", ApiError)
       }
     }
   end
@@ -158,6 +166,7 @@ defmodule Pleroma.Web.ApiSpec.AccountOperation do
           Operation.parameter(:exclude_reblogs, :query, BooleanLike, "Exclude reblogs"),
           Operation.parameter(:only_reblogs, :query, BooleanLike, "Include only reblogs"),
           Operation.parameter(:exclude_replies, :query, BooleanLike, "Exclude replies"),
+          Operation.parameter(:exclude_direct, :query, BooleanLike, "Exclude direct messages"),
           Operation.parameter(
             :exclude_visibilities,
             :query,
@@ -762,6 +771,11 @@ defmodule Pleroma.Web.ApiSpec.AccountOperation do
           nullable: true,
           description: "Whether the user accepts receiving chat messages."
         },
+        language: %Schema{
+          type: :string,
+          nullable: true,
+          description: "The user's preferred language for account emails."
+        },
         fields_attributes: %Schema{
           nullable: true,
           oneOf: [
@@ -769,16 +783,21 @@ defmodule Pleroma.Web.ApiSpec.AccountOperation do
             %Schema{type: :object, additionalProperties: attribute_field()}
           ]
         },
-        # NOTE: `source` field is not supported
-        #
-        # source: %Schema{
-        #   type: :object,
-        #   properties: %{
-        #     privacy: %Schema{type: :string},
-        #     sensitive: %Schema{type: :boolean},
-        #     language: %Schema{type: :string}
-        #   }
-        # },
+        source: %Schema{
+          type: :object,
+          nullable: true,
+          properties: %{
+            privacy: %Schema{allOf: [VisibilityScope]},
+            sensitive: %Schema{allOf: [BooleanLike], nullable: true},
+            language: %Schema{
+              type: :string,
+              nullable: true,
+              maxLength: 64,
+              pattern: "^(?:[a-zA-Z]{2,3}(?:[-_][a-zA-Z0-9]{1,8})*)?$",
+              description: "Default posting language; null or empty resets automatic detection."
+            }
+          }
+        },
 
         # Pleroma-specific fields
         no_rich_text: %Schema{
@@ -1090,3 +1109,5 @@ defmodule Pleroma.Web.ApiSpec.AccountOperation do
     }
   end
 end
+
+# end of account_operation.ex

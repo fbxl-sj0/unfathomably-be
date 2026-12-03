@@ -1,6 +1,10 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+#
+# File: purge_expired_activity.ex
+# Purpose: Schedule and remove expired activities and report scheduled deadlines.
+# Viewer permissions are applied by the callers that render those deadlines.
 
 defmodule Pleroma.Workers.PurgeExpiredActivity do
   @moduledoc """
@@ -101,12 +105,35 @@ defmodule Pleroma.Workers.PurgeExpiredActivity do
   end
 
   def get_expiration(id) do
-    from(j in Oban.Job,
-      where: j.state == "scheduled",
-      where: j.queue == "activity_expiration",
-      where: fragment("?->>'activity_id' = ?", j.args, ^id)
-    )
+    scheduled_expirations()
+    |> where([job], fragment("?->>'activity_id' = ?", job.args, ^id))
     |> Pleroma.Repo.one()
+  end
+
+  @doc "Read scheduled times for a page of activity IDs, including missing jobs."
+  def get_expirations([]), do: %{}
+
+  def get_expirations(ids) do
+    deadlines =
+      scheduled_expirations()
+      |> where([job], fragment("?->>'activity_id'", job.args) in ^ids)
+      |> select([job], {fragment("?->>'activity_id'", job.args), job.scheduled_at})
+      |> Pleroma.Repo.all()
+      |> Enum.group_by(fn {id, _time} -> id end, fn {_id, time} -> time end)
+
+    Enum.reduce(ids, %{}, fn id, expirations ->
+      case Map.get(deadlines, id) do
+        nil -> Map.put(expirations, id, nil)
+        [time] -> Map.put(expirations, id, time)
+        # Keep duplicate jobs on the existing single lookup path, where the
+        # caller will see the same error if it actually renders that activity.
+        _ -> expirations
+      end
+    end)
+  end
+
+  defp scheduled_expirations do
+    from(j in Oban.Job, where: j.state == "scheduled" and j.queue == "activity_expiration")
   end
 
   @spec expires_late_enough?(DateTime.t()) :: boolean()
@@ -117,3 +144,5 @@ defmodule Pleroma.Workers.PurgeExpiredActivity do
     diff > :timer.seconds(min_lifetime)
   end
 end
+
+# end of purge_expired_activity.ex

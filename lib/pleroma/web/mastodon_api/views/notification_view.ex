@@ -1,6 +1,8 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: notification_view.ex
+# Purpose: Render notifications for their authenticated reader; does not publish them.
 
 defmodule Pleroma.Web.MastodonAPI.NotificationView do
   use Pleroma.Web, :view
@@ -11,6 +13,7 @@ defmodule Pleroma.Web.MastodonAPI.NotificationView do
   alias Pleroma.Object
   alias Pleroma.User
   alias Pleroma.UserRelationship
+  alias Pleroma.Web.ActivityPub.Visibility
   alias Pleroma.Web.AdminAPI.Report
   alias Pleroma.Web.AdminAPI.ReportView
   alias Pleroma.Web.CommonAPI
@@ -23,6 +26,24 @@ defmodule Pleroma.Web.MastodonAPI.NotificationView do
   defp object_id_for(%{data: %{"object" => %{"id" => id}}}) when is_binary(id), do: id
 
   defp object_id_for(%{data: %{"object" => id}}) when is_binary(id), do: id
+
+  defp object_id_for(_activity), do: nil
+
+  # Retained notifications can outlive requests and event objects. Resolve only
+  # cached activities; rendering must not fetch a vanished request from a peer.
+  defp participation_request(activity) do
+    case object_id_for(activity) do
+      id when is_binary(id) -> Activity.get_by_ap_id(id)
+      _ -> nil
+    end
+  end
+
+  defp participation_status(activity) do
+    case object_id_for(activity) do
+      id when is_binary(id) -> Activity.get_create_by_object_ap_id(id)
+      _ -> nil
+    end
+  end
 
   @parent_types ~w{Like Announce EmojiReact Update}
 
@@ -40,6 +61,8 @@ defmodule Pleroma.Web.MastodonAPI.NotificationView do
       |> Activity.with_preloaded_object(:left)
       |> Pleroma.Repo.all()
 
+    publication_authors = Visibility.load_publication_authors(activities ++ parent_activities)
+
     move_activities_targets =
       activities
       |> Enum.filter(&(&1.data["type"] == "Move"))
@@ -51,7 +74,9 @@ defmodule Pleroma.Web.MastodonAPI.NotificationView do
       |> Enum.map(& &1.data["actor"])
       |> Enum.filter(&is_binary/1)
       |> Enum.uniq()
-      |> Enum.map(&User.get_cached_by_ap_id/1)
+      |> Enum.map(fn actor ->
+        Map.get_lazy(publication_authors, actor, fn -> User.get_cached_by_ap_id(actor) end)
+      end)
       |> Enum.filter(& &1)
       |> Map.new(&{&1.ap_id, &1})
 
@@ -88,7 +113,16 @@ defmodule Pleroma.Web.MastodonAPI.NotificationView do
     opts =
       opts
       |> Map.put(:parent_activities, parent_activities)
+      |> Map.put(
+        :status_reader_state,
+        Activity.status_reader_state(activities ++ parent_activities, reading_user)
+      )
+      |> Map.put(
+        :status_expirations,
+        StatusView.get_status_expirations(activities ++ parent_activities, reading_user)
+      )
       |> Map.put(:relationships, relationships_opt)
+      |> Map.put(:publication_authors, publication_authors)
       |> Map.put(:following, User.following(reading_user))
       |> Map.put(:mention_users, StatusView.get_mention_users(activities))
       |> Map.put(:notification_actors, actors_by_ap_id)
@@ -124,26 +158,22 @@ defmodule Pleroma.Web.MastodonAPI.NotificationView do
     include_page_metadata = Map.get(opts, :include_page_metadata, true)
     following = User.following(reading_user)
     representative_notifications = Enum.map(notification_groups, &List.first/1)
+    activities = Enum.map(representative_notifications, & &1.activity)
 
-    mention_users =
-      representative_notifications
-      |> Enum.map(& &1.activity)
-      |> StatusView.get_mention_users()
-
-    status_filters = StatusView.get_filters_for_context(reading_user, "notifications")
+    status_opts = %{
+      for: reading_user,
+      following: following,
+      mention_users: StatusView.get_mention_users(activities),
+      filter_context: "notifications",
+      publication_authors: Visibility.load_publication_authors(activities),
+      status_filters: StatusView.get_filters_for_context(reading_user, "notifications"),
+      status_reader_state: Activity.status_reader_state(activities, reading_user),
+      status_expirations: StatusView.get_status_expirations(activities, reading_user)
+    }
 
     statuses =
       representative_notifications
-      |> Enum.map(
-        &render("show.json", %{
-          notification: &1,
-          for: reading_user,
-          following: following,
-          mention_users: mention_users,
-          filter_context: "notifications",
-          status_filters: status_filters
-        })
-      )
+      |> Enum.map(&render("show.json", Map.put(status_opts, :notification, &1)))
       |> Enum.map(& &1[:status])
       |> Enum.filter(& &1)
       |> Enum.uniq_by(& &1[:id])
@@ -195,10 +225,13 @@ defmodule Pleroma.Web.MastodonAPI.NotificationView do
       following: opts[:following],
       filter_context: opts[:filter_context],
       mention_users: opts[:mention_users],
+      publication_authors: opts[:publication_authors],
       relationships: opts[:relationships],
       rendered_accounts: opts[:rendered_accounts],
       users_by_ap_id: opts[:notification_actors],
-      status_filters: opts[:status_filters]
+      status_filters: opts[:status_filters],
+      status_reader_state: opts[:status_reader_state],
+      status_expirations: opts[:status_expirations]
     }
 
     account = rendered_account(actor, opts, reading_user)
@@ -240,30 +273,34 @@ defmodule Pleroma.Web.MastodonAPI.NotificationView do
         put_chat_message(response, activity, reading_user, status_render_opts)
 
       "pleroma:report" ->
-        put_report(response, activity)
+        put_report(response, activity, reading_user)
 
       "pleroma:participation_accepted" ->
-        request_activity = Activity.get_by_ap_id(activity.data["object"])
-        create_activity = Activity.get_create_by_object_ap_id(request_activity.data["object"])
+        request_activity = participation_request(activity)
+        create_activity = participation_status(request_activity)
 
         response
         |> put_status(create_activity, reading_user, status_render_opts)
         |> put_participation_request(request_activity)
 
       "pleroma:participation_request" ->
-        create_activity = Activity.get_create_by_object_ap_id(activity.data["object"])
+        create_activity = participation_status(activity)
 
         response
         |> put_status(create_activity, reading_user, status_render_opts)
         |> put_participation_request(activity)
 
       type when type in ["follow", "follow_request"] ->
-        response
+        put_follow_group(response, notification, reading_user, opts)
     end
   end
 
-  defp put_report(response, activity) do
-    report_render = ReportView.render("show.json", Report.extract_report_info(activity))
+  defp put_report(response, activity, reading_user) do
+    report_render =
+      ReportView.render(
+        "show.json",
+        Map.put(Report.extract_report_info(activity), :for, reading_user)
+      )
 
     Map.put(response, :report, report_render)
   end
@@ -326,6 +363,19 @@ defmodule Pleroma.Web.MastodonAPI.NotificationView do
     put_group_details(response, notification, reading_user)
   end
 
+  defp put_group_details(response, %Notification{type: type} = notification, _reading_user)
+       when type in ["follow", "follow_request"] do
+    case follow_group_target(notification) do
+      %User{id: id} ->
+        response
+        |> Map.put(:type, "group_" <> type)
+        |> Map.put(:target_id, to_string(id))
+
+      _ ->
+        response
+    end
+  end
+
   defp put_group_details(response, %Notification{type: "move", activity: activity}, _reading_user) do
     case User.get_cached_by_ap_id(activity.data["target"]) do
       %User{id: id} -> Map.put(response, :target_id, to_string(id))
@@ -352,9 +402,9 @@ defmodule Pleroma.Web.MastodonAPI.NotificationView do
   defp put_group_details(
          response,
          %Notification{type: "pleroma:report", activity: activity},
-         _reading_user
+         reading_user
        ) do
-    put_report(response, activity)
+    put_report(response, activity, reading_user)
   end
 
   defp put_group_details(response, _notification, _reading_user), do: response
@@ -393,16 +443,14 @@ defmodule Pleroma.Web.MastodonAPI.NotificationView do
          %Notification{type: "pleroma:participation_accepted", activity: activity},
          _grouped_types
        ) do
-    with %Activity{} = request_activity <- Activity.get_by_ap_id(activity.data["object"]) do
-      Activity.get_create_by_object_ap_id(request_activity.data["object"])
-    end
+    activity |> participation_request() |> participation_status()
   end
 
   defp status_activity_for(
          %Notification{type: "pleroma:participation_request", activity: activity},
          _grouped_types
        ) do
-    Activity.get_create_by_object_ap_id(activity.data["object"])
+    participation_status(activity)
   end
 
   defp status_activity_for(_, _grouped_types), do: nil
@@ -425,11 +473,45 @@ defmodule Pleroma.Web.MastodonAPI.NotificationView do
       |> Enum.map(&User.get_cached_by_ap_id(&1.activity.data["target"]))
       |> Enum.filter(& &1)
 
+    group_targets = notifications |> Enum.map(&follow_group_target/1) |> Enum.filter(& &1)
+
     notifications
     |> notification_actors()
     |> Kernel.++(move_targets)
+    |> Kernel.++(group_targets)
     |> Enum.uniq_by(& &1.id)
   end
+
+  defp put_follow_group(response, notification, reading_user, opts) do
+    case follow_group_target(notification) do
+      %User{} = group ->
+        response
+        |> Map.put(:type, "group_" <> notification.type)
+        |> Map.put(:target, rendered_account(group, opts, reading_user))
+
+      _ ->
+        response
+    end
+  end
+
+  defp follow_group_target(%Notification{type: type, activity: activity, user_id: recipient_id})
+       when type in ["follow", "follow_request"] do
+    # Manager notifications concern the Follow's target, not the account
+    # receiving the notification. Never fetch a remote actor during rendering.
+    target_id =
+      case activity.data["object"] do
+        %{"id" => id} when is_binary(id) -> id
+        id when is_binary(id) -> id
+        _ -> nil
+      end
+
+    case target_id && User.get_cached_by_ap_id(target_id) do
+      %User{actor_type: "Group", local: true, id: id} = group when id != recipient_id -> group
+      _ -> nil
+    end
+  end
+
+  defp follow_group_target(_notification), do: nil
 
   defp rendered_account(user, opts, reading_user) do
     Map.get(opts[:rendered_accounts] || %{}, user.id) ||
@@ -477,7 +559,11 @@ defmodule Pleroma.Web.MastodonAPI.NotificationView do
     Map.put(response, :target, target_render)
   end
 
+  defp put_participation_request(response, nil), do: response
+
   defp put_participation_request(response, activity) do
     Map.put(response, :participation_message, activity.data["participationMessage"])
   end
 end
+
+# end of notification_view.ex

@@ -2,6 +2,11 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# File: worker.ex
+# Purpose: Own a pooled connection and account for client stream leases.
+# Responsibilities: Connection startup, failure handoff and idle reclamation.
+# This file does not select routes, validate URLs or issue HTTP requests.
+
 defmodule Pleroma.Gun.ConnectionPool.Worker do
   alias Pleroma.Gun
   use GenServer, restart: :temporary
@@ -18,8 +23,18 @@ defmodule Pleroma.Gun.ConnectionPool.Worker do
 
   @impl true
   def handle_continue({:connect, [key, uri, opts, client_pid]}, _) do
-    with {:ok, conn_pid, protocol, tunnel} <- Gun.Conn.open(uri, opts),
-         Process.link(conn_pid) do
+    # A browser can abandon a media request while Gun is still connecting.
+    # Monitor before opening the socket so cleanup sees the actual exit reason.
+    client_monitor = Process.monitor(client_pid)
+
+    # Proxy workers retire on every gun_down: a reconnected proxy socket no
+    # longer has the established CONNECT tunnel. Do not start unused retries
+    # while the owner is already retiring it. Direct connection retries remain.
+    opts = if Keyword.has_key?(opts, :proxy), do: Keyword.put(opts, :retry, 0), else: opts
+
+    with true <- Process.alive?(client_pid),
+         {:ok, conn_pid, protocol, tunnel} <- Gun.Conn.open(uri, opts),
+         true <- link_for_client(conn_pid, client_pid) do
       time = :erlang.monotonic_time(:millisecond)
 
       Registry.unregister(registry(), key)
@@ -32,7 +47,7 @@ defmodule Pleroma.Gun.ConnectionPool.Worker do
          key: key,
          timer: nil,
          clients: %{
-           client_pid => %{count: 1, monitor: Process.monitor(client_pid), streams: MapSet.new()}
+           client_pid => %{count: 1, monitor: client_monitor, streams: MapSet.new()}
          },
          conn_pid: conn_pid,
          protocol: protocol,
@@ -41,8 +56,34 @@ defmodule Pleroma.Gun.ConnectionPool.Worker do
          last_reference: time
        }, :hibernate}
     else
-      err ->
-        {:stop, {:shutdown, err}, nil}
+      false ->
+        Registry.unregister(registry(), key)
+        {:stop, :normal, nil}
+
+      reason ->
+        # Remove the opening route before publishing failure. Otherwise a fast
+        # retry can find this worker before Registry processes its exit.
+        Registry.unregister(registry(), key)
+
+        # Gun may send a bare TLS alert. Publish one error shape to the opening
+        # caller and to clients waiting on the worker via GenServer.call.
+        error =
+          case reason do
+            {:error, _} -> reason
+            _ -> {:error, reason}
+          end
+
+        send(client_pid, {:conn_error, self(), error})
+        {:stop, {:shutdown, error}, nil}
+    end
+  end
+
+  defp link_for_client(conn_pid, client_pid) do
+    if Process.alive?(client_pid) do
+      Process.link(conn_pid)
+    else
+      Gun.close(conn_pid)
+      false
     end
   end
 
@@ -53,25 +94,30 @@ defmodule Pleroma.Gun.ConnectionPool.Worker do
   end
 
   def handle_call(:checkout, {client_pid, _}, %{key: key, protocol: protocol} = state) do
-    time = :erlang.monotonic_time(:millisecond)
+    case add_client(state, client_pid) do
+      {:ok, checked_out} ->
+        time = :erlang.monotonic_time(:millisecond)
 
-    [{_, {conn_pid, _tunnel}}] =
-      Registry.lookup(registry(), key) |> Enum.filter(&(elem(&1, 0) == self()))
+        [{_, {conn_pid, _tunnel}}] =
+          Registry.lookup(registry(), key) |> Enum.filter(&(elem(&1, 0) == self()))
 
-    state =
-      state
-      |> cancel_idle_timer()
-      |> add_client(client_pid)
-      |> Map.put(:crf, crf(time - state.last_reference, state.crf))
-      |> Map.put(:last_reference, time)
+        state =
+          checked_out
+          |> cancel_idle_timer()
+          |> Map.put(:crf, crf(time - state.last_reference, state.crf))
+          |> Map.put(:last_reference, time)
 
-    :telemetry.execute(
-      [:pleroma, :connection_pool, :client, :add],
-      %{client_pid: client_pid, clients: Map.keys(state.clients)},
-      %{key: state.key, protocol: protocol}
-    )
+        :telemetry.execute(
+          [:pleroma, :connection_pool, :client, :add],
+          %{client_pid: client_pid, clients: Map.keys(state.clients)},
+          %{key: state.key, protocol: protocol}
+        )
 
-    {:reply, {:ok, conn_pid}, state, :hibernate}
+        {:reply, {:ok, conn_pid}, state, :hibernate}
+
+      :abandoned ->
+        {:reply, :abandoned, state, :hibernate}
+    end
   end
 
   @impl true
@@ -85,6 +131,7 @@ defmodule Pleroma.Gun.ConnectionPool.Worker do
         {:reply, :ok, remove_client(state, client_pid, true), :hibernate}
 
       _streams ->
+        abort_connection(state.conn_pid)
         {:stop, :normal, :ok, state}
     end
   end
@@ -109,6 +156,7 @@ defmodule Pleroma.Gun.ConnectionPool.Worker do
   end
 
   def handle_call({:cancel_stream, _stream}, _from, state) do
+    abort_connection(state.conn_pid)
     {:stop, :normal, :ok, state}
   end
 
@@ -183,19 +231,20 @@ defmodule Pleroma.Gun.ConnectionPool.Worker do
   end
 
   defp add_client(state, client_pid) do
-    update_in(state.clients, fn clients ->
-      case clients[client_pid] do
-        nil ->
-          Map.put(clients, client_pid, %{
-            count: 1,
-            monitor: Process.monitor(client_pid),
-            streams: MapSet.new()
-          })
-
-        client ->
-          Map.put(clients, client_pid, %{client | count: client.count + 1})
+    {client, new_monitor?} =
+      case state.clients[client_pid] do
+        nil -> {%{count: 0, monitor: Process.monitor(client_pid), streams: MapSet.new()}, true}
+        client -> {client, false}
       end
-    end)
+
+    # A checkout can sit in the mailbox until Gun connects. Monitor first so
+    # a client that dies after being admitted still gets normal lease cleanup.
+    if Process.alive?(client_pid) do
+      {:ok, put_in(state.clients[client_pid], %{client | count: client.count + 1})}
+    else
+      if new_monitor?, do: Process.demonitor(client.monitor, [:flush])
+      :abandoned
+    end
   end
 
   defp handle_dead_client(state, client_pid) do
@@ -210,8 +259,18 @@ defmodule Pleroma.Gun.ConnectionPool.Worker do
         {:noreply, remove_client(state, client_pid, false, true), :hibernate}
 
       true ->
+        abort_connection(state.conn_pid)
         {:stop, :normal, state}
     end
+  end
+
+  # Gun's owner-down path lets an active HTTP/1 response drain before it
+  # closes. This worker has already retired the lease, so a response with
+  # unread bytes cannot be reused and must release the socket immediately.
+  # Remove our link first so the shutdown cannot interrupt the reply.
+  defp abort_connection(conn_pid) do
+    Process.unlink(conn_pid)
+    Process.exit(conn_pid, :shutdown)
   end
 
   defp active_streams(state, client_pid) do
@@ -273,3 +332,5 @@ defmodule Pleroma.Gun.ConnectionPool.Worker do
     1 + :math.pow(0.5, 0.0001 * time_delta) * prev_crf
   end
 end
+
+# end of worker.ex

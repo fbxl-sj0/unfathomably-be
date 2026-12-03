@@ -256,59 +256,19 @@ init_permessage_deflate(InflateWindowBits, DeflateWindowBits, Opts) ->
 	end,
 	{Inflate, Deflate}.
 
--ifdef(OTP_RELEASE).
-%% Using is_port/1 on a zlib context results in a Dialyzer warning in OTP 21.
-%% This function helps silence that warning while staying compatible
-%% with all supported versions.
-
 set_owner(Pid, Inflate, Deflate) ->
 	zlib:set_controlling_process(Inflate, Pid),
 	zlib:set_controlling_process(Deflate, Pid).
--else.
-%% The zlib port became a reference in OTP 20.1+. There
-%% was however no way to change the controlling process
-%% until the OTP 20.1.3 patch version. Since we can't
-%% enable compression for 20.1, 20.1.1 and 20.1.2 we
-%% explicitly crash. The caller should ignore this extension.
-
-set_owner(Pid, Inflate, Deflate) when is_port(Inflate) ->
-	true = erlang:port_connect(Inflate, Pid),
-	true = unlink(Inflate),
-	true = erlang:port_connect(Deflate, Pid),
-	true = unlink(Deflate),
-	ok;
-set_owner(Pid, Inflate, Deflate) ->
-	case erlang:function_exported(zlib, set_controlling_process, 2) of
-		true ->
-			zlib:set_controlling_process(Inflate, Pid),
-			zlib:set_controlling_process(Deflate, Pid);
-		false ->
-			exit({error, incompatible_zlib_version,
-				'OTP 20.1, 20.1.1 and 20.1.2 are missing required functionality.'})
-	end.
--endif.
 
 %% @doc Negotiate the x-webkit-deflate-frame extension.
 %%
-%% The implementation is very basic and none of the parameters
-%% are currently supported.
+%% Older Cowboy calls this function. It should be removed in 3.0.
 
 -spec negotiate_x_webkit_deflate_frame(
-	[binary() | {binary(), binary()}], Exts, deflate_opts())
-	-> ignore | {ok, binary(), Exts} when Exts::extensions().
-negotiate_x_webkit_deflate_frame(_, #{deflate := _}, _) ->
-	ignore;
-negotiate_x_webkit_deflate_frame(_Params, Extensions, Opts) ->
-	% Since we are negotiating an unconstrained deflate-frame
-	% then we must be willing to accept frames using the
-	% maximum window size which is 2^15.
-	{Inflate, Deflate} = init_permessage_deflate(15, 15, Opts),
-	{ok, <<"x-webkit-deflate-frame">>,
-		Extensions#{
-			deflate => Deflate,
-			deflate_takeover => takeover,
-			inflate => Inflate,
-			inflate_takeover => takeover}}.
+	[binary() | {binary(), binary()}], extensions(), deflate_opts())
+	-> ignore.
+negotiate_x_webkit_deflate_frame(_, _, _) ->
+	ignore.
 
 %% @doc Validate the negotiated permessage-deflate extension.
 
@@ -364,9 +324,14 @@ parse_response_permessage_deflate_params(_, _, _, _, _) ->
 %% RSV bits MUST be 0 unless an extension is negotiated
 %% that defines meanings for non-zero values.
 parse_header(<< _:1, Rsv:3, _/bits >>, Extensions, _) when Extensions =:= #{}, Rsv =/= 0 -> error;
-%% Last 2 RSV bits MUST be 0 if deflate-frame extension is used.
+%% Last 2 RSV bits MUST be 0 if permessage-deflate is used.
 parse_header(<< _:2, 1:1, _/bits >>, #{deflate := _}, _) -> error;
 parse_header(<< _:3, 1:1, _/bits >>, #{deflate := _}, _) -> error;
+%% No extension defines RSV1 for control frames.
+parse_header(<< _:1, 1:1, _:2, Opcode:4, _/bits >>, _, _) when Opcode >= 8 -> error;
+%% permessage-deflate sets RSV1 on the first frame only.
+parse_header(<< _:1, 1:1, _:2, 0:4, _/bits >>, _, _) ->
+	error;
 %% Invalid opcode. Note that these opcodes may be used by extensions.
 parse_header(<< _:4, 3:4, _/bits >>, _, _) -> error;
 parse_header(<< _:4, 4:4, _/bits >>, _, _) -> error;
@@ -392,9 +357,14 @@ parse_header(<< _:4, 6:4, _/bits >>, _, {_, _, _}) -> error;
 parse_header(<< _:4, 7:4, _/bits >>, _, {_, _, _}) -> error;
 %% Close control frame length MUST be 0 or >= 2.
 parse_header(<< _:4, 8:4, _:1, 1:7, _/bits >>, _, _) -> error;
-%% Close control frame with incomplete close code. Need more data.
-parse_header(Data = << _:4, 8:4, 0:1, Len:7, _/bits >>, _, _) when Len > 1, byte_size(Data) < 4 -> more;
-parse_header(Data = << _:4, 8:4, 1:1, Len:7, _/bits >>, _, _) when Len > 1, byte_size(Data) < 8 -> more;
+%% The close reason is one UTF-8 text. The payload is at most 125
+%% bytes, so wait for all of it before parsing the frame.
+parse_header(Data = << _:4, 8:4, 0:1, Len:7, _/bits >>, _, _)
+		when Len > 1, Len < 126, byte_size(Data) < 2 + Len ->
+	more;
+parse_header(Data = << _:4, 8:4, 1:1, Len:7, _/bits >>, _, _)
+		when Len > 1, Len < 126, byte_size(Data) < 6 + Len ->
+	more;
 %% 7 bits payload length.
 parse_header(<< Fin:1, Rsv:3/bits, Opcode:4, 0:1, Len:7, Rest/bits >>, _, FragState) when Len < 126 ->
 	parse_header(Opcode, Fin, FragState, Rsv, Len, undefined, Rest);
@@ -453,20 +423,21 @@ frag_state(_, 1, _, FragState) -> FragState.
 	-> {ok, binary(), utf8_state(), binary()}
 	| {ok, close_code(), binary(), utf8_state(), binary()}
 	| {more, binary(), utf8_state()}
-	| {more, close_code(), binary(), utf8_state()}
 	| {error, badframe | badencoding | badsize}.
 %% Empty last frame of compressed message.
-parse_payload(Data, _, Utf8State, _, _, 0, {fin, _, << 1:1, 0:2 >>},
-		#{inflate := Inflate, inflate_takeover := TakeOver}, _) ->
-	_ = zlib:inflate(Inflate, << 0, 0, 255, 255 >>),
-	case TakeOver of
-		no_takeover -> zlib:inflateReset(Inflate);
-		takeover -> ok
-	end,
-	{ok, <<>>, Utf8State, Data};
+parse_payload(Data, _, Utf8State, _, _, 0, FragState = {fin, _, << 1:1, 0:2 >>},
+		Exts = #{inflate := Inflate, inflate_takeover := TakeOver}, _) ->
+	MaxInflateSize = maps:get(max_inflate_size, Exts, infinity),
+	case inflate_frame(<<>>, Inflate, TakeOver, MaxInflateSize, FragState, true) of
+		{ok, Payload} ->
+			validate_payload(Payload, Data, Utf8State, 0, fragment, FragState, true);
+		Error ->
+			Error
+	end;
 %% Compressed fragmented frame.
 parse_payload(Data, MaskKey, Utf8State, ParsedLen, Type, Len, FragState = {_, _, << 1:1, 0:2 >>},
-		Exts = #{inflate := Inflate, inflate_takeover := TakeOver}, _) ->
+		Exts = #{inflate := Inflate, inflate_takeover := TakeOver}, _)
+		when Type =:= fragment ->
 	{Data2, Rest, Eof} = split_payload(Data, Len),
 	MaxInflateSize = maps:get(max_inflate_size, Exts, infinity),
 	case inflate_frame(unmask(Data2, MaskKey, ParsedLen), Inflate, TakeOver, MaxInflateSize, FragState, Eof) of
@@ -491,19 +462,28 @@ parse_payload(Data, MaskKey, Utf8State, ParsedLen, Type, Len, FragState,
 parse_payload(Data, _, Utf8State, 0, _, 0, _, _, _)
 		when Utf8State =:= 0; Utf8State =:= undefined ->
 	{ok, <<>>, Utf8State, Data};
-%% Start of close frame.
+%% Empty close. No status and no text. Leave the message UTF-8 state alone.
+parse_payload(Data, _, Utf8State, 0, close, 0, _, _, << 0:3 >>) ->
+	{ok, <<>>, Utf8State, Data};
+%% Close frame. The reason is its own UTF-8 text.
 parse_payload(Data, MaskKey, Utf8State, 0, Type = close, Len, FragState, _, << 0:3 >>) ->
 	{<< MaskedCode:2/binary, Data2/bits >>, Rest, Eof} = split_payload(Data, Len),
 	<< CloseCode:16 >> = unmask(MaskedCode, MaskKey, 0),
 	case validate_close_code(CloseCode) of
-		ok ->
+		ok when Eof ->
 			Payload = unmask(Data2, MaskKey, 2),
-			case validate_payload(Payload, Rest, Utf8State, 2, Type, FragState, Eof) of
-				{ok, _, Utf8State2, _} -> {ok, CloseCode, Payload, Utf8State2, Rest};
-				{more, _, Utf8State2} -> {more, CloseCode, Payload, Utf8State2};
-				Error -> Error
+			%% UTF-8 validation is disabled if undefined. Fresh otherwise.
+			ReasonState = case Utf8State of
+				undefined -> undefined;
+				_ -> 0
+			end,
+			case validate_payload(Payload, Rest, ReasonState, 2, Type, FragState, true) of
+				{ok, _, _, _} ->
+					{ok, CloseCode, Payload, Utf8State, Rest};
+				Error ->
+					Error
 			end;
-		error ->
+		_ ->
 			{error, badframe}
 	end;
 %% Normal frame.
@@ -852,6 +832,139 @@ parse_payload_rejects_streamed_invalid_utf8_fragment_test() ->
 			{fin, text, <<0:3>>}, #{}, <<0:3>>),
 	ok.
 
+parse_deflate_fragment_ping_test() ->
+	{ok, _, Exts} = negotiate_permessage_deflate([], #{}, #{}),
+	#{deflate := Deflate} = Exts,
+	Deflated = iolist_to_binary(zlib:deflate(Deflate, <<"Hello">>, sync)),
+	BodyLen = byte_size(Deflated) - 4,
+	<<Body:BodyLen/binary, 0, 0, 255, 255>> = Deflated,
+	%% Two compressed bytes emit <<"H">>. The rest emits <<"ello">>.
+	<<Prefix:2/binary, Suffix/binary>> = Body,
+	Hello = <<0:1, 1:1, 0:2, 1:4, 0:1, 2:7, Prefix/binary>>,
+	{fragment, FragState, <<1:1, 0:2>>, 2, undefined, Rest}
+		= parse_header(Hello, Exts, undefined),
+	{ok, <<"H">>, 0, <<>>}
+		= parse_payload(Rest, undefined, 0, 0, fragment, 2, FragState, Exts, <<1:1, 0:2>>),
+	Ping = <<1:1, 0:3, 9:4, 0:1, 5:7, "ping!">>,
+	{ping, FragState, <<0:3>>, 5, undefined, Rest2}
+		= parse_header(Ping, Exts, FragState),
+	{ok, <<"ping!">>, 0, <<>>}
+		= parse_payload(Rest2, undefined, 0, 0, ping, 5, FragState, Exts, <<0:3>>),
+	SuffixLen = byte_size(Suffix),
+	Fin = <<1:1, 0:3, 0:4, 0:1, SuffixLen:7, Suffix/binary>>,
+	{fragment, FinState, <<0:3>>, SuffixLen, undefined, Rest3}
+		= parse_header(Fin, Exts, FragState),
+	{ok, <<"ello">>, 0, <<>>}
+		= parse_payload(Rest3, undefined, 0, 0, fragment, SuffixLen, FinState, Exts, <<0:3>>),
+	ok.
+
+parse_deflate_empty_fin_test() ->
+	{ok, _, Exts} = negotiate_permessage_deflate([], #{}, #{}),
+	#{deflate := Deflate} = Exts,
+	Deflated = iolist_to_binary(zlib:deflate(Deflate, <<"Hello">>, sync)),
+	BodyLen = byte_size(Deflated) - 4,
+	<<Body:BodyLen/binary, 0, 0, 255, 255>> = Deflated,
+	%% One compressed byte emits nothing. The trailer flushes <<"H">>.
+	<<Prefix:1/binary, _/binary>> = Body,
+	Hello = <<0:1, 1:1, 0:2, 1:4, 0:1, 1:7, Prefix/binary>>,
+	{fragment, FragState, <<1:1, 0:2>>, 1, undefined, Rest}
+		= parse_header(Hello, Exts, undefined),
+	{ok, <<>>, 0, <<>>}
+		= parse_payload(Rest, undefined, 0, 0, fragment, 1, FragState, Exts, <<1:1, 0:2>>),
+	Fin = <<1:1, 0:3, 0:4, 0:1, 0:7>>,
+	{fragment, FinState, <<0:3>>, 0, undefined, <<>>}
+		= parse_header(Fin, Exts, FragState),
+	{ok, <<"H">>, 0, <<"next">>}
+		= parse_payload(<<"next">>, undefined, 0, 0, fragment, 0, FinState, Exts, <<0:3>>),
+	ok.
+
+parse_deflate_empty_fin_data_error_test() ->
+	{ok, _, Exts} = negotiate_permessage_deflate([], #{}, #{}),
+	Data = <<0:1, 1:1, 0:2, 1:4, 0:1, 3:7, 0, 5, 0>>,
+	{fragment, FragState, <<1:1, 0:2>>, 3, undefined, <<0, 5, 0>>}
+		= parse_header(Data, Exts, undefined),
+	{ok, <<>>, 0, <<>>}
+		= parse_payload(<<0, 5, 0>>, undefined, 0, 0, fragment, 3, FragState, Exts, <<1:1, 0:2>>),
+	Fin = <<1:1, 0:3, 0:4, 0:1, 0:7>>,
+	{fragment, FinState, <<0:3>>, 0, undefined, <<>>}
+		= parse_header(Fin, Exts, FragState),
+	{error, badframe}
+		= parse_payload(<<>>, undefined, 0, 0, fragment, 0, FinState, Exts, <<0:3>>),
+	ok.
+
+%% 16#C3 is a UTF-8 lead byte. "bye" is valid alone and invalid after it.
+parse_close_during_utf8_fragment_test() ->
+	Data = <<0:1, 0:3, 1:4, 0:1, 1:7, 16#C3>>,
+	{fragment, FragState, <<0:3>>, 1, undefined, <<16#C3>>}
+		= parse_header(Data, #{}, undefined),
+	{ok, <<16#C3>>, 2, <<>>}
+		= parse_payload(<<16#C3>>, undefined, 0, 0, fragment, 1, FragState, #{}, <<0:3>>),
+	Close = <<1:1, 0:3, 8:4, 0:1, 5:7, 1000:16, "bye">>,
+	{close, FragState, <<0:3>>, 5, undefined, Reason}
+		= parse_header(Close, #{}, FragState),
+	{ok, 1000, <<"bye">>, 2, <<>>}
+		= parse_payload(Reason, undefined, 2, 0, close, 5, FragState, #{}, <<0:3>>),
+	ok.
+
+parse_header_waits_for_close_payload_test() ->
+	Frame = <<1:1, 0:3, 8:4, 0:1, 5:7, 1000:16, "bye">>,
+	<<Prefix:4/binary, _/bits>> = Frame,
+	more = parse_header(Prefix, #{}, undefined),
+	{close, undefined, <<0:3>>, 5, undefined, Reason}
+		= parse_header(Frame, #{}, undefined),
+	{ok, 1000, <<"bye">>, 0, <<>>}
+		= parse_payload(Reason, undefined, 0, 0, close, 5, undefined, #{}, <<0:3>>),
+	ok.
+
+parse_header_rejects_rsv1_control_test_() ->
+	{ok, _, Exts} = negotiate_permessage_deflate([], #{}, #{}),
+	%% {opcode, payload, extensions, fragmentation state}.
+	Tests = [
+		{9, <<"ab">>, deflate, undefined},
+		{9, <<>>, deflate, undefined},
+		{10, <<"ab">>, deflate, undefined},
+		{8, <<1000:16>>, deflate, undefined},
+		{9, <<"ab">>, deflate, {nofin, text, <<0:3>>}},
+		{9, <<"ab">>, none, undefined},
+		{9, <<"ab">>, other, undefined}
+	],
+	[{iolist_to_binary(io_lib:format("~p ~p ~p ~p", [Opcode, Payload, ExtName, Frag])),
+		fun() ->
+			Len = byte_size(Payload),
+			Frame = <<1:1, 1:1, 0:2, Opcode:4, 0:1, Len:7, Payload/binary>>,
+			Ext = case ExtName of
+				deflate -> Exts;
+				none -> #{};
+				other -> #{other => true}
+			end,
+			error = parse_header(Frame, Ext, Frag)
+		end} || {Opcode, Payload, ExtName, Frag} <- Tests].
+
+%% {fin, frame, extensions, fragmentation state}.
+parse_header_rejects_rsv1_continuation_test_() ->
+	{ok, _, Exts} = negotiate_permessage_deflate([], #{}, #{}),
+	Tests = [
+		{1, <<1:1, 1:1, 0:2, 0:4, 0:1, 1:7, "Z">>, Exts,
+			{nofin, text, <<0:3>>}},
+		{1, <<1:1, 1:1, 0:2, 0:4, 0:1, 0:7>>, Exts,
+			{nofin, text, <<0:3>>}},
+		{0, <<0:1, 1:1, 0:2, 0:4, 0:1, 1:7, "Z">>, Exts,
+			{nofin, text, <<0:3>>}},
+		{1, <<1:1, 1:1, 0:2, 0:4, 0:1, 1:7, "Z">>, Exts,
+			{nofin, text, <<1:1, 0:2>>}},
+		{1, <<1:1, 1:1, 0:2, 0:4, 0:1, 0:7>>, Exts,
+			{nofin, text, <<1:1, 0:2>>}},
+		{1, <<1:1, 1:1, 0:2, 0:4>>, Exts,
+			{nofin, text, <<0:3>>}},
+		{1, <<1:1, 1:1, 0:2, 0:4, 0:1, 1:7, "Z">>, #{other => true},
+			{nofin, text, <<0:3>>}},
+		{1, <<1:1, 1:1, 0:2, 0:4, 0:1, 0:7>>, #{}, undefined}
+	],
+	[{iolist_to_binary(io_lib:format("~p ~p ~p ~p", [Fin, Frame, map_size(Ext), Frag])),
+		fun() ->
+			error = parse_header(Frame, Ext, Frag)
+		end} || {Fin, Frame, Ext, Frag} <- Tests].
+
 -endif.
 
 %% @doc Return a frame tuple from parsed state and data.
@@ -892,7 +1005,7 @@ frame({pong, Payload}, _) ->
 	Len = iolist_size(Payload),
 	true = Len =< 125,
 	[<< 1:1, 0:3, 10:4, 0:1, Len:7 >>, Payload];
-%% Data frames, deflate-frame extension.
+%% Data frames, permessage-deflate.
 frame({text, Payload}, #{deflate := Deflate, deflate_takeover := TakeOver})
 		when Deflate =/= false ->
 	Payload2 = deflate_frame(Payload, Deflate, TakeOver),
@@ -940,7 +1053,7 @@ masked_frame({pong, Payload}, _) ->
 	true = Len =< 125,
 	MaskKeyBin = << MaskKey:32 >> = crypto:strong_rand_bytes(4),
 	[<< 1:1, 0:3, 10:4, 1:1, Len:7 >>, MaskKeyBin, mask(iolist_to_binary(Payload), MaskKey, <<>>)];
-%% Data frames, deflate-frame extension.
+%% Data frames, permessage-deflate.
 masked_frame({text, Payload}, #{deflate := Deflate, deflate_takeover := TakeOver})
 		when Deflate =/= false ->
 	MaskKeyBin = << MaskKey:32 >> = crypto:strong_rand_bytes(4),

@@ -84,7 +84,7 @@ const main = async () => {
     await page.goto(`${site}/worlds/video?view=search`, { waitUntil: 'domcontentloaded', timeout: 60000 });
     await page.getByText('More ways to find things', { exact: true }).click();
     await page.getByRole('button', { name: 'Browse live streams' }).click();
-    const heading = page.getByRole('heading', { name: title, exact: true });
+    const heading = page.getByRole('heading', { level: 3, name: title, exact: true });
     await heading.waitFor({ timeout: 60000 });
     const card = heading.locator('xpath=ancestor::article[1]');
     if (await card.count() !== 1) throw new Error('Owncast stream was not rendered as one local article card');

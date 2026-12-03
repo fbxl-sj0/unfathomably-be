@@ -129,13 +129,25 @@ defmodule Pleroma.Formatter do
 
   def markdown_to_html(text, opts) do
     hardbreaks = Map.get(opts, :breaks, false)
+    strip_email_autolinks = Map.get(opts, :strip_email_autolinks, false)
 
-    text
-    |> MDEx.to_html!(
+    markdown_options = [
       extension: [autolink: true, strikethrough: true],
       parse: [smart: false],
       render: [hardbreaks: hardbreaks, unsafe: true]
-    )
+    ]
+
+    html =
+      if strip_email_autolinks do
+        MDEx.new([markdown: text] ++ markdown_options)
+        |> MDEx.Document.run()
+        |> maybe_strip_email_autolinks(true)
+        |> MDEx.to_html!()
+      else
+        MDEx.to_html!(text, markdown_options)
+      end
+
+    html
     |> strip_script_blocks()
     |> unwrap_raw_html_paragraph(text)
     |> compact_markdown_html()
@@ -143,6 +155,22 @@ defmodule Pleroma.Formatter do
     |> normalize_legacy_strikethrough()
     |> add_inline_code_class()
   end
+
+  defp maybe_strip_email_autolinks(document, true) do
+    MDEx.Document.update_nodes(document, MDEx.Link, &strip_email_autolink/1)
+  end
+
+  defp strip_email_autolink(
+         %MDEx.Link{
+           nodes: [%MDEx.Text{literal: literal, sourcepos: text_sourcepos} = text],
+           url: "mailto:" <> email,
+           sourcepos: sourcepos
+         } = link
+       ) do
+    if email == literal and sourcepos == text_sourcepos, do: text, else: link
+  end
+
+  defp strip_email_autolink(link), do: link
 
   defp compact_markdown_html(html) do
     html

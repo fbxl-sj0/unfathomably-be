@@ -45,7 +45,8 @@ defmodule Pleroma.Web.Nodeinfo.Nodeinfo do
       },
       metadata: %{
         nodeName: Config.get([:instance, :name]),
-        nodeDescription: Config.get([:instance, :description]),
+        nodeDescription:
+          Pleroma.Web.Metadata.Utils.scrub_html(Config.get([:instance, :description])),
         private: !Config.get([:instance, :public], true),
         suggestions: %{
           enabled: false

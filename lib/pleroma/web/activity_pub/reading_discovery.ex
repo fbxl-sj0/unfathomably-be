@@ -23,6 +23,7 @@ defmodule Pleroma.Web.ActivityPub.ReadingDiscovery do
 
   alias Pleroma.Activity
   alias Pleroma.Constants
+  alias Pleroma.ISBN
   alias Pleroma.Object
   alias Pleroma.Repo
   alias Pleroma.User
@@ -36,10 +37,11 @@ defmodule Pleroma.Web.ActivityPub.ReadingDiscovery do
   @spec search(map()) :: map()
   def search(params) when is_map(params) do
     query = params |> value("q") |> normalize_query()
+    kind = params |> value("kind") |> normalize_kind()
     limit = params |> value("limit") |> bounded_integer(16, 1, @max_limit)
     offset = params |> value("offset") |> bounded_integer(0, 0, @max_offset)
     matching_book_ids = matching_book_ids(query)
-    object_ids = matching_reading_object_ids(query, matching_book_ids)
+    object_ids = matching_reading_object_ids(query, matching_book_ids, kind)
 
     rows =
       case object_ids do
@@ -70,6 +72,10 @@ defmodule Pleroma.Web.ActivityPub.ReadingDiscovery do
   defp response(query, offset, limit, items, has_more) do
     %{
       family: "reading",
+      capabilities: %{
+        catalogue_authoring: true,
+        reading_filters: ["review", "rating"]
+      },
       query: query,
       count: length(items),
       items: items,
@@ -90,8 +96,9 @@ defmodule Pleroma.Web.ActivityPub.ReadingDiscovery do
   # use the activity object's expression index for the visibility join. This
   # ordering avoids scanning millions of recent activities when no BookWyrm
   # reading records have reached the instance yet.
-  defp matching_reading_object_ids(query, matching_book_ids) do
+  defp matching_reading_object_ids(query, matching_book_ids, kind) do
     reading_object_query()
+    |> maybe_filter_kind(kind)
     |> maybe_search(query, matching_book_ids)
     |> order_by([object: object], desc: object.id)
     |> limit(^@max_object_candidates)
@@ -99,6 +106,22 @@ defmodule Pleroma.Web.ActivityPub.ReadingDiscovery do
     |> Repo.all(timeout: @query_timeout)
     |> Enum.filter(&is_binary/1)
   end
+
+  defp maybe_filter_kind(query, "review") do
+    where(query, [object: object], fragment("?->>'type' IN ('Review', 'Article')", object.data))
+  end
+
+  defp maybe_filter_kind(query, "rating") do
+    where(
+      query,
+      [object: object],
+      fragment("?->>'type' = 'Rating'", object.data) or
+        (fragment("?->>'type' = 'Note'", object.data) and
+           fragment("?->>'rating' IS NOT NULL", object.data))
+    )
+  end
+
+  defp maybe_filter_kind(query, _kind), do: query
 
   defp reading_object_query do
     from(object in Object,
@@ -388,8 +411,10 @@ defmodule Pleroma.Web.ActivityPub.ReadingDiscovery do
       |> Enum.take(200)
       |> load_author_names()
 
+    series_contexts = load_series_contexts(books)
+
     Enum.reduce(books, %{}, fn data, contexts ->
-      case normalize_book_context(data, author_names) do
+      case normalize_book_context(data, author_names, series_contexts) do
         %{id: id} = context -> Map.put(contexts, id, context)
         _context -> contexts
       end
@@ -414,11 +439,116 @@ defmodule Pleroma.Web.ActivityPub.ReadingDiscovery do
     end)
   end
 
-  defp normalize_book_context(data, author_names) do
+  # BookWyrm's current SeriesBook vocabulary links a Work to a Series through
+  # IDs listed in `seriesBooks`. Resolve only records already in our object
+  # cache; a discovery search must not turn into an unbounded remote crawl.
+  defp load_series_contexts(books) do
+    references =
+      books
+      |> Enum.flat_map(fn data ->
+        case value(data, "id") |> safe_url() do
+          book_url when is_binary(book_url) ->
+            data
+            |> value("seriesBooks")
+            |> reference_urls()
+            |> Enum.take(8)
+            |> Enum.with_index()
+            |> Enum.map(fn {relation_url, index} -> {book_url, relation_url, index} end)
+
+          _book_url ->
+            []
+        end
+      end)
+      |> Enum.uniq()
+      |> Enum.take(400)
+
+    relation_urls = references |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
+
+    if relation_urls == [] do
+      %{}
+    else
+      expected_books = Enum.group_by(references, &elem(&1, 1), &elem(&1, 0))
+
+      relation_order =
+        Map.new(references, fn {book_url, relation_url, index} ->
+          {{book_url, relation_url}, index}
+        end)
+
+      relations =
+        Object
+        |> where([object], fragment("?->>'id'", object.data) in ^relation_urls)
+        |> where([object], fragment("?->>'type'", object.data) == "SeriesBook")
+        |> select([object], object.data)
+        |> Repo.all()
+
+      series_urls =
+        relations
+        |> Enum.map(&(value(&1, "series") |> reference_url() |> safe_url()))
+        |> Enum.reject(&is_nil/1)
+        |> Enum.uniq()
+        |> Enum.take(400)
+
+      series_names = load_series_names(series_urls)
+
+      Enum.reduce(relations, %{}, fn data, entries_by_book ->
+        relation_url = value(data, "id") |> safe_url()
+        book_url = value(data, "book") |> reference_url() |> safe_url()
+        series_url = value(data, "series") |> reference_url() |> safe_url()
+
+        if is_binary(book_url) and is_binary(series_url) and
+             book_url in Map.get(expected_books, relation_url, []) do
+          entry = %{
+            url: series_url,
+            title: Map.get(series_names, series_url, "Series"),
+            position: series_number(value(data, "seriesNumber")),
+            order: Map.get(relation_order, {book_url, relation_url}, 8)
+          }
+
+          Map.update(entries_by_book, book_url, [entry], fn entries -> [entry | entries] end)
+        else
+          entries_by_book
+        end
+      end)
+      |> Map.new(fn {book_url, entries} ->
+        entries =
+          entries
+          |> Enum.uniq_by(& &1.url)
+          |> Enum.sort_by(& &1.order)
+          |> Enum.take(8)
+          |> Enum.map(&Map.delete(&1, :order))
+
+        {book_url, entries}
+      end)
+    end
+  end
+
+  defp load_series_names([]), do: %{}
+
+  defp load_series_names(series_urls) do
+    Object
+    |> where([object], fragment("?->>'id'", object.data) in ^series_urls)
+    |> where([object], fragment("?->>'type'", object.data) == "Series")
+    |> select([object], object.data)
+    |> Repo.all()
+    |> Enum.reduce(%{}, fn data, names ->
+      with id when is_binary(id) <- value(data, "id") |> safe_url(),
+           title when is_binary(title) <-
+             [value(data, "name"), value(data, "title")]
+             |> first_present()
+             |> short_text(160) do
+        Map.put(names, id, title)
+      else
+        _series -> names
+      end
+    end)
+  end
+
+  defp normalize_book_context(data, author_names, series_contexts) do
     id = value(data, "id") |> safe_url()
     type = value(data, "type")
     title = value(data, "title") |> short_text(300)
     author_urls = reference_urls(value(data, "authors")) |> Enum.take(8)
+    series_entries = Map.get(series_contexts, id, [])
 
     if id && type in ["Book", "Edition", "Work"] && title do
       %{
@@ -431,10 +561,38 @@ defmodule Pleroma.Web.ActivityPub.ReadingDiscovery do
             %{url: url, name: Map.get(author_names, url)}
           end),
         work_url: reference_url(value(data, "work")) |> safe_url(),
-        series: series_label(value(data, "series")),
-        series_number: series_number(value(data, "seriesNumber")),
-        isbn_10: value(data, "isbn10") |> short_text(32),
-        isbn_13: value(data, "isbn13") |> short_text(32),
+        series:
+          series_label(value(data, "series")) ||
+            series_entries
+            |> Enum.map(& &1.title)
+            |> Enum.uniq()
+            |> Enum.join(", ")
+            |> short_text(160),
+        series_number:
+          series_number(value(data, "seriesNumber")) ||
+            case List.first(series_entries) do
+              %{position: position} -> position
+              _entry -> nil
+            end,
+        series_entries: series_entries,
+        isbn_10: valid_isbn(value(data, "isbn10")),
+        isbn_13: valid_isbn(value(data, "isbn13")),
+        oclc_number:
+          first_present([
+            value(data, "oclcNumber"),
+            value(data, "oclc_number"),
+            value(data, "oclc")
+          ])
+          |> short_text(80),
+        asin: first_present([value(data, "asin"), value(data, "ASIN")]) |> short_text(32),
+        aasin: first_present([value(data, "aasin"), value(data, "AASIN")]) |> short_text(32),
+        isfdb:
+          first_present([
+            value(data, "isfdb"),
+            value(data, "isfdbNumber"),
+            value(data, "isfdb_number")
+          ])
+          |> short_text(80),
         catalogue_links: catalogue_links(data),
         pages: nonnegative_integer(value(data, "pages")),
         physical_format:
@@ -480,6 +638,14 @@ defmodule Pleroma.Web.ActivityPub.ReadingDiscovery do
 
   defp series_number(value) when is_binary(value), do: short_text(value, 80)
   defp series_number(_value), do: nil
+
+  # A remote catalogue can contain malformed ISBNs. Do not turn those values
+  # into apparently authoritative edition identifiers in discovery results.
+  defp valid_isbn(value) when is_binary(value) and byte_size(value) <= 32 do
+    if ISBN.valid?(value), do: String.trim(value)
+  end
+
+  defp valid_isbn(_value), do: nil
 
   defp catalogue_links(data) do
     [
@@ -636,9 +802,18 @@ defmodule Pleroma.Web.ActivityPub.ReadingDiscovery do
   end
 
   defp collection_items(data) do
-    value(data, "orderedItems") ||
-      value(data, "items") ||
+    # An empty fetched collection page must not hide items learned later from
+    # signed Add activities. Keep the order supplied by the first nonempty list.
+    [
+      value(data, "orderedItems"),
+      value(data, "items"),
       value(data, "_unfathomably_reading_members")
+    ]
+    |> Enum.find(&match?([_ | _], &1))
+    |> case do
+      nil -> []
+      items -> items
+    end
   end
 
   defp value(map, key) when is_map(map) and is_binary(key) do
@@ -667,6 +842,9 @@ defmodule Pleroma.Web.ActivityPub.ReadingDiscovery do
   end
 
   defp normalize_query(_value), do: ""
+
+  defp normalize_kind(kind) when kind in ["review", "rating"], do: kind
+  defp normalize_kind(_kind), do: "all"
 
   defp bounded_integer(value, default, minimum, maximum) do
     parsed =

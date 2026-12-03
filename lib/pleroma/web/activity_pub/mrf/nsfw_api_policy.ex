@@ -2,13 +2,18 @@
 # Copyright © 2017-2021 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably moderation
+# File: nsfw_api_policy.ex
+# Purpose: Classify attachments through the operator's configured image service.
+# Responsibilities: Bound classifier responses and apply configured moderation.
+# Does not fetch attachment URLs directly or relax federation address policy.
 defmodule Pleroma.Web.ActivityPub.MRF.NsfwApiPolicy do
   @moduledoc """
   Hide, delete, or mark sensitive NSFW content with automated image classification.
 
   Requires a NSFW API server, configured like so:
 
-      config :pleroma, Pleroma.Web.ActivityPub.MRF.NsfwMRF,
+      config :pleroma, :mrf_nsfw_api,
         url: "http://127.0.0.1:5000/",
         threshold: 0.7,
         mark_sensitive: true,
@@ -21,7 +26,7 @@ defmodule Pleroma.Web.ActivityPub.MRF.NsfwApiPolicy do
 
   Returning a response like this:
 
-      {"score", 0.314}
+      {"score": 0.314}
 
   Where a score is 0-1, with `1` being definitely NSFW.
 
@@ -49,32 +54,79 @@ defmodule Pleroma.Web.ActivityPub.MRF.NsfwApiPolicy do
   @behaviour Pleroma.Web.ActivityPub.MRF.Policy
   @policy :mrf_nsfw_api
 
-  def build_request_url(url) do
-    Config.get([@policy, :url])
-    |> URI.parse()
-    |> fix_path()
-    |> Map.put(:query, "url=#{url}")
-    |> URI.to_string()
-  end
+  def build_request_url(url) when is_binary(url) do
+    with base when is_binary(base) <- Config.get([@policy, :url]),
+         {:ok, %URI{scheme: scheme, host: host} = uri} <- URI.new(base),
+         true <- scheme in ["http", "https"] and is_binary(host) and host != "" do
+      query =
+        (uri.query || "")
+        |> URI.decode_query()
+        |> Map.put("url", url)
+        |> URI.encode_query()
 
-  def parse_url(url) do
-    request = build_request_url(url)
-
-    with {:ok, %Tesla.Env{body: body}} <- HTTP.get(request) do
-      Jason.decode(body)
+      uri
+      |> fix_path()
+      |> Map.put(:query, query)
+      |> Map.put(:fragment, nil)
+      |> URI.to_string()
     else
-      error ->
-        Logger.warning("""
-        [NsfwApiPolicy]: The API server failed. Skipping.
-        #{inspect(error)}
-        """)
-
-        error
+      _ -> nil
     end
   end
 
+  def build_request_url(_), do: nil
+
+  def parse_url(url) do
+    # Only the operator-configured classifier uses the trusted service pool.
+    # User-supplied media remains an encoded parameter, never the destination.
+    # Neither Tesla nor Hackney may redirect this exception to another host.
+    options = [
+      pool: :default,
+      public_only: false,
+      redirect_middleware: [],
+      follow_redirect: false,
+      force_redirect: false
+    ]
+
+    with request when is_binary(request) <- build_request_url(url),
+         {:ok, %Tesla.Env{status: status, body: body}} when status in 200..299 <-
+           HTTP.get(request, [], options),
+         {:ok, data} <- decode_score(body) do
+      {:ok, data}
+    else
+      nil -> api_failure(:invalid_api_url)
+      {:ok, %Tesla.Env{status: status}} -> api_failure({:http_status, status})
+      {:error, reason} -> api_failure(reason)
+      _ -> api_failure(:invalid_api_response)
+    end
+  end
+
+  defp decode_score(body) when is_binary(body) do
+    case Jason.decode(body) do
+      {:ok, %{"score" => score} = data} when is_number(score) and score >= 0 and score <= 1 ->
+        {:ok, data}
+
+      {:ok, _} ->
+        {:error, :invalid_score}
+
+      {:error, _} ->
+        {:error, :invalid_json}
+    end
+  end
+
+  defp decode_score(_), do: {:error, :invalid_response_body}
+
+  defp api_failure(reason) do
+    Logger.warning(
+      "[NsfwApiPolicy]: The API server failed. Skipping. " <>
+        inspect(reason, limit: 5, printable_limit: 100)
+    )
+
+    {:error, reason}
+  end
+
   def check_url_nsfw(url) when is_binary(url) do
-    threshold = Config.get([@policy, :threshold])
+    threshold = classification_threshold()
 
     case parse_url(url) do
       {:ok, %{"score" => score}} when score >= threshold ->
@@ -93,8 +145,15 @@ defmodule Pleroma.Web.ActivityPub.MRF.NsfwApiPolicy do
   end
 
   def check_url_nsfw(url) do
-    threshold = Config.get([@policy, :threshold])
+    threshold = classification_threshold()
     {:sfw, %{url: url, score: nil, threshold: threshold}}
+  end
+
+  defp classification_threshold do
+    case Config.get([@policy, :threshold]) do
+      value when is_number(value) and value >= 0 and value <= 1 -> value
+      _ -> 0.7
+    end
   end
 
   def check_attachment_nsfw(%{"url" => urls} = attachment) when is_list(urls) do
@@ -277,3 +336,5 @@ defmodule Pleroma.Web.ActivityPub.MRF.NsfwApiPolicy do
     }
   end
 end
+
+# end of nsfw_api_policy.ex

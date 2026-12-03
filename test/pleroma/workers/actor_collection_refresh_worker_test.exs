@@ -84,6 +84,27 @@ defmodule Pleroma.Workers.ActorCollectionRefreshWorkerTest do
              }
            }) == {:cancel, :cooldown}
   end
+
+  test "cancels moderator refreshes when attributedTo is an actor URL" do
+    clear_config([:instance, :federating], true)
+    owner_actor = "https://collection-cooldown.example/users/owner"
+
+    user =
+      insert(:user,
+        local: false,
+        actor_type: "Group",
+        ap_id: "https://collection-cooldown.example/groups/local",
+        attributed_to_address: owner_actor
+      )
+
+    assert ActorCollectionRefreshWorker.perform(%Oban.Job{
+             args: %{
+               "ap_id" => user.ap_id,
+               "kind" => "moderators",
+               "collection" => owner_actor
+             }
+           }) == {:cancel, :stale_collection}
+  end
 end
 
 # end of test/pleroma/workers/actor_collection_refresh_worker_test.exs

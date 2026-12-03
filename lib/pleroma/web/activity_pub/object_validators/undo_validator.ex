@@ -6,6 +6,7 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.UndoValidator do
   use Ecto.Schema
 
   alias Pleroma.Activity
+  alias Pleroma.EctoType.ActivityPub.ObjectValidators
   alias Pleroma.User
 
   import Ecto.Changeset
@@ -20,6 +21,8 @@ defmodule Pleroma.Web.ActivityPub.ObjectValidators.UndoValidator do
         activity_fields()
       end
     end
+
+    field(:published, ObjectValidators.DateTime)
   end
 
   def cast_and_validate(data) do

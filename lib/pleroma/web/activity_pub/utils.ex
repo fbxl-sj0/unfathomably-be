@@ -1,6 +1,13 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: utils.ex
+# Shared ActivityPub construction and state helpers, not actor authorization.
+
+# File: utils.ex
+# Purpose: Share ActivityPub document, delivery and relationship utilities.
+# Responsibilities: Preserve object audiences while adding local inbox hints.
+# This file does not authenticate HTTP requests or own pipeline persistence.
 
 defmodule Pleroma.Web.ActivityPub.Utils do
   alias Ecto.Changeset
@@ -17,6 +24,8 @@ defmodule Pleroma.Web.ActivityPub.Utils do
   alias Pleroma.Web.ActivityPub.ActivityPub
   alias Pleroma.Web.ActivityPub.Addressing
   alias Pleroma.Web.ActivityPub.CustomObject
+  alias Pleroma.Web.ActivityPub.ObjectValidators.CreateGenericValidator
+  alias Pleroma.Web.ActivityPub.ObjectValidators.CustomObjectValidator
   alias Pleroma.Web.ActivityPub.Visibility
   alias Pleroma.Web.AdminAPI.AccountView
   alias Pleroma.Web.Endpoint
@@ -40,6 +49,7 @@ defmodule Pleroma.Web.ActivityPub.Utils do
     "Image"
   ]
   @strip_status_report_states ~w(closed resolved)
+  @addressing_object_types @supported_object_types ++ ~w[Document Track]
   @supported_report_states ~w(open closed resolved)
   @valid_visibilities ~w(public unlisted private direct)
 
@@ -97,8 +107,83 @@ defmodule Pleroma.Web.ActivityPub.Utils do
   def recipient_in_message(%User{ap_id: ap_id} = recipient, %User{} = actor, params),
     do:
       label_in_message?(ap_id, params) || unaddressed_message?(params) ||
-        User.following?(recipient, actor) || response_to_recipient_request?(ap_id, params) ||
-        reply_to_recipient_object?(ap_id, params)
+        follow_targets_recipient?(ap_id, params) || User.following?(recipient, actor) ||
+        response_to_recipient_request?(ap_id, params) ||
+        withdrawal_of_recipient_follow?(ap_id, actor.ap_id, params) ||
+        reply_to_recipient_object?(ap_id, params) ||
+        update_for_followed_group?(recipient, actor, params)
+
+  # Some servers send a Follow to the personal inbox with `to` set only to
+  # Public. Keep the exception tied to the authenticated inbox's intended user.
+  defp follow_targets_recipient?(recipient_ap_id, %{"type" => "Follow", "object" => object}),
+    do: get_ap_id(object) == recipient_ap_id
+
+  defp follow_targets_recipient?(_recipient_ap_id, _params), do: false
+
+  # A group can distribute an author's post, then let that author deliver its
+  # edits directly. The reader follows the group, not necessarily the author.
+  # Route only public Updates of an already-cached public object from its saved
+  # author, using the saved group audience rather than a new audience claim.
+  # Signature verification and pipeline authorization still apply afterwards.
+  defp update_for_followed_group?(
+         %User{} = recipient,
+         %User{ap_id: actor_ap_id},
+         %{"type" => "Update", "object" => reference} = params
+       )
+       when is_binary(actor_ap_id) do
+    with object_id when is_binary(object_id) <- get_ap_id(reference),
+         %Object{data: %{"actor" => ^actor_ap_id} = data} = object <-
+           Object.normalize(object_id, fetch: false),
+         true <- Visibility.is_public?(object) and Visibility.is_public?(params) do
+      Enum.any?(List.wrap(data["audience"]), fn audience ->
+        with group_id when is_binary(group_id) <- get_ap_id(audience),
+             %User{actor_type: "Group", is_active: true} = group <-
+               User.get_cached_by_ap_id(group_id) do
+          User.following?(recipient, group)
+        else
+          _ -> false
+        end
+      end)
+    else
+      _ -> false
+    end
+  end
+
+  defp update_for_followed_group?(_recipient, _actor, _params), do: false
+
+  # PeerTube delivers Undo Follow to the followed actor's inbox but addresses
+  # the envelope to Public and its own followers. The Follow target identifies
+  # the recipient; this routing check does not replace pipeline authorization.
+  # Resolve references only from local storage, never from an inbox-supplied URL.
+  defp withdrawal_of_recipient_follow?(
+         recipient_ap_id,
+         actor_ap_id,
+         %{"type" => "Undo", "object" => object}
+       ) do
+    case withdrawn_follow(object) do
+      %{"type" => "Follow", "actor" => actor, "object" => target} ->
+        get_ap_id(actor) == actor_ap_id and get_ap_id(target) == recipient_ap_id
+
+      _ ->
+        false
+    end
+  end
+
+  defp withdrawal_of_recipient_follow?(_, _, _), do: false
+
+  defp withdrawn_follow(%{"type" => "Follow"} = follow), do: follow
+
+  defp withdrawn_follow(%{"id" => id} = reference) when not is_map_key(reference, "type"),
+    do: withdrawn_follow(id)
+
+  defp withdrawn_follow(id) when is_binary(id) do
+    case Activity.get_by_ap_id(id) do
+      %Activity{data: %{"type" => "Follow"} = follow} -> follow
+      _ -> nil
+    end
+  end
+
+  defp withdrawn_follow(_), do: nil
 
   defp response_to_recipient_request?(recipient_ap_id, %{"type" => type, "object" => object})
        when type in ["Accept", "Reject"] do
@@ -145,6 +230,8 @@ defmodule Pleroma.Web.ActivityPub.Utils do
   defp extract_list(_), do: []
 
   def maybe_splice_recipient(ap_id, params) do
+    params = inherit_before_delivery_splice(params)
+
     need_splice? =
       !label_in_collection?(ap_id, params["to"]) &&
         !label_in_collection?(ap_id, params["cc"])
@@ -152,12 +239,55 @@ defmodule Pleroma.Web.ActivityPub.Utils do
     if need_splice? do
       cc = [ap_id | extract_list(params["cc"])]
 
-      params
-      |> Map.put("cc", cc)
-      |> Maps.safe_put_in(["object", "cc"], cc)
+      params = Map.put(params, "cc", cc)
+
+      case params["object"] do
+        %{} = object ->
+          if public_object_addressing?(object) do
+            # The outer local recipient is a delivery hint. Public object
+            # validation already handles that difference; do not advertise
+            # the inbox recipient as an original object recipient.
+            params
+          else
+            object_cc = Enum.uniq([ap_id | extract_list(object["cc"])])
+            Maps.safe_put_in(params, ["object", "cc"], object_cc)
+          end
+
+        _ ->
+          params
+      end
     else
       params
     end
+  end
+
+  defp inherit_before_delivery_splice(
+         %{"type" => type, "object" => %{"type" => object_type} = object} = activity
+       )
+       when type in ~w[Create Update] and object_type in @addressing_object_types do
+    object = CreateGenericValidator.inherit_public_object_addressing(object, activity)
+    Map.put(activity, "object", object)
+  end
+
+  defp inherit_before_delivery_splice(%{"type" => "Create", "object" => %{} = object} = activity) do
+    has_audience? = Enum.any?(~w[to cc bto bcc audience], &Map.has_key?(object, &1))
+
+    if CustomObject.custom_object?(object) and not has_audience? do
+      object = CustomObjectValidator.inherit_missing_create_addressing(object, activity)
+      Map.put(activity, "object", object)
+    else
+      activity
+    end
+  end
+
+  defp inherit_before_delivery_splice(activity), do: activity
+
+  defp public_object_addressing?(object) do
+    [Pleroma.Constants.as_public(), "Public", "as:Public"]
+    |> Enum.any?(fn recipient ->
+      label_in_collection?(recipient, object["to"]) or
+        label_in_collection?(recipient, object["cc"])
+    end)
   end
 
   def make_json_ld_header(data \\ %{}) do
@@ -170,6 +300,15 @@ defmodule Pleroma.Web.ActivityPub.Utils do
       case get_language(data) do
         language when not_empty_string(language) -> context ++ [%{"@language" => language}]
         _ -> context
+      end
+
+    context =
+      case data["translations"] do
+        translations when is_list(translations) and translations != [] ->
+          context ++ ["https://w3id.org/fep/22cd"]
+
+        _ ->
+          context
       end
 
     %{"@context" => context}
@@ -396,13 +535,37 @@ defmodule Pleroma.Web.ActivityPub.Utils do
     |> Object.update_and_set_cache()
   end
 
+  defp with_current_interaction_object(object, operation) do
+    # Calculate list changes after the SQL row lock, not from a cached caller
+    # snapshot. Keep the existing changeset error contract for deleted objects.
+    case Object.with_locked_object(object, operation) do
+      {:error, :object_deleted} ->
+        {:error,
+         object |> Changeset.change() |> Changeset.add_error(:data, "object has been deleted")}
+
+      {:error, :object_not_found} ->
+        {:error,
+         object |> Changeset.change() |> Changeset.add_error(:data, "object no longer exists")}
+
+      result ->
+        result
+    end
+  end
+
   @spec add_emoji_reaction_to_object(Activity.t(), Object.t()) ::
           {:ok, Object.t()} | {:error, Ecto.Changeset.t()}
 
   def add_emoji_reaction_to_object(
-        %Activity{data: %{"content" => emoji, "actor" => actor}} = activity,
+        %Activity{data: %{"content" => _, "actor" => _}} = activity,
         object
       ) do
+    with_current_interaction_object(object, &do_add_emoji_reaction_to_object(activity, &1))
+  end
+
+  defp do_add_emoji_reaction_to_object(
+         %Activity{data: %{"content" => emoji, "actor" => actor}} = activity,
+         object
+       ) do
     reactions = get_cached_emoji_reactions(object)
     emoji = Pleroma.Emoji.maybe_strip_name(emoji)
     url = maybe_emoji_url(emoji, activity)
@@ -450,9 +613,16 @@ defmodule Pleroma.Web.ActivityPub.Utils do
   end
 
   def remove_emoji_reaction_from_object(
-        %Activity{data: %{"content" => emoji, "actor" => actor}} = activity,
+        %Activity{data: %{"content" => _, "actor" => _}} = activity,
         object
       ) do
+    with_current_interaction_object(object, &do_remove_emoji_reaction_from_object(activity, &1))
+  end
+
+  defp do_remove_emoji_reaction_from_object(
+         %Activity{data: %{"content" => emoji, "actor" => actor}} = activity,
+         object
+       ) do
     emoji = Pleroma.Emoji.maybe_strip_name(emoji)
     reactions = get_cached_emoji_reactions(object)
     url = maybe_emoji_url(emoji, activity)
@@ -488,18 +658,22 @@ defmodule Pleroma.Web.ActivityPub.Utils do
   @spec add_like_to_object(Activity.t(), Object.t()) ::
           {:ok, Object.t()} | {:error, Ecto.Changeset.t()}
   def add_like_to_object(%Activity{data: %{"actor" => actor}}, object) do
-    [actor | fetch_likes(object)]
-    |> Enum.uniq()
-    |> update_likes_in_object(object)
+    with_current_interaction_object(object, fn current ->
+      [actor | fetch_likes(current)]
+      |> Enum.uniq()
+      |> update_likes_in_object(current)
+    end)
   end
 
   @spec remove_like_from_object(Activity.t(), Object.t()) ::
           {:ok, Object.t()} | {:error, Ecto.Changeset.t()}
   def remove_like_from_object(%Activity{data: %{"actor" => actor}}, object) do
-    object
-    |> fetch_likes()
-    |> List.delete(actor)
-    |> update_likes_in_object(object)
+    with_current_interaction_object(object, fn current ->
+      current
+      |> fetch_likes()
+      |> List.delete(actor)
+      |> update_likes_in_object(current)
+    end)
   end
 
   defp update_likes_in_object(likes, object) do
@@ -515,14 +689,18 @@ defmodule Pleroma.Web.ActivityPub.Utils do
   end
 
   def add_participation_to_object(%Activity{data: %{"actor" => actor}}, object) do
-    [actor | fetch_participations(object)]
-    |> Enum.uniq()
-    |> update_participations_in_object(object)
+    with_current_interaction_object(object, fn current ->
+      [actor | fetch_participations(current)]
+      |> Enum.uniq()
+      |> update_participations_in_object(current)
+    end)
   end
 
   def remove_participation_from_object(%Activity{data: %{"actor" => actor}}, object) do
-    List.delete(fetch_participations(object), actor)
-    |> update_participations_in_object(object)
+    with_current_interaction_object(object, fn current ->
+      List.delete(fetch_participations(current), actor)
+      |> update_participations_in_object(current)
+    end)
   end
 
   defp update_participations_in_object(participations, object) do
@@ -682,18 +860,24 @@ defmodule Pleroma.Web.ActivityPub.Utils do
   Returns an existing announce activity if the notice has already been announced
   """
   @spec get_existing_announce(String.t(), map()) :: Activity.t() | nil
-  def get_existing_announce(actor, %{data: %{"id" => ap_id}}) do
+  def get_existing_announce(actor, object, except_id \\ nil)
+
+  def get_existing_announce(actor, %{data: %{"id" => ap_id}}, except_id) do
     "Announce"
     |> Activity.Queries.by_type()
     |> where(actor: ^actor)
     # this is to use the index
     |> Activity.Queries.by_object_id(ap_id)
+    |> exclude_announce_id(except_id)
     # Legacy group delivery paths could store more than one Announce envelope
     # for the same actor and object. Callers only need one matching activity.
     |> order_by([activity], desc: activity.inserted_at, desc: activity.id)
     |> limit(1)
     |> Repo.one()
   end
+
+  defp exclude_announce_id(query, nil), do: query
+  defp exclude_announce_id(query, id), do: where(query, [activity], activity.id != ^id)
 
   @doc """
   Make announce activity data for the given actor and object
@@ -759,11 +943,10 @@ defmodule Pleroma.Web.ActivityPub.Utils do
         object
       ) do
     unless actor |> User.get_cached_by_ap_id() |> User.invisible?() do
-      announcements = take_announcements(object)
-
-      with announcements <- Enum.uniq([actor | announcements]) do
-        update_element_in_object("announcement", announcements, object)
-      end
+      with_current_interaction_object(object, fn current ->
+        announcements = Enum.uniq([actor | take_announcements(current)])
+        update_element_in_object("announcement", announcements, current)
+      end)
     else
       {:ok, object}
     end
@@ -774,9 +957,10 @@ defmodule Pleroma.Web.ActivityPub.Utils do
   @spec remove_announce_from_object(Activity.t(), Object.t()) ::
           {:ok, Object.t()} | {:error, Ecto.Changeset.t()}
   def remove_announce_from_object(%Activity{data: %{"actor" => actor}}, object) do
-    with announcements <- List.delete(take_announcements(object), actor) do
-      update_element_in_object("announcement", announcements, object)
-    end
+    with_current_interaction_object(object, fn current ->
+      announcements = List.delete(take_announcements(current), actor)
+      update_element_in_object("announcement", announcements, current)
+    end)
   end
 
   defp take_announcements(%{data: %{"announcements" => announcements}} = _)
@@ -1200,7 +1384,7 @@ defmodule Pleroma.Web.ActivityPub.Utils do
       poster = User.get_cached_by_ap_id(activity.actor)
 
       activity.data
-      |> Addressing.addressed_group_ap_ids()
+      |> Addressing.destination_group_ap_ids()
       |> Enum.reject(&(&1 == activity.actor))
       |> User.get_all_by_ap_id()
       |> Enum.filter(fn group -> group_mention_allowed?(group, poster) end)
@@ -1395,3 +1579,7 @@ defmodule Pleroma.Web.ActivityPub.Utils do
 
   defp group_mention_allowed?(_group, _poster), do: false
 end
+
+# end of utils.ex
+
+# end of utils.ex

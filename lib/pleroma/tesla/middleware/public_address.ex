@@ -20,7 +20,7 @@ defmodule Pleroma.Tesla.Middleware.PublicAddress do
 
   @impl Tesla.Middleware
   def call(%Tesla.Env{url: url} = env, next, _options) do
-    case PublicAddress.check_public_url(url) do
+    case check_public_url(url, env.opts[:classify_cached_dns]) do
       :ok ->
         env
         |> put_uri_authority()
@@ -30,6 +30,11 @@ defmodule Pleroma.Tesla.Middleware.PublicAddress do
         {:error, reason}
     end
   end
+
+  # Object discovery can distinguish a cache hit from a fresh failure. Since
+  # this runs for each redirect, the result belongs to the host actually checked.
+  defp check_public_url(url, true), do: PublicAddress.check_public_url_with_cache_status(url)
+  defp check_public_url(url, _), do: PublicAddress.check_public_url(url)
 
   # Gun opens a public-only socket by its validated address so DNS cannot
   # redirect the connection after validation. The HTTP authority must still

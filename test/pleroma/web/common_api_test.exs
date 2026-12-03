@@ -2,6 +2,12 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably common API
+# File: common_api_test.exs
+# Purpose: Exercise shared social actions through their normal entry points.
+# Responsibilities: Check stored state and the effects requested by those actions.
+# Does not publish to live peers.
+
 defmodule Pleroma.Web.CommonAPITest do
   use Oban.Testing, repo: Pleroma.Repo
   use Pleroma.DataCase, async: false
@@ -203,7 +209,8 @@ defmodule Pleroma.Web.CommonAPITest do
 
         notification =
           Notification.for_user_and_activity(recipient, activity)
-          |> Repo.preload(:activity)
+          # Delivery retains the object loaded by the activity pipeline.
+          |> Map.put(:activity, Activity.get_by_id_with_object(activity.id))
 
         assert called(Pleroma.Web.Push.send(notification))
         assert called(Pleroma.Web.Streamer.stream(["user", "user:notification"], notification))
@@ -332,6 +339,22 @@ defmodule Pleroma.Web.CommonAPITest do
   end
 
   describe "unblocking" do
+    test "does not federate Undo Block when outgoing blocks are disabled" do
+      clear_config([:instance, :federating], true)
+      clear_config([:activitypub, :outgoing_blocks], false)
+      blocker = insert(:user)
+      blocked = insert(:user, local: false)
+
+      with_mock Pleroma.Web.Federator, publish: fn _ -> :ok end do
+        assert {:ok, block} = CommonAPI.block(blocker, blocked)
+        assert {:ok, undo} = CommonAPI.unblock(blocker, blocked)
+        assert undo.data["type"] == "Undo"
+        assert undo.data["object"] == block.data["id"]
+        refute User.blocks?(blocker, blocked)
+        refute called(Pleroma.Web.Federator.publish(undo))
+      end
+    end
+
     test "it works even without an existing block activity" do
       blocked = insert(:user)
       blocker = insert(:user)
@@ -621,19 +644,30 @@ defmodule Pleroma.Web.CommonAPITest do
 
     users_serial
     |> Enum.map(fn user ->
-      CommonAPI.favorite(user, activity.id)
+      assert {:ok, _favorite} = CommonAPI.favorite(user, activity.id)
     end)
 
     object = Object.get_by_ap_id(activity.data["object"])
     assert object.data["like_count"] == 10
 
-    users
-    |> Enum.map(fn user ->
-      Task.async(fn ->
-        CommonAPI.favorite(user, activity.id)
+    # The sandbox shares one SQL connection. Exercise simultaneous callbacks
+    # and exact counters without claiming independent committed SQL races.
+    tasks =
+      Enum.map(users, fn user ->
+        Task.async(fn ->
+          receive do
+            :go -> CommonAPI.favorite(user, activity.id)
+          end
+        end)
       end)
-    end)
-    |> Enum.map(&Task.await/1)
+
+    Enum.each(tasks, &Ecto.Adapters.SQL.Sandbox.allow(Pleroma.Repo, self(), &1.pid))
+    Enum.each(tasks, &send(&1.pid, :go))
+
+    # One deadline bounds the whole group on the resource-limited QA node.
+    # Checking every result prevents failures from hiding behind a final count.
+    results = Task.await_many(tasks, 30_000)
+    assert Enum.all?(results, &match?({:ok, _favorite}, &1))
 
     object = Object.get_by_ap_id(activity.data["object"])
     assert object.data["like_count"] == 20
@@ -1084,6 +1118,17 @@ defmodule Pleroma.Web.CommonAPITest do
         CommonAPI.post(user, %{status: "nice post", quote_id: quoted.id, to: []})
 
       assert Object.normalize(quote_post).data["to"] == [Pleroma.Constants.as_public()]
+    end
+
+    test "private statuses cannot be favorited or boosted by unrelated accounts" do
+      author = insert(:user)
+      stranger = insert(:user)
+
+      {:ok, activity} =
+        CommonAPI.post(author, %{status: "private interaction target", visibility: "direct"})
+
+      assert {:error, :not_found} = CommonAPI.favorite(stranger, activity.id)
+      assert {:error, :not_found} = CommonAPI.repeat(activity.id, stranger)
     end
 
     test "quote posting visibility" do
@@ -1627,14 +1672,18 @@ defmodule Pleroma.Web.CommonAPITest do
       assert CommonAPI.thread_muted?(user, activity)
 
       worker = Pleroma.Workers.MuteExpireWorker
-      args = %{"op" => "unmute_conversation", "user_id" => user.id, "activity_id" => activity.id}
+      assert [%{args: args}] = Oban.Testing.all_enqueued(repo: Repo, worker: worker)
+      assert args["user_id"] == user.id
+      assert args["activity_id"] == activity.id
+      assert is_integer(args["thread_mute_id"])
 
       assert_enqueued(
         worker: worker,
         args: args
       )
 
-      assert :ok = perform_job(worker, args)
+      expired_at = DateTime.utc_now() |> DateTime.add(-1) |> DateTime.to_iso8601()
+      assert :ok = perform_job(worker, Map.put(args, "expires_at", expired_at))
       refute CommonAPI.thread_muted?(user, activity)
     end
 
@@ -2131,6 +2180,73 @@ defmodule Pleroma.Web.CommonAPITest do
       assert {:ok, outgoing} = Transmogrifier.prepare_outgoing(listen.data)
       assert outgoing["object"] == %{"id" => track_ap_id, "type" => "Track"}
       assert track_actor.ap_id in outgoing["cc"]
+    end
+
+    test "addresses nested Track listens using the visible Audio publisher" do
+      user = insert(:user)
+      publisher = insert(:user, local: false)
+      track_ap_id = publisher.ap_id <> "/tracks/nested"
+
+      object =
+        insert(:note,
+          user: publisher,
+          data: %{
+            "actor" => publisher.ap_id,
+            "id" => publisher.ap_id <> "/uploads/nested",
+            "name" => "A nested track",
+            "to" => [Pleroma.Constants.as_public()],
+            "track" => %{"id" => track_ap_id, "type" => "Track"},
+            "type" => "Audio"
+          }
+        )
+
+      activity = insert(:note_activity, local: false, user: publisher, note: object)
+      refute Object.get_cached_by_ap_id(track_ap_id)
+
+      assert {:ok, listen} = CommonAPI.listen_to_status(user, activity.id)
+      assert publisher.ap_id in listen.data["cc"]
+      assert {:ok, outgoing} = Transmogrifier.prepare_outgoing(listen.data)
+      assert outgoing["object"] == %{"id" => track_ap_id, "type" => "Track"}
+      assert publisher.ap_id in outgoing["cc"]
+      refute Map.has_key?(listen.data, "listen_source_object")
+    end
+
+    test "does not add a publisher to a private Track listen" do
+      user = insert(:user)
+      publisher = insert(:user, local: false)
+      track_ap_id = publisher.ap_id <> "/tracks/private"
+      source = %Object{data: %{"actor" => publisher.ap_id, "track" => %{"id" => track_ap_id}}}
+
+      assert {:ok, draft} =
+               Pleroma.Web.CommonAPI.ActivityDraft.listen(user, %{
+                 title: "A private listen",
+                 track_ap_id: track_ap_id,
+                 listen_source_object: source,
+                 visibility: "private"
+               })
+
+      refute publisher.ap_id in draft.cc
+    end
+
+    test "does not use source context for an unrelated Track" do
+      user = insert(:user)
+      publisher = insert(:user, local: false)
+
+      source = %Object{
+        data: %{
+          "actor" => publisher.ap_id,
+          "track" => %{"id" => publisher.ap_id <> "/tracks/one"}
+        }
+      }
+
+      assert {:ok, draft} =
+               Pleroma.Web.CommonAPI.ActivityDraft.listen(user, %{
+                 title: "An unrelated track",
+                 track_ap_id: publisher.ap_id <> "/tracks/two",
+                 listen_source_object: source
+               })
+
+      refute publisher.ap_id in draft.cc
     end
 
     test "does not turn an ordinary status with media into a Track listen" do
@@ -2631,3 +2747,5 @@ defmodule Pleroma.Web.CommonAPITest do
     end
   end
 end
+
+# end of common_api_test.exs

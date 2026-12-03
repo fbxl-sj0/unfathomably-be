@@ -1,11 +1,14 @@
 # Pleroma: A lightweight social networking server
 # Copyright (c) 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# InboxGuardPlug: Admit supported inbox envelopes without changing relationships.
+# Consumes earlier verified signature identity; it does not verify keys itself.
 
 defmodule Pleroma.Web.Plugs.InboxGuardPlug do
   import Plug.Conn
   import Pleroma.Constants, only: [activity_types: 0, allowed_activity_types_from_strangers: 0]
 
+  alias Pleroma.Activity
   alias Pleroma.User
 
   require Logger
@@ -14,10 +17,13 @@ defmodule Pleroma.Web.Plugs.InboxGuardPlug do
 
   def call(%{assigns: %{valid_signature: true}} = conn, _opts) do
     if Pleroma.Federation.enabled?() do
-      conn
-      |> maybe_assign_implicit_actor()
-      |> require_actor()
-      |> filter_activity_types(:acknowledge)
+      conn =
+        conn
+        |> maybe_assign_implicit_actor()
+        |> require_actor()
+        |> require_activity_origin()
+
+      if conn.halted, do: conn, else: filter_activity_types(conn, :acknowledge)
     else
       json(conn, 403, "Not federating")
     end
@@ -25,7 +31,7 @@ defmodule Pleroma.Web.Plugs.InboxGuardPlug do
 
   def call(conn, _opts) do
     if Pleroma.Federation.enabled?() do
-      conn = require_actor(conn)
+      conn = conn |> require_actor() |> require_activity_origin()
 
       cond do
         conn.halted -> conn
@@ -61,7 +67,8 @@ defmodule Pleroma.Web.Plugs.InboxGuardPlug do
            body_params: %{"type" => "FeatureRequest"} = body_params
          } = conn
        ) do
-    if Map.get(body_params, "actor") in [nil, ""] do
+    if Map.get(body_params, "actor") in [nil, ""] and
+         same_web_origin?(Map.get(body_params, "id"), signer.ap_id) do
       body_params = Map.put(body_params, "actor", signer.ap_id)
 
       params =
@@ -76,6 +83,34 @@ defmodule Pleroma.Web.Plugs.InboxGuardPlug do
   end
 
   defp maybe_assign_implicit_actor(conn), do: conn
+
+  defp same_web_origin?(left, right) do
+    with {:ok, left_origin} <- web_origin(left),
+         {:ok, right_origin} <- web_origin(right) do
+      left_origin == right_origin
+    else
+      _invalid_origin -> false
+    end
+  end
+
+  defp web_origin(uri) when is_binary(uri) do
+    parsed = URI.parse(uri)
+    scheme = parsed.scheme && String.downcase(parsed.scheme)
+    host = parsed.host && String.downcase(parsed.host)
+
+    if scheme in ["http", "https"] and is_binary(host) and host != "" and
+         is_nil(parsed.userinfo) do
+      # HTTP and HTTPS use their standard ports when no explicit port is given.
+      default_port = if scheme == "https", do: 443, else: 80
+      {:ok, {scheme, host, parsed.port || default_port}}
+    else
+      :error
+    end
+  rescue
+    ArgumentError -> :error
+  end
+
+  defp web_origin(_uri), do: :error
 
   defp handle_unsupported_activity(conn, :acknowledge) do
     Logger.info(
@@ -104,6 +139,70 @@ defmodule Pleroma.Web.Plugs.InboxGuardPlug do
       _ -> json(conn, 400, "Activity actor is required")
     end
   end
+
+  # A signature authenticates the actor, not the activity ID. Reject an ID on
+  # another host before the receiver can store it under someone else's URL.
+  # Some older peers omit the envelope ID, so those deliveries still reach the
+  # receiver's normal validation path.
+  defp require_activity_origin(%Plug.Conn{halted: true} = conn), do: conn
+
+  defp require_activity_origin(%{body_params: %{"id" => id} = data} = conn)
+       when is_binary(id) do
+    if Pleroma.Object.Containment.contain_origin(id, data) == :ok or
+         verified_derived_follow_accept?(conn) do
+      conn
+    else
+      json(conn, 400, "Activity id and actor must share an origin")
+    end
+  end
+
+  defp require_activity_origin(%{body_params: %{"id" => id}} = conn) when not is_nil(id),
+    do: json(conn, 400, "Activity id must be a URL")
+
+  defp require_activity_origin(conn), do: conn
+
+  # Funkwhale derives Accept IDs from the original Follow IRI. Admit only the
+  # exact suffix on a stored local Follow, signed directly by its target. The
+  # receiver still owns Follow-state authorization and duplicate handling.
+  defp verified_derived_follow_accept?(%{
+         assigns: %{
+           valid_signature: true,
+           user: %User{local: false, is_active: true, ap_id: signer}
+         },
+         body_params: %{"type" => "Accept", "id" => id, "object" => reference} = data
+       }) do
+    with ^signer <- Pleroma.Object.Containment.get_actor(data),
+         follow_id when is_binary(follow_id) <- follow_reference_id(reference),
+         true <- id == follow_id <> "/accept",
+         %Activity{
+           local: true,
+           data: %{"type" => "Follow", "actor" => follower, "object" => ^signer}
+         } = follow <-
+           Activity.get_by_ap_id(follow_id),
+         %User{local: true, is_active: true} <- User.get_cached_by_ap_id(follower),
+         true <- same_web_origin?(follow_id, follower),
+         true <- matching_follow_reference?(reference, follow.data) do
+      true
+    else
+      _ -> false
+    end
+  end
+
+  defp verified_derived_follow_accept?(_conn), do: false
+
+  defp follow_reference_id(id) when is_binary(id), do: id
+  defp follow_reference_id(%{"type" => "Follow", "id" => id}) when is_binary(id), do: id
+  defp follow_reference_id(_reference), do: nil
+
+  defp matching_follow_reference?(id, %{"id" => id}) when is_binary(id), do: true
+
+  defp matching_follow_reference?(
+         %{"type" => "Follow", "id" => id, "actor" => actor, "object" => target},
+         %{"id" => id, "actor" => actor, "object" => target}
+       ),
+       do: true
+
+  defp matching_follow_reference?(_reference, _follow), do: false
 
   # If the actor is already known, accept the request into the normal receiver
   # path even when the signature did not verify. The worker may only need to
@@ -199,3 +298,5 @@ defmodule Pleroma.Web.Plugs.InboxGuardPlug do
   defp log_value(value) when is_binary(value), do: String.slice(value, 0, 500)
   defp log_value(_value), do: nil
 end
+
+# end of inbox_guard_plug.ex

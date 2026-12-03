@@ -2,6 +2,12 @@
 # Copyright (c) 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably outbound HTTP
+# File: adapter_helper/finch.ex
+# Purpose: Build Finch adapter options from shared HTTP request settings.
+# Responsibilities: Apply proxy, timeout, streaming and filtered TLS options.
+# Does not create pools, dispatch requests or resolve destination addresses.
+
 defmodule Pleroma.HTTP.AdapterHelper.Finch do
   @behaviour Pleroma.HTTP.AdapterHelper
 
@@ -9,7 +15,7 @@ defmodule Pleroma.HTTP.AdapterHelper.Finch do
   alias Pleroma.HTTP.AdapterHelper
 
   @spec options(keyword(), URI.t()) :: keyword()
-  def options(incoming_opts \\ [], %URI{} = _uri) do
+  def options(incoming_opts \\ [], %URI{} = uri) do
     proxy =
       [:http, :proxy_url]
       |> Config.get()
@@ -22,6 +28,7 @@ defmodule Pleroma.HTTP.AdapterHelper.Finch do
     |> AdapterHelper.maybe_add_proxy(proxy)
     |> normalize_receive_timeout()
     |> maybe_stream()
+    |> maybe_add_tls_options(uri)
   end
 
   # Pleroma's adapter-neutral HTTP options call this value recv_timeout.
@@ -45,4 +52,13 @@ defmodule Pleroma.HTTP.AdapterHelper.Finch do
       {_, opts} -> opts
     end
   end
+
+  defp maybe_add_tls_options(opts, %URI{scheme: "https"}) do
+    transport_opts = Keyword.get(opts, :transport_opts, [])
+    Keyword.put(opts, :transport_opts, Pleroma.HTTP.TLS.ssl_options(transport_opts))
+  end
+
+  defp maybe_add_tls_options(opts, _uri), do: opts
 end
+
+# end of adapter_helper/finch.ex

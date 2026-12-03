@@ -1,6 +1,9 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+# File: counter_cache.ex
+# Store and aggregate status visibility counters by instance.
+# This module does not count user rows or publish statistics updates.
 
 defmodule Pleroma.CounterCache do
   alias Pleroma.CounterCache
@@ -43,10 +46,11 @@ defmodule Pleroma.CounterCache do
   def get_sum do
     CounterCache
     |> select([c], %{
-      "public" => type(sum(c.public), :integer),
-      "unlisted" => type(sum(c.unlisted), :integer),
-      "private" => type(sum(c.private), :integer),
-      "direct" => type(sum(c.direct), :integer)
+      # SQL SUM returns NULL for an empty table, but API counters remain integers.
+      "public" => type(coalesce(sum(c.public), 0), :integer),
+      "unlisted" => type(coalesce(sum(c.unlisted), 0), :integer),
+      "private" => type(coalesce(sum(c.private), 0), :integer),
+      "direct" => type(coalesce(sum(c.direct), 0), :integer)
     })
     |> Repo.one()
   end
@@ -77,3 +81,5 @@ defmodule Pleroma.CounterCache do
     )
   end
 end
+
+# end of counter_cache.ex

@@ -24,6 +24,7 @@ defmodule Pleroma.ATProto.Links do
   alias Pleroma.ATProto.Crypto
   alias Pleroma.ATProto.Link
   alias Pleroma.ATProto.OAuth
+  alias Pleroma.ATProto.OAuthRequest
   alias Pleroma.ATProto.URL
   alias Pleroma.Config
   alias Pleroma.Repo
@@ -37,7 +38,8 @@ defmodule Pleroma.ATProto.Links do
       when is_binary(identifier) and is_binary(password) do
     identifier = identifier |> String.trim() |> String.trim_leading("@") |> String.downcase()
 
-    with :ok <- may_replace_link(user),
+    with {:ok, user} <- current_owner(user, :active),
+         :ok <- may_replace_link(user),
          {:ok, did} <- resolve_did(identifier),
          {:ok, pds_url} <- Client.pds_url(did),
          {:ok, session} <- Client.create_session(pds_url, identifier, password),
@@ -58,7 +60,6 @@ defmodule Pleroma.ATProto.Links do
              false,
              password_auth_attrs()
            ) do
-      put_user_extension(user, link)
       {:ok, public_state(link)}
     else
       false -> {:error, :identity_mismatch}
@@ -72,7 +73,8 @@ defmodule Pleroma.ATProto.Links do
   def connect(_user, _identifier, _password), do: {:error, :invalid_credentials}
 
   def start_oauth(%User{local: true} = user, identifier) when is_binary(identifier) do
-    with :ok <- may_replace_link(user) do
+    with {:ok, user} <- current_owner(user, :active),
+         :ok <- may_replace_link(user) do
       OAuth.start(user, identifier)
     end
   end
@@ -81,7 +83,7 @@ defmodule Pleroma.ATProto.Links do
 
   def finish_oauth(params) when is_map(params) do
     with {:ok, credentials} <- OAuth.finish(params),
-         %User{local: true} = user <- User.get_by_id(credentials.user_id),
+         {:ok, user} <- current_owner(%User{id: credentials.user_id}, :active),
          :ok <- may_replace_link(user),
          {:ok, access_ciphertext} <- Crypto.encrypt(credentials.access_token),
          {:ok, refresh_ciphertext} <- Crypto.encrypt(credentials.refresh_token),
@@ -103,9 +105,9 @@ defmodule Pleroma.ATProto.Links do
                dpop_key_ciphertext: dpop_key_ciphertext,
                auth_dpop_nonce: credentials.authorization_dpop_nonce,
                pds_dpop_nonce: nil
-             }
+             },
+             credentials.request_state
            ) do
-      put_user_extension(user, link)
       {:ok, public_state(link)}
     else
       nil -> {:error, :user_not_found}
@@ -114,12 +116,14 @@ defmodule Pleroma.ATProto.Links do
   end
 
   def provision_local(%User{local: true} = user) do
-    :global.trans({__MODULE__, {:provision_local, user.id}}, fn ->
-      case get(user) do
-        %Link{} = link -> {:ok, public_state(link)}
-        nil -> do_provision_local(user)
-      end
-    end)
+    with {:ok, user} <- current_owner(user, :active) do
+      :global.trans({__MODULE__, {:provision_local, user.id}}, fn ->
+        case get(user) do
+          %Link{} = link -> {:ok, public_state(link)}
+          nil -> do_provision_local(user)
+        end
+      end)
+    end
   end
 
   def provision_local(_user), do: {:error, :not_local}
@@ -165,30 +169,60 @@ defmodule Pleroma.ATProto.Links do
   def linked?(_user), do: false
 
   def with_session(%User{} = user, operation) when is_function(operation, 1) do
-    with %Link{} = link <- get(user),
-         {:ok, session} <- decrypt_session(link) do
-      case operation.(session) do
-        result ->
-          if expired_session?(result), do: refresh_and_retry(link, operation), else: result
-      end
+    use_session(user, operation, :active)
+  end
+
+  def with_session(_user, _operation), do: {:error, :not_linked}
+
+  # Revocation stops new work, not removal of records that we already exported.
+  # Only owned record withdrawal uses this entrypoint: Delete, Undo, or an
+  # Update that withdraws the object's public export grant.
+  def with_cleanup_session(%User{} = user, operation) when is_function(operation, 1) do
+    use_session(user, operation, :cleanup)
+  end
+
+  def with_cleanup_session(_user, _operation), do: {:error, :not_linked}
+
+  defp use_session(user, operation, mode) do
+    with {:ok, user} <- current_owner(user, mode),
+         %Link{} = link <- get(user) do
+      result = run_session(link, operation, mode)
+
+      if expired_session?(result), do: refresh_and_retry(link, operation, mode), else: result
     else
       nil -> {:error, :not_linked}
       error -> error
     end
   end
 
-  def with_session(_user, _operation), do: {:error, :not_linked}
+  defp run_session(link, operation, mode) do
+    with {:ok, _user} <- current_owner(%User{id: link.user_id}, mode),
+         {:ok, session} <- decrypt_session(link) do
+      operation.(session)
+    end
+  end
 
-  defp refresh_and_retry(link, operation) do
+  defp refresh_and_retry(link, operation, mode) do
     Repo.transaction(fn ->
+      # Lock the owner before the link, matching link installation and sign-out.
+      # The existing bounded refresh HTTP call is serialized with revocation;
+      # an already accepted first request cannot be recalled from the provider.
+      case current_owner(%User{id: link.user_id}, mode, true) do
+        {:ok, _user} -> :ok
+        {:error, reason} -> Repo.rollback(reason)
+      end
+
       Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
         "atproto-link:#{link.id}"
       ])
 
-      # Disconnect can remove the link while the first request is in flight.
-      # Do not refresh the old credentials or switch to a newly linked account.
-      with %Link{} = current <- Repo.get(Link, link.id),
-           {:ok, attrs} <- refreshed_session_attrs(current),
+      user_id = link.user_id
+      did = link.did
+
+      # A reconnect can reuse this SQL row. Its identity, not just its primary
+      # key, must still match before retrying the originally authorized work.
+      with %Link{user_id: ^user_id, did: ^did} = current <- Repo.get(Link, link.id),
+           {:ok, attrs} <- refreshed_or_recovered_session_attrs(current),
            {:ok, current} <-
              current
              |> Link.changeset(attrs)
@@ -196,16 +230,14 @@ defmodule Pleroma.ATProto.Links do
         current
       else
         nil -> Repo.rollback(:not_linked)
+        %Link{} -> Repo.rollback(:identity_mismatch)
         {:error, reason} -> Repo.rollback(reason)
         error -> Repo.rollback(error)
       end
     end)
     |> case do
-      {:ok, refreshed} ->
-        with {:ok, session} <- decrypt_session(refreshed), do: operation.(session)
-
-      {:error, error} ->
-        {:error, error}
+      {:ok, refreshed} -> run_session(refreshed, operation, mode)
+      {:error, error} -> {:error, error}
     end
   end
 
@@ -299,15 +331,79 @@ defmodule Pleroma.ATProto.Links do
     end
   end
 
+  # Managed accounts deliberately do not retain their generated password. If a
+  # PDS restart or administrative action revokes both JWTs, use the configured
+  # local-PDS administrator credential to rotate to another throwaway password
+  # and immediately replace the encrypted session. The administrator secret is
+  # accepted only for the exact PDS origin configured for local provisioning.
+  defp refreshed_or_recovered_session_attrs(%Link{managed: true} = link) do
+    case refreshed_session_attrs(link) do
+      {:error, reason} = error ->
+        if revoked_session?(reason), do: recover_managed_session_attrs(link), else: error
+
+      result ->
+        result
+    end
+  end
+
+  defp refreshed_or_recovered_session_attrs(link), do: refreshed_session_attrs(link)
+
+  defp recover_managed_session_attrs(link) do
+    did = link.did
+    handle = link.handle
+
+    with {:ok, config} <- local_provisioning_config(),
+         true <- config.pds_url == link.pds_url,
+         password <- generated_password(),
+         {:ok, _response} <-
+           Client.update_account_password(
+             config.pds_url,
+             config.admin_password,
+             link.did,
+             password
+           ),
+         {:ok, session} <- Client.create_session(link.pds_url, link.did, password),
+         ^did <- session["did"],
+         ^handle <- session["handle"],
+         access when is_binary(access) <- session["accessJwt"],
+         refresh when is_binary(refresh) <- session["refreshJwt"],
+         {:ok, access_ciphertext} <- Crypto.encrypt(access),
+         {:ok, refresh_ciphertext} <- Crypto.encrypt(refresh) do
+      {:ok,
+       %{
+         access_token_ciphertext: access_ciphertext,
+         refresh_token_ciphertext: refresh_ciphertext,
+         session_updated_at: DateTime.utc_now()
+       }}
+    else
+      false -> {:error, :managed_pds_mismatch}
+      error -> error
+    end
+  end
+
+  defp revoked_session?({:http, status, %{"error" => error}})
+       when status in [400, 401] and error in ["ExpiredToken", "InvalidToken"],
+       do: true
+
+  defp revoked_session?(_reason), do: false
+
   defp do_provision_local(user) do
     with {:ok, config} <- local_provisioning_config(),
          {:ok, email} <- local_email(user),
+         {:ok, managed_email} <- local_managed_email(user, config.managed_email_address),
          {:ok, handle} <- local_handle(user, config.handle_domain),
          {:ok, %{"code" => invite_code}} <-
            Client.create_invite_code(config.pds_url, config.admin_password),
          password <- generated_password(),
          {:ok, session} <-
-           Client.create_account(config.pds_url, handle, email, password, invite_code),
+           create_managed_account(
+             config.pds_url,
+             handle,
+             email,
+             managed_email,
+             password,
+             invite_code
+           ),
          did when is_binary(did) <- session["did"],
          ^handle <- session["handle"],
          access when is_binary(access) <- session["accessJwt"],
@@ -325,8 +421,6 @@ defmodule Pleroma.ATProto.Links do
              true,
              password_auth_attrs()
            ) do
-      put_user_extension(user, link)
-
       {:ok,
        public_state(link)
        |> Map.put(:account_password, password)
@@ -338,6 +432,29 @@ defmodule Pleroma.ATProto.Links do
     end
   end
 
+  # A PDS may reject an otherwise valid user address through its disposable or
+  # unsupported-domain policy. Managed accounts can use an operator-owned
+  # recovery mailbox in that case. The unique plus alias keeps PDS account
+  # records distinct while preserving a real recovery destination.
+  defp create_managed_account(
+         pds_url,
+         handle,
+         email,
+         managed_email,
+         password,
+         invite_code
+       ) do
+    case Client.create_account(pds_url, handle, email, password, invite_code) do
+      {:error,
+       {:http, 400,
+        %{"message" => "This email address is not supported, please use a different email."}}} ->
+        Client.create_account(pds_url, handle, managed_email, password, invite_code)
+
+      result ->
+        result
+    end
+  end
+
   defp upsert_link(
          user,
          did,
@@ -346,7 +463,8 @@ defmodule Pleroma.ATProto.Links do
          access_ciphertext,
          refresh_ciphertext,
          managed,
-         auth_attrs
+         auth_attrs,
+         request_state \\ nil
        ) do
     attrs =
       %{
@@ -361,11 +479,82 @@ defmodule Pleroma.ATProto.Links do
       }
       |> Map.merge(auth_attrs)
 
-    case Repo.get_by(Link, user_id: user.id) do
-      %Link{} = link -> link |> Link.changeset(attrs) |> Repo.update()
-      nil -> %Link{} |> Link.changeset(attrs) |> Repo.insert()
+    # Never hold the owner lock across identity discovery or code exchange.
+    # At commit, current SQL authority and the still-live completion ticket
+    # must both agree. Deactivation/sign-out takes the same owner lock.
+    Repo.transaction(fn ->
+      with {:ok, current_user} <- current_owner(user, :active, true),
+           :ok <- may_replace_link(current_user),
+           :ok <-
+             consume_authorization_ticket(
+               request_state,
+               current_user.id,
+               did,
+               pds_url,
+               auth_attrs
+             ) do
+        case get(current_user) do
+          %Link{} when managed ->
+            Repo.rollback(:already_linked)
+
+          existing ->
+            changeset = Link.changeset(existing || %Link{}, attrs)
+            result = if existing, do: Repo.update(changeset), else: Repo.insert(changeset)
+
+            case result do
+              {:ok, link} ->
+                put_user_extension(current_user, link)
+                link
+
+              {:error, reason} ->
+                Repo.rollback(reason)
+            end
+        end
+      else
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
+  end
+
+  defp consume_authorization_ticket(nil, _user_id, _did, _pds_url, %{auth_method: "password"}),
+    do: :ok
+
+  defp consume_authorization_ticket(state, user_id, did, pds_url, %{oauth_issuer: issuer})
+       when is_binary(state) do
+    now = DateTime.utc_now()
+
+    query =
+      OAuthRequest
+      |> where(
+        [request],
+        request.state == ^state and request.user_id == ^user_id and request.did == ^did and
+          request.pds_url == ^pds_url and request.issuer == ^issuer and request.expires_at > ^now
+      )
+
+    case Repo.delete_all(query) do
+      {1, _rows} -> :ok
+      {0, _rows} -> {:error, :oauth_request_not_found}
     end
   end
+
+  defp consume_authorization_ticket(_state, _user_id, _did, _pds_url, _attrs),
+    do: {:error, :oauth_request_not_found}
+
+  defp current_owner(user, mode), do: current_owner(user, mode, false)
+
+  defp current_owner(%User{id: user_id}, mode, lock_user) when not is_nil(user_id) do
+    query = from(user in User, where: user.id == ^user_id)
+    query = if lock_user, do: lock(query, "FOR UPDATE"), else: query
+
+    case Repo.one(query) do
+      %User{local: false} -> {:error, :not_local}
+      %User{is_active: false} when mode != :cleanup -> {:error, :inactive_user}
+      %User{local: true} = user -> {:ok, user}
+      nil -> {:error, :user_not_found}
+    end
+  end
+
+  defp current_owner(_user, _mode, _lock_user), do: {:error, :user_not_found}
 
   defp resolve_did("did:" <> _rest = did) do
     case Client.did_document(did) do
@@ -448,11 +637,13 @@ defmodule Pleroma.ATProto.Links do
          handle_domain <-
            handle_domain |> String.trim() |> String.trim_leading(".") |> String.downcase(),
          true <- URL.public_host?(handle_domain),
+         {:ok, managed_email_address} <- local_managed_email_address(),
          {:ok, admin_password} <- local_pds_admin_password() do
       {:ok,
        %{
          pds_url: pds_url,
          handle_domain: handle_domain,
+         managed_email_address: managed_email_address,
          admin_password: admin_password
        }}
     else
@@ -487,6 +678,49 @@ defmodule Pleroma.ATProto.Links do
        do: {:ok, email}
 
   defp local_email(_user), do: {:error, :email_required}
+
+  defp local_managed_email(_user, nil), do: {:ok, nil}
+
+  defp local_managed_email(user, {local_part, domain}) do
+    suffix =
+      user.id
+      |> to_string()
+      |> String.downcase()
+      |> String.replace(~r/[^a-z0-9]/, "")
+
+    email = "#{local_part}+#{suffix}@#{domain}"
+
+    if suffix != "" and byte_size(email) <= @max_email_bytes do
+      {:ok, email}
+    else
+      {:error, :managed_email_invalid}
+    end
+  end
+
+  defp local_managed_email_address do
+    case Config.get([Pleroma.ATProto, :local_managed_email_address]) do
+      nil ->
+        {:ok, nil}
+
+      address when is_binary(address) ->
+        case String.split(String.trim(address), "@", parts: 2) do
+          [local_part, domain] when local_part != "" and domain != "" ->
+            domain = String.downcase(domain)
+
+            if URL.public_host?(domain) do
+              {:ok, {local_part, domain}}
+            else
+              {:error, :managed_email_invalid}
+            end
+
+          _ ->
+            {:error, :managed_email_invalid}
+        end
+
+      _ ->
+        {:error, :managed_email_invalid}
+    end
+  end
 
   defp local_handle(%User{nickname: nickname, id: user_id}, domain)
        when is_binary(nickname) and is_binary(domain) do

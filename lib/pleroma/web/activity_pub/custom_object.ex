@@ -1,6 +1,12 @@
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
+#
+# Project: Unfathomably native ActivityPub objects
+# File: custom_object.ex
+# Purpose: Classify, validate and present specialized object vocabularies.
+# Responsibilities: Bounded metadata and native object shape interpretation.
+# This file does not dereference JSON-LD contexts or grant actor permissions.
 
 defmodule Pleroma.Web.ActivityPub.CustomObject do
   @moduledoc """
@@ -35,11 +41,13 @@ defmodule Pleroma.Web.ActivityPub.CustomObject do
   ]
 
   @status_types ~w[
-    Comment Quotation Rating Review
+    BoardTopic Comment Photo Quotation Rating Review
   ]
 
+  # BookWyrm Series are catalogue objects rather than actors. Actorless remote
+  # forms rely on canonical fetch provenance for trust.
   @collection_object_types ~w[
-    BookList Shelf ListItem ShelfItem Series SeriesBook Playlist PlaylistTrack
+    BookList PhotoAlbum Shelf ListItem ShelfItem Series SeriesBook Playlist PlaylistTrack
   ]
 
   @process_types ~w[
@@ -150,7 +158,7 @@ defmodule Pleroma.Web.ActivityPub.CustomObject do
   @native_secondary_field "https://unfathomably.social/ns#secondary"
   @native_reference_field "https://unfathomably.social/ns#reference"
   @native_namespace "https://unfathomably.social/ns#"
-  @native_families ~w[audio video longform photo books bookmarks software models markets games routes culture coordination publishing]
+  @native_families ~w[audio video longform photo books bookmarks software models markets games routes culture coordination publishing groups]
   @discoverable_standard_types ~w[Audio Event Image Video]
   @native_presentation_fields %{
     "action" => :action,
@@ -216,6 +224,7 @@ defmodule Pleroma.Web.ActivityPub.CustomObject do
     "subject" => :subject,
     "subtitle" => :subtitle,
     "tags" => :tags,
+    "target_group" => :target_group,
     "taken_at" => :taken_at,
     "ticket_kind" => :ticket_kind,
     "track_number" => :track_number,
@@ -285,7 +294,8 @@ defmodule Pleroma.Web.ActivityPub.CustomObject do
   def discoverable?(%{} = object) do
     metadata = object[@internal_field] || %{}
 
-    not discovery_opted_out?(object) and
+    short_type(object["type"]) != "Tombstone" and
+      not discovery_opted_out?(object) and
       not bare_audio_activity?(object) and
       (metadata["discoverable"] == true or
          custom_object?(object) or
@@ -361,6 +371,12 @@ defmodule Pleroma.Web.ActivityPub.CustomObject do
   def class(_object), do: "resource"
 
   @spec timeline_object?(map()) :: boolean()
+  # Catalogue maintenance is not a social post, even when authored locally.
+  # Keep the local exemption for models, projects and other native entries.
+  def timeline_object?(%{@native_family_field => "books", @native_kind_field => kind})
+      when kind in ~w[book_author book_work book_edition],
+      do: false
+
   def timeline_object?(%{} = object) do
     not custom_object?(object) or class(object) == "status" or locally_authored?(object)
   end
@@ -530,8 +546,13 @@ defmodule Pleroma.Web.ActivityPub.CustomObject do
   # also carry a secondary maid type.
   defp presentation_type(object) do
     case valueflows_name(object) do
-      name when is_binary(name) -> "ValueFlows:#{name}"
-      _name -> Enum.find(List.wrap(object["type"]), &is_binary/1)
+      name when is_binary(name) ->
+        "ValueFlows:#{name}"
+
+      _name ->
+        types = List.wrap(object["type"])
+        selected = short_type(types)
+        Enum.find(types, &(is_binary(&1) and short_type(&1) == selected))
     end
   end
 
@@ -585,7 +606,49 @@ defmodule Pleroma.Web.ActivityPub.CustomObject do
     |> List.last()
   end
 
+  # A type set has no ordering contract. Prefer a supported specialized
+  # vocabulary over its generic Note/Document base, then standard media types.
+  # Tombstone is a veto, not a competing presentation vocabulary. This helper
+  # only classifies data; activity authorization remains in the validators.
+  def short_type(types) when is_list(types) do
+    names = types |> Enum.filter(&is_binary/1) |> Enum.map(&short_type/1)
+
+    priority =
+      ["Tombstone"] ++
+        @status_types ++
+        @collection_object_types ++
+        @process_types ++
+        @resource_types ++
+        @discoverable_standard_types ++ @known_object_types ++ @collection_types
+
+    Enum.find(priority, &(&1 in names)) || List.first(names)
+  end
+
   def short_type(_type), do: nil
+
+  @doc "Recognizes Smithereen's native photo and discussion vocabulary from wire data."
+  @spec smithereen_object?(map()) :: boolean()
+  def smithereen_object?(object) when is_map(object) do
+    case short_type(object["type"]) do
+      "Photo" ->
+        smithereen_context?(object) or
+          (is_list(object["image"]) and is_map(object["target"]))
+
+      "PhotoAlbum" ->
+        smithereen_context?(object) or
+          is_integer(object["displayOrder"]) or is_map(object["preview"])
+
+      "BoardTopic" ->
+        smithereen_context?(object) or
+          (is_binary(object["name"]) and
+             (not is_nil(object["first"]) or not is_nil(object["comments"])))
+
+      _type ->
+        false
+    end
+  end
+
+  def smithereen_object?(_object), do: false
 
   defp collection_shape?(object) do
     Enum.any?(~w[first items last orderedItems totalItems], &Map.has_key?(object, &1))
@@ -644,7 +707,57 @@ defmodule Pleroma.Web.ActivityPub.CustomObject do
     |> put_castling_presentation_fields(object)
     |> put_flohmarkt_presentation_fields(object)
     |> put_photo_capabilities_presentation_fields(object)
+    |> put_smithereen_presentation_fields(object)
     |> put_unfathomably_presentation_fields(object)
+  end
+
+  defp put_smithereen_presentation_fields(fields, object) do
+    if smithereen_object?(object) do
+      type = short_type(object["type"])
+
+      fields
+      |> Map.put(:platform, "smithereen")
+      |> Map.put(:family, if(type == "BoardTopic", do: "groups", else: "photo"))
+      |> Map.put(
+        :kind,
+        case type do
+          "PhotoAlbum" -> "photo_album"
+          "BoardTopic" -> "board_topic"
+          _other -> "photo"
+        end
+      )
+      |> put_presentation_scalar(:title, presentation_scalar(object["name"]))
+      |> put_presentation_scalar(:description, presentation_scalar(object["summary"]))
+      |> put_presentation_scalar(:display_order, presentation_scalar(object["displayOrder"]))
+      |> put_presentation_scalar(:total_items, presentation_scalar(object["totalItems"]))
+      |> put_presentation_reference(:comments, presentation_reference(object["comments"]))
+      |> put_presentation_reference(:album, presentation_reference(object["target"]))
+      |> put_presentation_reference(:cover, presentation_reference(object["preview"]))
+      |> put_presentation_reference(:first_comment, presentation_reference(object["first"]))
+      |> put_presentation_reference(:group, presentation_reference(object["attributedTo"]))
+      |> put_presentation_scalar(:locked, presentation_scalar(object["locked"]))
+      |> put_presentation_scalar(:pinned, presentation_scalar(object["pinned"]))
+    else
+      fields
+    end
+  end
+
+  defp smithereen_context?(object) do
+    object
+    |> Map.get("@context", [])
+    |> List.wrap()
+    |> Enum.any?(fn
+      value when is_binary(value) ->
+        String.contains?(value, "smithereen.software/ns")
+
+      value when is_map(value) ->
+        value
+        |> Map.values()
+        |> Enum.any?(&(is_binary(&1) and String.contains?(&1, "smithereen.software/ns")))
+
+      _value ->
+        false
+    end)
   end
 
   defp put_photo_capabilities_presentation_fields(fields, object) do
@@ -1089,6 +1202,7 @@ defmodule Pleroma.Web.ActivityPub.CustomObject do
 
           fields
           |> Map.put(:response_supported, true)
+          |> put_presentation_scalar(:purpose, terms.purpose || fields[:purpose])
           |> put_presentation_scalar(:response_quantity, quantity["hasNumericalValue"])
           |> put_presentation_reference(:response_quantity_unit, quantity["hasUnit"])
 
@@ -1494,6 +1608,12 @@ defmodule Pleroma.Web.ActivityPub.CustomObject do
 
       fields
       |> Map.put(:platform, "neodb")
+      |> put_presentation_scalar(
+        :title,
+        if(object["type"] == "Note" and object["sensitive"] != true,
+          do: presentation_scalar(object["summary"])
+        )
+      )
       |> put_presentation_scalar(:rating, related_scalar(related, "Rating", "value"))
       |> put_presentation_scalar(:rating_best, related_scalar(related, "Rating", "best"))
       |> put_presentation_scalar(
@@ -1745,3 +1865,5 @@ defmodule Pleroma.Web.ActivityPub.CustomObject do
 end
 
 # end of lib/pleroma/web/activity_pub/custom_object.ex
+
+# end of custom_object.ex

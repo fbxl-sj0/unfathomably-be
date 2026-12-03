@@ -74,6 +74,10 @@ defmodule Pleroma.Web.ActivityPub.MarketplaceTest do
 
     proposal = Enum.find(translated["object"]["attachment"], &(&1["type"] == "Proposal"))
 
+    assert proposal["publishes"]["id"] == proposal["id"] <> "#primary"
+    assert proposal["reciprocal"]["id"] == proposal["id"] <> "#reciprocal"
+    assert proposal["reciprocal"]["resourceQuantity"]["hasUnit"] == "one"
+
     assert proposal["reciprocal"]["resourceConformsTo"] ==
              "https://www.wikidata.org/entity/Q1104069"
 
@@ -111,6 +115,30 @@ defmodule Pleroma.Web.ActivityPub.MarketplaceTest do
     refute Map.has_key?(translated, "bcc")
     assert translated["object"]["type"] == "Tombstone"
     assert translated["object"]["id"] =~ "/users/#{seller.nickname}/items/"
+  end
+
+  test "uses explicit global currency URLs in FEP-0837 proposals" do
+    seller = insert(:user)
+    currency_uri = "https://market.example/currencies/community-token"
+    object = %Object{data: Map.put(listing_data(seller, true), "priceCurrency", currency_uri)}
+
+    assert {:ok, listing} = Marketplace.flohmarkt_object(object, seller)
+    proposal = Enum.find(listing["attachment"], &(&1["type"] == "Proposal"))
+
+    assert proposal["reciprocal"]["resourceConformsTo"] == currency_uri
+    assert proposal["reciprocal"]["resourceQuantity"]["hasUnit"] == "one"
+    assert proposal["reciprocal"]["id"] == proposal["id"] <> "#reciprocal"
+  end
+
+  test "does not promote an unknown currency label to a global resource URL" do
+    seller = insert(:user)
+
+    object = %Object{
+      data: Map.put(listing_data(seller, true), "priceCurrency", "community tokens")
+    }
+
+    assert {:ok, listing} = Marketplace.flohmarkt_object(object, seller)
+    refute Enum.any?(listing["attachment"], &(&1["type"] == "Proposal"))
   end
 
   test "keeps marketplace delivery pending until both service actors accept" do

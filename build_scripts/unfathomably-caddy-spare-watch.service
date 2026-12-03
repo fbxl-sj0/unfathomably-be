@@ -1,0 +1,11 @@
+# Unfathomably HA: monitor the third proxy from the current VIP holder.
+[Unit]
+Description=Watch caddy-c and report persistent faults to administrator chat
+After=network-online.target keepalived.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/unfathomably-caddy-spare-watch
+
+# end of unfathomably-caddy-spare-watch.service

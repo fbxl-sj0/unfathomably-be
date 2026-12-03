@@ -1,3 +1,7 @@
+# Unfathomably search API contracts
+# File: search_operation.ex
+# Purpose: describe request bounds and response shapes for search endpoints.
+# This file does not execute searches or select remote federation behavior.
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -7,6 +11,7 @@ defmodule Pleroma.Web.ApiSpec.SearchOperation do
   alias OpenApiSpex.Schema
   alias Pleroma.Web.ApiSpec.AccountOperation
   alias Pleroma.Web.ApiSpec.Schemas.Account
+  alias Pleroma.Web.ApiSpec.Schemas.ApiError
   alias Pleroma.Web.ApiSpec.Schemas.BooleanLike
   alias Pleroma.Web.ApiSpec.Schemas.FlakeID
   alias Pleroma.Web.ApiSpec.Schemas.Status
@@ -32,8 +37,20 @@ defmodule Pleroma.Web.ApiSpec.SearchOperation do
         Operation.parameter(
           :limit,
           :query,
-          %Schema{type: :integer, default: 40},
+          %Schema{type: :integer, default: 40, minimum: 1},
           "Maximum number of results"
+        ),
+        Operation.parameter(
+          :offset,
+          :query,
+          %Schema{type: :integer, default: 0, minimum: 0},
+          "Number of matching accounts to skip. Results beyond offset 1,000 are empty."
+        ),
+        Operation.parameter(
+          :ranking_token,
+          :query,
+          %Schema{type: :string, maxLength: 8_192},
+          "Opaque ranking context supplied by account-search continuation links"
         ),
         Operation.parameter(
           :resolve,
@@ -60,7 +77,10 @@ defmodule Pleroma.Web.ApiSpec.SearchOperation do
             "Array of Account",
             "application/json",
             AccountOperation.array_of_accounts()
-          )
+          ),
+        400 => Operation.response("Invalid search parameters", "application/json", ApiError),
+        410 => Operation.response("Expired search continuation", "application/json", ApiError),
+        503 => Operation.response("Search temporarily unavailable", "application/json", ApiError)
       }
     }
   end
@@ -85,7 +105,17 @@ defmodule Pleroma.Web.ApiSpec.SearchOperation do
           %Schema{type: :string, enum: ["accounts", "hashtags", "statuses"]},
           "Search type"
         ),
-        Operation.parameter(:q, :query, %Schema{type: :string}, "The search query",
+        Operation.parameter(
+          :q,
+          :query,
+          %Schema{type: :string},
+          "Search text. Status searches accept is:reply, is:notreply, " <>
+            "is:sensitive, is:notsensitive, is:local, is:remote, " <>
+            "has:media, has:nomedia, has:image, has:video, has:audio, " <>
+            "has:poll, has:nopoll, relation:following, relation:followers, " <>
+            "from:username or from:username@domain, and field-scoped " <>
+            "content:term or content_warning:term searches as standalone, " <>
+            "unquoted tokens.",
           required: true
         ),
         Operation.parameter(
@@ -103,8 +133,8 @@ defmodule Pleroma.Web.ApiSpec.SearchOperation do
         Operation.parameter(
           :offset,
           :query,
-          %Schema{type: :integer},
-          "Offset"
+          %Schema{type: :integer, default: 0, minimum: 0},
+          "Search result offset. Results beyond offset 1,000 are empty."
         ),
         with_relationships_param() | pagination_params()
       ],
@@ -133,7 +163,17 @@ defmodule Pleroma.Web.ApiSpec.SearchOperation do
           %Schema{type: :string, enum: ["accounts", "hashtags", "statuses"]},
           "Search type"
         ),
-        Operation.parameter(:q, :query, %Schema{type: :string}, "What to search for",
+        Operation.parameter(
+          :q,
+          :query,
+          %Schema{type: :string},
+          "Search text. Status searches accept is:reply, is:notreply, " <>
+            "is:sensitive, is:notsensitive, is:local, is:remote, " <>
+            "has:media, has:nomedia, has:image, has:video, has:audio, " <>
+            "has:poll, has:nopoll, relation:following, relation:followers, " <>
+            "from:username or from:username@domain, and field-scoped " <>
+            "content:term or content_warning:term searches as standalone, " <>
+            "unquoted tokens.",
           required: true
         ),
         Operation.parameter(
@@ -214,3 +254,5 @@ defmodule Pleroma.Web.ApiSpec.SearchOperation do
     }
   end
 end
+
+# end of search_operation.ex

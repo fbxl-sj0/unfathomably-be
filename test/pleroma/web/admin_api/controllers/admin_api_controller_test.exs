@@ -2,6 +2,12 @@
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Project: Unfathomably administrative API
+# File: admin_api_controller_test.exs
+# Purpose: Verify administrator API responses and permission boundaries.
+# Responsibilities: Exercise controller operations using isolated test data.
+# Does not implement API handlers or modify production configuration.
+
 defmodule Pleroma.Web.AdminAPI.AdminAPIControllerTest do
   use Pleroma.Web.ConnCase, async: false
   use Oban.Testing, repo: Pleroma.Repo
@@ -344,6 +350,22 @@ defmodule Pleroma.Web.AdminAPI.AdminAPIControllerTest do
       resp = json_response(conn, 200)
 
       assert Regex.match?(~r/(http:\/\/|https:\/\/)/, resp["link"])
+    end
+
+    test "moderators cannot retrieve reset links for peer moderators" do
+      clear_config([:instance, :moderator_privileges], [:users_manage_credentials])
+      moderator = insert(:user, is_moderator: true)
+      token = insert(:oauth_admin_token, user: moderator)
+      peer = insert(:user, is_moderator: true)
+
+      response =
+        build_conn()
+        |> assign(:user, moderator)
+        |> assign(:token, token)
+        |> put_req_header("accept", "application/json")
+        |> get("/api/pleroma/admin/users/#{peer.nickname}/password_reset")
+
+      assert json_response(response, :forbidden)
     end
 
     test "it rejects a reset link for an account without a local password", %{conn: conn} do
@@ -857,6 +879,73 @@ defmodule Pleroma.Web.AdminAPI.AdminAPIControllerTest do
       [user: user]
     end
 
+    test "moderators can update ordinary user credentials", %{user: user} do
+      clear_config([:instance, :moderator_privileges], [:users_manage_credentials])
+      moderator = insert(:user, is_moderator: true)
+      token = insert(:oauth_admin_token, user: moderator)
+
+      conn =
+        build_conn()
+        |> assign(:user, moderator)
+        |> assign(:token, token)
+        |> patch("/api/pleroma/admin/users/#{user.nickname}/credentials", %{
+          "email" => "moderator-update@example.com"
+        })
+
+      assert json_response(conn, 200) == %{"status" => "success"}
+      assert User.get_by_id(user.id).email == "moderator-update@example.com"
+    end
+
+    test "moderators cannot update administrator credentials" do
+      clear_config([:instance, :moderator_privileges], [:users_manage_credentials])
+      moderator = insert(:user, is_moderator: true)
+      token = insert(:oauth_admin_token, user: moderator)
+      administrator = insert(:user, is_admin: true)
+      original_email = administrator.email
+      original_password_hash = administrator.password_hash
+
+      conn =
+        build_conn()
+        |> assign(:user, moderator)
+        |> assign(:token, token)
+        |> patch("/api/pleroma/admin/users/#{administrator.nickname}/credentials", %{
+          "email" => "moderator-takeover@example.com",
+          "password" => "moderator-controlled-password"
+        })
+
+      assert json_response(conn, :forbidden)
+
+      updated_administrator = User.get_by_id(administrator.id)
+      assert updated_administrator.email == original_email
+      assert updated_administrator.password_hash == original_password_hash
+      refute updated_administrator.password_reset_pending
+    end
+
+    test "moderators cannot update peer moderator credentials" do
+      clear_config([:instance, :moderator_privileges], [:users_manage_credentials])
+      moderator = insert(:user, is_moderator: true)
+      token = insert(:oauth_admin_token, user: moderator)
+      peer = insert(:user, is_moderator: true)
+      original_email = peer.email
+      original_password_hash = peer.password_hash
+
+      response =
+        build_conn()
+        |> assign(:user, moderator)
+        |> assign(:token, token)
+        |> patch("/api/pleroma/admin/users/#{peer.nickname}/credentials", %{
+          "email" => "moderator-peer@example.com",
+          "password" => "moderator-controlled-password"
+        })
+
+      assert json_response(response, :forbidden)
+
+      unchanged_peer = User.get_by_id(peer.id)
+      assert unchanged_peer.email == original_email
+      assert unchanged_peer.password_hash == original_password_hash
+      refute unchanged_peer.password_reset_pending
+    end
+
     test "changes password and email", %{conn: conn, admin: admin, user: user} do
       clear_config([:instance, :admin_privileges], [:users_manage_credentials])
 
@@ -982,6 +1071,29 @@ defmodule Pleroma.Web.AdminAPI.AdminAPIControllerTest do
       assert User.get_by_id(user.id).password_reset_pending == true
     end
 
+    test "moderators cannot partially reset a batch containing a peer moderator" do
+      clear_config([:instance, :moderator_privileges], [:users_manage_credentials])
+      moderator = insert(:user, is_moderator: true)
+      token = insert(:oauth_admin_token, user: moderator)
+      ordinary_user = insert(:user)
+      peer = insert(:user, is_moderator: true)
+
+      response =
+        build_conn()
+        |> assign(:user, moderator)
+        |> assign(:token, token)
+        |> patch("/api/pleroma/admin/users/force_password_reset", %{
+          nicknames: [ordinary_user.nickname, peer.nickname]
+        })
+
+      assert json_response(response, :forbidden)
+
+      ObanHelpers.perform_all()
+
+      refute User.get_by_id(ordinary_user.id).password_reset_pending
+      refute User.get_by_id(peer.id).password_reset_pending
+    end
+
     test "it requires privileged role :users_manage_credentials", %{conn: conn} do
       clear_config([:instance, :admin_privileges], [])
 
@@ -1057,9 +1169,7 @@ defmodule Pleroma.Web.AdminAPI.AdminAPIControllerTest do
       ObanHelpers.perform_all()
 
       Pleroma.Emails.UserEmail.account_confirmation_email(first_user)
-      # temporary hackney fix until hackney max_connections bug is fixed
-      # https://git.pleroma.social/pleroma/pleroma/-/issues/2101
-      |> Swoosh.Email.put_private(:hackney_options, ssl_options: [versions: [:"tlsv1.2"]])
+      |> Swoosh.Email.put_private(:hackney_options, ssl_options: Pleroma.HTTP.TLS.ssl_options())
       |> assert_email_sent()
     end
 
@@ -1136,7 +1246,13 @@ defmodule Pleroma.Web.AdminAPI.AdminAPIControllerTest do
 
       assert [backup] = Repo.all(Pleroma.User.Backup)
 
-      ObanHelpers.perform_all()
+      assert [job] =
+               all_enqueued(
+                 worker: Pleroma.Workers.BackupWorker,
+                 args: %{"op" => "process", "backup_id" => backup.id, "admin_user_id" => admin.id}
+               )
+
+      assert {:ok, _backup} = ObanHelpers.perform(job)
 
       email = Pleroma.Emails.UserEmail.backup_is_ready_email(backup, admin.id)
 
@@ -1223,3 +1339,5 @@ end
 
 defmodule Pleroma.Captcha.NotReal do
 end
+
+# end of admin_api_controller_test.exs

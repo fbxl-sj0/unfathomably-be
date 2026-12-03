@@ -1,3 +1,8 @@
+# Unfathomably: translation_test.exs
+# Purpose: Verify normal translation and cached results.
+# Responsibilities: Provider output and typed cache identity.
+# This file does not contain Production provider traffic.
+
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -24,9 +29,12 @@ defmodule Pleroma.Language.TranslationTest do
     assert {:ok, result} =
              Cachex.get(
                :translations_cache,
-               "en/uk/#{:crypto.hash(:sha256, "some text") |> Base.encode64()}"
+               {:translation, TranslationMock, "en", "uk",
+                :crypto.hash(:sha256, "some text") |> Base.encode64()}
              )
 
     assert result.content == "txet emos"
   end
 end
+
+# end of translation_test.exs

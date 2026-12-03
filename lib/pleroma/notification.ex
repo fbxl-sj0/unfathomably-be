@@ -1,3 +1,9 @@
+# Project: Unfathomably BE notification delivery
+# File: notification.ex
+# Purpose: Persist, select, and dispatch person-facing activity notifications.
+# Responsibilities: Recipient policy, notification state, and delivery fanout.
+# This file does not parse incoming protocol payloads or resolve remote objects.
+#
 # Pleroma: A lightweight social networking server
 # Copyright © 2017-2022 Pleroma Authors <https://pleroma.social/>
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -16,6 +22,9 @@ defmodule Pleroma.Notification do
   alias Pleroma.Repo
   alias Pleroma.ThreadMute
   alias Pleroma.User
+  alias Pleroma.User.Privileges
+  alias Pleroma.Web.ActivityPub.BookCatalogue
+  alias Pleroma.Web.ActivityPub.Visibility
   alias Pleroma.Web.CommonAPI
   alias Pleroma.Web.CommonAPI.Utils
   alias Pleroma.Web.Push
@@ -30,6 +39,8 @@ defmodule Pleroma.Notification do
 
   @include_muted_option :with_muted
   @notification_event_unique_index :notifications_user_id_activity_id_index
+  # Notification primary keys use PostgreSQL's signed bigint range.
+  @max_notification_id 9_223_372_036_854_775_807
 
   schema "notifications" do
     field(:seen, :boolean, default: false)
@@ -58,10 +69,11 @@ defmodule Pleroma.Notification do
   end
 
   @spec unread_notifications_count(User.t()) :: integer()
-  def unread_notifications_count(%User{id: user_id}) do
+  def unread_notifications_count(%User{id: user_id} = user) do
     from(q in __MODULE__,
       where: q.user_id == ^user_id and q.seen == false
     )
+    |> restrict_report_privilege(user)
     |> Repo.aggregate(:count, :id)
   end
 
@@ -180,6 +192,9 @@ defmodule Pleroma.Notification do
     pleroma:event_update
   }
 
+  @spec known_type?(String.t()) :: boolean()
+  def known_type?(type), do: type in @notification_types
+
   def changeset(%Notification{} = notification, attrs) do
     notification
     |> cast(attrs, [:seen, :type, :group_key])
@@ -222,6 +237,7 @@ defmodule Pleroma.Notification do
 
     Notification
     |> where(user_id: ^user.id)
+    |> restrict_report_privilege(user)
     |> join(:inner, [n], activity in assoc(n, :activity))
     |> maybe_preload_activity_object(preload_activity_object?)
     |> join(:inner, [_n, a], u in User, on: u.ap_id == a.actor, as: :user_actor)
@@ -231,6 +247,16 @@ defmodule Pleroma.Notification do
     |> exclude_blockers(user)
     |> exclude_filtered(user, preload_activity_object?)
     |> exclude_visibility(opts)
+  end
+
+  defp restrict_report_privilege(query, user) do
+    # Do not delete historical reports when staff policy changes. Gate reads and
+    # counts using today's policy so reinstatement can reveal retained history.
+    if Privileges.permitted?(user, :reports_manage_reports) do
+      query
+    else
+      where(query, [n], is_nil(n.type) or n.type != "pleroma:report")
+    end
   end
 
   defp preload_activity_object?(%{include_types: include_types})
@@ -395,6 +421,20 @@ defmodule Pleroma.Notification do
     |> Repo.all()
   end
 
+  @doc "Parses a notification ID or read cursor before it reaches PostgreSQL."
+  def parse_id(value) when is_binary(value) and byte_size(value) <= 20 do
+    case Integer.parse(value) do
+      {id, ""} -> parse_id(id)
+      _ -> :error
+    end
+  end
+
+  def parse_id(value)
+      when is_integer(value) and value >= 0 and value <= @max_notification_id,
+      do: {:ok, value}
+
+  def parse_id(_value), do: :error
+
   def set_read_up_to(%{id: user_id} = user, id) do
     query =
       from(
@@ -414,7 +454,7 @@ defmodule Pleroma.Notification do
       |> Repo.transaction()
 
     case result do
-      {:ok, %{marker: marker}} -> Streamer.stream(["user", "user:notification"], marker)
+      {:ok, %{marker: marker}} -> Marker.stream_after_commit(marker)
       _ -> :ok
     end
 
@@ -436,16 +476,16 @@ defmodule Pleroma.Notification do
     end
   end
 
-  def get(%{id: user_id} = _user, id) do
+  def get(%{id: user_id} = user, id) do
     query =
       from(
         n in Notification,
-        where: n.id == ^id,
+        where: n.id == ^id and n.user_id == ^user_id,
         join: activity in assoc(n, :activity),
         preload: [activity: activity]
       )
 
-    notification = Repo.one(query)
+    notification = query |> restrict_report_privilege(user) |> Repo.one()
 
     case notification do
       %{user_id: ^user_id} ->
@@ -497,11 +537,22 @@ defmodule Pleroma.Notification do
   def create_notifications(%Activity{data: %{"to" => _, "type" => "Create"}} = activity, options) do
     object = Object.normalize(activity, fetch: false)
 
-    if object && object.data["type"] == "Answer" do
+    if object &&
+         (object.data["type"] == "Answer" || BookCatalogue.catalogue_object?(object.data)) do
       {:ok, []}
     else
       do_create_notifications(activity, options)
     end
+  end
+
+  # A biography or edition correction is catalogue maintenance, not a new
+  # person-facing mention. Apply this before persisting or fanning out alerts.
+  def create_notifications(%Activity{data: %{"type" => "Update"}} = activity, options) do
+    object = Object.normalize(activity, fetch: false)
+
+    if object && BookCatalogue.catalogue_object?(object.data),
+      do: {:ok, []},
+      else: do_create_notifications(activity, options)
   end
 
   def create_notifications(%Activity{data: %{"type" => type}} = activity, options)
@@ -512,7 +563,6 @@ defmodule Pleroma.Notification do
              "Move",
              "EmojiReact",
              "Flag",
-             "Update",
              "Accept",
              "Join"
            ] do
@@ -521,11 +571,50 @@ defmodule Pleroma.Notification do
 
   def create_notifications(_, _), do: {:ok, []}
 
+  # A block must not leave a new notification that becomes visible after an
+  # unblock. Reports remain available to authorized moderators.
+  defp reject_blocked_recipients(
+         participants,
+         %Activity{data: %{"type" => "Flag"}}
+       ),
+       do: participants
+
+  defp reject_blocked_recipients(
+         {enabled, disabled},
+         %Activity{} = activity
+       ) do
+    case notification_actor(activity) do
+      %User{} = actor ->
+        allowed? = fn recipient ->
+          not blocked_recipient?(recipient, actor)
+        end
+
+        {Enum.filter(enabled, allowed?), Enum.filter(disabled, allowed?)}
+
+      _ ->
+        {enabled, disabled}
+    end
+  end
+
+  defp reject_blocked_recipients(participants, _activity), do: participants
+
+  defp notification_actor(%Activity{data: %{"actor" => ap_id}}) when is_binary(ap_id),
+    do: User.get_cached_by_ap_id(ap_id)
+
+  defp notification_actor(_activity), do: nil
+
+  defp blocked_recipient?(recipient, %User{} = actor) do
+    User.blocks?(recipient, actor) or User.blocks_user?(actor, recipient)
+  end
+
+  defp blocked_recipient?(_recipient, _actor), do: false
+
   defp do_create_notifications(%Activity{} = activity, options) do
     do_send = Keyword.get(options, :do_send, true)
 
     {enabled_participants, disabled_participants} =
       get_notified_participants_from_activity(activity)
+      |> reject_blocked_recipients(activity)
 
     potential_participants = enabled_participants ++ disabled_participants
 
@@ -636,8 +725,13 @@ defmodule Pleroma.Notification do
     do_send = Keyword.get(opts, :do_send, true)
     type = Keyword.get(opts, :type, type_from_activity(activity))
 
-    unless skip?(activity, user, opts) do
-      case persist_notification(activity, user, type) do
+    report? = type == "pleroma:report" or activity.data["type"] == "Flag"
+
+    unless (report? and not Privileges.permitted?(user, :reports_manage_reports)) ||
+             inaccessible_mention?(activity, user, type) ||
+             skip?(activity, user, opts) ||
+             (not report? and blocked_recipient?(user, notification_actor(activity))) do
+      case persist_notification(activity, user, type, opts) do
         {:created, notification} ->
           if do_send, do: stream(notification)
           notification
@@ -648,14 +742,22 @@ defmodule Pleroma.Notification do
     end
   end
 
+  # Mention tags are discovery hints. Before writing or streaming a notification,
+  # use the same envelope and object visibility checks as the status endpoint.
+  # Federation callers can still use recipient discovery for delivery routing.
+  defp inaccessible_mention?(%Activity{data: %{"type" => "Create"}} = activity, user, "mention"),
+    do: not Visibility.visible_for_user?(activity, user)
+
+  defp inaccessible_mention?(_activity, _user, _type), do: false
+
   @doc false
-  def persist_notification(%Activity{} = activity, %User{} = user, type)
+  def persist_notification(%Activity{} = activity, %User{} = user, type, opts \\ [])
       when is_binary(type) do
     changeset =
       %Notification{
         user_id: user.id,
         activity: activity,
-        seen: mark_as_read?(activity, user),
+        seen: Keyword.get(opts, :seen, mark_as_read?(activity, user)),
         type: type,
         group_key: grouped_notification_key(type, activity)
       }
@@ -672,18 +774,24 @@ defmodule Pleroma.Notification do
         {:created, notification}
 
       {:error, :notification, %Ecto.Changeset{} = failed_changeset, _changes} ->
-        case Repo.get_by(Notification, user_id: user.id, activity_id: activity.id) do
-          %Notification{} = notification ->
-            # The unique index is the final authority. A concurrent delivery may
-            # win after skip?/3 checks but before this insert. Returning that row
-            # without streaming it again prevents duplicate browser and push
-            # delivery while preserving the exact activity that caused the event.
-            {:existing, %{notification | activity: activity}}
+        if notification_unique_conflict?(failed_changeset) do
+          case Repo.get_by(Notification, user_id: user.id, activity_id: activity.id) do
+            %Notification{} = notification ->
+              # The unique index is the final authority. A concurrent delivery may
+              # win after skip?/3 checks but before this insert. Returning that row
+              # without streaming it again prevents duplicate browser and push
+              # delivery while preserving the exact activity that caused the event.
+              {:existing, %{notification | activity: activity}}
 
-          nil ->
-            raise Ecto.InvalidChangesetError,
-              action: :insert,
-              changeset: failed_changeset
+            nil ->
+              raise Ecto.InvalidChangesetError,
+                action: :insert,
+                changeset: failed_changeset
+          end
+        else
+          raise Ecto.InvalidChangesetError,
+            action: :insert,
+            changeset: failed_changeset
         end
 
       {:error, operation, reason, _changes} ->
@@ -691,16 +799,30 @@ defmodule Pleroma.Notification do
     end
   end
 
+  defp notification_unique_conflict?(%Ecto.Changeset{errors: errors}) do
+    Enum.any?(errors, fn
+      {_field, {_message, options}} ->
+        Keyword.get(options, :constraint) == :unique and
+          Keyword.get(options, :constraint_name) ==
+            Atom.to_string(@notification_event_unique_index)
+
+      _ ->
+        false
+    end)
+  end
+
   @historical_push_age_limit 60 * 60
 
   def stream(%Notification{} = notification) do
-    Streamer.stream(["user", "user:notification"], notification)
+    if report_dispatch_allowed?(notification) do
+      Streamer.stream(["user", "user:notification"], notification)
 
-    # Federation backfills can discover an old interaction for the first time.
-    # Keep it in the notification history and live stream, but do not present it
-    # as a new device alert. Missing or malformed timestamps remain eligible so
-    # peers that legitimately omit `published` do not lose timely notifications.
-    if recent_enough_for_push?(notification), do: Push.send(notification)
+      # Federation backfills can discover an old interaction for the first time.
+      # Keep it in the notification history and live stream, but do not present it
+      # as a new device alert. Missing or malformed timestamps remain eligible so
+      # peers that legitimately omit `published` do not lose timely notifications.
+      if recent_enough_for_push?(notification), do: Push.send(notification)
+    end
 
     notification
   end
@@ -711,6 +833,16 @@ defmodule Pleroma.Notification do
   end
 
   def stream(_), do: nil
+
+  defp report_dispatch_allowed?(%Notification{type: "pleroma:report", user_id: user_id}) do
+    # Delivery can be delayed until after a role change. Recheck the recipient;
+    # an already persisted row alone must not authorize websocket or push fanout.
+    user_id
+    |> User.get_cached_by_id()
+    |> Privileges.permitted?(:reports_manage_reports)
+  end
+
+  defp report_dispatch_allowed?(_notification), do: true
 
   defp recent_enough_for_push?(%Notification{
          activity: %Activity{data: %{"published" => published}}
@@ -965,7 +1097,7 @@ defmodule Pleroma.Notification do
   def exclude_domain_blocker_ap_ids([], _activity, _preloaded_users), do: []
 
   def exclude_domain_blocker_ap_ids(ap_ids, %Activity{} = activity, preloaded_users) do
-    activity_actor_domain = activity.actor && Pleroma.Instances.host(activity.actor)
+    actor = Activity.user_actor(activity) || activity.actor
 
     users =
       ap_ids
@@ -975,15 +1107,15 @@ defmodule Pleroma.Notification do
       end)
       |> Enum.filter(& &1)
 
-    domain_blocker_ap_ids = for u <- users, activity_actor_domain in u.domain_blocks, do: u.ap_id
+    domain_blocker_ap_ids = for u <- users, User.blocks_domain?(u, actor), do: u.ap_id
 
     domain_blocker_follower_ap_ids =
-      if Enum.any?(domain_blocker_ap_ids) do
-        activity
-        |> Activity.user_actor()
-        |> FollowingRelationship.followers_ap_ids(domain_blocker_ap_ids)
-      else
-        []
+      case {domain_blocker_ap_ids, actor} do
+        {[_ | _], %User{} = user_actor} ->
+          FollowingRelationship.followers_ap_ids(user_actor, domain_blocker_ap_ids)
+
+        _ ->
+          []
       end
 
     ap_ids
@@ -1087,20 +1219,29 @@ defmodule Pleroma.Notification do
     do: false
 
   def skip?(:filtered, activity, user, _opts) do
-    object = Object.normalize(activity, fetch: false)
-
-    cond do
-      is_nil(object) ->
+    case Pleroma.Filter.compose_regex(user, :re) do
+      nil ->
         false
 
-      object.data["actor"] == user.ap_id ->
-        false
+      regex ->
+        object = Object.normalize(activity, fetch: false)
 
-      not is_nil(regex = Pleroma.Filter.compose_regex(user, :re)) ->
-        Regex.match?(regex, object.data["content"])
+        cond do
+          is_nil(object) ->
+            false
 
-      true ->
-        false
+          object.data["actor"] == user.ap_id ->
+            false
+
+          true ->
+            # Specialized objects may omit content. An absent or malformed
+            # optional field must not turn notification filtering into a pipeline
+            # exception.
+            case object.data["content"] do
+              content when is_binary(content) -> Regex.match?(regex, content)
+              _ -> false
+            end
+        end
     end
   end
 
@@ -1131,3 +1272,5 @@ defmodule Pleroma.Notification do
     |> Repo.update_all(set: [seen: true])
   end
 end
+
+# end of notification.ex

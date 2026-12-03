@@ -41,14 +41,87 @@ defmodule Pleroma.Web.ActivityPub.RemoteCollection do
   @maximum_url_length 2_048
 
   def fetch(address, opts \\ []) do
-    with {:ok, address, root} <- fetch_root(address) do
-      {items, _truncated?, incomplete?} = collect(root, address, opts)
+    fetch_collection(address, opts, &Fetcher.fetch_and_contain_remote_collection_from_id/1)
+  end
 
-      if incomplete? do
-        {:error, :collection_incomplete}
-      else
-        {:ok, items}
+  @doc false
+  def fetch_with_cooldown_status(address, opts) do
+    fetch_collection(address, opts, &Fetcher.fetch_remote_collection_document/1)
+  end
+
+  defp fetch_collection(address, opts, fetcher) do
+    with {:ok, address, root} <- fetch_root(address, fetcher) do
+      root
+      |> collect(address, opts, fetcher)
+      |> resolve_remote_members(address)
+      |> collection_result(opts)
+    else
+      {:error, :cached_remote_rate_limit} -> {:error, {:cached_remote_rate_limit, {:http, 429}}}
+      error -> error
+    end
+  end
+
+  @doc "Read an embedded collection without performing page or member requests."
+  def from_embedded(root, address, opts \\ [])
+
+  def from_embedded(root, address, opts) when is_map(root) do
+    with {:ok, address} <- safe_http_url(address), true <- collection?(root) do
+      opts = Keyword.put(opts, :fetch_pages, false)
+
+      root
+      |> collect(address, opts)
+      |> strip_remote_embedded_members(address)
+      |> collection_result(opts)
+    else
+      _ -> {:error, :invalid_collection}
+    end
+  end
+
+  def from_embedded(_root, _address, _opts), do: {:error, :invalid_collection}
+
+  defp resolve_remote_members(result, address) do
+    update_in(result.items, &Enum.map(&1, fn item -> resolve_remote_member(item, address) end))
+  end
+
+  defp resolve_remote_member(%{"id" => id} = item, address) when is_binary(id) do
+    if same_origin?(id, address) do
+      item
+    else
+      case Fetcher.fetch_and_contain_remote_object_from_id(id) do
+        {:ok, %{"id" => ^id} = object} -> object
+        _ -> id
       end
+    end
+  end
+
+  defp resolve_remote_member(item, _address), do: item
+
+  defp strip_remote_embedded_members(result, address) do
+    update_in(
+      result.items,
+      &Enum.map(&1, fn item -> strip_remote_embedded_member(item, address) end)
+    )
+  end
+
+  defp strip_remote_embedded_member(%{"id" => id} = item, address) when is_binary(id) do
+    if same_origin?(id, address), do: item, else: id
+  end
+
+  defp strip_remote_embedded_member(item, _address), do: item
+
+  defp collection_result(result, opts) do
+    cond do
+      result.incomplete? ->
+        {:error, :collection_incomplete}
+
+      result.truncated? and Keyword.get(opts, :require_complete, false) ->
+        {:error, :collection_too_large}
+
+      result.cached_rate_limit? ->
+        {:error, {:cached_remote_rate_limit, :collection_incomplete}}
+
+      true ->
+        {:ok, result.items}
     end
   end
 
@@ -59,7 +132,8 @@ defmodule Pleroma.Web.ActivityPub.RemoteCollection do
           {:ok, count}
 
         :missing ->
-          {items, truncated?, incomplete?} = collect(root, address, opts)
+          %{items: items, truncated?: truncated?, incomplete?: incomplete?} =
+            collect(root, address, opts)
 
           cond do
             incomplete? -> {:error, :collection_incomplete}
@@ -70,9 +144,9 @@ defmodule Pleroma.Web.ActivityPub.RemoteCollection do
     end
   end
 
-  defp fetch_root(address) do
+  defp fetch_root(address, fetcher \\ &Fetcher.fetch_and_contain_remote_collection_from_id/1) do
     with {:ok, address} <- safe_http_url(address),
-         {:ok, %{} = root} <- Fetcher.fetch_and_contain_remote_collection_from_id(address),
+         {:ok, %{} = root} <- fetcher.(address),
          true <- collection?(root) do
       {:ok, address, root}
     else
@@ -83,19 +157,29 @@ defmodule Pleroma.Web.ActivityPub.RemoteCollection do
     end
   end
 
-  defp collect(root, address, opts) do
+  defp collect(
+         root,
+         address,
+         opts,
+         fetcher \\ &Fetcher.fetch_and_contain_remote_collection_from_id/1
+       ) do
     state = %{
       items: [],
       items_left: bounded_option(opts, :max_items, @default_item_limit, @maximum_item_limit),
       pages_left: bounded_option(opts, :max_pages, @default_page_limit, @maximum_page_limit),
       seen_items: MapSet.new(),
       visited_pages: MapSet.new(),
+      require_complete?: Keyword.get(opts, :require_complete, false),
+      fetch_pages?: Keyword.get(opts, :fetch_pages, true),
+      member_id: Keyword.get(opts, :member_id),
+      fetcher: fetcher,
+      cached_rate_limit?: false,
       truncated?: false,
       incomplete?: false
     }
 
     state = walk_collection(root, address, state, address)
-    {Enum.reverse(state.items), state.truncated?, state.incomplete?}
+    Map.update!(state, :items, &Enum.reverse/1)
   end
 
   defp walk_collection(_collection, _root, %{pages_left: 0} = state, _reference) do
@@ -118,6 +202,11 @@ defmodule Pleroma.Web.ActivityPub.RemoteCollection do
           | pages_left: state.pages_left - 1,
             visited_pages: maybe_mark_page(state.visited_pages, identity)
         }
+
+        state =
+          if state.require_complete? and malformed_items?(collection),
+            do: %{state | incomplete?: true},
+            else: state
 
         state = add_items(state, collection_items(collection))
 
@@ -156,9 +245,13 @@ defmodule Pleroma.Web.ActivityPub.RemoteCollection do
       not same_origin?(reference, root) ->
         %{state | incomplete?: true}
 
+      not state.fetch_pages? ->
+        %{state | incomplete?: true}
+
       true ->
-        case Fetcher.fetch_and_contain_remote_collection_from_id(reference) do
+        case state.fetcher.(reference) do
           {:ok, %{} = page} -> walk_collection(page, root, state, reference)
+          {:error, :cached_remote_rate_limit} -> %{state | cached_rate_limit?: true}
           _unavailable -> %{state | incomplete?: true}
         end
     end
@@ -168,9 +261,9 @@ defmodule Pleroma.Web.ActivityPub.RemoteCollection do
 
   defp add_items(state, items) when is_list(items) do
     Enum.reduce(items, state, fn item, current ->
-      case normalize_item(item) do
+      case normalize_item(item, current.member_id) do
         {:ok, normalized, key} -> add_unique_item(current, normalized, key)
-        :error -> current
+        :error -> %{current | incomplete?: current.incomplete? or current.require_complete?}
       end
     end)
   end
@@ -217,6 +310,27 @@ defmodule Pleroma.Web.ActivityPub.RemoteCollection do
   end
 
   defp normalize_item(_item), do: :error
+
+  defp normalize_item(item, member_id) when is_function(member_id, 1) do
+    # A caller may identify the represented object rather than its enclosing
+    # activity. The reader still validates the URI and never ingests its body.
+    case safe_http_url(member_id.(item)) do
+      {:ok, id} -> {:ok, item, id}
+      {:error, _reason} -> :error
+    end
+  end
+
+  defp normalize_item(item, _member_id), do: normalize_item(item)
+
+  defp malformed_items?(collection) do
+    keys = ["items", "orderedItems"]
+
+    Enum.any?(keys, fn key ->
+      Map.has_key?(collection, key) and not is_list(collection[key])
+    end) or
+      (not Enum.any?(keys, &is_list(collection[&1])) and page_references(collection) == [] and
+         total_items(collection) != {:ok, 0})
+  end
 
   defp collection_items(%{"orderedItems" => items}) when is_list(items), do: items
   defp collection_items(%{"items" => items}) when is_list(items), do: items
